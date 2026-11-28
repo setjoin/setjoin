@@ -18,21 +18,25 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
   statement on the worker credential, like Go's pool: the reducers self-scope by
   slug and token hash (`feature.booking_pages` OFF, an unknown slug and a disabled
   page all answer the same bare 404).
-- Subscribe is two inserts in one transaction (`rust_calendar_subscribe`), and
-  unsubscribe locks mailbox → calendar in canonical order before deleting the
-  subscription calendar (`rust_calendar_unsubscribe`, both in
-  `sql/reducers/`), mirroring Go. Follow-up: fold them into canonical
-  calendar reducers.
+- Subscribe and unsubscribe use canonical calendar reducers
+  (`calendar_subscription_create` / `calendar_subscription_delete` in
+  `sql/reducers/calendar_subscriptions.sql`): create inserts the mirrored
+  calendar and `calendar_subscriptions` row atomically; delete locks
+  mailbox → calendar in canonical order before deleting the owned subscription
+  calendar (#205, #481).
 - Free/busy calls `calendar_free_busy_multi` on the request credential without a
-  tenant GUC (as Go) with the caller's primary mailbox. Go mounts it only while
+  tenant GUC with the caller's primary mailbox, resolving email from
+  `calendars.mailbox_id` (#205). Go mounted it only while
   `feature.caldav` is on and behind the calendar entitlement; when `feature.caldav`
   is off (or its lookup fails) the adapter returns Go's unregistered 404, and an
   entitlement denial returns Go's 403 plus `audit_app_blocked`.
 - Mail: the verification link, owner heads-up and the confirm iMIP invite are
-  built byte-for-byte like Go (`booking_mail.rs`), stored as content-addressed
-  objects and queued with one plain `INSERT` on the worker credential. Confirm
-  sends them detached from the request. Invalid addresses store an empty message,
-  as Go does.
+  built like Go (`booking_mail.rs`), stored as content-addressed objects and
+  queued with one plain `INSERT` on the worker credential. Confirm sends them
+  detached from the request. Public booking rejects unparseable addresses (`400
+  invalid email`) and non-RFC3339 start timestamps (`400 invalid start`),
+  coalesces omitted/null `answers` to `{}`, and `booking_mail` refuses to store
+  or queue empty MIME payloads (#205).
 - `POST /calendar/subscriptions` (#298) is ON: the detached first fetch is the
   calendar-subscription-sync worker's `SyncKick` (`subscription_sync.rs`), which the
   gateway installs only when that worker runs in Rust; without it the route still

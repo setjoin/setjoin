@@ -218,6 +218,8 @@ mod tls_startup;
 mod unmatched_recorded;
 #[path = "user_risk_startup.rs"]
 mod user_risk_startup;
+#[path = "wave4a_fixes.rs"]
+mod wave4a_fixes;
 #[path = "webhook_dispatch.rs"]
 mod webhook_dispatch;
 #[path = "webhook_workers_startup.rs"]

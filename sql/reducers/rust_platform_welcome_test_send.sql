@@ -1,9 +1,8 @@
--- Frozen Go's POST /admin/system/welcome-email/test (notify.SendWelcomeEmailWithConfig):
+-- POST /admin/system/welcome-email/test (Issue #236):
 -- resolve the caller's primary mailbox and personalization values, substitute the
 -- whitelisted {{Placeholders}} in that order, and deliver the system message into the
 -- caller's own inbox through deliver(). p_user is the verified token's user and the only
--- recipient (R2); no primary mailbox raises, as Go's error (its 500). No idempotency guard.
--- Under native RLS Go's call never succeeds (see the set_config below).
+-- recipient (R2); no primary mailbox raises. No idempotency guard.
 CREATE OR REPLACE FUNCTION rust_platform_welcome_test_send(
  p_user bigint,p_subject text,p_body_text text,p_body_html text
 ) RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
@@ -51,10 +50,6 @@ BEGIN
  v_subject := replace(v_subject, '{{WebmailURL}}', 'https://' || v_domain);
  v_text := replace(v_text, '{{WebmailURL}}', 'https://' || v_domain);
  v_html := replace(v_html, '{{WebmailURL}}', 'https://' || v_domain);
- -- Frozen Go calls deliver() on the plain pool, with no mailbox scope, so FORCE RLS on
- -- messages refuses the insert and its endpoint answers 500 (parity, ARCH-029; BUGS_FOUND
- -- of #443). Delete this one statement to deliver into the caller's own mailbox.
- PERFORM set_config('app.current_mailbox_id', '', true);
  PERFORM deliver(
   'system:welcome:' || p_user,
   'welcome-' || p_user || '-' || floor(extract(epoch FROM clock_timestamp()) * 1000000000)::bigint || '@setjoin',

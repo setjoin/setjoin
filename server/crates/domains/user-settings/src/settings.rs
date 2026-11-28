@@ -154,9 +154,9 @@ pub async fn view_put(
 
 // ---- undo-send ----
 
-fn go_int(f: f64) -> i64 {
-    if f.is_nan() || f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
-        i64::MIN
+fn undo_delay_int(f: f64) -> i64 {
+    if !f.is_finite() || f >= 9_223_372_036_854_775_808.0 || f < -9_223_372_036_854_775_808.0 {
+        5
     } else {
         f as i64
     }
@@ -166,7 +166,7 @@ pub async fn undo_get(factory: &TxFactory, user: &UserPrincipal) -> String {
     let mut delay = 5;
     if let Some(map) = prefs_text(factory, user).await.and_then(|t| prefs_map(&t)) {
         if let Some(Value::Number(n)) = map.get("undoSendDelay") {
-            delay = go_int(n.as_f64().unwrap_or(0.0));
+            delay = undo_delay_int(n.as_f64().unwrap_or(5.0));
         }
     }
     done(format!("{{\"undoSendDelay\":{delay}}}"))
@@ -340,4 +340,21 @@ pub async fn signature_delete(
             |rows| first_i64(&rows).map(|n| n > 0),
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::undo_delay_int;
+
+    #[test]
+    fn undo_delay_int_defaults_non_finite_and_out_of_range() {
+        assert_eq!(undo_delay_int(12.0), 12);
+        assert_eq!(undo_delay_int(7.9), 7);
+        assert_eq!(undo_delay_int(-3.0), -3);
+        assert_eq!(undo_delay_int(1e300), 5);
+        assert_eq!(undo_delay_int(-1e300), 5);
+        assert_eq!(undo_delay_int(f64::NAN), 5);
+        assert_eq!(undo_delay_int(f64::INFINITY), 5);
+        assert_eq!(undo_delay_int(f64::NEG_INFINITY), 5);
+    }
 }

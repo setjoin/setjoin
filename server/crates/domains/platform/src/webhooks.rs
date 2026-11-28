@@ -82,13 +82,15 @@ pub fn event_catalog() -> String {
     done(format!("[{}]", items.join(",")))
 }
 
-/// `GET /admin/webhooks`: every subscription, newest first (`AdminReadTx` crosses RLS).
+/// `GET /admin/webhooks`: organization-wide subscriptions plus the caller's own `self`
+/// subscriptions, newest first (Issue #240).
 pub async fn list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
+    actor: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(admin, &sql::WEBHOOKS_LIST, &[])
+        .run_admin_read_contract(admin, &sql::WEBHOOKS_LIST, &[&actor])
         .await?;
     let bad = |_| invalid();
     let mut out = Vec::new();
@@ -120,14 +122,16 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// `GET /admin/webhooks/{id}/deliveries`: the newest 200 attempts of one subscription.
+/// `GET /admin/webhooks/{id}/deliveries`: the newest 200 attempts of an organization-wide
+/// subscription or one owned by the caller (Issue #240).
 pub async fn deliveries(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
+    actor: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(admin, &sql::WEBHOOKS_DELIVERIES, &[&id])
+        .run_admin_read_contract(admin, &sql::WEBHOOKS_DELIVERIES, &[&id, &actor])
         .await?;
     let bad = |_| invalid();
     let mut out = Vec::new();

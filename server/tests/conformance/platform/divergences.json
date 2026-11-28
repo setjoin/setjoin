@@ -220,6 +220,1035 @@
     "mutant": "storage-read-scoped-migrate-get"
   },
   {
+    "baseline": "goldens/system-admin-health-null-details.json",
+    "sha256": "ba7963310f6a4bd2f159e5cf91214509c1870c8ebf005cb0e485cac3ed54f5cf",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"checks\":[{\"check_name\":\"big\",\"status\":\"ok\",\"value\":12345678901234567000,\"threshold\":1e-7,\"details\":\"wide\",\"checked_at\":\"2026-10-01T12:00:00Z\"},{\"check_name\":\"db\",\"status\":\"warn\",\"value\":13,\"threshold\":20,\"details\":\"newer \\u003c\\u0026\\u003e\",\"checked_at\":\"2026-10-01T10:00:00.123456Z\"},{\"check_name\":\"disk\",\"status\":\"ok\",\"value\":0,\"threshold\":0,\"details\":\"\",\"checked_at\":\"2026-10-01T11:00:00Z\"},{\"check_name\":\"nulldetails\",\"status\":\"ok\",\"value\":1,\"details\":\"\",\"checked_at\":\"2026-10-01T11:00:00Z\"},{\"check_name\":\"queue\",\"status\":\"ok\",\"details\":\"idle\",\"checked_at\":\"2026-10-01T10:00:00Z\"}],\"status\":\"warn\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "606"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: GET /admin/health renders NULL health_history.details as empty string instead of 500)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-folded.json",
+    "sha256": "b8c1131c10c6658937fa9a726791ef28c916b79a6971f13580bf3cd6b1ce85b3",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "b plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 58,
+                "subject": "Hi plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-folded-row-effects.json",
+    "sha256": "ee3e868add11dbba9052564d4541196a8da98b98fc7aa046e6cb357fe65d12e9",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "b plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 58,
+                "subject": "Hi plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-placeholders.json",
+    "sha256": "3686ed13b785249198da583e676ad56f993b754c1e9369b2bdd9de3d4166eeb8",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "<b>plat1-admin</b> & co",
+                "body_text": "plat1-admin@host-a.test plat1-admin@host-a.test https://host-a.test {{displayname}}",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 205,
+                "subject": "Hi plat1-admin at host-a.test {{Nope}}"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test substitutes placeholders, delivers, and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-placeholders-row-effects.json",
+    "sha256": "6eaea5dd42ea44c24cd93bcf777d4ac7d94c9a6848ce690857cd7cd89204ed85",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "<b>plat1-admin</b> & co",
+                "body_text": "plat1-admin@host-a.test plat1-admin@host-a.test https://host-a.test {{displayname}}",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 205,
+                "subject": "Hi plat1-admin at host-a.test {{Nope}}"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test substitutes placeholders, delivers, and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-repeat.json",
+    "sha256": "ce6e75a75942d6491ca11c1cc638c6754538354d7576f8a23b1ed3664ebf632b",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              },
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers on repeat and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-repeat-row-effects.json",
+    "sha256": "e4f3a161f548ca5227c94234d54974cb2d2fe9627cfb46615b011b7ba3e51373",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              },
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers on repeat and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-scoped.json",
+    "sha256": "9652e81330301b4dacb08dd108ce96ee72a0505be3670732ed0de3044acafe19",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into scoped admin's own mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-scoped-row-effects.json",
+    "sha256": "f3a82902fcac6b4d1a9e034609e63a3edbc5cf9924005cec9dca710d085fa80b",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into scoped admin's own mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-success.json",
+    "sha256": "84b3739ef624e5e19d23ddc55dce7796cc44aeb8a5811619b5ccce1ac7ab648e",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-success-row-effects.json",
+    "sha256": "acaa15d4e73aabd70a3c3d7303daeedfbc6a5dc65f4e1b352636683274153587",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-bad-paging.json",
+    "sha256": "12356cae9c32d0e8ed5245b377178473db4c75134f063241268af8571c399271",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-big-limit.json",
+    "sha256": "a6400b02bb91f22c14556a45a9e156b23ea7a66a326ce58b88cbcd133fbea3de",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-empty.json",
+    "sha256": "d7d31803082a7c161106920846663e7ae18549cdc70988d24100bb95365b5979",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "37"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns empty JSON array [] instead of null)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-huge-offset.json",
+    "sha256": "5695b18609ee407bfb7a342f920ce1167b4f4f3782f3ebcb5c86fa0bb46b47dd",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[],\"limit\":5,\"offset\":1000000}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "42"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns empty JSON array [] instead of null)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-ignored-query.json",
+    "sha256": "2c455083a979eb350bea671e2c3738c4d67209c020d3446a4247c7c188a98f2f",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-null-name.json",
+    "sha256": "144ad0a04bd915eb5015e046def16b3aa8f345ef8fb0e7904192fd80b3b2bbc0",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9102,\"name\":\"\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9103,\"name\":\"c\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "449"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices handles NULL device_name without truncating columns or rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-null-os.json",
+    "sha256": "dbc56bc572751ac8551c52a0f9f4cd9f7806f8f50d213b3fca1a9dc759e72eae",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "308"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices handles NULL os_version without truncating columns or rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-paging.json",
+    "sha256": "efb9df2e65b8f1a202d7f6bdd7a7b876bf71d366c55792609766a431d4f407b6",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":2,\"offset\":1}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "315"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-success.json",
+    "sha256": "09880018dd0289e2e3f12002dfdfe8229ebcfa41104bcd6983cc37b448fe8136",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-history-null-downtime.json",
+    "sha256": "8ecaa12e19905f125b7a8036a5b7d2672d60aeca47309ec1addcac46fc578fa2",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":9201,\"from_version\":\"v1\",\"to_version\":\"v2\",\"mode\":\"hot_reload\",\"ddl_classification\":\"additive_only\",\"status\":\"success\",\"started_at\":\"2026-10-03T10:00:00Z\",\"completed_at\":\"2026-10-03T10:00:09Z\",\"downtime_ms\":0,\"error_message\":\"late\"},{\"id\":9202,\"from_version\":\"v0\",\"to_version\":\"v1\",\"mode\":\"full_restart\",\"ddl_classification\":\"has_breaking\",\"status\":\"failed\",\"started_at\":\"2026-10-02T10:00:00Z\",\"completed_at\":null,\"downtime_ms\":7,\"error_message\":\"older\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "463"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/system/upgrades/history handles NULL downtime_ms without truncating remaining fields/rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-summary-null-platform.json",
+    "sha256": "44061e0b05c82257967e905277e29cce0817ab846d1b3ef6328c0800d14e5334",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"total_devices\":6,\"up_to_date\":6,\"outdated\":0,\"critical\":0,\"by_version\":[{\"version\":\"v1.0\",\"count\":4},{\"version\":\"v2.0\",\"count\":2}],\"by_platform\":[{\"platform\":\"ios\",\"count\":3},{\"platform\":\"unknown\",\"count\":2},{\"platform\":\"android\",\"count\":1}]}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "245"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/summary coalesces NULL platform to unknown instead of truncating by_platform)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-delete-bad-id.json",
+    "sha256": "5e0f48f36c0c2914185568575f5dd3fb4c50c9a3b94f44c03d199779eff8ee69",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: DELETE /admin/webhooks/{id} rejects non-numeric id with 400 instead of silently parsing 0 -> 404)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-deliveries-bad-id.json",
+    "sha256": "ee00fea7fa0591ed1b9ccde4abc5f69e0c6b02ab6a15f3cb74682bc712f70286",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      },
+      {
+        "pointer": "/observation/response/headers/content-type",
+        "value": [
+          "application/problem+json"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: GET /admin/webhooks/{id}/deliveries rejects non-numeric id with 400 instead of silently returning [])",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-deliveries-other-owner.json",
+    "sha256": "d423f6bbbcd26fc785925a06eb16c18ecac0c9a1f9147da32945737baf534ff5",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "3"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks/{id}/deliveries filters self-scoped subscriptions by caller user_id)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-ignored-query.json",
+    "sha256": "c34703342fa258dc44822f0e44da943db35ba241d3cac2eb3745b00f3076304c",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-scoped.json",
+    "sha256": "35e3288ff73ab029cf13f94041728b2bd87a2e13e2790ccd40580260d1d87890",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-success.json",
+    "sha256": "b6107bd6b8c6ecc94eb37d9f86771d74af5860ef355efe7c39a16417e2f5fdf7",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-rotate-bad-id.json",
+    "sha256": "bcf087bb099fb037b958da94cd1ebbddde1ede7ea3694bec699cc3c0b0ad41a4",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: POST /admin/webhooks/{id}/rotate-secret rejects non-numeric id with 400 instead of silently parsing 0 -> 404)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
     "baseline": "goldens/deploy-start-success.json",
     "sha256": "889e61a8d46190563ade63a13eec0763b03ac07bf022a8b65c90164952ff6a4e",
     "expectation": "security/deploy-start-success.json",

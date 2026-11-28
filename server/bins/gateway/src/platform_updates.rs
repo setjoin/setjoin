@@ -514,20 +514,32 @@ impl<K: KeySource + 'static> Intercept for PlatformUpdatesRoute<K> {
                     if body.device_ids.is_empty() {
                         return bare(400, "device_ids is required", &c, &id);
                     }
-                    match updates::push(
-                        &factory,
-                        &user_principal,
+                    let actor_id = user_principal.user().get();
+                    let count_str = body.device_ids.len().to_string();
+                    match crate::mailboxes::worker_write_contract_family(
+                        worker_exec,
                         &admin,
-                        body.device_ids.len(),
+                        setjoin_platform::FAMILY,
+                        "update_push",
+                        &setjoin_platform::sql::UPDATES_PUSH_NOTIFY,
+                        &[
+                            &actor_id,
+                            &body.device_ids,
+                            &body.version,
+                            &body.message,
+                            &count_str,
+                        ],
                         operation,
+                        updates::parse_push,
                     )
                     .await
                     {
-                        CommandOutcome::Committed(()) | CommandOutcome::RolledBack(_) => {
+                        CommandOutcome::Committed(_) => {
                             let mut response = reply(String::new(), 204);
                             response.headers_mut().remove("content-type");
                             response
                         }
+                        CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
                         CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
                     }
                 }
@@ -588,6 +600,8 @@ fn retired(
 #[derive(Default)]
 struct PushBody {
     device_ids: Vec<i64>,
+    version: String,
+    message: String,
 }
 impl<'de> serde::Deserialize<'de> for PushBody {
     fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
@@ -613,8 +627,15 @@ impl<'de> serde::Deserialize<'de> for PushBody {
                                 .map(|id| id.unwrap_or(0))
                                 .collect();
                         }
-                        "version" | "message" => {
-                            let _ = map.next_value::<Option<String>>()?;
+                        "version" => {
+                            if let Some(v) = map.next_value::<Option<String>>()? {
+                                body.version = v;
+                            }
+                        }
+                        "message" => {
+                            if let Some(m) = map.next_value::<Option<String>>()? {
+                                body.message = m;
+                            }
                         }
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;

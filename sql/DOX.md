@@ -1892,27 +1892,25 @@ the verified token's user; `ip_rules` is global. Worker credential. No table, gr
 
 ### Rust user settings transactions (#306)
 
-`rust_settings_signature_put` mirrors frozen Go's PUT /settings/signatures (100-row admission,
-`is_default` clear, upsert, `set_signature_default` role flip) as one transaction keyed by the
-verified actor; `rust_settings_undo_delay_put` mirrors PUT /settings/undo-send's read-merge-write
+`rust_settings_signature_put` implements PUT /settings/signatures (locks the user row `FOR UPDATE`,
+100-row admission, `is_default` clear, upsert, `set_signature_default` role flip, #232) as one
+transaction keyed by the verified actor; `rust_settings_undo_delay_put` mirrors PUT /settings/undo-send's read-merge-write
 of `users.view_prefs`. Caller-owned validation stays in Rust as in Go. No table, grant or seed
-changes; Go keeps its inline SQL. Server contract: `server/crates/domains/user-settings/DOX.md`.
+changes. Server contract: `server/crates/domains/user-settings/DOX.md`.
 
 ### Rust platform system transactions (#443)
 
 `rust_platform_sod_mode_set` mirrors frozen Go's PUT /admin/dengbao/sod-mode: turning ON runs
-`admin_sod_precheck()` and the `dengbao.sod_mode` flip in one transaction (any violation
+`admin_sod_precheck()` (deterministically ordered, #236) and the `dengbao.sod_mode` flip in one transaction (any violation
 returns `{"violations":[..]}` and writes nothing), turning OFF is unconditional, and both write
-the core audit row. `rust_platform_welcome_test_send` mirrors the welcome-email test send:
+the core audit row. `rust_platform_welcome_test_send` implements the welcome-email test send:
 primary mailbox, personalization, `{{Placeholder}}` substitution and `deliver()` into the
-caller's own inbox. Frozen Go calls `deliver()` with no mailbox scope, so FORCE RLS refuses it
-and Go answers 500; the reducer clears `app.current_mailbox_id` to mirror that (one statement
-to delete when the parity rule lifts). Server contract:
+caller's own inbox (#236; worker credential). Server contract:
 `server/crates/domains/platform/DOX.md`.
 
-`rust_vip_sender_set`/`rust_vip_senders_list` (#307) wrap the existing VIP reducers with a function-local empty
-`app.current_user_id`, because frozen Go calls them on the request pool without the user GUC (FORCE-RLS: empty list,
-refused add). Reported Go bug, mirrored; `tests/rust_vip_senders.pg`.
+`rust_vip_sender_set`/`rust_vip_senders_list` (#307, #235) and `rust_offline_device_set_preferences`
+(#235) delegate directly to `vip_sender_set`/`vip_senders_list`/`offline_device_set_preferences`
+preserving the caller's `app.current_user_id` GUC (`tests/rust_vip_senders.pg`).
 
 `rust_session_revoke_one`, `rust_sessions_revoke_all` and `rust_secure_account_self` (#308) mirror frozen Go's
 self-service session revocation and "this wasn't me" securing as one transaction keyed by the verified
@@ -1931,7 +1929,7 @@ inline SQL (follow-up: retire it). Server contract:
 [Mailboxes DOX](../../server/crates/domains/mailboxes/DOX.md).
 `tests/rust_admin_mailbox.pg` covers scope fences, the swallowed tag failure and cascade order.
 
-`rust_calendar_subscribe` / `rust_calendar_unsubscribe` (#296, #481) own Go's webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete for the Rust gateway; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
+`calendar_subscription_create` / `calendar_subscription_delete` (`reducers/calendar_subscriptions.sql`, folded from `rust_calendar_subscribe`/`rust_calendar_unsubscribe` in #205) own the webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
 
 `rust_contacts_import_write`/`_remove` (#297) are Go's per-row contacts import statements (owner-mailbox book check in the same WHERE; upsert regenerates the etag) called one autocommit statement per row, with no tenant GUC and no receipt, as Go's pool does; pgTAP: `tests/rust_contacts_import.pg`.
 
@@ -2583,3 +2581,7 @@ notes containing `"` or `\` (escaped by `audit_canon` as `\"` / `\\`) no longer 
 with `22P02` (`invalid input syntax for type bytea`), while plain ASCII without
 backslashes hashes byte-identically to the legacy formula so existing chains verify
 unchanged. Proof: `tests/audit_row_hash_escape.pg` and `tests/audit_chain_v2.pg`.
+
+## Exchange assessment runs generation uniqueness (`V301__exchange_runs_drop_project_generation_unique.sql`, #216)
+
+`V301__exchange_runs_drop_project_generation_unique.sql` drops `exchange_assessment_runs_project_id_generation_key` (`UNIQUE (project_id, generation)`). `generation` is a per-run optimistic-concurrency counter incremented on every `exchange_assessment_run_transition`, so a project-wide uniqueness constraint caused a `23505` collision whenever an earlier run transitioned past a newer run's initial generation. Proof: `tests/exchange_assessment_reducers.pg` and `exchange::transition_generation_clash`.
