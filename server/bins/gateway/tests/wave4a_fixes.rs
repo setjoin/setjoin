@@ -254,8 +254,7 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
         .await?;
 
     let mig_key = setjoin_mailboxes::migration::derive_key(root_key, "migration").unwrap();
-    let job_cfg =
-        json!({"host":"imap.stall.test","port":143,"tls_mode":"none","username":"u","password":"p"});
+    let job_cfg = json!({"host":"imap.stall.test","port":143,"tls_mode":"none","username":"u","password":"p"});
     let sealed_job =
         setjoin_mailboxes::migration::seal(job_cfg.to_string().as_bytes(), &mig_key).unwrap();
     let job_id: i64 = owner
@@ -284,12 +283,7 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
         let orch = Orchestrator::new(RunnerConfig {
             db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
                 .with_audit_keys(root_key.into(), String::new()),
-            store: Arc::new(S3Store::new(
-                "http://127.0.0.1:1",
-                "mailblobs",
-                "a",
-                "b",
-            )?),
+            store: Arc::new(S3Store::new("http://127.0.0.1:1", "mailblobs", "a", "b")?),
             root: root_key.into(),
             dialer,
             dispatcher: None,
@@ -330,9 +324,15 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             "",
         )
         .await?;
-        assert_eq!(status, 200, "valid encrypted imap.defaults must decrypt: {body}");
+        assert_eq!(
+            status, 200,
+            "valid encrypted imap.defaults must decrypt: {body}"
+        );
         let parsed: Value = serde_json::from_str(&body)?;
-        assert!(parsed.get("_enc").is_none(), "must not leak _enc wrapper: {body}");
+        assert!(
+            parsed.get("_enc").is_none(),
+            "must not leak _enc wrapper: {body}"
+        );
         assert_eq!(parsed["host"], "imap.example.test");
         assert_eq!(parsed["port"], 993);
 
@@ -350,7 +350,10 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
         )
         .await?;
         server.abort();
-        assert_eq!(del_status, 204, "delete running job must succeed 204: {del_body}");
+        assert_eq!(
+            del_status, 204,
+            "delete running job must succeed 204: {del_body}"
+        );
 
         // Wait briefly for the cancelled background task to unwind and remove itself from active map.
         for _ in 0..40 {
@@ -364,7 +367,10 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             "DELETE must stop the running orchestrator task (#212)"
         );
         let count: i64 = owner
-            .query_one("SELECT count(*) FROM migration_jobs WHERE id=$1", &[&job_id])
+            .query_one(
+                "SELECT count(*) FROM migration_jobs WHERE id=$1",
+                &[&job_id],
+            )
             .await?
             .get(0);
         assert_eq!(count, 0, "migration_jobs row must be deleted");
