@@ -197,17 +197,6 @@ impl Fixture {
         if !specified(command, "NETWORK_MODE") && !specified(command, "SETJOIN_CONFIG") {
             command.env("NETWORK_MODE", "airgap");
         }
-        // Preserve conformance-widened PG/authz deadlines across child `env_clear()`
-        // unless the caller explicitly specified them (#361).
-        for var in ["SETJOIN_PG_DEADLINE_MS", "SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS"] {
-            if !specified(command, var) {
-                if let Ok(value) = std::env::var(var) {
-                    if !value.is_empty() {
-                        command.env(var, value);
-                    }
-                }
-            }
-        }
         let prefix =
             std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-boot".into());
         command.arg0(format!("{prefix}-gateway-{}-{id}", std::process::id()));
