@@ -701,9 +701,6 @@ impl<K: KeySource> JmapCommands<K> {
 
         let seen = match claimed {
             Claimed::Identity(request) => {
-                if self.services.is_none() {
-                    return ("error".into(), ws_request::server_fail());
-                }
                 if let identity::Args::Invalid(msg) = &request.args {
                     return (
                         "error".into(),

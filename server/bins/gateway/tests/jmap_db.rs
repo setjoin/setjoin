@@ -1700,11 +1700,20 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
     assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
     assert_eq!(doc["methodResponses"][1][1]["notFound"], json!(["missing-id"]));
     assert_eq!(doc["methodResponses"][2][0], "error");
-    assert_eq!(doc["methodResponses"][2][1]["type"], "accountNotFound");
+    assert_eq!(
+        doc["methodResponses"][2][1]["type"],
+        "urn:ietf:params:jmap:error:accountNotFound"
+    );
     assert_eq!(doc["methodResponses"][3][0], "error");
-    assert_eq!(doc["methodResponses"][3][1]["type"], "accountNotFound");
+    assert_eq!(
+        doc["methodResponses"][3][1]["type"],
+        "urn:ietf:params:jmap:error:accountNotFound"
+    );
     assert_eq!(doc["methodResponses"][4][0], "error");
-    assert_eq!(doc["methodResponses"][4][1]["type"], "invalidArguments");
+    assert_eq!(
+        doc["methodResponses"][4][1]["type"],
+        "urn:ietf:params:jmap:error:invalidArguments"
+    );
 
     // Sub-second updated_at bump changes Identity state (microsecond resolution).
     e.owner
