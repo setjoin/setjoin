@@ -52,7 +52,8 @@ fn formatted_in_zone(value: &str, tz: &str, layout: &str) -> String {
         .ok()
         .and_then(|t| {
             let offset = zone_offset(tz, t.timestamp())?;
-            FixedOffset::east_opt(offset).map(|off| t.with_timezone(&off).format(layout).to_string())
+            FixedOffset::east_opt(offset)
+                .map(|off| t.with_timezone(&off).format(layout).to_string())
         })
         .unwrap_or_else(|| formatted(value, layout))
 }
@@ -99,14 +100,11 @@ fn weekday_ical(wd: u8) -> &'static str {
 }
 
 /// Compute the RFC 5545 `DTSTART` and `RRULE` for a POSIX `MonthWeekDay` rule.
-fn mwd_dtstart_and_rrule(
-    mwd: tz::timezone::MonthWeekDay,
-    secs: i32,
-) -> Option<(String, String)> {
+fn mwd_dtstart_and_rrule(mwd: tz::timezone::MonthWeekDay, secs: i32) -> Option<(String, String)> {
     let month = u32::from(mwd.month());
     let week = mwd.week();
     let wd = mwd.week_day(); // 0=Sun..6=Sat
-    // Reference year 1970; find the matching weekday in `month`.
+                             // Reference year 1970; find the matching weekday in `month`.
     let first = NaiveDate::from_ymd_opt(1970, month, 1)?;
     let first_wd = first.weekday().num_days_from_sunday() as u8;
     let delta = (wd + 7 - first_wd) % 7;
@@ -121,8 +119,7 @@ fn mwd_dtstart_and_rrule(
     while day > days_in_month {
         day -= 7;
     }
-    let base_dt = NaiveDate::from_ymd_opt(1970, month, day as u32)?
-        .and_hms_opt(0, 0, 0)?;
+    let base_dt = NaiveDate::from_ymd_opt(1970, month, day as u32)?.and_hms_opt(0, 0, 0)?;
     let dt = base_dt + chrono::Duration::seconds(i64::from(secs));
     let byday_pos = if week >= 5 {
         "-1".to_owned()
@@ -168,8 +165,9 @@ fn push_tz_sub(
 /// STANDARD and DAYLIGHT sub-components when the zone observes DST (#302).
 pub(super) fn timezone(name: &str) -> Option<String> {
     match crate::ics::load_location(name) {
-        crate::ics::Zone::Utc => matches!(name, "UTC" | "Local")
-            .then(|| super::stored_timezone(name, "+0000")),
+        crate::ics::Zone::Utc => {
+            matches!(name, "UTC" | "Local").then(|| super::stored_timezone(name, "+0000"))
+        }
         crate::ics::Zone::Tz(zone) => {
             let tz_ref = tz::TimeZone::as_ref(&zone);
             // 1. Prefer the TZif v2/v3 POSIX extra_rule (exact yearly DST rules).
@@ -322,7 +320,11 @@ fn safe_cal_address(email: &str) -> Option<String> {
     {
         return None;
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("mailto:") {
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
+    {
         Some(trimmed.to_owned())
     } else {
         Some(format!("mailto:{trimmed}"))
@@ -690,6 +692,25 @@ mod tests {
             ics.contains("FREEBUSY;FBTYPE=BUSY-TENTATIVE:20261201T110000Z/20261201T120000Z\r\n"),
             "{ics}"
         );
-        assert!(!ics.contains("130000Z"), "free interval should be skipped: {ics}");
+        assert!(
+            !ics.contains("130000Z"),
+            "free interval should be skipped: {ics}"
+        );
+    }
+
+    #[test]
+    fn safe_cal_address_handles_multibyte_utf8_emails() {
+        assert_eq!(
+            safe_cal_address("用户@测试.com").as_deref(),
+            Some("mailto:用户@测试.com")
+        );
+        assert_eq!(
+            safe_cal_address("öööö@example.test").as_deref(),
+            Some("mailto:öööö@example.test")
+        );
+        assert_eq!(
+            safe_cal_address("MAILTO:用户@测试.com").as_deref(),
+            Some("MAILTO:用户@测试.com")
+        );
     }
 }

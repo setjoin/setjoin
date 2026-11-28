@@ -797,7 +797,7 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
                 Some(String::new())
             };
             let (Some(email), Some(phone)) = (
-                first(&row[5], &["address"]),
+                first(&row[5], &["address", "value"]),
                 first(&row[6], &["number", "value"]),
             ) else {
                 return out.bare(500, "export failed");

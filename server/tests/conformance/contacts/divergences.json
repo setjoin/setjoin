@@ -1,5 +1,15 @@
 [
   {
+    "baseline": "goldens/csv-export-success.json",
+    "sha256": "9e8244039fa7439c78764f1b92cd9fe2206d15ac399013db43a2a31a8a9fa8d4",
+    "expectation": "security/csv-export-success.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV export reads both canonical address and legacy value email JSONB keys for parity with vCard export)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
     "baseline": "goldens/vcf-export-contact.json",
     "sha256": "a9b21c4ad96321bd1fc32c7966f5d9e0f777472823b514784ff506a5b409c707",
     "expectation": "security/vcf-export-contact.json",

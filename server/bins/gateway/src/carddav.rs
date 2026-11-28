@@ -177,6 +177,9 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
             }
             let worker_exec = worker.as_ref().unwrap_or(&exec);
             if r.method().as_str() == "REPORT" {
+                if path(&r).1.first().is_some_and(|p| p == "principals") {
+                    return reply(405, String::new(), None, c.identity.proto, id);
+                }
                 return report::handle(&tx, worker_exec, &auth, &user_principal, &mut r, &c, id)
                     .await;
             }

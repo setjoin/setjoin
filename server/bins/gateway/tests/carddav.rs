@@ -994,6 +994,14 @@ mod basic_tests {
             )
             .await?;
             assert_eq!(status, 404, "foreign principal must be 404");
+            let (status, _) = call(
+                "REPORT",
+                format!("/carddav/principals/{}/", a.user),
+                r#"<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/></d:prop></c:addressbook-query>"#.into(),
+                vec![],
+            )
+            .await?;
+            assert_eq!(status, 405, "REPORT on principal URL must return 405");
 
             // 4. addressbook-multiget accepts mounted /carddav/ hrefs AND enforces href book scoping.
             let mg_ok = format!(
@@ -1016,6 +1024,7 @@ mod basic_tests {
                 format!("/carddav/gal/u{}", a.user),
                 format!("/carddav/gal/{}.vcf", a.user),
                 "/carddav/gal/u0.vcf".into(),
+                "/carddav/gal/u01.vcf".into(),
             ] {
                 let (status, _) = call("GET", bad.clone(), String::new(), vec![]).await?;
                 assert_eq!(status, 404, "malformed GAL member {bad} should be 404");

@@ -12,7 +12,10 @@ fn string<'a>(v: &'a Value, name: &str) -> &'a str {
 /// Strict GAL member name parser: requires exact `u<positive-integer>.vcf` (#304).
 fn member(segment: &str) -> Option<i64> {
     let digits = segment.strip_suffix(".vcf")?.strip_prefix('u')?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let id = digits.parse::<i64>().ok()?;
@@ -393,6 +396,7 @@ mod tests {
         assert_eq!(member("u42"), None);
         assert_eq!(member("42"), None);
         assert_eq!(member("u0.vcf"), None);
+        assert_eq!(member("u01.vcf"), None);
         assert_eq!(member("u-1.vcf"), None);
         assert_eq!(member("u+1.vcf"), None);
         assert_eq!(member("u.vcf"), None);
