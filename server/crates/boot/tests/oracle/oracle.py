@@ -337,11 +337,13 @@ def normalize_post_go_297(case_id, observed, expected):
     if case_id == "stale-and-fresh-same-key":
         aborts = [c["upload_id"] for c in out["storage"] if c["operation"] == "abort"]
         assert aborts == ["id-same-2000"], f"{case_id}: expected only stale upload aborted, got {aborts}"
+        assert len(out["storage"]) == 3, f"{case_id}: expected exactly 3 storage ops (uploads, abort, bucket), got {out['storage']}"
         assert not any("prefix" in c for c in out["storage"]), f"{case_id}: unexpected prefix re-list: {out['storage']}"
         out["storage"] = expected["storage"]
     elif case_id in ("stale-upload-abort", "stale-abort-denied"):
         aborts = [c["upload_id"] for c in out["storage"] if c["operation"] == "abort"]
         assert aborts == ["id-old-2000"], f"{case_id}: expected id-old-2000 abort, got {aborts}"
+        assert len(out["storage"]) == 3, f"{case_id}: expected exactly 3 storage ops (uploads, abort, bucket), got {out['storage']}"
         assert not any("prefix" in c for c in out["storage"]), f"{case_id}: unexpected prefix re-list: {out['storage']}"
         out["storage"] = expected["storage"]
 
@@ -354,6 +356,7 @@ def assert_generated_key_reload_297(actual):
     config.env now preserves the active DB_ENCRYPTION_KEY, boot 2 succeeds (exit 0)
     with both boots completing cleanly and the sealed envelope intact."""
     assert actual["exit"] == 0, actual
+    assert actual["file"]["mode"] == 0o600, actual
     assert actual["file"]["content"] == "generated", actual
     assert actual["file"]["idempotent"] is True, actual
     completed = [e for e in actual["events"] if e == ["INFO", "server boot checks completed"]]

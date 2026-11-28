@@ -27,7 +27,9 @@ pub fn project(error: &StatementFailure) -> Projected {
         };
     }
     // #249: unique priority constraint on active policies (`23505`) is a 409 Conflict, not 500.
-    if code == "23505" {
+    // Scoped strictly to `ca_policies_priority_unique_idx` so unrelated unique indexes
+    // (e.g. named locations / auth strengths) keep their existing error projection.
+    if code == "23505" && error.message.contains("ca_policies_priority_unique_idx") {
         return Projected {
             status: 409,
             detail: "another active policy already uses this priority".into(),
@@ -641,16 +643,29 @@ mod tests {
             ("BZ087", 409),
             ("BZ098", 400),
             ("23514", 400),
-            ("23505", 409),
         ] {
             assert_eq!(
                 project(&failure(code, Some("do this"), "msg")).status,
                 status
             );
         }
+        let dup_priority = project(&failure(
+            "23505",
+            None,
+            r#"duplicate key value violates unique constraint "ca_policies_priority_unique_idx""#,
+        ));
         assert_eq!(
-            project(&failure("23505", None, "duplicate key value")).detail,
-            "another active policy already uses this priority"
+            (dup_priority.status, dup_priority.detail.as_str()),
+            (409, "another active policy already uses this priority")
+        );
+        let dup_other = project(&failure(
+            "23505",
+            None,
+            r#"duplicate key value violates unique constraint "named_locations_name_unique_idx""#,
+        ));
+        assert_eq!(
+            (dup_other.status, dup_other.detail.as_str()),
+            (500, "request failed")
         );
         assert_eq!(
             project(&failure("BZ087", Some("do this"), "msg")).detail,

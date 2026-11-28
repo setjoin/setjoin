@@ -256,5 +256,29 @@
     "issue": "#247",
     "reviewer": "owner 2026-11-28",
     "reviewed": true
+  },
+  {
+    "id": "D-230-1",
+    "route": "GET /quarantine, GET /admin/quarantine, POST /quarantine/{id}/reject, POST /admin/quarantine/{id}/reject",
+    "case": "wave3c-quarantine-list-items-and-reject-guards",
+    "field": "/response/body (items array), user reject idempotency, admin reject error propagation",
+    "from": "Frozen Go scanned timestamptz into Go strings and always returned {\"items\":null}, allowed user reject on already-rejected rows, and swallowed DELETE errors in admin reject",
+    "to": "Rust formats timestamps and nullable columns safely in SQL returning populated {\"items\":[...]} (clamping negative user offset to 0), enforces rejected_at IS NULL on user reject (403 on already-rejected rows), and propagates real DB errors on admin reject",
+    "reason": "Post-Go functional bugfix (#230): quarantine list endpoints return actual quarantined rows, user reject rejects double-processing, and admin reject does not swallow database errors.",
+    "reviewer": "wave3c-fix (#230)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#230)"
+  },
+  {
+    "id": "D-234-1",
+    "route": "PUT /settings/senders, POST /settings/senders/never-block, PUT /settings/external-sender, POST /report",
+    "case": "wave3c-spam-content-type-and-rls",
+    "field": "/response/headers/content-type and RLS posture on POST /report",
+    "from": "Frozen Go served JSON responses on senders PUT, never-block, and external-sender PUT as sniffed text/plain; charset=utf-8, and POST /report returned 404 under setjoin_app FORCE RLS",
+    "to": "Rust serves application/json on those JSON endpoints and runs POST /report inside a mailbox-scoped transaction under setjoin_app FORCE RLS",
+    "reason": "Post-Go functional bugfix (#234): proper JSON Content-Type and RLS-safe spam reporting.",
+    "reviewer": "wave3c-fix (#234)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#234)"
   }
 ]

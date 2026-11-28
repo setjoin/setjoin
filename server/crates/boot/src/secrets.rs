@@ -31,14 +31,12 @@ pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String
     let jwt = Zeroizing::new(hex(32)?);
     // Issue #297: preserve the active DB_ENCRYPTION_KEY (or generate one and
     // return it to upgrade::run) so config.env and EK01 envelopes stay aligned
-    // across boots instead of refusing the next boot.
+    // across boots instead of refusing the next boot. Reject CR/LF to prevent
+    // corrupting config.env line framing.
     let active_db = std::env::var("DB_ENCRYPTION_KEY")
         .ok()
         .filter(|s| !s.is_empty());
-    let db = Zeroizing::new(match active_db {
-        Some(existing) => existing,
-        None => hex(32)?,
-    });
+    let db = Zeroizing::new(resolve_db_key(active_db)?);
     let api = Zeroizing::new(hex(32)?);
     let vapid = Zeroizing::new(vapid()?);
     let access = Zeroizing::new(hex(20)?);
@@ -88,6 +86,18 @@ fn open(path: &Path) -> Result<File, String> {
     }
     Err("secret file changed state repeatedly during open; refusing".into())
 }
+fn resolve_db_key(active_db: Option<String>) -> Result<String, String> {
+    match active_db {
+        Some(existing) => {
+            if existing.contains(['\r', '\n']) {
+                return Err("DB_ENCRYPTION_KEY must not contain CR or LF".into());
+            }
+            Ok(existing)
+        }
+        None => hex(32),
+    }
+}
+
 fn hex(n: usize) -> Result<String, String> {
     let mut bytes = Zeroizing::new(vec![0u8; n]);
     SystemRandom::new()
@@ -106,5 +116,23 @@ fn vapid() -> Result<String, String> {
             let der = key.to_sec1_der().map_err(|e| e.to_string())?;
             return Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&*der));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_db_key;
+
+    #[test]
+    fn resolve_db_key_rejects_cr_lf_and_preserves_valid_active_key_297() {
+        assert_eq!(
+            resolve_db_key(Some("0123456789abcdef0123456789abcdef".into())).unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(resolve_db_key(Some("abc\nJWT_SECRET=forged".into())).is_err());
+        assert!(resolve_db_key(Some("abc\rdef".into())).is_err());
+        let generated = resolve_db_key(None).unwrap();
+        assert_eq!(generated.len(), 64);
+        assert!(generated.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

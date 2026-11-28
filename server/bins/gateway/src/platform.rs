@@ -681,9 +681,11 @@ fn verdict_to_public(v: &health::Verdict) -> setjoin_static::health::Outcome {
     match v {
         health::Verdict::Internal => setjoin_static::health::Outcome::Internal,
         health::Verdict::Json { status, body } => {
-            let overall = if body.contains("\"status\":\"error\"") {
+            // `evaluate_with_boot_posture` emits `{"checks":[...],"status":"<overall>"}\n`.
+            // Anchor on the trailing top-level status field so check details cannot spoof it.
+            let overall = if body.ends_with("\"status\":\"error\"}\n") {
                 "error"
-            } else if body.contains("\"status\":\"warn\"") {
+            } else if body.ends_with("\"status\":\"warn\"}\n") {
                 "warn"
             } else {
                 "ok"
@@ -1365,5 +1367,52 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_to_public_anchors_on_top_level_trailing_status_295() {
+        // A check's details containing `"status":"error"` must not flip a top-level `"ok"` verdict.
+        let spoofed_ok = health::Verdict::Json {
+            status: 200,
+            body: "{\"checks\":[{\"check_name\":\"x\",\"status\":\"ok\",\"details\":\"seen \\\"status\\\":\\\"error\\\" earlier\"}],\"status\":\"ok\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&spoofed_ok),
+            setjoin_static::health::Outcome::Json {
+                status: 200,
+                overall: "ok",
+            }
+        );
+        let warn = health::Verdict::Json {
+            status: 200,
+            body: "{\"checks\":[],\"status\":\"warn\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&warn),
+            setjoin_static::health::Outcome::Json {
+                status: 200,
+                overall: "warn",
+            }
+        );
+        let err = health::Verdict::Json {
+            status: 503,
+            body: "{\"checks\":[],\"status\":\"error\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&err),
+            setjoin_static::health::Outcome::Json {
+                status: 503,
+                overall: "error",
+            }
+        );
+        assert_eq!(
+            verdict_to_public(&health::Verdict::Internal),
+            setjoin_static::health::Outcome::Internal
+        );
     }
 }

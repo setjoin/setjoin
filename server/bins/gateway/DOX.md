@@ -480,7 +480,7 @@ process-local caches running until Go is deleted; no shared-effect worker is
 transferred here. Production origin policy mirrors Go's `TLS_CERT_FILE` and `HTTP_MODE=proxy` test
 (built-in `TLS_AUTOCERT_DOMAINS` was retired in Release N+1, `#560`), including its
 second upgrader check.
-Cookie authentication, 1000-client and 10MiB bounds, ping30/pong70/revalidate300,
+Cookie authentication, 1000-client and 10MiB bounds, ping30/pong70/revalidate300 (±20% jitter, #390),
 app admission and targeted revocation are exercised over live sockets.
 HS256/SM2 push credentials are verified natively by the shared legacy key seam
 (#356a, `tests/jmap_push_profiles_recorded.rs`); header shape never selects Go.
@@ -541,7 +541,11 @@ contracts: [Federation DOX](../../crates/protocols/federation/DOX.md#native-acti
 F18 SSE (#319): `main.rs` constructs `EventSourceRoute::new(&push)` after WS
 production-origin configuration, then installs it beside WS and Chat presence.
 All three use one registry; the two push transports also share the client
-counter and direct-DSN notification hub. The SSE inventory row is ON; the
+counter and direct-DSN notification hub. Idle SSE streams emit server-side
+`: keepalive\n\n` comment frames every 30 s when the client sends no `ping`
+or a larger interval, apply the 120 s write deadline per write (so healthy idle
+streams survive past 120 s across keepalives), and jitter periodic 300 s session
+re-validation by ±20% (#390). The SSE inventory row is ON; the
 [family contract](../../crates/domains/jmap/DOX.md) and
 [recorded oracle](../../tests/conformance/jmap/sse/README.md) define lifetime,
 query, wire and native HS256/SM2 (#356a) parity. No shared-effect worker or
@@ -588,7 +592,8 @@ proves its queue write is denied with SQLSTATE 25006. Direct-listener assertions
 worker's `session_revoke` subscription from Identity's `config_changed` listener.
 #333: `link_protect` re-exports its existing Go net/url authority parser from
 `setjoin-authz::go_url`. `ssrf::blocked` re-exports the same literal-IP policy from
-shared authz; gateway `ssrf::valid_url` keeps its existing URL parser unchanged.
+shared authz; gateway `ssrf::valid_url` validates ASCII control bytes and path/fragment
+percent-escapes while keeping query parsing lenient (#295).
 This lets authserver admission reuse the foundation without importing a binary.
 
 #333: Native Drive token issuance is a separate adapter before the Drive router.

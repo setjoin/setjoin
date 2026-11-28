@@ -12,8 +12,8 @@ mod upgrade;
 
 pub use subsystems::Subsystems;
 
-/// A refused boot is not always exit 1 in frozen Go: runGateway returns normally
-/// on several initialization failures. Keep the process result beside the log.
+/// A refused boot always exits non-zero (exit 1 after #297). Keeps the process
+/// exit code beside the logged error message.
 #[derive(Debug)]
 pub struct Refusal {
     pub exit_code: u8,

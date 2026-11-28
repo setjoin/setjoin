@@ -458,7 +458,7 @@ fn immutable_subject(entry: &SearchEntry, attribute: &str) -> String {
 }
 
 /// Go `userFromEntry`; `include` is false for an unparsable `uSNChanged`
-/// (skipped silently) and an unparsable `userAccountControl` is an error.
+/// (logged and skipped, #183) and an unparsable `userAccountControl` is a logged fail-closed error.
 fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool), ClientError> {
     let get = |name: &str| first_value(entry, name);
     let mut user = AdUser {

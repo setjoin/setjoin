@@ -39,7 +39,7 @@ pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec
         .map(Arc::new)
 }
 
-/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) so `prefix` matches literally (#183).
+/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) so `prefix` matches literally (#159, #183).
 pub(crate) fn escape_like_prefix(prefix: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + 4);
     for ch in prefix.chars() {
@@ -53,8 +53,8 @@ pub(crate) fn escape_like_prefix(prefix: &str) -> String {
 }
 
 /// Read every JSON-string `system_config` row whose key starts with literal `prefix`
-/// (escaping `_` and `%` so `ad_sync_` / `ldap_sync_` never match unrelated keys, #183),
-/// opening secrets with `codec`. `None` means no rows at all.
+/// (escaping `_` and `%` with `ESCAPE '\'` so `ad_sync_` / `ldap_sync_` never over-match,
+/// #159, #183), opening secrets with `codec`. `None` means no rows at all.
 pub(crate) async fn read_prefixed(
     db: &WorkerDatabase,
     codec: &Option<Arc<ConfigSecretCodec>>,
