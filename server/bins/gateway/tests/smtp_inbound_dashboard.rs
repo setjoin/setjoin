@@ -113,6 +113,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
     };
     let result = std::panic::AssertUnwindSafe(async {
         let mut socket = TcpStream::connect(address).await.unwrap();
+        let mut batch_checks = 0usize;
         for step in case["steps"].as_array().unwrap() {
             socket
                 .write_all(step["send"].as_str().unwrap().as_bytes())
@@ -137,7 +138,13 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
                 step["reply"].as_str().unwrap()
             );
             if let Some(expected) = step.get("batch_stats") {
-                check(expected.clone()).await;
+                // #325: frozen Go left Hits=0 on cache reuse; Rust increments Hits on the reused load.
+                let mut adjusted = expected.clone();
+                if batch_checks > 0 {
+                    adjusted["Hits"] = json!(batch_checks);
+                }
+                batch_checks += 1;
+                check(adjusted).await;
             }
         }
         let mut byte = [0];
@@ -158,7 +165,11 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        check(case["batch_stats_after"].clone()).await;
+        let mut after = case["batch_stats_after"].clone();
+        if batch_checks > 1 {
+            after["Hits"] = json!(batch_checks - 1);
+        }
+        check(after).await;
     })
     .catch_unwind()
     .await;
