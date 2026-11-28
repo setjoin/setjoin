@@ -231,7 +231,12 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         let observation=json!({"request":{"method":"GET","path":"/jmap/ws"},"response":response,"effects":{},"audit":[],"notify":[]});
         let name=format!("lifetime-{case}");let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/jmap/push/{name}.json"));
         if recording {golden::record(&path,&json!({"format":1,"route":"GET /jmap/ws","case":name,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["best-effort SessionRevoked/transport EOF reduced to terminal closure","native clock advances preserve Go's 30s/70s/300s intervals; token wall expiry remains real"],"observation":observation}))?;}
-        else {let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;golden::compare(&expected["observation"],&observation)?;println!("GOLDEN-REPLAY: GET /jmap/ws :: {name}");}
+        else {
+            let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+            let divergences:Value=serde_json::from_str(include_str!("../../../../tests/conformance/jmap/divergences.json"))?;
+            golden::compare_reviewed("GET /jmap/ws",&name,&expected["observation"],&observation,&divergences)?;
+            println!("GOLDEN-REPLAY: GET /jmap/ws :: {name}");
+        }
         Ok::<_,BoxError>(())
     }).catch_unwind().await;
     for (key, value) in saved {

@@ -5,7 +5,7 @@
 -- still reported in `updated` (JMAP: the patch succeeded), but must not bump
 -- state, journal, or push. Covers every patch key the reducer handles.
 BEGIN;
-SELECT plan(32);
+SELECT plan(46);
 
 SET LOCAL app.capture_notify = 'on';
 
@@ -43,8 +43,8 @@ SELECT pg_temp.obs('s0');
 CREATE TEMP TABLE _r1 AS SELECT pg_temp.upd('{"21901":{"keywords":{"$seen":true}}}') AS r;
 SELECT pg_temp.obs('s1');
 
-SELECT is((SELECT r->'updated' FROM _r1), '[21901]'::jsonb,
-  'no-op $seen: the message is still reported in updated');
+SELECT is((SELECT r->'updated' FROM _r1), '{"21901":null}'::jsonb,
+  'no-op $seen: the message is still reported in updated (RFC 8620 object)');
 SELECT is((SELECT r->>'newState' FROM _r1), (SELECT r->>'oldState' FROM _r1),
   'no-op $seen: newState equals oldState');
 SELECT is((SELECT email_state FROM _obs WHERE label = 's1'),
@@ -89,7 +89,7 @@ CREATE TEMP TABLE _r3 AS SELECT pg_temp.upd(
   '{"21901":{"keywords":{"$seen":true}},"21903":{"keywords":{"$seen":true}}}') AS r;
 SELECT pg_temp.obs('s3');
 
-SELECT is((SELECT jsonb_array_length(r->'updated') FROM _r3), 2,
+SELECT is((SELECT count(*)::INT FROM _r3, jsonb_object_keys(r->'updated')), 2,
   'mixed batch: both messages reported in updated');
 SELECT is((SELECT email_state FROM _obs WHERE label = 's3'),
           (SELECT email_state + 1 FROM _obs WHERE label = 's2'),
@@ -187,6 +187,77 @@ SELECT is((SELECT email_state FROM _obs WHERE label = 's4g'),
   'real mailboxIds change: jmap_email_state bumped exactly once');
 SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 1,
   'real mailboxIds change: NoopLabel removed');
+
+-- ── 5. RFC 8620 §5.3 JSON-pointer patch paths (#22, #255, #263) ─────────────
+-- 5a. keywords/$seen = false marks 21901 unread, bumps state, updates unread_count.
+SELECT pg_temp.obs('s5a0');
+CREATE TEMP TABLE _r5a AS SELECT pg_temp.upd('{"21901":{"keywords/$seen":false}}') AS r;
+SELECT pg_temp.obs('s5a1');
+SELECT is((SELECT r->'updated' FROM _r5a), '{"21901":null}'::jsonb,
+  'patch path keywords/$seen=false: reported in updated object');
+SELECT is((SELECT is_read FROM messages WHERE id = 21901), FALSE,
+  'patch path keywords/$seen=false: clears is_read');
+SELECT is((SELECT email_state FROM _obs WHERE label = 's5a1'),
+          (SELECT email_state + 1 FROM _obs WHERE label = 's5a0'),
+  'patch path keywords/$seen=false: bumps jmap_email_state');
+SELECT is((SELECT unread FROM _obs WHERE label = 's5a1'),
+          (SELECT unread + 1 FROM _obs WHERE label = 's5a0'),
+  'patch path keywords/$seen=false: increments Inbox unread_count');
+
+-- 5b. keywords/$flagged = true, then null clears flag_due_at/flag_reminder_at.
+SELECT pg_temp.upd('{"21901":{"keywords/$flagged":true,"keywords/$answered":true,"keywords/$draft":true}}');
+SELECT ok((SELECT is_flagged AND is_answered AND is_draft FROM messages WHERE id = 21901),
+  'patch paths keywords/$flagged|$answered|$draft=true: update message flags');
+SELECT pg_temp.upd('{"21901":{"keywords/$flagged":null}}');
+SELECT ok((SELECT NOT is_flagged AND flag_due_at IS NULL AND flag_reminder_at IS NULL FROM messages WHERE id = 21901),
+  'patch path keywords/$flagged=null: clears is_flagged and flag_due_at/flag_reminder_at');
+
+-- 5c. mailboxIds/<id> = true adds a label; repeat is a no-op; = null removes it.
+SELECT pg_temp.obs('s5c0');
+SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.obs('s5c1');
+SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 2,
+  'patch path mailboxIds/<id>=true: adds NoopLabel');
+SELECT is((SELECT email_state FROM _obs WHERE label = 's5c1'),
+          (SELECT email_state + 1 FROM _obs WHERE label = 's5c0'),
+  'patch path mailboxIds/<id>=true: bumps state');
+SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.obs('s5c2');
+SELECT is((SELECT email_state FROM _obs WHERE label = 's5c2'),
+          (SELECT email_state FROM _obs WHERE label = 's5c1'),
+  'patch path mailboxIds/<id>=true repeat: no-op does not bump state');
+SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, NULL)));
+SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 1,
+  'patch path mailboxIds/<id>=null: removes NoopLabel');
+
+-- 5d. mailboxIds/<foreign_id>=true enforces BZ002 ownership check.
+SELECT throws_ok(
+  format($q$SELECT jmap_email_set_update(%s, '{"21903":{"mailboxIds/%s":true}}'::jsonb)$q$,
+         (SELECT mb FROM _acct), get_tag_id('Inbox', (SELECT mb FROM _other))),
+  'BZ002', NULL, 'patch path mailboxIds/<foreign_id> raises BZ002');
+
+-- 5e. Unsupported or conflicting patch paths return notUpdated invalidPatch.
+SELECT is(
+  (pg_temp.upd('{"21901":{"keywords":{"$seen":true},"keywords/$seen":false}}')
+    ->'notUpdated'->'21901'->>'type'),
+  'invalidPatch', 'conflicting keywords and keywords/$seen returns invalidPatch');
+SELECT is(
+  (pg_temp.upd(jsonb_build_object('21901', jsonb_build_object(
+    'mailboxIds', jsonb_build_object(get_tag_id('Inbox', (SELECT mb FROM _acct))::TEXT, true),
+    'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true)))
+    ->'notUpdated'->'21901'->>'type'),
+  'invalidPatch', 'conflicting mailboxIds and mailboxIds/<id> returns invalidPatch');
+SELECT is(
+  (pg_temp.upd('{"21901":{"keywords/$unknown":true}}')
+    ->'notUpdated'->'21901'->>'type'),
+  'invalidPatch', 'unsupported keywords patch path returns invalidPatch');
+SELECT is(
+  (pg_temp.upd('{"21901":{"subject/foo":"bar"}}')
+    ->'notUpdated'->'21901'->>'type'),
+  'invalidPatch', 'unsupported generic slash patch path returns invalidPatch');
 
 SELECT * FROM finish();
 ROLLBACK;

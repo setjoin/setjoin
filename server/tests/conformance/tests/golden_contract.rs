@@ -71,6 +71,20 @@ fn divergence_requires_review_and_only_accepts_its_recorded_difference() {
     )
     .unwrap_err();
     assert!(diff.contains("/audit/0/action"), "{diff}");
+
+    let added_records = json!([{
+        "route": "POST /jmap Email/recover", "case": "recover", "field": "/audit/0",
+        "reason": "added audit row", "reviewer": "fixture reviewer", "reviewed": true,
+        "from_missing": true, "to": {"action": "email_recover"}
+    }]);
+    assert!(compare_reviewed(
+        "POST /jmap Email/recover",
+        "recover",
+        &json!({"audit": []}),
+        &json!({"audit": [{"action": "email_recover"}]}),
+        &added_records
+    )
+    .is_ok());
 }
 
 #[test]

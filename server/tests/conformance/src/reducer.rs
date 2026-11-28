@@ -54,7 +54,8 @@ fn classify(result: &str, message: &str) -> Result<SeenOutcome, BoxError> {
         return Ok(SeenOutcome::NotFound);
     }
     if compact.contains(r#""notUpdated":{}"#)
-        && (compact.contains(&format!(r#""updated":[{message}]"#)))
+        && (compact.contains(&format!(r#""updated":{{"{message}":null}}"#))
+            || compact.contains(&format!(r#""updated":[{message}]"#)))
     {
         return Ok(SeenOutcome::Updated);
     }
@@ -67,11 +68,11 @@ mod tests {
 
     #[test]
     fn classifies_updated_and_not_found() {
-        let up = r#"{"updated": [7], "newState": "3", "oldState": "2", "accountId": "1", "notUpdated": {}}"#;
+        let up = r#"{"updated": {"7": null}, "newState": "3", "oldState": "2", "accountId": "1", "notUpdated": {}}"#;
         assert_eq!(classify(up, "7").unwrap(), SeenOutcome::Updated);
-        let nf = r#"{"updated": [], "newState": "2", "oldState": "2", "accountId": "1", "notUpdated": {"7": {"type": "notFound"}}}"#;
+        let nf = r#"{"updated": {}, "newState": "2", "oldState": "2", "accountId": "1", "notUpdated": {"7": {"type": "notFound"}}}"#;
         assert_eq!(classify(nf, "7").unwrap(), SeenOutcome::NotFound);
-        let bad = r#"{"updated": [], "notUpdated": {"7": {"type": "invalidArguments"}}}"#;
+        let bad = r#"{"updated": {}, "notUpdated": {"7": {"type": "invalidArguments"}}}"#;
         assert!(classify(bad, "7").is_err());
     }
 }

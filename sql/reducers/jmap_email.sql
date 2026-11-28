@@ -463,7 +463,7 @@ CREATE OR REPLACE FUNCTION jmap_email_set_update(
 DECLARE
   v_id           BIGINT;
   v_patch        JSONB;
-  v_updated      JSONB    := '[]'::JSONB;
+  v_updated      JSONB    := '{}'::JSONB;
   v_notUpdated   JSONB    := '{}'::JSONB;
   v_old_state    BIGINT;
   v_new_state    BIGINT;
@@ -475,6 +475,18 @@ DECLARE
   v_fields_before JSONB;
   v_fields_after  JSONB;
   v_changed       BOOL;
+  -- RFC 8620 §5.3 JSON Pointer patch-path accumulators (per message).
+  v_patch_key     TEXT;
+  v_patch_val     JSONB;
+  v_patch_type    TEXT;
+  v_subkey        TEXT;
+  v_patch_kw      JSONB;
+  v_has_kw_patch  BOOL;
+  v_patch_mb_add  BIGINT[];
+  v_patch_mb_del  BIGINT[];
+  v_has_mb_patch  BOOL;
+  v_patch_err     TEXT;
+  v_tag_id_chk    BIGINT;
   -- ponytail: collect successful ids → ONE bump + N journal rows + ONE push after loop.
   v_updated_ids  BIGINT[] := '{}'::BIGINT[];
 BEGIN
@@ -504,15 +516,99 @@ BEGIN
       LIMIT 1
       FOR UPDATE;
 
-      -- Handle keywords update
-      IF v_patch ? 'keywords' THEN
+      IF jsonb_typeof(v_patch) != 'object' THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidPatch', 'description', 'Patch must be a JSON object'));
+        CONTINUE;
+      END IF;
+
+      -- Parse and validate RFC 8620 §5.3 JSON Pointer patch paths (keywords/*, mailboxIds/*).
+      -- Unsupported or conflicting slash paths fail with invalidPatch rather than being
+      -- silently acknowledged in updated (#22/#255).
+      v_patch_kw     := '{}'::JSONB;
+      v_has_kw_patch := FALSE;
+      v_patch_mb_add := '{}'::BIGINT[];
+      v_patch_mb_del := '{}'::BIGINT[];
+      v_has_mb_patch := FALSE;
+      v_patch_err    := NULL;
+
+      FOR v_patch_key, v_patch_val IN
+        SELECT k, v FROM jsonb_each(v_patch) AS p(k, v) ORDER BY k
+      LOOP
+        IF position('/' IN v_patch_key) > 0 THEN
+          IF v_patch_key LIKE 'keywords/%' THEN
+            IF v_patch ? 'keywords' THEN
+              v_patch_err := 'Cannot specify both keywords and keywords/* patch paths';
+              EXIT;
+            END IF;
+            v_subkey := replace(replace(substring(v_patch_key FROM 10), '~1', '/'), '~0', '~');
+            IF v_subkey NOT IN ('$seen', '$flagged', '$answered', '$draft') THEN
+              v_patch_err := 'Unsupported keyword patch path: ' || v_patch_key;
+              EXIT;
+            END IF;
+            v_patch_type := jsonb_typeof(v_patch_val);
+            IF v_patch_type = 'boolean' THEN
+              v_patch_kw := v_patch_kw || jsonb_build_object(v_subkey, v_patch_val);
+            ELSIF v_patch_type = 'null' THEN
+              v_patch_kw := v_patch_kw || jsonb_build_object(v_subkey, to_jsonb(FALSE));
+            ELSE
+              v_patch_err := 'Invalid keyword patch value for ' || v_patch_key;
+              EXIT;
+            END IF;
+            v_has_kw_patch := TRUE;
+          ELSIF v_patch_key LIKE 'mailboxIds/%' THEN
+            IF v_patch ? 'mailboxIds' THEN
+              v_patch_err := 'Cannot specify both mailboxIds and mailboxIds/* patch paths';
+              EXIT;
+            END IF;
+            v_subkey := replace(replace(substring(v_patch_key FROM 12), '~1', '/'), '~0', '~');
+            IF v_subkey !~ '^[1-9][0-9]*$' THEN
+              v_patch_err := 'Invalid mailboxIds patch path: ' || v_patch_key;
+              EXIT;
+            END IF;
+            v_tag_id_chk := v_subkey::BIGINT;
+            PERFORM 1 FROM tags
+            WHERE id = v_tag_id_chk AND mailbox_id = p_mailbox_id;
+            IF NOT FOUND THEN
+              RAISE EXCEPTION 'Tag not found'
+                USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden","tag_id":"' || v_tag_id_chk || '"}';
+            END IF;
+            v_patch_type := jsonb_typeof(v_patch_val);
+            IF v_patch_type = 'boolean' THEN
+              IF v_patch_val = 'true'::JSONB THEN
+                v_patch_mb_add := array_append(v_patch_mb_add, v_tag_id_chk);
+              ELSE
+                v_patch_mb_del := array_append(v_patch_mb_del, v_tag_id_chk);
+              END IF;
+            ELSIF v_patch_type = 'null' THEN
+              v_patch_mb_del := array_append(v_patch_mb_del, v_tag_id_chk);
+            ELSE
+              v_patch_err := 'Invalid mailboxIds patch value for ' || v_patch_key;
+              EXIT;
+            END IF;
+            v_has_mb_patch := TRUE;
+          ELSE
+            v_patch_err := 'Unsupported patch path: ' || v_patch_key;
+            EXIT;
+          END IF;
+        END IF;
+      END LOOP;
+
+      IF v_patch_err IS NOT NULL THEN
+        v_notUpdated := v_notUpdated || jsonb_build_object(v_id::TEXT,
+          jsonb_build_object('type', 'invalidPatch', 'description', v_patch_err));
+        CONTINUE;
+      END IF;
+
+      -- Handle keywords update (whole object or RFC 8620 keywords/* patch paths)
+      IF v_patch ? 'keywords' OR v_has_kw_patch THEN
         DECLARE
-          v_kw JSONB := v_patch->'keywords';
+          v_kw JSONB := CASE WHEN v_has_kw_patch THEN v_patch_kw ELSE v_patch->'keywords' END;
           v_new_read BOOL;
           v_old_read BOOL;
         BEGIN
           SELECT is_read INTO v_old_read
-          FROM messages WHERE id = v_id;
+          FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
 
           UPDATE messages SET
             is_read = COALESCE((v_kw->>'$seen')::BOOL, is_read),
@@ -531,11 +627,12 @@ BEGIN
             UPDATE tags SET
                 unread_count = GREATEST(0, unread_count + CASE WHEN v_new_read THEN -1 ELSE 1 END),
                 jmap_state   = jmap_state + 1
-            WHERE id IN (
+            WHERE mailbox_id = p_mailbox_id
+              AND id IN (
                 SELECT tag_id FROM message_tags
                 WHERE message_id = v_id
-                  AND received_at = (SELECT received_at FROM messages WHERE id = v_id)
-            );
+                  AND received_at = (SELECT received_at FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id)
+              );
           END IF;
         END;
       END IF;
@@ -556,32 +653,82 @@ BEGIN
         WHERE id = v_id AND mailbox_id = p_mailbox_id;
       END IF;
 
-      -- Handle mailboxIds (tag-based multi-label assignment)
-      IF v_patch ? 'mailboxIds' THEN
+      -- Handle mailboxIds (whole object or RFC 8620 mailboxIds/* patch paths)
+      IF v_patch ? 'mailboxIds' OR v_has_mb_patch THEN
         DECLARE
           v_new_primary BIGINT := v_old_folder;
           v_tag_id      BIGINT;
+          v_add_group   TEXT;
           v_msg_received_at TIMESTAMPTZ;
           v_want_tags   BIGINT[] := '{}'::BIGINT[];
         BEGIN
-          SELECT received_at INTO v_msg_received_at FROM messages WHERE id = v_id FOR UPDATE;
+          SELECT received_at INTO v_msg_received_at
+          FROM messages WHERE id = v_id AND mailbox_id = p_mailbox_id;
 
-          -- Validate every tag of the mailboxIds map; first one becomes primary
-          FOR v_tag_id IN SELECT key::BIGINT FROM jsonb_each(v_patch->'mailboxIds')
-          LOOP
-            -- Verify tag belongs to p_mailbox_id's mailbox (R3: ownership check)
-            PERFORM 1 FROM tags
-            WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
-            IF NOT FOUND THEN
-              RAISE EXCEPTION 'Tag not found'
-                USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden","tag_id":"' || v_tag_id || '"}';
+          IF v_patch ? 'mailboxIds' THEN
+            -- Validate every tag of the mailboxIds map; first one becomes primary
+            FOR v_tag_id IN SELECT key::BIGINT FROM jsonb_each(v_patch->'mailboxIds')
+            LOOP
+              -- Verify tag belongs to p_mailbox_id's mailbox (R3: ownership check)
+              PERFORM 1 FROM tags
+              WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
+              IF NOT FOUND THEN
+                RAISE EXCEPTION 'Tag not found'
+                  USING ERRCODE = 'BZ002', HINT = '{"type":"forbidden","tag_id":"' || v_tag_id || '"}';
+              END IF;
+
+              IF v_new_primary IS NULL THEN
+                v_new_primary := v_tag_id;
+              END IF;
+              v_want_tags := array_append(v_want_tags, v_tag_id);
+            END LOOP;
+          ELSE
+            -- Start from current tag set and apply mailboxIds/* add/remove patches.
+            SELECT COALESCE(array_agg(mt.tag_id ORDER BY mt.is_primary DESC, mt.tag_id), '{}'::BIGINT[])
+            INTO v_want_tags
+            FROM message_tags mt
+            JOIN messages m ON m.id = mt.message_id AND m.received_at = mt.received_at
+            WHERE mt.message_id = v_id
+              AND mt.received_at = v_msg_received_at
+              AND m.mailbox_id = p_mailbox_id;
+
+            IF array_length(v_patch_mb_del, 1) IS NOT NULL THEN
+              SELECT COALESCE(array_agg(t), '{}'::BIGINT[])
+              INTO v_want_tags
+              FROM unnest(v_want_tags) AS t
+              WHERE t <> ALL(v_patch_mb_del);
             END IF;
 
-            IF v_new_primary IS NULL THEN
-              v_new_primary := v_tag_id;
+            FOREACH v_tag_id IN ARRAY v_patch_mb_add
+            LOOP
+              SELECT exclusive_group INTO v_add_group
+              FROM tags WHERE id = v_tag_id AND mailbox_id = p_mailbox_id;
+              IF v_add_group IS NOT NULL THEN
+                SELECT COALESCE(array_agg(t), '{}'::BIGINT[])
+                INTO v_want_tags
+                FROM unnest(v_want_tags) AS t
+                WHERE t = v_tag_id
+                   OR NOT EXISTS (
+                     SELECT 1 FROM tags tg
+                     WHERE tg.id = t AND tg.mailbox_id = p_mailbox_id
+                       AND tg.exclusive_group = v_add_group
+                   );
+              END IF;
+              IF NOT (v_tag_id = ANY(v_want_tags)) THEN
+                v_want_tags := array_append(v_want_tags, v_tag_id);
+              END IF;
+            END LOOP;
+
+            IF v_old_folder IS NOT NULL AND v_old_folder = ANY(v_want_tags) THEN
+              v_new_primary := v_old_folder;
+            ELSE
+              SELECT u.t INTO v_new_primary
+              FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
+              JOIN tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
+              ORDER BY (tg.exclusive_group = 'location') DESC, u.ord
+              LIMIT 1;
             END IF;
-            v_want_tags := array_append(v_want_tags, v_tag_id);
-          END LOOP;
+          END IF;
 
           -- Re-label only when the requested (tag, primary) set differs from the
           -- current one; an identical set is a no-op (#219).
@@ -593,7 +740,7 @@ BEGIN
               WHERE mt.message_id = v_id AND mt.received_at = v_msg_received_at
                 AND m.mailbox_id = p_mailbox_id
             ), want AS (
-              SELECT t AS tag_id, t = v_new_primary AS is_primary
+              SELECT t AS tag_id, (v_new_primary IS NOT NULL AND t = v_new_primary) AS is_primary
               FROM unnest(v_want_tags) AS t
             )
             (SELECT * FROM cur EXCEPT SELECT * FROM want)
@@ -611,7 +758,7 @@ BEGIN
             LOOP
               INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
               VALUES (v_id, v_msg_received_at, v_tag_id, 'user',
-                      v_tag_id = v_new_primary);
+                      v_new_primary IS NOT NULL AND v_tag_id = v_new_primary);
             END LOOP;
 
             -- Bump mailbox state
@@ -633,7 +780,7 @@ BEGIN
       IF v_changed THEN
         v_updated_ids := array_append(v_updated_ids, v_id);
       END IF;
-      v_updated := v_updated || to_jsonb(v_id);
+      v_updated := v_updated || jsonb_build_object(v_id::TEXT, NULL);
     EXCEPTION WHEN OTHERS THEN
       IF SQLSTATE = 'BZ002' THEN
         RAISE;  -- Re-raise security violations (tag ownership)

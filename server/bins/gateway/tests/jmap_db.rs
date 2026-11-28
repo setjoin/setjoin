@@ -656,7 +656,7 @@ db_case!(flag_on_serves_exactly_the_seen_case_in_go_shape, |e| {
     let (mb, msg) = (e.a.mailbox, e.a.two_labels);
     // Go's own bytes for this answer (captured golden), re-targeted at
     // this fixture's values.
-    let msg_s = msg.to_string();
+    let updated_obj = format!("{{\"{msg}\":null}}");
     assert_eq!(
         body,
         retarget(
@@ -666,7 +666,7 @@ db_case!(flag_on_serves_exactly_the_seen_case_in_go_shape, |e| {
                 ("accountId", Str(&mb.to_string())),
                 ("newState", Str(&new.to_string())),
                 ("oldState", Str(&old.to_string())),
-                ("updated", Array(&msg_s)),
+                ("updated", Raw(&updated_obj)),
             ]
         )
     );
@@ -698,18 +698,18 @@ db_case!(
                 r#"{{"keywords":{{"$seen":true}},"mailboxIds":{{"{}":true}}}}"#,
                 e.a.label
             );
-            for (patch, bump) in [
-                (r#"{"keywords":{"$seen":true,"$flagged":true}}"#, 1),
-                // Frozen Go accepts a patch path but ignores it: preserve its no-op.
-                (r#"{"keywords/$seen":false}"#, 0),
-                (move_label.as_str(), 1),
+            for (patch, bump, expect_read) in [
+                (r#"{"keywords":{"$seen":true,"$flagged":true}}"#, 1, true),
+                // #22/#255/#263: RFC 8620 §5.3 JSON-pointer patch paths now apply.
+                (r#"{"keywords/$seen":false}"#, 1, false),
+                (move_label.as_str(), 1, true),
             ] {
                 let old = fixture::snapshot(&e.owner, mb).await.unwrap().email_state;
                 let expected = e.go_set_updated_bytes(msg, old, old + bump).await;
                 let (status, body, hit) = e.post(&token, &seen_body(mb, msg, patch)).await;
                 assert_eq!((status, hit), (200, false), "flag={enabled}: {patch}");
                 assert_eq!(body, expected, "flag={enabled}: {patch}");
-                assert!(e.is_read(msg).await);
+                assert_eq!(e.is_read(msg).await, expect_read, "flag={enabled}: {patch}");
             }
             let get = format!(
                 r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/get",{{"accountId":"{mb}","ids":["{}","{}"]}},"0"]]}}"#,
@@ -1106,6 +1106,7 @@ db_case!(mailbox_scope_comes_only_from_the_verified_identity, |e| {
             ("accountId", Str(&e.a.mailbox.to_string())),
             ("newState", Str(&state)),
             ("oldState", Str(&state)),
+            ("updated", Raw("{}")),
         ],
     );
     assert_eq!(body, expected);
@@ -1150,6 +1151,7 @@ db_case!(a_reducer_item_error_is_answered_as_go_answers_it, |e| {
             ("accountId", Str(&mb.to_string())),
             ("newState", Str(&st)),
             ("oldState", Str(&st)),
+            ("updated", Raw("{}")),
         ],
     );
     assert_eq!(body, expected);
@@ -1287,6 +1289,7 @@ fn list_body(account: i64, args: &str) -> String {
 impl Env {
     /// Frozen-Go success bytes, with only fixture identity and state substituted.
     async fn go_set_updated_bytes(&self, msg: i64, old: i64, new: i64) -> String {
+        let updated_obj = format!("{{\"{msg}\":null}}");
         retarget(
             golden::SET_UPDATED,
             &[
@@ -1294,7 +1297,7 @@ impl Env {
                 ("accountId", Str(&self.a.mailbox.to_string())),
                 ("oldState", Str(&old.to_string())),
                 ("newState", Str(&new.to_string())),
-                ("updated", Array(&msg.to_string())),
+                ("updated", Raw(&updated_obj)),
             ],
         )
     }
@@ -1593,3 +1596,130 @@ db_case!(
         }
     }
 );
+
+// #252/#261: empty `ids: []` returns zero items (not all); Email/recover and
+// Email/purge write mailbox_audit_log rows; Identity/get honors ids/properties/
+// accountId and microsecond state; Identity/changes validates accountId/args.
+db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
+    let token = e.token(e.a.user, |_| {});
+    let mb = e.a.mailbox;
+    let foreign_mb = e.b.mailbox;
+
+    // 1. Email/get, Mailbox/get, Thread/get with ids: [] return empty lists.
+    let empty_req = format!(
+        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[
+            ["Email/get",{{"accountId":"{mb}","ids":[]}},"e0"],
+            ["Mailbox/get",{{"accountId":"{mb}","ids":[]}},"m0"],
+            ["Thread/get",{{"accountId":"{mb}","ids":[]}},"t0"],
+            ["Thread/get",{{"accountId":"{mb}"}},"t_all"]
+        ]}}"#
+    );
+    let (status, body, hit) = e.post(&token, &empty_req).await;
+    assert_eq!((status, hit), (200, false));
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc["methodResponses"][0][1]["list"], json!([]), "Email/get ids=[]");
+    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]), "Mailbox/get ids=[]");
+    assert_eq!(doc["methodResponses"][2][1]["list"], json!([]), "Thread/get ids=[]");
+    assert_eq!(doc["methodResponses"][3][0], "Thread/get", "Thread/get omitted ids succeeds");
+    assert!(
+        !doc["methodResponses"][3][1]["list"].as_array().unwrap().is_empty(),
+        "Thread/get omitted ids returns non-empty threads"
+    );
+
+    // 2. Email/recover and Email/purge emit mailbox_audit_log rows with details.operation.
+    e.owner
+        .query_typed(
+            "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
+            &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
+        )
+        .await
+        .unwrap();
+    let rec_req = format!(
+        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/recover",{{"accountId":"{mb}","ids":["{}"]}},"r0"]]}}"#,
+        e.a.inbox_only
+    );
+    let (status, body, hit) = e.post(&token, &rec_req).await;
+    assert_eq!((status, hit), (200, false), "{body}");
+    let (action, has_op): (String, bool) = {
+        let row = e
+            .owner
+            .query_one(
+                "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
+                &[&mb],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!((action.as_str(), has_op), ("email_recover", true));
+
+    e.owner
+        .query_typed(
+            "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
+            &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
+        )
+        .await
+        .unwrap();
+    let purge_req = format!(
+        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/purge",{{"accountId":"{mb}","ids":["{}"]}},"p0"]]}}"#,
+        e.a.inbox_only
+    );
+    let (status, body, hit) = e.post(&token, &purge_req).await;
+    assert_eq!((status, hit), (200, false), "{body}");
+    let (action, has_op): (String, bool) = {
+        let row = e
+            .owner
+            .query_one(
+                "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
+                &[&mb],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!((action.as_str(), has_op), ("email_purge", true));
+
+    // 3. Identity/get honors ids, properties, accountId, and microsecond state.
+    let id_req = format!(
+        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[
+            ["Identity/get",{{"accountId":"{mb}","properties":["email"]}},"i0"],
+            ["Identity/get",{{"accountId":"{mb}","ids":["missing-id"]}},"i1"],
+            ["Identity/get",{{"accountId":"{foreign_mb}"}},"i2"],
+            ["Identity/changes",{{"accountId":"{foreign_mb}","sinceState":"0"}},"ic0"],
+            ["Identity/changes",{{"accountId":"{mb}","sinceState":123}},"ic1"]
+        ]}}"#
+    );
+    let (status, body, hit) = e.post(&token, &id_req).await;
+    assert_eq!((status, hit), (200, false), "{body}");
+    let doc: Value = serde_json::from_str(&body).unwrap();
+    let id_item = &doc["methodResponses"][0][1]["list"][0];
+    let mut keys: Vec<_> = id_item.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, vec!["email", "id"], "Identity/get properties projection");
+    let state1 = doc["methodResponses"][0][1]["state"].as_str().unwrap().to_owned();
+    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
+    assert_eq!(doc["methodResponses"][1][1]["notFound"], json!(["missing-id"]));
+    assert_eq!(doc["methodResponses"][2][0], "error");
+    assert_eq!(doc["methodResponses"][2][1]["type"], "accountNotFound");
+    assert_eq!(doc["methodResponses"][3][0], "error");
+    assert_eq!(doc["methodResponses"][3][1]["type"], "accountNotFound");
+    assert_eq!(doc["methodResponses"][4][0], "error");
+    assert_eq!(doc["methodResponses"][4][1]["type"], "invalidArguments");
+
+    // Sub-second updated_at bump changes Identity state (microsecond resolution).
+    e.owner
+        .query_typed(
+            "UPDATE users SET updated_at = updated_at + interval '10 milliseconds' WHERE id = $1",
+            &[(&e.a.user, Type::INT8)],
+        )
+        .await
+        .unwrap();
+    let id_req2 = format!(
+        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{{"accountId":"{mb}"}},"i3"]]}}"#
+    );
+    let (status, body, _) = e.post(&token, &id_req2).await;
+    assert_eq!(status, 200);
+    let doc2: Value = serde_json::from_str(&body).unwrap();
+    let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
+    assert_ne!(state1, state2, "Identity state advances within the same second");
+});
