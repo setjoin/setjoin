@@ -95,3 +95,272 @@ fault!(
 );
 fault!(sync_touch_users_mutant, "sync", "success", "touch-users");
 fault!(sync_skip_disable_mutant, "sync", "success", "skip-disable");
+
+/// Regression for #179: verifies that `LdapRuntime` constructed via `WorkerDatabase::from_dsns`
+/// uses `DB_WORKER_DSN` (`setjoin_worker`, BYPASSRLS) under FORCE RLS, applies multi-field
+/// updates and conflict rows in deterministic sorted column order (`ATTR_ORDER`), and coalesces
+/// multi-key / burst config wakeups without firing redundant sync cycles.
+#[tokio::test]
+async fn worker_uses_worker_dsn_coalesces_wakeups_and_orders_updates_deterministically(
+) -> Result<(), common::BoxError> {
+    use setjoin_conformance::ldap_fake::{Entry, FakeLdap, Transport, CA_PEM};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_directory_sync::ldap::client::LdapUser;
+    use setjoin_directory_sync::ldap::SyncResult;
+    use setjoin_gateway::directory_sync_workers::ldap_engine::{apply_user_update, sync_attrs};
+    use setjoin_gateway::directory_sync_workers::ldap_runtime::LdapRuntime;
+    use setjoin_pg::workers::WorkerDatabase;
+    use std::collections::{BTreeMap, HashSet};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    std::env::set_var(
+        "SSL_CERT_FILE",
+        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
+    );
+    std::fs::write(
+        std::env::temp_dir().join("setjoin-ldap-oracle-ca.pem"),
+        CA_PEM,
+    )?;
+    let Some(db) = Db::for_case("ldap-worker-rls-coalesce-order") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "ldap179-w").await?;
+    let domain: String = owner
+        .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
+        .await?
+        .get(0);
+    let saved_config = owner
+        .query(
+            "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ldap\\_sync\\_%' ESCAPE '\\'",
+            &[],
+        )
+        .await?;
+    let log_after: i64 = owner
+        .query_one("SELECT COALESCE(max(id),0) FROM identity_sync_log", &[])
+        .await?
+        .get(0);
+    let fake = FakeLdap::start(Transport::Ldaps).await?;
+    fake.set_credentials("cn=svc,dc=test", "pw");
+    let alice_email = format!("alice@{domain}");
+    fake.set_entries(vec![Entry::new(
+        "cn=alice,dc=test",
+        &[
+            ("objectClass", "person"),
+            ("mail", &alice_email),
+            ("displayName", "Alice Dir"),
+            ("givenName", "Alice"),
+            ("sn", "Dir"),
+            ("title", "Staff"),
+            ("telephoneNumber", "555-0100"),
+            ("modifyTimestamp", "20261128000000Z"),
+        ],
+    )]);
+
+    let worker_db = WorkerDatabase::from_dsns(db.app_dsn(), Some(db.worker_dsn()))?;
+    let result = async {
+        // 1. Deterministic conflict-row and SET-column ordering via apply_user_update on worker DSN.
+        let bob_email = format!("bob@{domain}");
+        let bob_id: i64 = owner
+            .query_one(
+                "INSERT INTO users(username,email,domain_id,display_name,password_hash,sync_source,enabled,local_overrides) \
+                 VALUES($1,$1,$2,'Bob Local','x','ldap',true,'{\"phone\":\"local-phone\",\"display_name\":\"local-dn\",\"first_name\":\"local-fn\"}'::jsonb) RETURNING id",
+                &[&bob_email, &a.domain],
+            )
+            .await?
+            .get(0);
+        let worker_conn = worker_db.connect().await?;
+        let u = LdapUser {
+            email: bob_email.clone(),
+            display_name: "Bob Dir".into(),
+            first_name: "Bob".into(),
+            last_name: "Smith".into(),
+            title: "Engineer".into(),
+            phone: "555-9999".into(),
+            ..Default::default()
+        };
+        let attrs = sync_attrs(&u);
+        let overrides: BTreeMap<String, serde_json::Value> = serde_json::from_str(
+            r#"{"phone":"local-phone","display_name":"local-dn","first_name":"local-fn"}"#,
+        )?;
+        let mut sync_res = SyncResult::default();
+        apply_user_update(
+            &worker_conn,
+            bob_id,
+            &attrs,
+            &HashSet::new(),
+            &overrides,
+            None,
+            "ldap",
+            &mut sync_res,
+        )
+        .await?;
+        assert_eq!(sync_res.updated, 1);
+        assert_eq!(sync_res.skipped, 3);
+        let conflict_fields: Vec<String> = owner
+            .query(
+                "SELECT field FROM sync_conflicts WHERE user_id=$1 ORDER BY id ASC",
+                &[&bob_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        // Must follow sorted ATTR_ORDER: display_name, first_name, phone.
+        assert_eq!(conflict_fields, vec!["display_name", "first_name", "phone"]);
+
+        // 2. Worker loop runs on DB_WORKER_DSN under FORCE RLS and coalesces burst wakeups.
+        owner
+            .execute(
+                "DELETE FROM system_config WHERE key LIKE 'ldap\\_sync\\_%' ESCAPE '\\'",
+                &[],
+            )
+            .await?;
+        let deployment: String = owner
+            .query_one(
+                "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
+                &[],
+            )
+            .await?
+            .get(0);
+        let keyring = setjoin_config_secret::keyring_from_lookup(&deployment, |name| match name {
+            "DB_ENCRYPTION_KEY" => Some("22".repeat(32)),
+            _ => None,
+        })?;
+        let codec = Arc::new(setjoin_config_secret::ConfigSecretCodec::new(keyring)?);
+        let sealed_pw = String::from_utf8(codec.encrypt("ldap_sync_password_enc", b"\"pw\"")?)?;
+        for (k, v, enc) in [
+            ("ldap_sync_enabled", "\"true\"".to_owned(), false),
+            ("ldap_sync_host", "\"127.0.0.1\"".to_owned(), false),
+            ("ldap_sync_port", format!("\"{}\"", fake.addr.port()), false),
+            ("ldap_sync_tls", "\"true\"".to_owned(), false),
+            ("ldap_sync_bind_dn", "\"cn=svc,dc=test\"".to_owned(), false),
+            ("ldap_sync_password_enc", sealed_pw, true),
+            ("ldap_sync_base_dn", "\"dc=test\"".to_owned(), false),
+            ("ldap_sync_interval_min", "\"60\"".to_owned(), false),
+        ] {
+            owner
+                .execute(
+                    "INSERT INTO system_config(key,value,encrypted) VALUES($1,$2::text::jsonb,$3)",
+                    &[&k, &v, &enc],
+                )
+                .await?;
+        }
+        let rt = Arc::new(LdapRuntime::with_codec(worker_db.clone(), Some(codec)));
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let rt_loop = rt.clone();
+        let handle = tokio::spawn(async move {
+            rt_loop
+                .run_until(async {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
+        // Wait for initial cycle to finish.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rt.cycles.load(Ordering::SeqCst) < 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(rt.cycles.load(Ordering::SeqCst), 1);
+        // Verify Alice was provisioned AND Bob (absent from fake dir) was disabled under FORCE RLS.
+        let alice_exists: bool = owner
+            .query_one("SELECT EXISTS(SELECT 1 FROM users WHERE email=$1)", &[&alice_email])
+            .await?
+            .get(0);
+        assert!(alice_exists, "worker on DB_WORKER_DSN must provision Alice");
+        let bob_enabled: bool = owner
+            .query_one("SELECT enabled FROM users WHERE id=$1", &[&bob_id])
+            .await?
+            .get(0);
+        assert!(!bob_enabled, "worker absence sweep must disable absent Bob under FORCE RLS");
+
+        // Fire a burst of 5 wakeups rapidly; Notify coalesces permits so at most 1-2 cycles run (never 5).
+        let before = rt.cycles.load(Ordering::SeqCst);
+        for _ in 0..5 {
+            rt.wake.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while rt.cycles.load(Ordering::SeqCst) <= before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let delta = rt.cycles.load(Ordering::SeqCst) - before;
+        assert!(
+            delta <= 2,
+            "burst of 5 config wakeups should coalesce, ran {delta} cycles"
+        );
+        let _ = stop_tx.send(());
+        let _ = handle.await;
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    // Clean up test rows and restore system_config.
+    let ids: Vec<i64> = owner
+        .query("SELECT id FROM users WHERE domain_id=$1", &[&a.domain])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    let mailboxes: Vec<i64> = owner
+        .query("SELECT id FROM mailboxes WHERE domain_id=$1", &[&a.domain])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    owner
+        .execute("DELETE FROM sync_conflicts WHERE user_id=ANY($1)", &[&ids])
+        .await?;
+    owner
+        .execute("DELETE FROM field_policy WHERE user_id=ANY($1)", &[&ids])
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM identity_sync_log WHERE id>$1 AND source='ldap'",
+            &[&log_after],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM system_config WHERE key LIKE 'ldap\\_sync\\_%' ESCAPE '\\'",
+            &[],
+        )
+        .await?;
+    for row in &saved_config {
+        owner
+            .execute(
+                "INSERT INTO system_config(key,value,encrypted) VALUES($1,$2::text::jsonb,$3) ON CONFLICT (key) DO NOTHING",
+                &[
+                    &row.get::<_, String>(0),
+                    &row.get::<_, String>(1),
+                    &row.get::<_, bool>(2),
+                ],
+            )
+            .await?;
+    }
+    owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM mailbox_audit_log WHERE mailbox_id=ANY('{{{0}}}'); \
+             DELETE FROM messages WHERE mailbox_id=ANY('{{{0}}}'); \
+             DELETE FROM mailboxes WHERE domain_id={1}; \
+             DELETE FROM users WHERE domain_id={1}; COMMIT;",
+            mailboxes
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            a.domain
+        ))
+        .await?;
+    owner
+        .execute("DELETE FROM domains WHERE id=$1", &[&a.domain])
+        .await?;
+    result
+}
