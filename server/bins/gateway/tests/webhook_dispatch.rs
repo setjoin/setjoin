@@ -264,3 +264,63 @@ async fn a_timed_out_claim_rolls_back_instead_of_leasing_the_row() -> Result<(),
     owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions").await?;
     Ok(())
 }
+
+/// #240: error response body reading must accumulate across chunks up to 1024 bytes rather than
+/// stopping at the first chunk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_chunk_error_body_is_accumulated_up_to_limit() -> Result<(), BoxError> {
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    use hyper::body::{Body as HttpBody, Frame};
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct ChunkedBody(VecDeque<Bytes>);
+    impl HttpBody for ChunkedBody {
+        type Data = Bytes;
+        type Error = BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    let _serial = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(db) = Db::for_case("webhook-dispatch-multichunk") else { return Ok(()) };
+    let owner = db.connect().await?;
+    owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions").await?;
+    let hook = common::fake_upstream(|_| async {
+        let chunks = VecDeque::from([
+            Bytes::from_static(b"chunk-one-"),
+            Bytes::from_static(b"chunk-two-"),
+            Bytes::from(vec![b'x'; 1200]),
+        ]);
+        Response::builder()
+            .status(502)
+            .body(ChunkedBody(chunks).boxed())
+            .unwrap()
+    })
+    .await;
+    let sub = subscribe(&owner, &format!("http://{hook}/err"), "organization", None).await?;
+    let dispatcher = Dispatcher::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, codec());
+    dispatcher.dispatch(&CloudEvent::new("t", "user.updated", serde_json::json!({}))).await;
+    dispatcher.quiesce().await;
+    let row = owner
+        .query_one(
+            "SELECT status, COALESCE(response_code,-1), COALESCE(response_body,'') FROM webhook_deliveries WHERE subscription_id=$1 ORDER BY id DESC LIMIT 1",
+            &[&sub],
+        )
+        .await?;
+    let status: String = row.get(0);
+    let code: i32 = row.get(1);
+    let body: String = row.get(2);
+    assert_eq!((status.as_str(), code), ("failed", 502));
+    assert!(body.starts_with("chunk-one-chunk-two-"), "must accumulate across chunks: {body:?}");
+    assert_eq!(body.len(), 1024, "must cap accumulated response_body at 1024 bytes");
+    dispatcher.shutdown().await;
+    owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions").await?;
+    Ok(())
+}

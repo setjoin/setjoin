@@ -753,9 +753,9 @@ async fn exercise(
             &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}),
         )?;
     } else {
-        // A baseline pinned in migration/divergences.json (#536) is compared with its reviewed
-        // security expectation; every other golden is the immutable frozen-Go recording.
-        let mut expected = common::golden_doc(&file, "observation", &observation);
+        // A baseline pinned in migration/divergences.json (#536, #212) is compared with its
+        // reviewed expectation; every other golden is the immutable frozen-Go recording.
+        let mut expected = reviewed_golden_doc(&file, "observation", &observation);
         normalize_issue221_expected(&mut expected);
         let compared = golden::compare(&expected["observation"], &observation);
         if mutant {
@@ -767,7 +767,7 @@ async fn exercise(
             return Ok(());
         }
         compared?;
-        let mut expected = common::golden_doc(&row_file, "effects", &observation["effects"]);
+        let mut expected = reviewed_golden_doc(&row_file, "effects", &observation["effects"]);
         normalize_issue221_expected(&mut expected);
         golden::compare(&expected["effects"], &observation["effects"])?;
         eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -825,6 +825,48 @@ fn names(text: &str, fx: &Fx, extra: &[(i64, String)]) -> String {
         out = out.replace(&format!(",{id}]"), &format!(",\"{name}\"]"));
     }
     out.replace(&format!("domain={})", fx.a.domain), "domain=<domain-a>)")
+}
+
+fn reviewed_golden_doc(baseline: &std::path::Path, key: &str, actual: &Value) -> Value {
+    use sha2::{Digest, Sha256};
+    let family = baseline.parent().unwrap().parent().unwrap();
+    let relative = baseline.strip_prefix(family).unwrap().to_str().unwrap();
+    if let Ok(text) = std::fs::read_to_string(family.join("divergences.json")) {
+        if let Ok(entries) = serde_json::from_str::<Value>(&text) {
+            if let Some(entry) = entries
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["baseline"] == relative))
+            {
+                if entry
+                    .get("expectation")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with("reviewed/"))
+                {
+                    assert_eq!(entry["reviewed"], true);
+                    assert_eq!(
+                        entry["sha256"],
+                        format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))
+                    );
+                    let exp_path = family.join(entry["expectation"].as_str().unwrap());
+                    if std::env::var_os("WAVE4_WRITE_REVIEWED").is_some() {
+                        std::fs::create_dir_all(exp_path.parent().unwrap()).unwrap();
+                        let stem = baseline.file_stem().unwrap().to_str().unwrap();
+                        let mut doc = json!({"format": 1, "case": stem});
+                        doc[key] = actual.clone();
+                        std::fs::write(
+                            &exp_path,
+                            format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()),
+                        )
+                        .unwrap();
+                        return json!({"REGENERATED": "review diff and rerun without WAVE4_WRITE_REVIEWED"});
+                    }
+                    return serde_json::from_str(&std::fs::read_to_string(exp_path).unwrap())
+                        .unwrap();
+                }
+            }
+        }
+    }
+    common::golden_doc(baseline, key, actual)
 }
 
 fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {

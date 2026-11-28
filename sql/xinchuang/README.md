@@ -49,7 +49,7 @@ Engines: polardb = PolarDB for PostgreSQL · opengauss = openGauss · gaussdb = 
 
 Counting unit: the function NAME. Live universe extracted from `sql/reducers/*.sql`:
 
-- Reducer files: 823 · declarations: 1287 · unique names: 1284
+- Reducer files: 822 · declarations: 1287 · unique names: 1284
 - Represented in `compatibility_matrix.csv`: 106 names (106 rows) — representation is not attestation
 - Names with any evidence-bearing cell (attested anywhere): 0
 - Canonical complement (no CSV row): 1178 → `unattested_functions.csv`
@@ -114,7 +114,7 @@ The reducers below are the certification critical path for the primary combinati
 | bulk | 1 |
 | ca | 25 |
 | caldav | 1 |
-| calendar | 16 |
+| calendar | 18 |
 | chat | 72 |
 | check | 2 |
 | cjk | 1 |
@@ -178,7 +178,7 @@ The reducers below are the certification critical path for the primary combinati
 | revoke | 1 |
 | rule | 4 |
 | rules | 1 |
-| rust | 206 |
+| rust | 204 |
 | saved | 3 |
 | scheduled | 13 |
 | scim | 5 |

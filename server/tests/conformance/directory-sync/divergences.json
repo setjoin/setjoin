@@ -22,5 +22,41 @@
     "review": "owner-approved security fix 2026-11-05",
     "secure_test": "bins/gateway/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
     "mutant": "fieldpolicy-get-foreign"
+  },
+  {
+    "id": "D-157-1",
+    "route": "PUT /admin/ad/field-policy, POST /admin/ad/conflicts/{id}/resolve, POST /admin/ad/conflicts/resolve-all",
+    "case": "wave3c-dirsync-audit-and-error-surface",
+    "field": "/response/status, /effects (set_by, resolved_by), /audit",
+    "from": "Frozen Go ignored SetFieldPolicy write errors (answering 204), left field_policy.set_by and sync_conflicts.resolved_by NULL, and wrote no core audit rows on conflict resolution or field-policy mutations",
+    "to": "Rust answers 500 on SetFieldPolicy write failure, records actor id in field_policy.set_by and sync_conflicts.resolved_by, and writes atomic core audit rows (ad_conflict_resolve, ad_conflict_resolve_all, ad_field_policy_set, ad_field_policy_clear)",
+    "reason": "Post-Go functional bugfix (#157): silent write errors and missing actor/audit attribution on AD admin mutations.",
+    "reviewer": "wave3c-fix (#157)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#157)"
+  },
+  {
+    "id": "D-159-1",
+    "route": "GET /admin/ad/config, GET /admin/ad/conflicts, GET /admin/ad/sync-log, GET /admin/ldap/sync-log, GET /admin/ad/field-policy",
+    "case": "wave3c-dirsync-config-order-limit",
+    "field": "/response/body, /response/status",
+    "from": "Frozen Go matched AD config with unescaped LIKE 'ad_sync_%' OR 'enable_%_reset', ordered conflicts without an id tiebreaker, and silently fell back to 0 on invalid/overflowing limit or user_id query parameters",
+    "to": "Rust escapes underscores in LIKE 'ad\\_sync\\_%' / 'ldap\\_sync\\_%' (excluding enable_%_reset), orders conflicts by detected_at DESC, id DESC, and rejects invalid/out-of-range limit or user_id query parameters with 400",
+    "reason": "Post-Go functional bugfix (#159): prevent unrelated config leakage, ensure deterministic conflict ordering, and fail loud on bad numeric query parameters.",
+    "reviewer": "wave3c-fix (#159)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#159)"
+  },
+  {
+    "id": "D-186-1",
+    "route": "identity-source-runtime worker",
+    "case": "wave3c-identity-source-fault-isolation",
+    "field": "boot resilience, identity_sources.last_failure_at, identity_sources.last_error_code",
+    "from": "Frozen Go aborted server boot when any active catalog source failed to build and left last_failure_at / last_error_code NULL when directory bind/connect failed or a batch finished blocked",
+    "to": "Rust isolates per-source build failures at boot/reconcile so healthy sources still run, and records last_failure_at + last_error_code on build failures, fetch/bind failures, and blocked batch completions",
+    "reason": "Post-Go functional bugfix (#186): isolate broken identity sources and surface failure diagnostics.",
+    "reviewer": "wave3c-fix (#186)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#186)"
   }
 ]

@@ -371,6 +371,9 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                 Action::Jobs => {
                     let status = query(r.uri(), "status").unwrap_or_default();
                     let user_q = query(r.uri(), "user_id").unwrap_or_default();
+                    if !user_q.is_empty() && user_q.parse::<i64>().is_err() {
+                        return problem(400, "invalid user_id");
+                    }
                     match db::list(&factory, &proof, &status, &user_q).await {
                         Ok(body) => reply(body),
                         Err(_) => problem(500, "query failed"),
@@ -389,6 +392,10 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     let Ok(job) = job_id() else {
                         return problem(400, "invalid job id");
                     };
+                    // Stop any in-process running job before deleting its row (#212).
+                    if let Some(runner) = &runner {
+                        let _ = runner.orchestrator.cancel_job(job);
+                    }
                     match worker_write_contract(
                         worker_pool_exec,
                         &proof,
@@ -416,7 +423,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     let Some((value, encrypted)) = db::config(&factory, &user, key).await else {
                         return problem(404, "config not found");
                     };
-                    if source == "imap" && !value.is_empty() {
+                    if source == "imap" && !encrypted && !value.is_empty() {
                         return reply(value);
                     }
                     if encrypted {
@@ -429,7 +436,9 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                             }
                             db::Unsealed::Undecryptable => {}
                             db::Unsealed::Plain(plain) => {
-                                if source == "ews" {
+                                if source == "imap" {
+                                    return reply(with_newline(plain.to_string()));
+                                } else if source == "ews" {
                                     if let Ok(mut cfg) = db::Ews::from_value(&plain) {
                                         cfg.password.clear();
                                         return reply(with_newline(cfg.json()));
@@ -598,23 +607,48 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         return problem(400, "invalid job id");
                     };
                     let o = &runner.orchestrator;
-                    match what {
-                        Action::Cancel => match o.cancel_job(job) {
-                            Ok(()) => status_only(204),
-                            Err(_) => problem(500, "failed to cancel job"),
-                        },
-                        Action::Retry => match o.start_job(job) {
+                    if what == Action::Retry {
+                        return match o.start_job(job) {
                             Ok(()) => status_only(202),
                             Err(_) => problem(500, "failed to retry job"),
-                        },
-                        Action::Pause => match o.pause_job(job) {
-                            Ok(()) => status_only(202),
-                            Err(_) => problem(500, "failed to pause job"),
-                        },
-                        _ => match o.resume_job(job) {
-                            Ok(()) => status_only(202),
-                            Err(_) => problem(500, "failed to resume job"),
-                        },
+                        };
+                    }
+                    let status = match db::job_status(&factory, &proof, job).await {
+                        Ok(Some(s)) => s,
+                        Ok(None) => return problem(404, "job not found"),
+                        Err(_) => return problem(500, "query failed"),
+                    };
+                    match what {
+                        Action::Cancel => {
+                            if o.cancel_job(job).is_ok() {
+                                status_only(204)
+                            } else if matches!(status.as_str(), "pending" | "paused") {
+                                match o.orchestrate(job, "cancel", None).await {
+                                    Ok(_) => status_only(204),
+                                    Err(_) => problem(409, "job is not running"),
+                                }
+                            } else {
+                                problem(409, "job is not running")
+                            }
+                        }
+                        Action::Pause => {
+                            if o.pause_job(job).is_ok() {
+                                status_only(202)
+                            } else {
+                                problem(409, "job is not running")
+                            }
+                        }
+                        Action::Resume => {
+                            if matches!(status.as_str(), "completed" | "cancelled" | "failed") {
+                                problem(409, "job is not running or paused")
+                            } else {
+                                match o.resume_job(job) {
+                                    Ok(()) => status_only(202),
+                                    Err(_) => problem(409, "job cannot be resumed"),
+                                }
+                            }
+                        }
+                        _ => unreachable!(),
                     }
                 }
                 Action::TestConnection => {

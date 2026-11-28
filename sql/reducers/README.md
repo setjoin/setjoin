@@ -834,8 +834,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 | `rust_guest_status` | rust_guest_status.sql | Frozen-Go authority fence + scoped target prelock + canonical lifecycle call; false requests rollback before a receipt. | authenticated actor, guest, action, expiry | canonical lifecycle audits and session revoke |
 | `rust_guest_invite_disclosure` | rust_guest_invite_disclosure.sql | Frozen-Go guest-invite GET (#342): token+guest-bound live read, conditional `v1` stamp, org/locality/addendum/channel projection; `reject` rolls back before the caller's constant delay. | token-discovered guest, SHA-256 token hash | disclosure stamp only; no audit/notify/receipt |
 | `rust_guest_invite_accept_read` / `rust_guest_invite_accept_finish` | rust_guest_invite_accept.sql | Frozen-Go guest-invite POST (#342): guest→user→invite locks, token-bound `expired` settlement, too-long and invalid-text flags (only ≤72-byte, NUL-free passwords are ever bound) and `validate_password`; finish consumes the token-bound invite, activates satellite and local identity with the Rust hash and audits in one commit. | guest, token hash, password or too-long flag; hash, client IP | invite/guest/user rows + `guest.invite_accept` audit; no notify (frozen Go emits none) |
-| `rust_calendar_subscribe` | rust_calendar_subscribe.sql | Frozen-Go webcal subscribe transaction: mirrored calendar then subscription row (last_fetch_at = now, status pending). | caller mailbox, user, name, url | calendar and subscription rows |
-| `rust_calendar_unsubscribe` | rust_calendar_unsubscribe.sql | Frozen-Go webcal unsubscribe transaction: locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
+| `calendar_subscription_create` | calendar_subscriptions.sql | Webcal subscribe transaction (#205, folded from `rust_calendar_subscribe`): mirrored calendar then subscription row (`last_fetch_at = now`, `status = pending`). | caller mailbox, user, name, url | calendar and subscription rows |
+| `calendar_subscription_delete` | calendar_subscriptions.sql | Webcal unsubscribe transaction (#205, folded from `rust_calendar_unsubscribe`): locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Frozen-Go contacts import row (`contactStore.insert`/`upsert`): one INSERT..SELECT with the owner-mailbox book check in its WHERE; upsert regenerates the etag. Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag | contacts row (journal best-effort as Go) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
@@ -901,7 +901,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Frozen-Go admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; false when a scoped actor cannot reach the mailbox. | mailbox, domain scope | cascade |
+| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; returns false when the mailbox does not exist (both global and scoped admins, #206) or when a scoped actor cannot reach it. | mailbox, domain scope | cascade |
 | `rust_admin_folder_create` | rust_admin_folder_create.sql | Frozen-Go CreateFolder: scope check, parent path lookup, folder INSERT, best-effort paired tag INSERT (failure swallowed as Go's warn). Returns `{status,detail|id}`. | mailbox, domain scope, parent, name | tag |
 | `rust_admin_folder_update` | rust_admin_folder_update.sql | Frozen-Go UpdateFolder: paired tag rename first (best effort), folder rename plus last-segment path rewrite. Returns `{status}`. | mailbox, domain scope, folder, name | tag |
 | `rust_admin_folder_delete` | rust_admin_folder_delete.sql | Frozen-Go DeleteFolder: paired tag delete (errors ignored) then folder delete. Returns `{status}`. | mailbox, domain scope, folder | tag |
@@ -930,9 +930,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_settings_signature_put` | rust_settings_signature.sql | Frozen-Go PUT /settings/signatures: cap check, default clear, upsert, role flip. Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
+| `rust_settings_signature_put` | rust_settings_signature.sql | PUT /settings/signatures: `FOR UPDATE` user lock, 100-row cap check, default clear, upsert, role flip (#232). Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
 | `rust_settings_undo_delay_put` | rust_settings_undo_delay.sql | Frozen-Go PUT /settings/undo-send: merge `undoSendDelay` into `users.view_prefs` (non-object replaced). | actor, delay | none |
-| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers over `vip_sender_set`/`vip_senders_list` matching frozen Go's missing user GUC (FORCE-RLS: Go lists nothing and add is refused under setjoin_app). | actor, email, on / actor | existing reducer effects, none under the app role |
+| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers delegating to `vip_sender_set`/`vip_senders_list` under the caller's user GUC (#235). | actor, email, on / actor | existing reducer effects |
 | `rust_session_revoke_one`, `rust_sessions_revoke_all`, `rust_secure_account_self` | rust_settings_sessions.sql | Frozen-Go DELETE /user/sessions/{id}, POST /user/sessions/revoke-all and POST /user/sign-ins/secure-account as one transaction each, composing `revoke_user_sessions` / `secure_account`. | actor, session id / actor / actor, client ip | `session_revocations`, audit, `session_revoke` / `admin:alert` notify |
 
 ### Rust platform system transactions (#443)
@@ -940,7 +940,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `rust_platform_sod_mode_set` | rust_platform_sod_mode_set.sql | Frozen-Go PUT /admin/dengbao/sod-mode: precheck + flip + core audit in one transaction. Returns `{enabled}` or `{violations}` (nothing written). | actor, enabled, ip | `config_changed` (toggle trigger) |
-| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Frozen-Go welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()`. Mirrors Go's RLS refusal (500). | actor, subject, text, html | none under Go's scope |
+| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()` into caller's inbox (#236). | actor, subject, text, html | `deliver()` message/state/notify |
 
 ### Rust MAM data transactions (#311)
 
@@ -1002,7 +1002,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter preserving Go CallScoped's mailbox-only GUC; app-role RLS failure falls back to base capabilities. Function-local user GUC restores on return. | authenticated mailbox, signed device fingerprint, native platform | existing offline_device_register effects on the pre-flip owner credential |
+| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter delegating to `offline_device_register` under the caller's authenticated `app.current_user_id` and `app.current_mailbox_id` GUCs (`#260`). | authenticated mailbox, signed device fingerprint, native platform | existing `offline_device_register` effects under `setjoin_app` RLS |
 
 ### JMAP atomic Identity edits (#316)
 

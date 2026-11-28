@@ -700,7 +700,8 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
                 }
                 Action::QuarantineUserList => {
                     let mut limit = atoi(&query(r.uri(), "limit").unwrap_or_default());
-                    let offset = atoi(&query(r.uri(), "offset").unwrap_or_default());
+                    let offset =
+                        atoi(&query(r.uri(), "offset").unwrap_or_default()).clamp(0, 1_000_000);
                     if !(1..=50).contains(&limit) {
                         limit = 50;
                     }

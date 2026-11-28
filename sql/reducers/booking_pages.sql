@@ -307,7 +307,7 @@ BEGIN
             verify_expires_at, created_ip
         ) VALUES (
             v_page.id, v_page.mailbox_id, lower(p_booker_email), COALESCE(p_booker_name, ''),
-            COALESCE(p_answers, '{}'::JSONB),
+            CASE WHEN p_answers IS NULL OR p_answers = 'null'::JSONB THEN '{}'::JSONB ELSE p_answers END,
             p_start, v_end, 'pending', p_verify_token_hash,
             now() + INTERVAL '24 hours', p_ip
         ) RETURNING id INTO v_id;
