@@ -369,7 +369,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            normalize_wave4b_devices_expected(action, label, &mut expected["observation"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -386,7 +387,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            normalize_wave4b_devices_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -414,6 +416,194 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
     owner
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
+    result
+}
+
+/// Wave 4B (#217) deterministic expectation normalization for immutable frozen-Go
+/// devices/MDM goldens (never copies from `actual`):
+/// - `mdm-devices/ignored-query`: invalid `user_id=abc` now returns 400 `invalid user_id`.
+/// - `policy-delete/disabled-global`: deleting a disabled global policy now succeeds (200).
+/// - `policy-update/scope-reset`: omitting `scope_id` preserves its stored value (`5`).
+/// - `transition/rls-own`: preserving the caller's user GUC lets own-device transition succeed (200).
+fn normalize_wave4b_devices_expected(action: &str, label: &str, obs: &mut Value) {
+    match (action, label) {
+        ("mdm-devices", "ignored-query") => {
+            let body = "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid user_id\",\"instance\":\"\"}\n";
+            obs["response"]["status"] = json!(400);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/problem+json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("transfer-encoding");
+            }
+        }
+        ("policy-delete", "disabled-global") => {
+            let body = "{\"message\":\"policy deleted\"}\n";
+            obs["response"]["status"] = json!(200);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            normalize_wave4b_devices_effects(action, label, &mut obs["effects"]);
+        }
+        ("policy-update", "scope-reset") => {
+            normalize_wave4b_devices_effects(action, label, &mut obs["effects"]);
+        }
+        ("transition", "rls-own") => {
+            let body = "{\"device_id\":960001,\"state\":\"approved\"}\n";
+            obs["response"]["status"] = json!(200);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            obs["audit"] = json!([{
+                "action": "device_enroll_transition",
+                "after_state": {"enroll_state": "approved", "reason": "own device row security"},
+                "before_state": {"enroll_state": "enrolled"},
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": "own device row security",
+                "occurred_at": "<timestamp>",
+                "target_id": 960001,
+                "target_type": "device",
+                "user_id": "<admin>"
+            }]);
+            normalize_wave4b_devices_effects(action, label, &mut obs["effects"]);
+        }
+        _ => {}
+    }
+}
+
+fn normalize_wave4b_devices_effects(action: &str, label: &str, effects: &mut Value) {
+    match (action, label) {
+        ("policy-delete", "disabled-global") => {
+            if let Some(arr) = effects
+                .pointer_mut("/0/after/policies")
+                .and_then(Value::as_array_mut)
+            {
+                arr.clear();
+            }
+        }
+        ("policy-update", "scope-reset") => {
+            if let Some(slot) = effects.pointer_mut("/0/after/policies/2/scope_id") {
+                *slot = json!(5);
+            }
+        }
+        ("transition", "rls-own") => {
+            if let Some(dev) = effects.pointer_mut("/0/after/devices/0") {
+                dev["approved"] = json!(true);
+                dev["approved_by"] = json!("<admin>");
+                dev["state"] = json!("approved");
+                dev["touched"] = json!(true);
+            }
+            if let Some(events) = effects
+                .pointer_mut("/0/after/enroll_events")
+                .and_then(Value::as_array_mut)
+            {
+                events.push(json!({
+                    "actor_user_id": "<admin>",
+                    "device_id": 960001,
+                    "from": "enrolled",
+                    "new": true,
+                    "reason": "own device row security",
+                    "to": "approved"
+                }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Wave 4B (#217) DB-backed HTTP integration test: `GET /api/admin/mdm/devices`
+/// enforces `status`, `platform`, and `user_id` filters and rejects invalid `user_id`.
+pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("devices-mdm-filters") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let fx = Fx::build(&owner, "success", "mdm-devices").await?;
+    fx.seed(&owner, "mdm-devices", "success").await?;
+    let result = async {
+        let exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+        let adapter = DevicesRoute {
+            worker: exec.clone(),
+            exec,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+        };
+        let mut inventory: Value =
+            serde_json::from_str(include_str!("../../route-inventory.json"))?;
+        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
+            if r["family"] == "F07" && r["slice"] == "mdm" {
+                r["state"] = json!("ON");
+                r["upstream"] = json!("local-rust");
+                r["oracle_commands"] = json!([""]);
+            }
+        }
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(adapter),
+        )?
+        .with_inventory(&inventory.to_string())?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let token = admin_token(fx.a.user);
+        let get = |query: String| {
+            let token = token.clone();
+            async move {
+                let req = Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/admin/mdm/devices{query}"))
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(common::full(""))?;
+                let resp = common::send(address, req).await;
+                let status = resp.status().as_u16();
+                let body: Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+                Ok::<_, BoxError>((status, body))
+            }
+        };
+
+        let (st, body) = get(format!("?status=compliant&platform=ios&user_id={}", fx.a.user)).await?;
+        if st != 200 {
+            return Err(format!("expected 200, got {st}: {body}").into());
+        }
+        let devs = body["devices"].as_array().ok_or("devices array")?;
+        if devs.is_empty()
+            || !devs.iter().all(|d| {
+                d["compliance_status"] == "compliant"
+                    && d["platform"] == "ios"
+                    && d["user_id"] == json!(fx.a.user)
+            })
+        {
+            return Err(format!("unexpected filtered compliant iOS devices: {body}").into());
+        }
+
+        let (st, body) = get("?platform=android".into()).await?;
+        if st != 200 {
+            return Err(format!("expected 200, got {st}: {body}").into());
+        }
+        let devs = body["devices"].as_array().ok_or("devices array")?;
+        if devs.is_empty() || !devs.iter().all(|d| d["platform"] == "android") {
+            return Err(format!("unexpected filtered android devices: {body}").into());
+        }
+
+        let (st, body) = get("?user_id=0".into()).await?;
+        if st != 400 || body["detail"] != "invalid user_id" {
+            return Err(format!("expected 400 invalid user_id, got {st}: {body}").into());
+        }
+
+        server.abort();
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    fx.remove(&owner).await?;
     result
 }
 

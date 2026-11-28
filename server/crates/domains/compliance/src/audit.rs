@@ -254,8 +254,8 @@ pub async fn csv(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
             let user: String = row.try_get(2).ok()?;
             let ip: String = row.try_get(3).ok()?;
             let action: String = row.try_get(4).ok()?;
-            // Go scans target_type into string, so a SQL NULL skips the entire row.
-            let target: String = row.try_get(5).ok()?;
+            // Treat SQL NULL target_type as empty string so CSV export never truncates (#219).
+            let target: String = row.try_get::<_, Option<String>>(5).ok()?.unwrap_or_default();
             let target_id: Option<i64> = row.try_get(6).ok()?;
             let notes: String = row.try_get(7).ok()?;
             Some([

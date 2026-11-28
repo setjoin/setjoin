@@ -1,15 +1,9 @@
--- Frozen Go's shared/device.Transition calls the reducer on the request pool
--- without RunUserScoped. Match that missing user GUC even when the Rust command
--- executor scopes its transaction: under setjoin_app the event INSERT is refused
--- and the transition rolls back, including for the admin's own device. Do not
--- repair that Go bug during the port (ARCH-029). Function-local SET restores the
--- authenticated caller's GUC on return; invoker rights never bypass RLS.
---
--- Owner-approved security fix 2026-11-05 (#435): a domain-scoped admin may only
--- transition devices of users inside its reach. The caller computes p_in_scope in the
--- mutating statement (admin_can_reach_perm over the device owner stored on the row,
--- evaluated before the function-local GUC reset); a device outside the reach answers
--- exactly like a missing one (BZ095 device_not_found), so there is no existence oracle.
+-- Device enrollment transition adapter (#217 / #435).
+-- Preserves the caller's authenticated user GUC (removing frozen Go's missing
+-- GUC bug so app-role own-device transitions succeed under FORCE RLS), keeps
+-- invoker rights, and enforces permission-aware reach computed in the mutating
+-- statement: a device outside the caller's reach answers identically to a
+-- missing one (BZ095 device_not_found), avoiding any existence oracle.
 DROP FUNCTION IF EXISTS rust_device_enroll_transition(bigint, bigint, text, text);
 CREATE OR REPLACE FUNCTION rust_device_enroll_transition(
     p_actor_user_id bigint,
@@ -17,8 +11,7 @@ CREATE OR REPLACE FUNCTION rust_device_enroll_transition(
     p_to_state text,
     p_reason text,
     p_in_scope boolean
-) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
-SET app.current_user_id = '' AS $$
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 BEGIN
     IF p_in_scope IS DISTINCT FROM TRUE THEN
         RAISE EXCEPTION 'Device % not found', p_device_id
@@ -27,5 +20,31 @@ BEGIN
                                             'device_id', p_device_id)::TEXT;
     END IF;
     RETURN public.device_enroll_transition(p_actor_user_id, p_device_id, p_to_state, p_reason);
+END;
+$$;
+
+-- Admin-write wrapper (#217 / #435): computes permission-aware reach inside the
+-- reducer so the Rust AdminWrite SqlContract stays a single top-level SELECT call.
+CREATE OR REPLACE FUNCTION rust_device_enroll_transition_admin(
+    p_actor_user_id bigint,
+    p_device_id bigint,
+    p_to_state text,
+    p_reason text
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+DECLARE
+    v_in_scope boolean;
+BEGIN
+    v_in_scope := public.admin_can_reach_perm(
+        p_actor_user_id,
+        (SELECT d.user_id FROM public.devices d WHERE d.id = p_device_id),
+        ARRAY['mam.write']
+    );
+    RETURN public.rust_device_enroll_transition(
+        p_actor_user_id,
+        p_device_id,
+        p_to_state,
+        p_reason,
+        v_in_scope
+    );
 END;
 $$;

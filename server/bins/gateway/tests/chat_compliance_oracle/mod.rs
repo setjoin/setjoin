@@ -304,7 +304,7 @@ let body=if action=="search"{r#"{"caseId":970001,"terms":"oracle","channelIds":[
   return qualification::commit_check(&db,a.user,action,mutant,&observation).await;
  }
  let file=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/chat-compliance/goldens/{action}-{label}.json"));
- if recording && std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1"){if label=="success"{if status!=match action{"create"|"hold"=>201,"delete"|"release"=>204,_=>200}{return Err(format!("Go success status {status}").into());}}golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
+ if recording && std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1"){if label=="success"{if status!=match action{"create"|"hold"=>201,"delete"|"release"=>204,_=>200}{return Err(format!("Go success status {status}").into());}}golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let mut expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;normalize_wave4b_chat_expected(action,label,&mut expected["observation"]);golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
  Ok::<_,BoxError>(())}.await;
     faults::cleanup(&owner, action, label).await?;
     if label == "chain-failure" {
@@ -341,4 +341,25 @@ let body=if action=="search"{r#"{"caseId":970001,"terms":"oracle","channelIds":[
         .await?;
     fixture::remove(&owner, &a).await?;
     result
+}
+
+/// Wave 4B (#220) deterministic expectation normalization for immutable frozen-Go
+/// chat-compliance goldens (never copies from `actual`):
+/// A no-op update of a pending (`effective_at > now()`) policy includes the target
+/// policy itself in the pre-update baseline so `moreDestructive` is `false` and the
+/// 7-day grace period is not restarted.
+fn normalize_wave4b_chat_expected(action: &str, label: &str, obs: &mut Value) {
+    if action != "update" {
+        return;
+    }
+    match label {
+        "grace-repeat" => {
+            obs["audit"][0]["after_state"]["moreDestructive"] = json!(false);
+            obs["clocks"]["effectiveChanged"] = json!(false);
+        }
+        "repeat" => {
+            obs["audit"][0]["after_state"]["moreDestructive"] = json!(false);
+        }
+        _ => {}
+    }
 }

@@ -223,21 +223,30 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 let Some(case) = case.parse::<i64>().ok().filter(|n| *n > 0) else {
                     return problem(400, "invalid caseId", &c, &id);
                 };
-                let original: Vec<String> = raw
-                    .split(|b| *b == b',')
-                    .map(crate::guests_input::go_utf8)
-                    .collect();
-                if original.len() > 500 {
+                let Ok(raw_str) = std::str::from_utf8(&raw) else {
+                    return problem(400, "invalid ids", &c, &id);
+                };
+                let parts: Vec<&str> = raw_str.split(',').collect();
+                if parts.len() > 500 {
                     return problem(400, "1-500 ids required", &c, &id);
                 }
                 let mut ids = Vec::new();
-                for s in &original {
-                    if let Ok(n) = s.parse::<i64>() {
-                        if n > 0 && !ids.contains(&n) {
-                            ids.push(n);
-                        }
+                for s in &parts {
+                    let Ok(n) = s.parse::<i64>() else {
+                        return problem(400, "invalid ids", &c, &id);
+                    };
+                    if n <= 0 {
+                        return problem(400, "invalid ids", &c, &id);
+                    }
+                    if !ids.contains(&n) {
+                        ids.push(n);
                     }
                 }
+                if ids.is_empty() {
+                    return problem(400, "1-500 ids required", &c, &id);
+                }
+                let original: Vec<String> = ids.iter().map(i64::to_string).collect();
+                let canonical_raw = original.join(",").into_bytes();
                 let original_json =
                     serde_json::to_string(&original).unwrap_or_else(|_| "[]".into());
                 let actor_id = admin.actor().get();
@@ -266,7 +275,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                                     case,
                                     ids,
                                     original,
-                                    raw,
+                                    raw: canonical_raw,
                                 },
                                 &c,
                                 id,
@@ -870,22 +879,35 @@ async fn execute_search_job(
             let parsed = db::kql::parse(kql)?;
             (parsed.sql, parsed.values)
         } else {
-            let mut values = vec![query["keywords"].as_str().unwrap_or("").to_owned()];
-            let mut predicate = "(m.body_tsv @@ websearch_to_tsquery('simple',($1::text[])[1]) OR m.subject_tsv @@ websearch_to_tsquery('simple',($1::text[])[1]) OR m.from_tsv @@ websearch_to_tsquery('simple',($1::text[])[1]))".to_owned();
+            let mut values = Vec::new();
+            let mut clauses = Vec::new();
+            if let Some(keywords) = query["keywords"].as_str().filter(|s| !s.is_empty()) {
+                values.push(keywords.to_owned());
+                let i = values.len();
+                clauses.push(format!(
+                    "(m.body_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]) OR m.subject_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]) OR m.from_tsv @@ websearch_to_tsquery('simple',($1::text[])[{i}]))"
+                ));
+            }
             if let Some(from) = query["fromAddr"].as_str().filter(|s| !s.is_empty()) {
                 values.push(from.to_owned());
-                predicate += &format!(
-                    " AND m.from_addr ILIKE '%' || ($1::text[])[{}] || '%'",
+                clauses.push(format!(
+                    "m.from_addr ILIKE '%' || ($1::text[])[{}] || '%'",
                     values.len()
-                );
+                ));
             }
             if let Some(date) = query["dateFrom"].as_str().filter(|s| !s.is_empty()) {
                 values.push(date.to_owned());
-                predicate += &format!(" AND m.received_at >= (($1::text[])[{}])::timestamptz", values.len());
+                clauses.push(format!(
+                    "m.received_at >= (($1::text[])[{}])::timestamptz",
+                    values.len()
+                ));
             }
             if let Some(date) = query["dateTo"].as_str().filter(|s| !s.is_empty()) {
                 values.push(date.to_owned());
-                predicate += &format!(" AND m.received_at <= (($1::text[])[{}])::timestamptz", values.len());
+                clauses.push(format!(
+                    "m.received_at <= (($1::text[])[{}])::timestamptz",
+                    values.len()
+                ));
             }
             if let Some(ids) = query["mailboxIds"].as_array().filter(|ids| !ids.is_empty()) {
                 let ids = ids
@@ -902,11 +924,16 @@ async fn execute_search_job(
                     .map(|n| n.to_string())
                     .collect::<Vec<_>>();
                 values.push(format!("{{{}}}", ids.join(",")));
-                predicate += &format!(
-                    " AND m.mailbox_id = ANY((($1::text[])[{}])::bigint[])",
+                clauses.push(format!(
+                    "m.mailbox_id = ANY((($1::text[])[{}])::bigint[])",
                     values.len()
-                );
+                ));
             }
+            let predicate = if clauses.is_empty() {
+                "FALSE".to_owned()
+            } else {
+                clauses.join(" AND ")
+            };
             (predicate, values)
         };
         c.query(

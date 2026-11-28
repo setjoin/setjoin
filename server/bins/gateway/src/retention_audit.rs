@@ -145,7 +145,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     if ids.is_empty() || ids.len() > 500 {
                         return crate::compliance::problem(400, "1-500 ids required", &c, &id);
                     }
-                    if reason.len() < 10 {
+                    if reason.chars().count() < 10 {
                         return crate::compliance::problem(
                             400,
                             "reason required (min 10 chars)",
@@ -206,6 +206,9 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     Err(e) if e.hint.as_deref() == Some("kql-validation") => {
                         crate::compliance::problem(400, &e.message, &c, &id)
                     }
+                    Err(e) if e.hint.as_deref() == Some("invalid-query-data") => {
+                        crate::compliance::problem(400, "invalid search filter", &c, &id)
+                    }
                     Err(_) => crate::compliance::problem(500, "search failed", &c, &id),
                 };
             }
@@ -263,13 +266,22 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     if crate::compliance_export::query_bytes(r.uri(), key)
                         .is_some_and(|v| std::str::from_utf8(&v).is_err())
                     {
-                        return crate::compliance::problem(500, "database error", &c, &id);
+                        return crate::compliance::problem(
+                            400,
+                            "invalid query parameter encoding",
+                            &c,
+                            &id,
+                        );
                     }
                 }
 
                 let value = |key: &str| {
                     crate::admin_identity_input::query(r.uri(), key).unwrap_or_default()
                 };
+                let user = value("user_id");
+                if !user.is_empty() && user.parse::<i64>().is_err() {
+                    return crate::compliance::problem(400, "invalid user_id", &c, &id);
+                }
                 let limit = value("limit")
                     .parse::<i64>()
                     .ok()
@@ -281,7 +293,7 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     .clamp(0, 1_000_000);
                 let query = setjoin_compliance::audit::Query {
                     action: value("action"),
-                    user: value("user_id"),
+                    user,
                     target: value("target_type"),
                     text: value("q"),
                     limit,
@@ -368,6 +380,20 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 };
             }
             if r.uri().path() == "/api/admin/retention/logs" {
+                if domain_scope > 0 {
+                    let detail = format!(
+                        "org-wide-only surface (domain-scoped principal; domain={domain_scope})"
+                    );
+                    let _ = setjoin_compliance::console_denied(
+                        &factory,
+                        &user_principal,
+                        r.uri().path().trim_start_matches("/api"),
+                        &detail,
+                        op,
+                    )
+                    .await;
+                    return crate::compliance::problem(403, "Forbidden", &c, &id);
+                }
                 if update {
                     let Ok(fields) =
                         crate::admin_identity_input::first::<crate::chat::Fields>(&mut r, 1 << 20)
@@ -416,6 +442,20 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 };
             }
             if r.uri().path() == "/api/admin/retention/prune" {
+                if domain_scope > 0 {
+                    let detail = format!(
+                        "org-wide-only surface (domain-scoped principal; domain={domain_scope})"
+                    );
+                    let _ = setjoin_compliance::console_denied(
+                        &factory,
+                        &user_principal,
+                        r.uri().path().trim_start_matches("/api"),
+                        &detail,
+                        op,
+                    )
+                    .await;
+                    return crate::compliance::problem(403, "Forbidden", &c, &id);
+                }
                 return match setjoin_compliance::retention::prune(
                     &factory,
                     &user_principal,
@@ -563,8 +603,14 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                 if action.is_empty() {
                     action = "delete".into();
                 }
-                if action != "delete" && action != "hold" {
-                    return request_problem(400, "action must be delete or hold", &r, &c, &id);
+                if !matches!(action.as_str(), "delete" | "archive" | "hold") {
+                    return request_problem(
+                        400,
+                        "action must be delete, archive, or hold",
+                        &r,
+                        &c,
+                        &id,
+                    );
                 }
                 if domain_scope > 0 && domain.is_some_and(|n| n != domain_scope) {
                     return request_problem(

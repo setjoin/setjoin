@@ -2378,7 +2378,7 @@ impl S3Store {
         key: &str,
         sink: &mut crate::compliance_export::Writer,
     ) -> Result<(), String> {
-        let mut response = self.compliance_object(key).await?;
+        let mut response = self.blob_object(key).await?;
         while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
             sink.write(chunk).await?;
         }

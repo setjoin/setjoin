@@ -34,17 +34,19 @@ ticket owns). MAM and offline extend this crate in their own modules.
 - Request bodies decode with `gojson`: Go's `json.Decoder` error text is echoed by the policy routes
   (`invalid JSON: ...`), so the syntax scanner and `UnmarshalTypeError` messages are ported
   (unit-tested against Go output and recorded as goldens). Only the first value is read.
-- Go quirks kept: policy update always writes `scope_id` (absent means NULL); the list ignores
-  `status|platform|user_id` filters; `?limit=` of the device queue is clamped to 500 and read with
-  `Atoi` (garbage means 100); transition ignores a malformed body (empty reason); the queue and
-  per-user device list read on the request pool with no actor GUC and the 404 of GET device hides
-  every read failure.
-- Row security: the oracle cases run on one credential that bypasses RLS (the pre-flip posture) and
-  `rls` cases keep the `setjoin_app` role. Go's lockdown transition runs on the request pool with no
-  actor GUC, so under the app role every transition is a 500 (`device_enroll_events` insert refused):
-  reported as a Go bug. The Rust wrapper uses a function-local empty user GUC to preserve that failure,
-  including for the actor's own device (`transition_rls_own`); it restores the caller scope on return.
-  No accepted divergences.
+  `gojson::fields` preserves earlier duplicate non-pointer scalar values on `null`; `pointer_fields`
+  / `fields_with_pointers` handle nullable pointer fields explicitly (#217).
+- Wave 4B fixes (#217): `MDM_UPDATE_POLICY` preserves `scope_id` via `COALESCE($6::bigint, scope_id)`
+  when omitted; `GET /api/admin/mdm/devices` enforces `status`, `platform`, and `user_id` query
+  filters (returning 400 on invalid/non-positive `user_id`); `rust_mdm_policy_delete` allows
+  deleting a disabled global policy while still refusing (409) to delete the last enabled global
+  policy. Remaining legacy query quirks: `?limit=` of the device queue is clamped to 500 (`Atoi`,
+  garbage means 100); transition ignores a malformed body (empty reason).
+- Row security: `rust_device_enroll_transition` preserves the caller's authenticated
+  `app.current_user_id` GUC under `setjoin_app` FORCE RLS (`transition_rls_own` succeeds, #217).
+  Admin lockdown transitions (`lockdown::transition_admin`) run on `AdminWriteTx` (`worker` pool)
+  after `admin_can_reach_perm` reach validation so admin transitions on other users' devices work
+  under Release N+1 FORCE RLS.
 - Not here: the CAE, device-trust, revocation and lockdown request gates (#405), offline
   devices and the MDM notify worker (#312).
 
@@ -67,7 +69,9 @@ a notification failure reports 500 with policy data already committed. Each
 phase has its own operation ID; an unknown commit never reports success.
 Organization-wide policy configuration is gated by the live `mam.read`/`mam.write`
 grants, including domain-scoped grants, exactly as Go registers these routes.
-Global NULL-device keys intentionally insert duplicates on repeated writes.
+`rust_mam_global_policy_set` locks by `(hashtext('mam_global_policy'), hashtext(key))`
+in key order and updates existing `device_id IS NULL` rows in place instead of
+inserting duplicates (#217).
 MAM qualification: [HTTP oracle](../../../tests/conformance/mam/README.md).
 
 The MAM device list projects registry ids and joins MDM state by owner and
@@ -79,12 +83,11 @@ writes use `rust_mam_device_policy_set`, then a separately checked evidence INSE
 then notify, preserving both committed-policy and committed-evidence failure paths.
 
 MAM policy maps use Go field-name folding (including long-s/Kelvin), first-value
-JSON decoding, map merge across duplicate fields, and null string values. Group
-non-pointer scalars ignore null after an earlier value; MAM retains those values
-locally while the existing pointer-field decoder remains unchanged.
+JSON decoding, map merge across duplicate fields, and null string values. Shared
+`gojson::fields` preserves earlier non-pointer scalar values on duplicate `null`.
 
-Event detail JSON mirrors Go's map[string]any float64 decoding and number
-formatting, including large-integer rounding; it never rewrites stored details.
+Event detail JSON preserves exact 64-bit integer precision (`i64`/`u64` above
+2^53) rather than float64 rounding (#217); it never rewrites stored details.
 
 ## Slice offline (#312)
 
@@ -95,32 +98,30 @@ pending queue requires `mam.read`. Raw JSONB reads preserve PostgreSQL's bytes
 without an Encoder newline. All 36 F07 routes now default ON after their complete corpora pass.
 Recorder/replay lives in `tests/offline.rs` and `tests/offline_oracle/` in the gateway.
 
-Writes call the invoker `rust_offline_command` adapter to the same offline
-reducers Go calls; function-local empty user scope preserves Go's request-pool
-RLS behavior. The toggle branch reproduces Go's one toggle/audit/notify
-transaction. Notification errors roll the transaction back, as Go's aborted
-transaction does despite its best-effort comment. Receipts preserve unknown
-COMMIT outcomes. Ack takes the canonical `devices.id`; administrative transitions
-take `user_devices.id`. Ack's existing reducer repeats ownership in its UPDATE.
-Size reads use the worker credential with the verified user predicate across all
-that user's mailboxes; attachment size and other users' messages are excluded.
+Writes call `rust_offline_command` to invoke the canonical offline reducers: user
+`/api/offline/wipe-ack` preserves the caller's `app.current_user_id` GUC under
+`setjoin_app` FORCE RLS, and admin `approve`/`deny`/`revoke`/`wipe` run through
+`offline::admin_command` (`AdminWriteTx`, `worker` pool) after `admin_can_reach_perm`
+validation (#222). Policy `BZ099` validation errors (`bad_scope`, `bad_policy_value`)
+map to 400 Bad Request, `not_found` to 404, and `last_global` to 409 (#222). The
+toggle branch reproduces Go's one toggle/audit/notify transaction. Notification
+errors roll the transaction back. Receipts preserve unknown COMMIT outcomes. Ack
+takes the canonical `devices.id`; administrative transitions take `user_devices.id`.
+Ack's existing reducer repeats ownership in its UPDATE. Size reads use the worker
+credential with the verified user predicate across all that user's mailboxes;
+attachment size and other users' messages are excluded.
 
 ### MDM notify (#312)
 
-The gateway always starts its cancellable process-local MDM observer task;
+The gateway starts its cancellable process-local MDM observer task (`mdm_notify::run_until`),
+which subscribes to PostgreSQL `LISTEN device_policy` via the shared `ListenHub`
+(or a dedicated `ListenHub` when `DB_DIRECT_DSN` is configured standalone) and logs
+committed `device_policy` JSON changes and malformed payloads cleanly until shutdown (#222).
 `RUST_WORKERS_ON=mdm-notify` remains an accepted handover catalog name.
-Frozen Go cannot subscribe: `notify.Dispatcher` rejects `device_policy` before
-opening a LISTEN subscription. Its named goroutine therefore waits forever on
-an unregistered channel. Rust preserves the two startup messages and dormant
-behavior; it does not add a policy-push bridge. There are no shared effects, so
-coexistence is safe. The handover oracle additionally proves that
-`GO_WORKERS_OFF=mdm-notify` stops Go's named goroutine.
 
-`tests/mdm_notify_recorded.rs` records the actual Go process with the worker
-both enabled and disabled, publishes valid and malformed notifications, and
-compares unchanged rows/audit, no outbound requests and observable MDM logs.
-Rust replay starts the executable without Go and proves clean task cancellation.
-The dispatcher vocabulary gap is a mirrored Go functional bug, not a divergence.
+`tests/mdm_notify_recorded.rs` launches `setjoin-server` with `DB_DIRECT_DSN`, publishes
+valid and malformed `device_policy` notifications, and verifies subscription activation,
+per-event logs, unchanged rows/audit, zero outbound requests, and clean SIGTERM drain.
 
 Offline qualification compares 144 immutable HTTP/effect observations, 15 route
 status mutants, real audit/notify/owner/extra-state mutants and eight before/after

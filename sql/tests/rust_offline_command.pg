@@ -1,13 +1,13 @@
--- External SQL boundary: existing authority, atomic evidence and scope restoration.
+-- External SQL boundary: existing authority, atomic evidence and caller user GUC preservation (#222).
 BEGIN;
-SELECT plan(14);
+SELECT plan(17);
 CREATE TEMP TABLE offline_fixture AS SELECT mk_account('rust-offline') AS mailbox;
 SELECT set_config('app.current_user_id',(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),true);
 CREATE TEMP TABLE offline_created AS SELECT rust_offline_command(
  current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'create',
  '{"name":"Rust offline contract","scope_type":"global","enabled":true,"max_offline_days":37,"require_approval":true,"wipe_on_logout":"admin_default","priority":9}',true)::bigint AS id;
 SELECT ok((SELECT id>0 FROM offline_created),'create returns its persistent identifier');
-SELECT is(current_setting('app.current_user_id'),(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),'the no-GUC adapter restores authenticated scope');
+SELECT is(current_setting('app.current_user_id'),(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),'caller authenticated scope is preserved');
 SELECT is((SELECT max_offline_days FROM offline_policies WHERE id=(SELECT id FROM offline_created)),37,'existing policy authority stores the requested value');
 SELECT is((SELECT count(*) FROM admin_audit_log WHERE action='offline_policy_set' AND target_id=(SELECT id FROM offline_created)),1::bigint,'exactly one durable policy audit');
 SELECT is((SELECT user_id FROM admin_audit_log WHERE action='offline_policy_set' AND target_id=(SELECT id FROM offline_created)),current_setting('app.current_user_id')::bigint,'audit ownership comes from the explicit authenticated actor');
@@ -22,10 +22,13 @@ SELECT lives_ok($$SELECT rust_offline_command(current_setting('app.current_user_
 UPDATE user_devices SET offline_approval='pending' WHERE id=987011;
 GRANT SELECT ON offline_fixture TO setjoin_app;
 SET LOCAL ROLE setjoin_app;
-SELECT throws_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}',true)$$,'BZ100',NULL,'Go absent user GUC filters even an own-device update');
-SELECT is(current_setting('app.current_user_id'),(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),'failed command restores the caller user GUC');
-SELECT is((SELECT offline_approval FROM user_devices WHERE id=987011),'pending','RLS refusal rolls back the transition');
+SELECT lives_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}',true)$$,'preserved user GUC lets own-device approve succeed under setjoin_app');
+SELECT is(current_setting('app.current_user_id'),(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),'caller user GUC remains intact');
+SELECT is((SELECT offline_approval FROM user_devices WHERE id=987011),'approved','own-device approve commits under setjoin_app');
+SELECT lives_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'revoke','{"id":987011}',true)$$,'own-device revoke arms wipe under setjoin_app');
+SELECT lives_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'ack','{"device_id":987010}',true)$$,'wipe-ack commits under setjoin_app with caller GUC');
 RESET ROLE;
+SELECT ok((SELECT wipe_acked_at IS NOT NULL FROM user_devices WHERE id=987011),'wipe-ack actually persisted wipe_acked_at under setjoin_app');
 -- #440: an out-of-reach device (p_reach false or unknown) answers like a missing one.
 SELECT throws_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'wipe','{"id":987011}',false)$$,'BZ100','device 987011 not found','a foreign device cannot be wiped');
 SELECT throws_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}',NULL)$$,'BZ100','device 987011 not found','an unknown reach fails closed');

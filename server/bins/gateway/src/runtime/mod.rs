@@ -1209,8 +1209,10 @@ pub async fn run_with_options(
     }
     if subsystems.workers {
         let stop = root_stop.clone();
+        let hub = hub_opt.clone();
+        let direct = std::env::var("DB_DIRECT_DSN").ok().filter(|s| !s.is_empty());
         bg_tasks.spawn(async move {
-            crate::mdm_notify::run_until(stop.cancelled_owned()).await;
+            crate::mdm_notify::run_until(hub, direct, stop.cancelled_owned()).await;
             ("mdm-notify", Ok(()))
         });
     }

@@ -7,12 +7,12 @@ CREATE OR REPLACE FUNCTION rust_compliance_search_complete(
 ) RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_count bigint;
 BEGIN
- EXECUTE 'SELECT count(*) FROM messages m WHERE ('||p_predicate||') AND $2::bigint>0'
+ EXECUTE 'SELECT count(*) FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE ('||p_predicate||') AND $2::bigint>0'
   INTO v_count USING p_values,p_actor;
  DELETE FROM ediscovery_search_results r WHERE r.search_id=p_search_id
   AND EXISTS(SELECT 1 FROM ediscovery_searches s WHERE s.id=r.search_id AND s.created_by=p_actor);
  EXECUTE 'INSERT INTO ediscovery_search_results(search_id,message_id) '
-  ||'SELECT $2,m.id FROM messages m WHERE ('||p_predicate||') '
+  ||'SELECT $2,m.id FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id WHERE ('||p_predicate||') '
   ||'AND EXISTS(SELECT 1 FROM ediscovery_searches s WHERE s.id=$2 AND s.created_by=$3) '
   ||'ORDER BY m.received_at DESC LIMIT 500 ON CONFLICT DO NOTHING'
   USING p_values,p_search_id,p_actor;

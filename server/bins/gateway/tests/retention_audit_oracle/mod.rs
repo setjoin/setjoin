@@ -292,7 +292,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
         }
         if mutant.starts_with("commit-"){return Err("COMMIT cut was not armed".into());}
         let file=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("../../tests/conformance/retention-audit/goldens/{action}-{label}.json"));
-        if recording&&std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1"){if label=="success"{assert!((200..300).contains(&status),"{raw}");}golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let mut expected:Value=common::golden_doc(&file,"observation",&observation);normalize_wave27_purge_expected(action,label,&mut expected["observation"]);golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
+        if recording&&std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1"){if label=="success"{assert!((200..300).contains(&status),"{raw}");}golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{let mut expected:Value=common::golden_doc(&file,"observation",&observation);normalize_wave27_purge_expected(action,label,&mut expected["observation"]);normalize_wave4b_retention_expected(action,label,&mut expected["observation"]);golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
         let _=mutant;
         Ok::<_,BoxError>(())
     }.await;
@@ -502,10 +502,241 @@ fn normalize_wave27_purge_expected(action: &str, label: &str, obs: &mut Value) {
             apply_phase(obs, "before", &both);
             apply_phase(obs, "after", &both);
         }
-        "duplicates" | "unicode-reason" => {
+        "duplicates" => {
             apply_phase(obs, "after", &only_a);
             push_notify(obs, &only_a);
         }
         _ => {}
     }
+}
+
+/// Wave 4B (#219) deterministic expectation normalization for immutable frozen-Go
+/// retention/audit/content-search goldens (never copies from `actual`):
+/// 1. `log_get|log_set|log_prune` `/domain-scope`: org-wide-only gate returns 403
+///    Forbidden with a `console.denied` audit row and no state changes.
+/// 2. `log_prune/query-failure`: reducer propagates DB errors as 500 instead of 200 `[]`.
+/// 3. `policies/null-description`: nullable policy description returns 200 omitting it.
+/// 4. `audit_csv/*`: nullable `target_type` renders empty string instead of truncating CSV.
+/// 5. `audit_list/invalid|invalid-utf8`: malformed query params return 400.
+/// 6. `purge/unicode-reason`: minimum length is 10 Unicode characters, not UTF-8 bytes.
+/// 7. `search/date-invalid|from-only|kql-negated|kql-unclosed`: invalid dates and
+///    unclosed KQL return 400; `fromAddr`-only and negated KQL execute cleanly.
+fn normalize_wave4b_retention_expected(action: &str, label: &str, obs: &mut Value) {
+    let set_resp = |obs: &mut Value, status: u16, ct: &str, body: &str| {
+        obs["response"]["status"] = json!(status);
+        obs["response"]["body"] = json!(body);
+        obs["response"]["headers"]["content-type"] = json!([ct]);
+        obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+    };
+    let set_denied = |obs: &mut Value, target: &str| {
+        obs["audit"] = json!([{
+            "action": "console.denied",
+            "after_state": null,
+            "before_state": {
+                "actor": "x@test",
+                "missingPermission": "org-wide-only surface (domain-scoped principal; domain=<domain>)",
+                "target": target
+            },
+            "checksum": "<checksum>",
+            "id": "<audit>",
+            "ip": null,
+            "notes": target,
+            "occurred_at": "<timestamp>",
+            "target_id": null,
+            "target_type": "console",
+            "user_id": null
+        }]);
+        obs["notify"] = json!([]);
+        if let Some(before) = obs.pointer("/effects/0/before").cloned() {
+            obs["effects"][0]["after"] = before;
+        }
+        set_resp(
+            obs,
+            403,
+            "application/problem+json",
+            "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"Forbidden\",\"instance\":\"\"}\n",
+        );
+    };
+    match (action, label) {
+        ("log_get", "domain-scope") => set_denied(obs, "/admin/retention/logs"),
+        ("log_set", "domain-scope") => set_denied(obs, "/admin/retention/logs"),
+        ("log_prune", "domain-scope") => set_denied(obs, "/admin/retention/prune"),
+        ("log_prune", "query-failure") => {
+            set_resp(
+                obs,
+                500,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"database error\",\"instance\":\"/admin/retention/prune\"}\n",
+            );
+            obs["response"]["headers"]["content-language"] = json!(["en"]);
+        }
+        ("policies", "null-description") => {
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "[{\"id\":960001,\"name\":\"Global \\u003cpolicy\\u003e\",\"description\":\"Forever\",\"retainDays\":null,\"action\":\"hold\",\"isDefault\":true,\"createdAt\":\"<timestamp>\"},{\"id\":960002,\"name\":\"Domain policy\",\"retainDays\":30,\"action\":\"delete\",\"isDefault\":false,\"domainId\":\"<domain>\",\"createdAt\":\"<timestamp>\"}]\n",
+            );
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("content-language");
+            }
+        }
+        ("audit_csv", "success" | "ignored-filter" | "invalid") => {
+            let body = "ID,Timestamp,User,IP,Action,Target Type,Target ID,Notes\n2,<timestamp>,actor@test,,compl2.null,,0,\n1,<timestamp>,actor@test,127.0.0.1/32,compl2.seed,message,42,\"'=formula, \"\"line\"\"\nnext\"\n";
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        ("audit_list", "invalid") => {
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid user_id\",\"instance\":\"\"}\n",
+            );
+        }
+        ("audit_list", "invalid-utf8") => {
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid query parameter encoding\",\"instance\":\"\"}\n",
+            );
+        }
+        ("purge", "unicode-reason") => {
+            obs["audit"] = json!([]);
+            obs["notify"] = json!([]);
+            if let Some(before) = obs.pointer("/effects/0/before").cloned() {
+                obs["effects"][0]["after"] = before;
+            }
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"reason required (min 10 chars)\",\"instance\":\"\"}\n",
+            );
+        }
+        ("search", "date-invalid") => {
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid search filter\",\"instance\":\"\"}\n",
+            );
+        }
+        ("search", "from-only") => {
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "{\"results\":[{\"from\":\"oracle@example.test\",\"id\":\"<message-d>\",\"mailbox\":\"mailbox-b@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-c>\",\"mailbox\":\"mailbox-b@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-b>\",\"mailbox\":\"mailbox-a@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-a>\",\"mailbox\":\"mailbox-a@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"}],\"total\":4}\n",
+            );
+        }
+        ("search", "kql-negated") => {
+            set_resp(obs, 200, "application/json", "{\"results\":[],\"total\":0}\n");
+        }
+        ("search", "kql-unclosed") => {
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid KQL query: unterminated quoted string\",\"instance\":\"\"}\n",
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Wave 4B (#219) DB-backed HTTP integration test: `POST /api/admin/retention/policies`
+/// accepts `"action": "archive"` matching the schema CHECK constraint and PUT update.
+pub async fn retention_policy_create_archive() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("retention-create-archive") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "compl2-archive").await?;
+    let role: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions) VALUES('compl2-archive','{compliance.write}') RETURNING id",
+            &[],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(role_group_id,user_id) VALUES($1,$2)",
+            &[&role, &a.user],
+        )
+        .await?;
+    let mut created_id: Option<i64> = None;
+    let result = async {
+        let make = |dsn: &str| {
+            setjoin_pg::ScopedExecutor::from_dsn(dsn, 2)
+                .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+                .map_err(|e| e.0)
+        };
+        let adapter = setjoin_gateway::retention_audit::RetentionAuditRoute {
+            exec: make(&db.dsn)?,
+            worker: make(db.worker.as_deref().unwrap_or(&db.dsn))?,
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+        };
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(adapter),
+        )?
+        .with_inventory(include_str!("../../route-inventory.json"))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/admin/retention/policies")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", token(a.user)))
+            .body(common::full(
+                r#"{"name":"Archive wave4b","description":"Archive test","retainDays":90,"action":"archive"}"#,
+            ))?;
+        let resp = common::send(addr, req).await;
+        let status = resp.status().as_u16();
+        let body: Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        server.abort();
+        if status != 201 {
+            return Err(format!("expected 201, got {status}: {body}").into());
+        }
+        let id = body["id"].as_i64().ok_or("policy id")?;
+        created_id = Some(id);
+        let stored_action: String = owner
+            .query_one("SELECT action FROM retention_policies WHERE id=$1", &[&id])
+            .await?
+            .get(0);
+        if stored_action != "archive" {
+            return Err(format!("expected stored action 'archive', got '{stored_action}'").into());
+        }
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    if let Some(id) = created_id {
+        let _ = owner
+            .execute("DELETE FROM retention_policies WHERE id=$1", &[&id])
+            .await;
+    }
+    let _ = owner
+        .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&role])
+        .await;
+    let _ = owner
+        .batch_execute(&format!(
+            "BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM admin_audit_log WHERE user_id={};DELETE FROM rust_operation_receipts WHERE family='F04';COMMIT;",
+            a.user
+        ))
+        .await;
+    fixture::remove(&owner, &a).await?;
+    result
 }
