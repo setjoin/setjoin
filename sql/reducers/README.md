@@ -901,7 +901,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Frozen-Go admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; false when a scoped actor cannot reach the mailbox. | mailbox, domain scope | cascade |
+| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; returns false when the mailbox does not exist (both global and scoped admins, #206) or when a scoped actor cannot reach it. | mailbox, domain scope | cascade |
 | `rust_admin_folder_create` | rust_admin_folder_create.sql | Frozen-Go CreateFolder: scope check, parent path lookup, folder INSERT, best-effort paired tag INSERT (failure swallowed as Go's warn). Returns `{status,detail|id}`. | mailbox, domain scope, parent, name | tag |
 | `rust_admin_folder_update` | rust_admin_folder_update.sql | Frozen-Go UpdateFolder: paired tag rename first (best effort), folder rename plus last-segment path rewrite. Returns `{status}`. | mailbox, domain scope, folder, name | tag |
 | `rust_admin_folder_delete` | rust_admin_folder_delete.sql | Frozen-Go DeleteFolder: paired tag delete (errors ignored) then folder delete. Returns `{status}`. | mailbox, domain scope, folder | tag |

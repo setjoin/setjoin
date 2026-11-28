@@ -186,6 +186,13 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
                 &[&enabled],
             )
             .await;
+    } else {
+        let _ = owner
+            .execute(
+                "DELETE FROM feature_toggles WHERE key='feature.booking_pages'",
+                &[],
+            )
+            .await;
     }
     let _ = fixture::remove(&owner, &acc).await;
     result
@@ -215,6 +222,15 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             &[&admin.user, &role_id],
         )
         .await?;
+    let prev_receipts: Vec<String> = owner
+        .query(
+            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
     let prev_imap: Option<(String, bool)> = owner
         .query_opt(
             "SELECT value::text, encrypted FROM system_config WHERE key='imap.defaults'",
@@ -356,6 +372,12 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
     }
     .await;
 
+    let _ = owner
+        .execute(
+            "DELETE FROM rust_operation_receipts WHERE family='F05' AND NOT (operation_id::text = ANY($1))",
+            &[&prev_receipts],
+        )
+        .await;
     let _ = owner
         .execute("DELETE FROM migration_jobs WHERE id=$1", &[&job_id])
         .await;
