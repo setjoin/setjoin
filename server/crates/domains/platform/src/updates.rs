@@ -1,8 +1,8 @@
 //! Platform slice `updates-deploy`, group `updates`: the upgrade history list and the
 //! client update management routes (`/admin/updates/*`).
-use super::{command, deadline, done, envelope, invalid, s, sql};
-use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
-use setjoin_pg::{CommandOutcome, StatementFailure};
+use super::{done, invalid, s, sql};
+use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
+use setjoin_pg::{Row, StatementFailure};
 
 /// `GET /admin/system/upgrade/status`: the 50 newest attempts; any query fault is Go's `200 []`.
 pub async fn history(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
@@ -24,8 +24,9 @@ pub async fn history(factory: &TxFactory, admin: &AdminPermissionProof) -> Strin
             .ok()
             .flatten()
             .map_or("null".to_owned(), |t| s(&t));
+        let ms = r.try_get::<_, Option<i32>>(8).ok().flatten().unwrap_or(0);
         let mut entry = format!(
-            "{{\"id\":{},\"from_version\":{},\"to_version\":{},\"mode\":{},\"ddl_classification\":{},\"status\":{},\"started_at\":{},\"completed_at\":{}",
+            "{{\"id\":{},\"from_version\":{},\"to_version\":{},\"mode\":{},\"ddl_classification\":{},\"status\":{},\"started_at\":{},\"completed_at\":{},\"downtime_ms\":{ms}",
             r.try_get::<_, i64>(0).unwrap_or(0),
             text(1),
             text(2),
@@ -35,21 +36,12 @@ pub async fn history(factory: &TxFactory, admin: &AdminPermissionProof) -> Strin
             text(6),
             completed,
         );
-        match r.try_get::<_, Option<i32>>(8) {
-            Ok(Some(ms)) => {
-                entry += &format!(",\"downtime_ms\":{ms}");
-                if let Ok(message) = r.try_get::<_, String>(9) {
-                    if !message.is_empty() {
-                        entry += &format!(",\"error_message\":{}", s(&message));
-                    }
-                }
-                out.push(entry + "}");
-            }
-            _ => {
-                out.push(entry + ",\"downtime_ms\":0}");
-                break;
+        if let Ok(message) = r.try_get::<_, String>(9) {
+            if !message.is_empty() {
+                entry += &format!(",\"error_message\":{}", s(&message));
             }
         }
+        out.push(entry + "}");
     }
     done(format!("[{}]", out.join(",")))
 }
@@ -106,17 +98,11 @@ pub async fn summary(factory: &TxFactory, admin: &AdminPermissionProof, reach: i
         .await
     {
         for r in &rows {
-            match r.try_get::<_, Option<String>>(0) {
-                Ok(Some(platform)) => platforms.push(format!(
-                    "{{\"platform\":{},\"count\":{}}}",
-                    s(&platform),
-                    r.try_get::<_, i64>(1).unwrap_or(0)
-                )),
-                _ => {
-                    platforms.push("{\"platform\":\"\",\"count\":0}".into());
-                    break;
-                }
-            }
+            platforms.push(format!(
+                "{{\"platform\":{},\"count\":{}}}",
+                s(&r.try_get::<_, String>(0).unwrap_or_default()),
+                r.try_get::<_, i64>(1).unwrap_or(0)
+            ));
         }
     }
     done(format!(
@@ -146,55 +132,29 @@ pub async fn devices(
             &[&limit, &offset, &reach, &perms],
         )
         .await?;
-    let mut entries = Vec::new();
-    if let Some(r) = rows.first() {
-        let mut fields = [String::new(), String::new(), String::new(), String::new()];
-        for (i, field) in fields.iter_mut().enumerate() {
-            match r.try_get::<_, Option<String>>(i + 1) {
-                Ok(Some(text)) => *field = text,
-                _ => break,
-            }
-        }
+    let mut entries = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let opt = |i: usize| r.try_get::<_, Option<String>>(i).ok().flatten().unwrap_or_default();
         entries.push(format!(
-            "{{\"id\":{},\"name\":{},\"platform\":{},\"os_version\":{},\"app_version\":{},\"last_seen\":\"\",\"status\":\"up_to_date\"}}",
+            "{{\"id\":{},\"name\":{},\"platform\":{},\"os_version\":{},\"app_version\":{},\"last_seen\":{},\"status\":\"up_to_date\"}}",
             r.try_get::<_, i64>(0).map_err(|_| invalid())?,
-            s(&fields[0]),
-            s(&fields[1]),
-            s(&fields[2]),
-            s(&fields[3]),
+            s(&opt(1)),
+            s(&opt(2)),
+            s(&opt(3)),
+            s(&opt(4)),
+            s(&opt(5)),
         ));
     }
     Ok(done(format!(
-        "{{\"devices\":{},\"limit\":{limit},\"offset\":{offset}}}",
-        list(entries)
+        "{{\"devices\":[{}],\"limit\":{limit},\"offset\":{offset}}}",
+        entries.join(",")
     )))
 }
 
-/// `POST /admin/updates/push`.
-pub async fn push(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    _admin: &AdminPermissionProof,
-    count: usize,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let payload = count.to_string();
-    let env = envelope(user.user(), user.generation(), operation, &payload);
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::UPDATES_PUSH_NOTIFY,
-            &[&payload],
-            Some(command("update_push")),
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
-        )
-        .await
+/// Validate the single-row result of `sql::UPDATES_PUSH_NOTIFY`.
+pub fn parse_push(rows: &[Row]) -> Result<i64, StatementFailure> {
+    match rows {
+        [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
 }

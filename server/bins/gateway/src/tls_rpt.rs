@@ -1,12 +1,16 @@
-//! `tls-rpt-report` (#323): the daily TLS-RPT (RFC 8460) report worker, mirroring frozen
-//! Go's `smtp.TLSRPTWorker` statement for statement.
+//! `tls-rpt-report` (#323, #282): the daily TLS-RPT (RFC 8460) report worker.
 //!
-//! Go waits ten minutes, then every 24 hours reads yesterday's `tls_rpt_sessions` rows,
-//! builds one report per (policy domain, report URI) pair and, for an `https://` report URI,
-//! POSTs it through the SSRF-guarded client and then deletes that domain's sessions for the
-//! date, whatever the status of the answer. A `mailto:` URI, an empty URI or any other scheme
-//! sends nothing and keeps the rows; a failed POST keeps them too. Go only launches the
-//! worker when `feature.tls_rpt` is enabled (default ON).
+//! Waits ten minutes, then every 24 hours reads yesterday's `tls_rpt_sessions` rows,
+//! builds one report per (policy domain, report URI) pair, and tries each comma-separated
+//! `rua=` URI in order:
+//! - `https://`: POSTs `application/tlsrpt+json` via the SSRF-guarded client (no redirects),
+//!   succeeding only on HTTP 2xx.
+//! - `mailto:`: validates recipient/domain, enforces any `!size` cap, wraps gzip+base64 at
+//!   76 chars, and enqueues an RFC 8460 `multipart/report; report-type="tlsrpt"` message into
+//!   `outbound_queue`.
+//!
+//! Deletes that domain's session rows only after a URI succeeds; keeps rows if all fail.
+//! Launches only when `feature.tls_rpt` is enabled (default ON).
 use serde_json::{json, Value};
 use setjoin_pg::{workers::WorkerDatabase, Type};
 use std::future::Future;
@@ -54,15 +58,153 @@ struct Session {
     count: i32,
 }
 
-/// Go's `parseRUA`: the first `mailto:` entry's address, size suffix stripped.
-fn parse_rua(rua: &str) -> String {
-    for entry in rua.split(',') {
-        let entry = entry.trim();
-        if let Some(email) = entry.strip_prefix("mailto:") {
-            return email.split('!').next().unwrap_or("").to_owned();
+/// Rejects control chars, whitespace, non-ASCII, quotes, angle brackets, commas, and backslashes
+/// so neither email addresses nor domain names can inject SMTP/MIME headers (B3).
+fn is_safe_header_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b',' | b'\\')
+        })
+}
+
+fn is_valid_domain(domain: &str) -> bool {
+    is_safe_header_token(domain)
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+fn is_valid_email(email: &str) -> bool {
+    if !is_safe_header_token(email) {
+        return false;
+    }
+    let Some((local, host)) = email.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && is_valid_domain(host)
+}
+
+/// Parse RFC 7489 / RFC 8460 `!size` suffix (`k`/`m`/`g`/`t` case-insensitive, or bare bytes).
+/// Rejects empty strings, `0`, unknown units, and arithmetic overflow (B3).
+fn parse_size_limit(spec: &str) -> Result<usize, String> {
+    if spec.is_empty() {
+        return Err("empty mailto size limit".into());
+    }
+    let last = *spec.as_bytes().last().unwrap();
+    let (digits, mult): (&str, u64) = if last.is_ascii_alphabetic() {
+        let factor = match last.to_ascii_lowercase() {
+            b'k' => 1024u64,
+            b'm' => 1024u64 * 1024,
+            b'g' => 1024u64 * 1024 * 1024,
+            b't' => 1024u64 * 1024 * 1024 * 1024,
+            _ => return Err(format!("unknown mailto size unit in '{spec}'")),
+        };
+        (&spec[..spec.len() - 1], factor)
+    } else {
+        (spec, 1u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid mailto size limit '{spec}'"));
+    }
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid mailto size limit '{spec}'"))?;
+    if value == 0 {
+        return Err("mailto size limit must be > 0".into());
+    }
+    let bytes = value
+        .checked_mul(mult)
+        .ok_or_else(|| format!("mailto size limit overflow '{spec}'"))?;
+    usize::try_from(bytes).map_err(|_| format!("mailto size limit overflow '{spec}'"))
+}
+
+/// Parse the value following `mailto:` into a validated recipient address and optional byte cap.
+fn parse_mailto_target(rest: &str) -> Result<(String, Option<usize>), String> {
+    let (addr, limit) = match rest.split_once('!') {
+        Some((addr, size_spec)) => (addr, Some(parse_size_limit(size_spec)?)),
+        None => (rest, None),
+    };
+    if !is_valid_email(addr) {
+        return Err(format!("invalid mailto recipient '{addr}'"));
+    }
+    Ok((addr.to_owned(), limit))
+}
+
+/// RFC 2045 §6.8 / RFC 5321 line wrapping: 76-character lines separated by CRLF.
+fn wrap_base64(encoded: &str) -> String {
+    encoded
+        .as_bytes()
+        .chunks(76)
+        .map(|chunk| std::str::from_utf8(chunk).expect("base64 is ASCII"))
+        .collect::<Vec<_>>()
+        .join("\r\n")
+}
+
+/// Format an RFC 8460 `multipart/report; report-type="tlsrpt"` message with validated headers,
+/// 76-char wrapped gzip+base64 payload, and optional `!size` enforcement (B3).
+fn build_mailto_mime(
+    hostname: &str,
+    domain: &str,
+    to: &str,
+    data: &str,
+    date: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    max_bytes: Option<usize>,
+) -> Result<(String, String, String), String> {
+    use base64::Engine;
+    use std::io::Write;
+    if !is_valid_domain(hostname) {
+        return Err(format!("invalid submitter hostname '{hostname}'"));
+    }
+    if !is_valid_domain(domain) {
+        return Err(format!("invalid policy domain '{domain}'"));
+    }
+    if !is_valid_email(to) {
+        return Err(format!("invalid recipient '{to}'"));
+    }
+    let report_id = format!("{}.{domain}", date.replace('-', ""));
+    let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.timestamp());
+    let from = format!("tls-rpt@{hostname}");
+    let boundary = format!("tlsrpt-{}", now.timestamp_nanos_opt().unwrap_or(0));
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    let compressed = gz.finish().map_err(|e| e.to_string())?;
+    let encoded = wrap_base64(&base64::engine::general_purpose::STANDARD.encode(&compressed));
+    let filename = format!("{hostname}!{domain}!{date}.json.gz");
+    let raw = format!(
+        "From: TLS-RPT Reporter <{from}>\r\n\
+To: {to}\r\n\
+Subject: Report Domain: {domain} Submitter: {hostname} Report-ID: <{report_id}>\r\n\
+Date: {}\r\n\
+Message-ID: {message_id}\r\n\
+TLS-Report-Domain: {domain}\r\n\
+TLS-Report-Submitter: {hostname}\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\
+\r\n\
+--{boundary}\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+This is a TLS-RPT aggregate report for {domain} ({date}).\r\n\
+\r\n\
+--{boundary}\r\n\
+Content-Type: application/tlsrpt+gzip; name=\"{filename}\"\r\n\
+Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{encoded}\r\n\
+--{boundary}--\r\n",
+        now.format("%a, %d %b %Y %H:%M:%S +0000"),
+    );
+    if let Some(limit) = max_bytes {
+        if raw.len() > limit {
+            return Err(format!(
+                "encoded TLS-RPT message ({} bytes) exceeds mailto limit ({limit} bytes)",
+                raw.len()
+            ));
         }
     }
-    String::new()
+    Ok((message_id, from, raw))
 }
 
 impl TlsRptReport {
@@ -135,8 +277,12 @@ impl TlsRptReport {
         let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
-        let Ok(connection) = self.db.connect().await else {
-            return;
+        let connection = match self.db.connect().await {
+            Ok(connection) => connection,
+            Err(err) => {
+                eprintln!("tls-rpt: failed to connect to database: {err}");
+                return;
+            }
         };
         let pairs: Vec<(String, String)> = match connection
             .query(
@@ -150,7 +296,10 @@ impl TlsRptReport {
                 .iter()
                 .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
                 .collect(),
-            Err(_) => return,
+            Err(err) => {
+                eprintln!("tls-rpt: failed to query tls_rpt_sessions: {err}");
+                return;
+            }
         };
         for (domain, uri) in pairs {
             let Some(report) = self.build_report(&connection, &domain, &yesterday).await else {
@@ -248,34 +397,47 @@ impl TlsRptReport {
         if uri.is_empty() {
             return;
         }
-        if !parse_rua(uri).is_empty() {
-            eprintln!("tls-rpt: submitting via SMTP domain={domain}");
+        // Try each comma-separated RUA URI in order (RFC 8460 §3.1 / #282 B4).
+        // Stop and delete session rows on the first URI that succeeds; keep rows if all fail.
+        let mut delivered = false;
+        for entry in uri.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if entry.starts_with("https://") {
+                match self.post_https(entry, &data).await {
+                    Ok(()) => {
+                        delivered = true;
+                        break;
+                    }
+                    Err(err) => {
+                        eprintln!("tls-rpt: {err}");
+                    }
+                }
+            } else if let Some(rest) = entry.strip_prefix("mailto:") {
+                match parse_mailto_target(rest) {
+                    Ok((to, max_bytes)) => {
+                        match self
+                            .enqueue_mailto(connection, domain, &to, max_bytes, &data, date)
+                            .await
+                        {
+                            Ok(()) => {
+                                delivered = true;
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "tls-rpt: mailto enqueue failed domain={domain} to={to}: {err}"
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("tls-rpt: invalid mailto RUA domain={domain}: {err}");
+                    }
+                }
+            }
+        }
+        if !delivered {
             return;
         }
-        if !uri.starts_with("https://") {
-            return;
-        }
-        let Ok(request) = self
-            .client
-            .post(uri)
-            .header("Content-Type", "application/tlsrpt+json")
-            .body(data)
-            .build()
-        else {
-            eprintln!("tls-rpt: HTTPS POST failed uri={uri}");
-            return;
-        };
-        let refused = self.guard_literals
-            && match request.url().host() {
-                Some(url::Host::Ipv4(ip)) => crate::ssrf::blocked(std::net::IpAddr::V4(ip)),
-                Some(url::Host::Ipv6(ip)) => crate::ssrf::blocked(std::net::IpAddr::V6(ip)),
-                _ => false,
-            };
-        if refused || self.client.execute(request).await.is_err() {
-            eprintln!("tls-rpt: HTTPS POST failed uri={uri}");
-            return;
-        }
-        // Any answer, whatever its status, clears the date's sessions for the domain.
         let _ = connection
             .execute(
                 "DELETE FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
@@ -283,16 +445,171 @@ impl TlsRptReport {
             )
             .await;
     }
+
+    async fn post_https(&self, uri: &str, data: &str) -> Result<(), String> {
+        let request = self
+            .client
+            .post(uri)
+            .header("Content-Type", "application/tlsrpt+json")
+            .body(data.to_owned())
+            .build()
+            .map_err(|_| format!("HTTPS POST build failed uri={uri}"))?;
+        let refused = self.guard_literals
+            && match request.url().host() {
+                Some(url::Host::Ipv4(ip)) => crate::ssrf::blocked(std::net::IpAddr::V4(ip)),
+                Some(url::Host::Ipv6(ip)) => crate::ssrf::blocked(std::net::IpAddr::V6(ip)),
+                _ => false,
+            };
+        if refused {
+            return Err(format!("HTTPS POST refused by SSRF guard uri={uri}"));
+        }
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|err| format!("HTTPS POST failed uri={uri}: {err}"))?;
+        // Only treat 2xx responses as acknowledged (#282 item 8).
+        if !response.status().is_success() {
+            return Err(format!(
+                "HTTPS POST returned non-2xx status={} uri={uri}",
+                response.status().as_u16()
+            ));
+        }
+        Ok(())
+    }
+
+    async fn enqueue_mailto(
+        &self,
+        connection: &setjoin_pg::workers::WorkerConnection,
+        domain: &str,
+        to: &str,
+        max_bytes: Option<usize>,
+        data: &str,
+        date: &str,
+    ) -> Result<(), String> {
+        let (message_id, from, raw) = build_mailto_mime(
+            &self.hostname,
+            domain,
+            to,
+            data,
+            date,
+            chrono::Utc::now(),
+            max_bytes,
+        )?;
+        let rcpts = vec![to.to_owned()];
+        connection
+            .execute(
+                "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) \
+                 VALUES ($1, $2, $3, $4, 'pending')",
+                &[
+                    (&message_id, Type::TEXT),
+                    (&from, Type::TEXT),
+                    (&rcpts, Type::TEXT_ARRAY),
+                    (&raw, Type::TEXT),
+                ],
+            )
+            .await
+            .map(|_| ())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_rua;
+    use super::*;
 
     #[test]
-    fn rua_mailto_is_recognised_like_go() {
-        assert_eq!(parse_rua("mailto:a@x.test!10m"), "a@x.test");
-        assert_eq!(parse_rua("https://x.test/r, mailto:b@x.test"), "b@x.test");
-        assert_eq!(parse_rua("https://x.test/r"), "");
+    fn mailto_target_validates_address_and_size_limits() {
+        assert_eq!(
+            parse_mailto_target("a@x.test!10m").unwrap(),
+            ("a@x.test".into(), Some(10 * 1024 * 1024))
+        );
+        assert_eq!(
+            parse_mailto_target("a@x.test!512K").unwrap(),
+            ("a@x.test".into(), Some(512 * 1024))
+        );
+        assert_eq!(
+            parse_mailto_target("a@x.test!4096").unwrap(),
+            ("a@x.test".into(), Some(4096))
+        );
+        assert_eq!(parse_mailto_target("a@x.test").unwrap(), ("a@x.test".into(), None));
+        // Reject zero, overflow, unknown units, and malformed/injected addresses (B3).
+        assert!(parse_mailto_target("a@x.test!0").is_err());
+        assert!(parse_mailto_target("a@x.test!0m").is_err());
+        assert!(parse_mailto_target("a@x.test!10x").is_err());
+        assert!(parse_mailto_target("a@x.test!999999999999999999t").is_err());
+        assert!(parse_mailto_target("a@x.test!").is_err());
+        assert!(parse_mailto_target("a@x.test\r\nBcc: evil@attacker.test").is_err());
+        assert!(parse_mailto_target("a@x.test\nBcc: evil@attacker.test").is_err());
+        assert!(parse_mailto_target("bad addr@x.test").is_err());
+        assert!(parse_mailto_target("a@\"bad\".test").is_err());
+        assert!(parse_mailto_target("a@<bad>.test").is_err());
+        assert!(parse_mailto_target("missing-at.test").is_err());
+        assert!(parse_mailto_target("@x.test").is_err());
+    }
+
+    #[test]
+    fn mailto_mime_rejects_crlf_wraps_base64_and_enforces_size_limit() {
+        let now = chrono::Utc::now();
+        // CRLF / header injection in domain or recipient is refused.
+        assert!(build_mailto_mime(
+            "mx.test",
+            "evil.test\r\nBcc: spy@evil.test",
+            "ops@evil.test",
+            "{}",
+            "2026-11-28",
+            now,
+            None,
+        )
+        .is_err());
+        assert!(build_mailto_mime(
+            "mx.test",
+            "ok.test",
+            "ops@ok.test\r\nX-Injected: 1",
+            "{}",
+            "2026-11-28",
+            now,
+            None,
+        )
+        .is_err());
+
+        // Large payload wraps base64 lines to <= 76 chars separated by CRLF.
+        let large_json = format!(
+            "{{\"data\":\"{}\"}}",
+            (0..2048)
+                .map(|i| (b'a' + (i % 26) as u8) as char)
+                .collect::<String>()
+        );
+        let (_, _, raw) = build_mailto_mime(
+            "mx.test",
+            "ok.test",
+            "ops@ok.test",
+            &large_json,
+            "2026-11-28",
+            now,
+            Some(10 * 1024 * 1024),
+        )
+        .unwrap();
+        let b64_section = raw
+            .split("Content-Transfer-Encoding: base64\r\n\r\n")
+            .nth(1)
+            .unwrap()
+            .split("\r\n--tlsrpt-")
+            .next()
+            .unwrap();
+        let lines: Vec<&str> = b64_section.split("\r\n").collect();
+        assert!(lines.len() >= 2, "expected wrapped base64 lines: {b64_section}");
+        assert!(lines.iter().all(|line| !line.is_empty() && line.len() <= 76));
+
+        // Too-small !size cap refuses enqueue.
+        assert!(build_mailto_mime(
+            "mx.test",
+            "ok.test",
+            "ops@ok.test",
+            &large_json,
+            "2026-11-28",
+            now,
+            Some(128),
+        )
+        .is_err());
     }
 }

@@ -1470,7 +1470,7 @@ pub const UPDATES_DEVICES_BY_VERSION: SqlContract = SqlContract {
     domain: "platform",
     sql: "SELECT COALESCE(app_version, 'unknown'), COUNT(*)::bigint FROM devices d \
           WHERE ($1::bigint = 0 OR admin_can_reach_perm($1, d.user_id, $2::text[])) \
-          GROUP BY app_version ORDER BY COUNT(*) DESC LIMIT 10",
+          GROUP BY COALESCE(app_version, 'unknown') ORDER BY COUNT(*) DESC, 1 ASC LIMIT 10",
     params: &[Type::INT8, Type::TEXT_ARRAY],
     columns: &[
         ColumnSpec::unnamed(Type::TEXT),
@@ -1484,12 +1484,12 @@ pub const UPDATES_DEVICES_BY_VERSION: SqlContract = SqlContract {
 pub const UPDATES_DEVICES_BY_PLATFORM: SqlContract = SqlContract {
     id: "platform.updates_devices_by_platform",
     domain: "platform",
-    sql: "SELECT platform, COUNT(*)::bigint FROM devices d \
+    sql: "SELECT COALESCE(platform, 'unknown'), COUNT(*)::bigint FROM devices d \
           WHERE ($1::bigint = 0 OR admin_can_reach_perm($1, d.user_id, $2::text[])) \
-          GROUP BY platform ORDER BY COUNT(*) DESC",
+          GROUP BY COALESCE(platform, 'unknown') ORDER BY COUNT(*) DESC, 1 ASC",
     params: &[Type::INT8, Type::TEXT_ARRAY],
     columns: &[
-        ColumnSpec::named("platform", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
     ],
     scope: SqlScope::AdminRead,
@@ -1500,9 +1500,13 @@ pub const UPDATES_DEVICES_BY_PLATFORM: SqlContract = SqlContract {
 pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
     id: "platform.updates_devices_list",
     domain: "platform",
-    sql: "SELECT d.id, d.device_name, d.platform, d.os_version, d.app_version FROM devices d \
+    sql: concat!(
+        "SELECT d.id, d.device_name, d.platform, d.os_version, d.app_version, ",
+        pg_rfc3339!("d.last_seen"),
+        " FROM devices d \
           WHERE ($3::bigint = 0 OR admin_can_reach_perm($3, d.user_id, $4::text[])) \
-          ORDER BY d.last_seen DESC NULLS LAST LIMIT $1 OFFSET $2",
+          ORDER BY d.last_seen DESC NULLS LAST, d.id ASC LIMIT $1 OFFSET $2"
+    ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT_ARRAY],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -1510,6 +1514,7 @@ pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
         ColumnSpec::named("platform", Type::TEXT),
         ColumnSpec::named("os_version", Type::TEXT),
         ColumnSpec::named("app_version", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
     ],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1519,10 +1524,36 @@ pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
 pub const UPDATES_PUSH_NOTIFY: SqlContract = SqlContract {
     id: "platform.updates_push_notify",
     domain: "platform",
-    sql: "SELECT pg_notify('update_available', $1::text)",
-    params: &[Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::UserScoped,
+    sql: "WITH queued AS ( \
+            SELECT work_item_id \
+              FROM public.work_enqueue( \
+                'updates.push_notify', \
+                jsonb_build_object( \
+                  'actor_id', $1::bigint, \
+                  'device_ids', to_jsonb($2::bigint[]), \
+                  'version', $3::text, \
+                  'message', $4::text, \
+                  'count', cardinality($2::bigint[]) \
+                ), \
+                NULL, \
+                now(), \
+                0::smallint, \
+                5 \
+              ) \
+          ) \
+          SELECT (SELECT work_item_id FROM queued), pg_notify('update_available', $5::text)",
+    params: &[
+        Type::INT8,
+        Type::INT8_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::VOID),
+    ],
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -1699,9 +1730,9 @@ pub const WEBHOOKS_LIST: SqlContract = SqlContract {
         pg_rfc3339!("created_at"),
         ", ",
         pg_rfc3339!("updated_at"),
-        " FROM webhook_subscriptions ORDER BY created_at DESC"
+        " FROM webhook_subscriptions WHERE scope = 'organization' OR user_id = $1 ORDER BY created_at DESC"
     ),
-    params: &[],
+    params: &[Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("user_id", Type::INT8),
@@ -1721,11 +1752,13 @@ pub const WEBHOOKS_DELIVERIES: SqlContract = SqlContract {
     id: "platform.webhooks_deliveries",
     domain: "platform",
     sql: concat!(
-        "SELECT id, event_id, event_type, response_code, latency_ms, attempt, status, error_message, ",
-        pg_rfc3339!("created_at"),
-        " FROM webhook_deliveries WHERE subscription_id = $1 ORDER BY created_at DESC LIMIT 200"
+        "SELECT d.id, d.event_id, d.event_type, d.response_code, d.latency_ms, d.attempt, d.status, d.error_message, ",
+        pg_rfc3339!("d.created_at"),
+        " FROM webhook_deliveries d JOIN webhook_subscriptions s ON s.id = d.subscription_id \
+          WHERE d.subscription_id = $1 AND (s.scope = 'organization' OR s.user_id = $2) \
+          ORDER BY d.created_at DESC LIMIT 200"
     ),
-    params: &[Type::INT8],
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("event_id", Type::TEXT),
@@ -1844,7 +1877,7 @@ pub const WELCOME_TEST_SEND: SqlContract = SqlContract {
     sql: "SELECT public.rust_platform_welcome_test_send($1::bigint, $2::text, $3::text, $4::text)",
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };

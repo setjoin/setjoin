@@ -103,7 +103,11 @@ pub fn compare_reviewed(
         if record.get("reviewed") != Some(&Value::Bool(true)) {
             return Err("divergence must be explicitly reviewed".into());
         }
-        if record.get("from").is_none() || record.get("to").is_none() {
+        let from_missing = record.get("from_missing") == Some(&Value::Bool(true));
+        let to_missing = record.get("to_missing") == Some(&Value::Bool(true));
+        if (record.get("from").is_some() == from_missing)
+            || (record.get("to").is_some() == to_missing)
+        {
             return Err("divergence needs both from and to values".into());
         }
         if !seen.insert(key) {
@@ -117,11 +121,17 @@ pub fn compare_reviewed(
     diff("", Some(expected), Some(actual), &mut differences);
     differences.retain(|d| {
         !records.iter().any(|r| {
-            r["route"] == route
-                && r["case"] == case
-                && r["field"] == d.path
-                && r.get("from") == d.expected.as_ref()
-                && r.get("to") == d.actual.as_ref()
+            let from_match = if r.get("from_missing") == Some(&Value::Bool(true)) {
+                d.expected.is_none()
+            } else {
+                r.get("from") == d.expected.as_ref()
+            };
+            let to_match = if r.get("to_missing") == Some(&Value::Bool(true)) {
+                d.actual.is_none()
+            } else {
+                r.get("to") == d.actual.as_ref()
+            };
+            r["route"] == route && r["case"] == case && r["field"] == d.path && from_match && to_match
         })
     });
     report(differences)

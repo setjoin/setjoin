@@ -7,6 +7,8 @@
   "ad.sync_password_enc": "",
   "antiphish.user_cache_ttl": "5m",
   "audit.hmac_key": "",
+  "auth.login_domain_hint": "",
+  "auth.login_field": "",
   "authserver.jwks_url": "",
   "authserver.url": "http://localhost:8443",
   "backup.access_key": "",

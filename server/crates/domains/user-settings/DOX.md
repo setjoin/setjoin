@@ -43,19 +43,19 @@ outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slic
   scalar body is Go's 400 `invalid json`); `offlineWindow` must be a string in
   `7d|30d|90d|180d|365d|all` (400 `invalid offlineWindow`). One `UPDATE`, so one receipted
   Rust statement. `PUT /settings/newsletter-bundles` is Go's one `view_prefs || patch`
-  statement likewise (patch holds only the given keys). `PUT /settings/imap` is Go's one upsert:
-  an omitted field binds NULL, so the INSERT half violates a NOT NULL column and the request
-  answers Go's 500 `database error` unless all four fields were present (mirrored).
+  statement likewise (patch holds only the given keys). `PUT /settings/imap` is an upsert
+  that applies table defaults on `INSERT` via `COALESCE` while preserving existing columns on
+  `ON CONFLICT DO UPDATE` when fields are omitted or `null` (#232).
 - `PUT /settings/undo-send` is Go's SELECT then UPDATE, so it calls
   `rust_settings_undo_delay_put` (one transaction; a NULL/null/non-object document is replaced).
   The delay is clamped to 5..30 and decoded as an `int` (`7.5` or a string is 400).
-  `GET` reads `undoSendDelay` as `int(float64)` (amd64: an out-of-range value is the minimum
-  int64) and answers 5 for any other type.
-- `PUT /settings/signatures` calls `rust_settings_signature_put` (the 100-row admission,
-  `is_default` clear, upsert and `set_signature_default` role flip in one transaction; Go counts
-  outside the transaction). Rust still performs Go's count read first so the validation order
-  (alias, lengths, count, `default_for`) matches. `is_default` is a JSON **string** (`"true"`);
-  a JSON bool is 400. Body cap 128 KiB (400, not 413). `DELETE` is Go's single
+  `GET` reads `undoSendDelay` as a finite in-range `i64` (out-of-range/non-finite/other types
+  default to 5, #232).
+- `PUT /settings/signatures` calls `rust_settings_signature_put` (locks the user row `FOR UPDATE`
+  before the 100-row admission, `is_default` clear, upsert and `set_signature_default` role flip
+  in one transaction, #232). Rust still performs Go's count read first so the validation order
+  (alias, lengths, count, `default_for`) matches. `is_default` accepts both JSON booleans and
+  legacy strings (`"true"`/`"false"`, #232). Body cap 128 KiB (400, not 413). `DELETE` is Go's single
   `DELETE ... WHERE id AND user_id` (204, or 404 `signature not found`).
 - Raw `{"status":"ok"}` replies are written without a Content-Type, so Go sniffs
   `text/plain; charset=utf-8`; `WriteJSON` replies are `application/json`.
@@ -70,20 +70,19 @@ outside the tree (`tmp/gofree/settings1/catalog.py`, one `SLICES` entry per slic
   upsert, or one call of an existing reducer (`vip_sender_set`, `set_vacation`,
   `set_approval_delegation`). The primary mailbox for automatic replies is taken from the verified
   user inside the same statement; Go's earlier 404 `mailbox not found` read stays a separate read.
-  Reducer errors keep Go's mapping: `BZ046`/`BZ047` (400 `invalid automatic-reply settings`),
-  `BZ119` (400 `invalid approval-delegation settings`), everything else the 500 `database error`.
+  Reducer errors map `BZ046`/`BZ047` and SQLSTATE `22007`/`22008` to 400 `invalid
+  automatic-reply settings`, `BZ119` and `22007`/`22008` to 400 `invalid approval-delegation
+  settings` (#235), everything else to 500 `database error`.
 - Notification GET skips a row whose scan fails in Go (a NULL in a plain column) and renders `TIME`
   as `HH:MM:SS.ffffff`. `device_fingerprint` follows `google/uuid.Parse` (36, `urn:uuid:`, braced
   with an unchecked closing byte, or 32 hex digits) and is stored canonical lower case.
-- Frozen-Go bugs mirrored (ARCH-029): `vip_senders` is FORCE-RLS on the user GUC that Go never
-  sets, so GET lists nothing and every add is a 500 (delete is a silent no-op); the wrappers
-  `rust_vip_sender_set`/`rust_vip_senders_list` clear the GUC function-locally. `GET
-  /user/automatic-replies` without a stored row scans NULLs into plain fields and answers 500.
-  `PUT /user/offline/sync-preferences` can never succeed under `setjoin_app`: `CallScoped` sets only
-  the mailbox GUC, so the reducer's UPDATE finds no row and raises `BZ100` (409 problem);
-  `rust_offline_device_set_preferences` mirrors it. Rust's 200 body is therefore not covered by a
-  golden (the happy path needs the owner role); every gate (toggles, device claim, `syncQoS.mode`)
-  and every validation is.
+- Post-Go fixes (#235, pinned in `divergences.json`): `vip_senders` calls `vip_sender_set` /
+  `vip_senders_list` under the verified user GUC so GET lists the caller's VIP senders and PUT
+  persists/deletes under `setjoin_app` FORCE-RLS. `GET /user/automatic-replies` returns the
+  default disabled settings when no row exists (handling PostgreSQL's all-NULL composite row).
+  `PUT /user/offline/sync-preferences` calls `offline_device_set_preferences` directly under
+  `setjoin_app` (both mailbox and user GUCs are set by `run_mailbox_write_contract_pipelined`),
+  returning 200 `effectiveCapabilities` and emitting `capsChanged` on `tag:<mailbox>`.
 - `sync-preferences` needs the token's signed `device.id` (`Authorized::device_id()`), both offline
   toggles (DB rows only; Go's env overrides are not read) and a registered device
   (`sha256(fingerprint)` on the user's oldest matching device). Closed gates answer Go's
