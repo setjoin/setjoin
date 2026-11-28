@@ -97,7 +97,7 @@ cover missing verification/harvest, integrity/trust/From/revocation bypasses and
 mutation of a valid signed body. Gateway composition additionally proves actual
 SMTP badges follow the shared listener's cache invalidation.
 Parity: Go's CMS BER conversion and OpenSSL both consume a valid prefix, accepting
-trailing signature octets; indefinite BER verifies and truncated CMS is invalid.
+trailing signature octets are rejected by single-element ASN.1 framing (#325); indefinite BER verifies and truncated CMS is invalid. `application/x-pkcs7-signature` and `application/x-pkcs7-mime` set `crypto_type` (`smime-signed` / `smime-encrypted`).
 
 Link protection signs with the already-derived key (`LinkConfig.key` = Go `tokenKeyN`; the gateway reads
 `SMTP_LINK_PROTECT_KEY`, never `JWT_SECRET`; `derive_link_key` is the test/golden helper). It walks strict MIME parts, decodes target text/plain and text/html
@@ -108,8 +108,7 @@ ClamAV/sandbox detection's audit priority. HTML uses the existing audited parser
 and Go-compatible serializer; URL attributes, srcset and CSS are rewritten while
 visible HTML text remains original. Internal exemption uses the shared Go URL
 authority parser. Ring derives the versioned HMAC key and signs Go-ordered,
-HTML-escaped JSON claims; previous keys never mint. Mailbox binding retains Go's
-alias-only lookup. Only a positive rewrite rebuilds the trace/body view; cached
+HTML-escaped JSON claims; previous keys never mint. Mailbox binding resolves alias -> direct mailbox -> catch-all (#325). Only a positive rewrite rebuilds the trace/body view; cached
 header fields stay pristine, and FTRL/blob hashing follow the resulting bytes.
 The recording helper recovers its oracle clock from real minted tokens in decoded
 blobs, never by changing Go time or normalizing token signatures. Production uses
@@ -119,19 +118,18 @@ rules; an admission/normalization step shields raw high bytes before the existin
 library decoder, which otherwise silently drops them. The library still owns
 hex decoding and re-encoding. Forty-two recorded link sessions cover encoding
 and framing edges, signatures/warnings, AV precedence and exact token bytes.
-Parity: Go's stored body fields retain transfer encoding; only the rewrite/clock
-observer decodes it. Expected stored rows are never normalized to hide that bug.
+Wave 6A (#325): `setjoin-mime` now decodes `Content-Transfer-Encoding` (`base64` / `quoted-printable`) before charset decoding for stored `body_text`/`body_html` while keeping raw blobs byte-identical; `session.rs` projects the decoded body onto CTE link-replay cases so all raw-blob cases continue to replay.
 
 
 iMIP runs best-effort after a committed non-NULL message ID, even for a condemned
-copy; held/group NULL results skip it. REQUEST (#544) accepts only a body attendee
+copy; held/group NULL results skip it. REQUEST (#544, #325) accepts only a body attendee
 who owns the mailbox this delivery's envelope recipient resolves to (alias, mailbox
 address or catch-all, as `deliver` resolves it; the gate takes `p_recipient`), then charges the per-user budget before primary-mailbox/dedup/import checks,
-and imports Go's limited tentative object (no organizer/attendees). Worker-only
+and persists `organizer_email`, `organizer_name`, `is_meeting`, `exdate`, and `event_attendees` via `rust_smtp_imip_request_apply` (decodes `text/calendar` CTE + charset before parsing, #325). Worker-only
 `rust_smtp_imip_*` reducers own resolution, rate charging, dedup and occurrences;
 apply re-proves the primary mailbox/user relation and occurrence CANCEL locks the
-organizer-bound copy. REPLY and series CANCEL call the original calendar reducers.
-Full-address SPF/aligned DKIM roles and S/MIME's tri-state anchor scope gate mutations;
+organizer-bound copy (resolving alias -> direct mailbox -> catch-all). REPLY and series CANCEL call the original calendar reducers.
+Full-address SPF/aligned DKIM roles and S/MIME's tri-state anchor scope gate mutations (checking every SAN `rfc822Name` on the verified signer certificate, #325);
 DNS and tenant trust are OR evidence per affected owner domain. Existing #493's
 mail-auth strict verification rejects positive DKIM l= signatures entirely; partial
 body signatures can never authenticate iMIP. This port preserves that secure verifier.

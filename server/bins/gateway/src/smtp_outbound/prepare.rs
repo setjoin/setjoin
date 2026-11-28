@@ -188,6 +188,7 @@ impl ForwardPreparation {
                                 | "data"
                                 | "background"
                                 | "cite"
+                                | "lowsrc"
                                 | "longdesc"
                                 | "codebase"
                                 | "manifest"
@@ -317,8 +318,9 @@ impl ForwardPreparation {
                     .map_err(|_| "invalid base64 body")?
             }
             "quoted-printable" => {
-                quoted_printable::decode(body, quoted_printable::ParseMode::Robust)
-                    .map_err(|_| "invalid quoted-printable body")?
+                // #325: preserve raw high bytes (0x80..=0xFF) instead of letting
+                // quoted_printable::ParseMode::Robust silently drop them.
+                mime::decode_quoted_printable_lossless(body)
             }
             "" | "7bit" | "8bit" | "binary" => body.to_vec(),
             _ => return Err("unsupported transfer encoding".into()),
@@ -482,4 +484,69 @@ fn header(raw: &[u8], name: &str) -> Vec<u8> {
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hmac::{Hmac, Mac};
+    use setjoin_smtp::outbound::ForwardTransform;
+    use sha2::Sha256;
+
+    fn sign_token(key: &[u8], url: &str) -> String {
+        let payload = serde_json::json!({
+            "u": url,
+            "m": "<m@test>",
+            "b": 1,
+            "e": 4_102_444_800_i64,
+        })
+        .to_string();
+        let b64 = base64::engine::general_purpose::URL_SAFE.encode(payload.as_bytes());
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        mac.update(b64.as_bytes());
+        let sig = base64::engine::general_purpose::URL_SAFE.encode(mac.finalize().into_bytes());
+        format!("/link-protect?token={b64}.{sig}")
+    }
+
+    #[test]
+    fn unwraps_lowsrc_and_preserves_qp_raw_high_bytes() {
+        let key = b"wave6a-prepare-test-key";
+        let keys = TokenKeys::from_derived(key, &[], 1);
+        let prep = ForwardPreparation(keys);
+        let tok = sign_token(key, "https://external.test/img.png");
+
+        // 1. HTML lowsrc attribute must be unwrapped (#325).
+        let html_msg = format!(
+            "From: a@test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<img src=\"{tok}\" lowsrc=\"{tok}\">"
+        );
+        let unwrapped_html = prep.apply(html_msg.as_bytes()).unwrap();
+        let html_str = String::from_utf8(unwrapped_html).unwrap();
+        assert!(
+            html_str.contains("lowsrc=\"https://external.test/img.png\""),
+            "lowsrc must be unwrapped: {html_str}"
+        );
+        assert!(
+            !html_str.contains("/link-protect?token="),
+            "no wrapped token may remain: {html_str}"
+        );
+
+        // 2. QP body containing raw high bytes (UTF-8 é = 0xC3 0xA9) must preserve them (#325).
+        let mut qp_msg = Vec::from(
+            b"From: a@test\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf"
+                .as_slice(),
+        );
+        qp_msg.extend_from_slice(&[0xC3, 0xA9]);
+        qp_msg.extend_from_slice(format!(" {}\r\n", tok.replace('=', "=3D")).as_bytes());
+        let unwrapped_qp = prep.apply(&qp_msg).unwrap();
+        let sep = unwrapped_qp
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap();
+        let decoded = setjoin_mime::decode_quoted_printable_lossless(&unwrapped_qp[sep + 4..]);
+        let decoded_str = String::from_utf8(decoded).unwrap();
+        assert!(
+            decoded_str.contains("Café https://external.test/img.png"),
+            "raw high bytes in QP must survive unwrap: {decoded_str:?}"
+        );
+    }
 }

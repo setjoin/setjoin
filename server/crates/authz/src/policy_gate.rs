@@ -234,13 +234,8 @@ impl ProtocolSurface {
     pub const fn basic_policy(self) -> Option<Policy> {
         match self {
             Self::CalDav | Self::CardDav | Self::DriveNativeToken => Some(basic::DAV_POLICY),
-            Self::Imap | Self::SmtpSubmission => Some(Policy {
+            Self::Imap | Self::SmtpSubmission | Self::Ldap => Some(Policy {
                 accept: Accept::AppPasswordThenAccountPassword,
-                guest_app_passwords: GuestAppPasswords::Refuse,
-                totp_account_password: TotpAccountPassword::Refuse,
-            }),
-            Self::Ldap => Some(Policy {
-                accept: Accept::AccountPassword,
                 guest_app_passwords: GuestAppPasswords::Refuse,
                 totp_account_password: TotpAccountPassword::Refuse,
             }),
@@ -2408,13 +2403,13 @@ mod tests {
         ] {
             assert!(!s.allows_step_up(), "{s:?} must reject step_up");
         }
-        // LDAP must enforce AccountPassword + TotpAccountPassword::Refuse + GuestAppPasswords::Refuse
-        let ldap = ProtocolSurface::Ldap.basic_policy().unwrap();
-        assert_eq!(ldap.accept, Accept::AccountPassword);
-        assert_eq!(ldap.totp_account_password, TotpAccountPassword::Refuse);
-        assert_eq!(ldap.guest_app_passwords, GuestAppPasswords::Refuse);
-        // IMAP & SMTP must refuse guest app passwords and TOTP account passwords
-        for s in [ProtocolSurface::Imap, ProtocolSurface::SmtpSubmission] {
+        // IMAP, SMTP submission & LDAP must accept app passwords (required for
+        // TOTP users, #393) and refuse guest app passwords and TOTP account passwords.
+        for s in [
+            ProtocolSurface::Imap,
+            ProtocolSurface::SmtpSubmission,
+            ProtocolSurface::Ldap,
+        ] {
             let p = s.basic_policy().unwrap();
             assert_eq!(p.accept, Accept::AppPasswordThenAccountPassword);
             assert_eq!(p.guest_app_passwords, GuestAppPasswords::Refuse);

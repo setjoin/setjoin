@@ -120,6 +120,30 @@ async fn shared_password_check_follows_go_and_the_explicit_policy() {
         assert_eq!(basic::verify(&exec, &cache, &email, NEW_PASSWORD, IMAP).await, Verdict::Refused);
         assert_eq!(basic::verify(&exec, &cache, &email, NEW_PASSWORD, DAV).await, Verdict::Refused);
         assert_eq!(cache.len(), warm, "the TOTP refusal does no hash work and adds no entry");
+        // #393 F7/N3: verify_with_dummy spends one constant-time dummy hash on TOTP refusal.
+        let before_dummy = cache.dummy_verifications();
+        assert_eq!(
+            basic::verify_with_dummy(&exec, &cache, &email, NEW_PASSWORD, IMAP, true).await,
+            Verdict::Refused
+        );
+        assert_eq!(
+            cache.dummy_verifications(),
+            before_dummy + 1,
+            "#393 F7/N3: TOTP account-password refusal must spend one dummy hash"
+        );
+        // #393 item 2: LDAP policy accepts app passwords for TOTP users and refuses account passwords.
+        let ldap_policy = setjoin_authz::policy_gate::ProtocolSurface::Ldap
+            .basic_policy()
+            .unwrap();
+        assert_eq!(
+            basic::verify_with_dummy(&exec, &cache, &email, NEW_PASSWORD, ldap_policy, true).await,
+            Verdict::Refused
+        );
+        assert_eq!(cache.dummy_verifications(), before_dummy + 2);
+        assert_eq!(
+            basic::verify_with_dummy(&exec, &cache, &email, APP_TOKEN, ldap_policy, true).await,
+            Verdict::AppPassword(verified.clone())
+        );
         assert_eq!(basic::verify(&exec, &cache, &email, NEW_PASSWORD, ACCOUNT).await, Verdict::AccountPassword(verified.clone()), "explicit Go-parity policy still admits");
         assert_eq!(basic::verify(&exec, &cache, &email, APP_TOKEN, IMAP).await, Verdict::AppPassword(verified.clone()));
         assert_eq!(basic::verify(&exec, &cache, &email, APP_TOKEN, DAV).await, Verdict::AppPassword(verified.clone()));

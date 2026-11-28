@@ -94,6 +94,9 @@ pub async fn data<R: AsyncBufRead + Unpin>(
                 DotState::Begin => match c {
                     b'.' => state = DotState::Dot,
                     b'\r' => state = DotState::Cr,
+                    // #271 item 2: a bare-LF blank line keeps begin-of-line state so a
+                    // following dot terminator is never hidden as ordinary data.
+                    b'\n' => emit(c),
                     _ => {
                         state = DotState::Data;
                         emit(c)

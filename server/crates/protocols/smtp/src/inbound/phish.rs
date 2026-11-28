@@ -16,12 +16,13 @@ fn trim(s: &str) -> String {
     mime::go_lossy(mime::trim_space(s.as_bytes()))
 }
 impl Pipeline {
-    /// The detector inputs intentionally carry only the recipient email, as Go's
-    /// deliver() does. Its contact-graph detector skips unresolved mailbox ID 0.
+    /// Evaluate display-name, lookalike-domain, and contact-graph (#325)
+    /// anti-phish detectors for the resolved recipient mailbox.
     pub async fn phish(
         &self,
         db: &WorkerConnection,
         flags: Option<&dyn Flags>,
+        mailbox_id: i64,
         name: &str,
         from: &str,
     ) -> (Verdict, Vec<String>) {
@@ -111,6 +112,66 @@ impl Pipeline {
                 }
             }
         }
+        // #325: contact-graph detector using the resolved recipient mailbox_id.
+        if self.detectors.get().is_some_and(|d| d[2])
+            && on("feature.antiphish_contact_graph")
+            && mailbox_id > 0
+            && !name.is_empty()
+            && !from.is_empty()
+        {
+            let cache_key = (mailbox_id, from.to_owned());
+            let now = std::time::Instant::now();
+            let cached = {
+                let mut cache = self.contact_negative.lock().await;
+                if let Some(&checked_at) = cache.get(&cache_key) {
+                    if now.duration_since(checked_at) < std::time::Duration::from_secs(600) {
+                        true
+                    } else {
+                        cache.remove(&cache_key);
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            if !cached {
+                let known = db
+                    .query(
+                        "SELECT EXISTS(SELECT 1 FROM antiphish_contact_graph WHERE mailbox_id=$1 AND sender_email=$2)",
+                        &[(&mailbox_id, Type::INT8), (&from, Type::TEXT)],
+                    )
+                    .await
+                    .ok()
+                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()));
+                match known {
+                    Some(true) => {
+                        self.contact_negative.lock().await.insert(cache_key, now);
+                    }
+                    Some(false) => {
+                        if let Ok(rows) = db
+                            .query(
+                                "SELECT sender_email FROM antiphish_contact_graph WHERE mailbox_id=$1 AND lower(sender_name)=lower($2) AND sender_email<>$3 LIMIT 1",
+                                &[(&mailbox_id, Type::INT8), (&name, Type::TEXT), (&from, Type::TEXT)],
+                            )
+                            .await
+                        {
+                            if let Some(matched_addr) = rows
+                                .first()
+                                .and_then(|r| r.try_get::<_, String>(0).ok())
+                            {
+                                evidence.push(format!(
+                                    "impersonation:{name}:{from} matches {matched_addr}"
+                                ));
+                                verdict = Verdict::Warn;
+                            } else {
+                                self.contact_negative.lock().await.insert(cache_key, now);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
         if verdict == Verdict::Warn && on("feature.antiphish_strict_mode") {
             evidence.push("strict_mode:upgraded_warn_to_reject".into());
             return (Verdict::Reject, evidence);
@@ -146,14 +207,22 @@ pub(crate) fn inject(data: &[u8], evidence: &[String]) -> Vec<u8> {
         value.push_str("; ");
         value.push_str(&evidence.join("; "));
     }
-    let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") else {
-        // Parity: Go does not recognize DATA's LF header separator here. Its
-        // fallback creates a new header block and never injects a body banner.
+    // #325: recognize both CRLF (\r\n\r\n) and LF (\n\n) header separators so
+    // LF-only messages get X-AntiPhish inside their existing headers plus a body banner.
+    let crlf = data.windows(4).position(|w| w == b"\r\n\r\n");
+    let lf = data.windows(2).position(|w| w == b"\n\n");
+    let sep = match (crlf, lf) {
+        (Some(c), Some(l)) if c <= l => Some((c, 4usize, "\r\n")),
+        (_, Some(l)) => Some((l, 2usize, "\n")),
+        (Some(c), None) => Some((c, 4usize, "\r\n")),
+        (None, None) => None,
+    };
+    let Some((end, sep_len, eol)) = sep else {
         let mut out = format!("X-AntiPhish: {value}\r\n\r\n").into_bytes();
         out.extend_from_slice(data);
         return out;
     };
-    let body = &data[end + 4..];
+    let body = &data[end + sep_len..];
     let mut warned = Vec::new();
     if body.windows(24).any(|w| w == b"Content-Type: multipart/") {
         let ct = mime::extract_header(body, "Content-Type");
@@ -179,7 +248,11 @@ pub(crate) fn inject(data: &[u8], evidence: &[String]) -> Vec<u8> {
         warned.extend_from_slice(body);
     }
     let mut out = data[..end].to_vec();
-    out.extend_from_slice(format!("\r\nX-AntiPhish: {value}\r\n\r\n\r\n").as_bytes());
+    if sep_len == 4 {
+        out.extend_from_slice(format!("{eol}X-AntiPhish: {value}{eol}{eol}{eol}").as_bytes());
+    } else {
+        out.extend_from_slice(format!("{eol}X-AntiPhish: {value}{eol}{eol}").as_bytes());
+    }
     out.extend_from_slice(&warned);
     out
 }

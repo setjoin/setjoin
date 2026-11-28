@@ -156,6 +156,84 @@ fn header_split(msg: &[u8]) -> Option<(usize, usize)> {
         .or_else(|| find(msg, b"\n\n").map(|i| (i, 2)))
 }
 
+/// Decode Content-Transfer-Encoding (`base64` / `quoted-printable`) on a leaf
+/// body before charset conversion (#325). Invalid encoded payloads fall back to
+/// the original bytes so callers never lose undecodable bodies.
+pub fn decode_transfer_encoding(body: &[u8], cte_header: &[u8]) -> Vec<u8> {
+    let cte = to_lower(trim_space(cte_header));
+    let cte = cte
+        .split(|b| matches!(b, b' ' | b'\t' | b';'))
+        .next()
+        .unwrap_or(&[]);
+    match cte {
+        b"base64" => {
+            use base64::{
+                alphabet,
+                engine::{
+                    general_purpose::GeneralPurposeConfig, DecodePaddingMode, GeneralPurpose,
+                },
+                Engine,
+            };
+            let cleaned: Vec<u8> = body
+                .iter()
+                .copied()
+                .filter(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .collect();
+            let engine = GeneralPurpose::new(
+                &alphabet::STANDARD,
+                GeneralPurposeConfig::new()
+                    .with_decode_allow_trailing_bits(true)
+                    .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+            );
+            engine.decode(cleaned).unwrap_or_else(|_| body.to_vec())
+        }
+        b"quoted-printable" => decode_quoted_printable_lossless(body),
+        _ => body.to_vec(),
+    }
+}
+
+/// RFC 2045 quoted-printable decoder that preserves raw high bytes (0x80..=0xFF)
+/// and passes malformed `=` sequences through verbatim (#325).
+pub fn decode_quoted_printable_lossless(input: &[u8]) -> Vec<u8> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'=' {
+            // Soft line break: `=` followed by optional LWSP and `\r\n` or `\n`.
+            let mut j = i + 1;
+            while j < input.len() && matches!(input[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < input.len() && input[j] == b'\n' {
+                i = j + 1;
+                continue;
+            }
+            if j + 1 < input.len() && input[j] == b'\r' && input[j + 1] == b'\n' {
+                i = j + 2;
+                continue;
+            }
+            if i + 2 < input.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
 fn multipart_body(msg: &[u8], ct: &[u8], kind: &str) -> Vec<u8> {
     let Some((end, sep)) = header_split(msg) else {
         return Vec::new();
@@ -165,13 +243,15 @@ fn multipart_body(msg: &[u8], ct: &[u8], kind: &str) -> Vec<u8> {
     let _ = walk_parts(ct, &msg[end + sep..], &mut |headers, body| {
         if found.is_empty() && walk::headers_say(headers, &needle) {
             let part_ct = extract_header(headers, "Content-Type");
-            found = decode_charset(trim_space(body), &part_ct);
+            let part_cte = extract_header(headers, "Content-Transfer-Encoding");
+            let decoded = decode_transfer_encoding(body, &part_cte);
+            found = decode_charset(trim_space(&decoded), &part_ct);
         }
     });
     found
 }
 
-/// `mimeutil.ExtractBodyText`.
+/// `mimeutil.ExtractBodyText` (decodes Content-Transfer-Encoding and charset, #325).
 pub fn extract_body_text(msg: &[u8]) -> Vec<u8> {
     let Some((end, sep)) = header_split(msg) else {
         return Vec::new();
@@ -180,10 +260,12 @@ pub fn extract_body_text(msg: &[u8]) -> Vec<u8> {
     if contains(&to_lower(&ct), "multipart") {
         return multipart_body(msg, &ct, "text/plain");
     }
-    decode_charset(trim_space(&msg[end + sep..]), &ct)
+    let cte = extract_header(msg, "Content-Transfer-Encoding");
+    let decoded = decode_transfer_encoding(&msg[end + sep..], &cte);
+    decode_charset(trim_space(&decoded), &ct)
 }
 
-/// `mimeutil.ExtractBodyHTML`.
+/// `mimeutil.ExtractBodyHTML` (decodes Content-Transfer-Encoding and charset, #325).
 pub fn extract_body_html(msg: &[u8]) -> Vec<u8> {
     let ct = extract_header(msg, "Content-Type");
     let lower = to_lower(&ct);
@@ -192,7 +274,9 @@ pub fn extract_body_html(msg: &[u8]) -> Vec<u8> {
     }
     if contains(&lower, "text/html") {
         if let Some((end, sep)) = header_split(msg) {
-            return decode_charset(trim_space(&msg[end + sep..]), &ct);
+            let cte = extract_header(msg, "Content-Transfer-Encoding");
+            let decoded = decode_transfer_encoding(&msg[end + sep..], &cte);
+            return decode_charset(trim_space(&decoded), &ct);
         }
     }
     Vec::new()
@@ -255,5 +339,40 @@ mod tests {
         let fields = ImportFields::parse(bare);
         assert_eq!(fields.from_addr, b"carol@example.com");
         assert_eq!(fields.from_name, b"");
+    }
+
+    #[test]
+    fn decodes_base64_and_qp_body_fields() {
+        // #325: stored body_text / body_html must decode Content-Transfer-Encoding.
+        let b64_msg = concat!(
+            "From: a@example.test\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "SGVsbG8gQ2Fmw6kh\r\n"
+        );
+        assert_eq!(
+            extract_body_text(b64_msg.as_bytes()),
+            "Hello Café!".as_bytes()
+        );
+
+        let qp_html = concat!(
+            "From: a@example.test\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+            "<p>Hello=20Caf=C3=A9=\r\n!</p>\r\n"
+        );
+        assert_eq!(
+            extract_body_html(qp_html.as_bytes()),
+            "<p>Hello Café!</p>".as_bytes()
+        );
+
+        // Lossless QP preserves raw high bytes (0x80..=0xFF) so ISO-8859-1 charset decoding works.
+        let mut raw_latin1 = Vec::from(
+            b"From: a@example.test\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nCaf"
+                .as_slice(),
+        );
+        raw_latin1.push(0xE9);
+        raw_latin1.extend_from_slice(b"=21\r\n");
+        assert_eq!(extract_body_text(&raw_latin1), "Café!".as_bytes());
     }
 }

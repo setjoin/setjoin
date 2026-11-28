@@ -287,10 +287,15 @@ async fn account_password(
         }
         return None;
     };
-    // Owner ruling (#355-0 F1): checked on every call, before the cache and
-    // before any hash work, so neither a warm cache nor a password oracle
-    // remains for TOTP users.
+    // Owner ruling (#355-0 F1, #393 F7/N3): checked on every call, before the
+    // cache and before any real hash work, so neither a warm cache nor a
+    // password oracle remains for TOTP users. Spend one constant-time dummy
+    // hash verify so a TOTP user is not distinguishable by timing from an
+    // unknown account or wrong-password non-TOTP account.
     if totp_enabled && totp == TotpAccountPassword::Refuse {
+        if run_dummy_hash {
+            cache.spend_dummy_hash(password).await;
+        }
         return None;
     }
     let tag = cache.tag(id, email, &hash, password);

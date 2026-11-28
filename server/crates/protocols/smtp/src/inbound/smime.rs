@@ -20,6 +20,7 @@ use x509_parser::extensions::{GeneralName, ParsedExtension};
 pub(crate) struct Verdict {
     pub status: &'static str,
     pub email: String,
+    pub emails: Vec<String>,
     pub cn: String,
     pub issuer: String,
     pub leaf: Vec<u8>,
@@ -84,8 +85,10 @@ impl Pipeline {
                 verdict.leaf.clear();
                 verdict.anchor.clear();
             } else if harvest && !crate::mutants::on("inbound-no-smime-harvest") {
-                // Go's alias-only owner lookup is intentionally preserved.
-                let owner=conn.query("SELECT m.user_id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id WHERE a.email=lower($1) AND m.enabled=TRUE LIMIT 1", &[(&to,Type::TEXT)]).await.ok().and_then(|r|r.first().and_then(|r|r.get::<_,Option<i64>>(0)));
+                // #325: resolve recipient via alias -> direct mailbox -> catch-all.
+                let owner = crate::delivery::resolve_recipient_mailbox(conn, to)
+                    .await
+                    .and_then(|(_, user_id)| user_id);
                 if let Some(owner) = owner.filter(|id| *id != 0) {
                     let pem = X509::from_der(&verdict.leaf)
                         .and_then(|c| c.to_pem())
@@ -115,8 +118,12 @@ fn verify_inner(
     from: &str,
     roots: &[String],
 ) -> Result<Verdict, ()> {
-    // Go's BER2DER consumes a prefix too: trailing CMS octets still verify.
-    // The framing recording pins that leniency, indefinite BER and truncation.
+    // #325: OpenSSL's d2i_PKCS7 accepts trailing octets after the outer CMS
+    // ContentInfo TLV; reject any trailing bytes while still permitting valid
+    // definite-length DER and indefinite-length BER encodings.
+    if !is_single_asn1_element(signature) {
+        return Err(());
+    }
     let signed = Pkcs7::from_der(signature).map_err(|_| ())?;
     let embedded = signed.signed().and_then(|s| s.certificates()).ok_or(())?;
     let mut clock = None;
@@ -166,6 +173,7 @@ fn verify_inner(
     let mut verdict = Verdict {
         status: "untrusted",
         email: emails.first().cloned().unwrap_or_default(),
+        emails: emails.clone(),
         cn: certificate::common_name(parsed.subject()),
         issuer: certificate::common_name(parsed.issuer()),
         ..Default::default()
@@ -446,6 +454,63 @@ fn extract(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         content.filter(|c| !c.is_empty())?,
         signature.filter(|c| !c.is_empty())?,
     ))
+}
+
+/// Returns true iff `data` consists of exactly one complete BER/DER ASN.1
+/// element (definite or constructed indefinite length) with zero trailing bytes.
+fn is_single_asn1_element(data: &[u8]) -> bool {
+    fn consume_tlv(data: &[u8], depth: usize) -> Option<usize> {
+        if depth > 64 || data.len() < 2 {
+            return None;
+        }
+        let first = data[0];
+        let constructed = (first & 0x20) != 0;
+        let mut pos = 1usize;
+        if (first & 0x1f) == 0x1f {
+            let mut tag_bytes = 0usize;
+            loop {
+                let b = *data.get(pos)?;
+                pos += 1;
+                tag_bytes += 1;
+                if tag_bytes > 8 {
+                    return None;
+                }
+                if (b & 0x80) == 0 {
+                    break;
+                }
+            }
+        }
+        let len_byte = *data.get(pos)?;
+        pos += 1;
+        if len_byte < 0x80 {
+            let end = pos.checked_add(len_byte as usize)?;
+            return (end <= data.len()).then_some(end);
+        }
+        if len_byte == 0x80 {
+            if !constructed {
+                return None;
+            }
+            loop {
+                if data.get(pos..pos + 2) == Some(&[0x00, 0x00]) {
+                    return Some(pos + 2);
+                }
+                let child_len = consume_tlv(data.get(pos..)?, depth + 1)?;
+                pos = pos.checked_add(child_len)?;
+            }
+        }
+        let octets = (len_byte & 0x7f) as usize;
+        if octets == 0 || octets > 8 || pos + octets > data.len() {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &data[pos..pos + octets] {
+            len = len.checked_shl(8)?.checked_add(b as usize)?;
+        }
+        pos += octets;
+        let end = pos.checked_add(len)?;
+        (end <= data.len()).then_some(end)
+    }
+    consume_tlv(data, 0) == Some(data.len())
 }
 
 pub(super) fn is_signed(data: &[u8]) -> bool {

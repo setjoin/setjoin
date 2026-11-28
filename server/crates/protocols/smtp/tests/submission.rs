@@ -74,6 +74,16 @@ async fn gate(
     .unwrap()
 }
 
+fn diverged(name: &str) -> bool {
+    let records: serde_json::Value =
+        serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
+    records
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["case"] == name && r["go_replay"] == "skipped")
+}
+
 async fn replay(corpus: &str) {
     let _serial = SERIAL.lock().await;
     let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-submission") else {
@@ -85,6 +95,9 @@ async fn replay(corpus: &str) {
     let seed = include_str!("../oracle/submission-seed.sql");
     for case in cases.as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
+        if std::env::var("SMTP5_ONLY").is_err() && diverged(name) {
+            continue;
+        }
         // The rate counters live in per-minute windows: a case that straddles a minute boundary
         // splits its counts. Start each case early in a wall-clock minute (as the drive oracles do).
         let second = std::time::SystemTime::now()
@@ -448,6 +461,292 @@ async fn reauth_releases_previous_conn_tracker_slot() {
     );
     drop(s1);
     drop(s2);
+    let _ = stop.send(true);
+    task.await.unwrap().unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+/// #309 items 4 & 5: bare `AUTH PLAIN` (no trailing space) triggers 334 continuation,
+/// lowercase `auth plain <b64>` authenticates, invalid inputs still reply 501, and a
+/// subsequent `MAIL FROM` clears previous `RCPT TO` recipients.
+#[tokio::test]
+async fn auth_plain_parsing_and_mail_from_reset() {
+    use base64::Engine;
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-auth-plain-reset") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-seed.sql"))
+        .await
+        .unwrap();
+    let app_exec =
+        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let server = Arc::new(
+        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_app_executor(app_exec)
+            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(server.serve(listener, rx));
+    async fn line(socket: &mut BoxStream) -> String {
+        let mut got = Vec::new();
+        loop {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            got.push(byte[0]);
+            if byte[0] == b'\n' {
+                return String::from_utf8(got).unwrap();
+            }
+        }
+    }
+    let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
+    line(&mut socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+    socket.write_all(b"STARTTLS\r\n").await.unwrap();
+    line(&mut socket).await;
+    let mut socket = upgrade(socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+
+    // Invalid base64 / format / mismatched authzid still reply 501.
+    for cmd in [
+        "AUTH PLAIN !!!\r\n",
+        "AUTH PLAIN AGFsaWNlQHNtdHA1LnRlc3Q=\r\n",
+        "AUTH PLAIN Ym9iQHNtdHA1LnRlc3QAYWxpY2VAc210cDUudGVzdABJTUFQMS1jb3JyZWN0LXBhc3N3b3JkIQ==\r\n",
+    ] {
+        socket.write_all(cmd.as_bytes()).await.unwrap();
+        let r = line(&mut socket).await;
+        assert!(r.starts_with("501 "), "{cmd}: {r}");
+    }
+
+    // Bare `AUTH PLAIN` without trailing space triggers 334 continuation and succeeds.
+    let valid_b64 = base64::engine::general_purpose::STANDARD
+        .encode("\0alice@smtp5.test\0IMAP1-correct-password!");
+    socket.write_all(b"AUTH PLAIN\r\n").await.unwrap();
+    let r = line(&mut socket).await;
+    assert!(r.starts_with("334 "), "bare AUTH PLAIN must ask 334: {r}");
+    socket
+        .write_all(format!("{valid_b64}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.starts_with("235 "),
+        "AUTH PLAIN continuation must succeed: {r}"
+    );
+
+    // Lowercase `auth plain <b64>` succeeds.
+    socket
+        .write_all(format!("auth plain {valid_b64}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(r.starts_with("235 "), "lowercase auth plain must work: {r}");
+
+    // #309 item 5: a second MAIL FROM clears recipients from the prior RCPT TO.
+    socket
+        .write_all(b"MAIL FROM:<alice@smtp5.test>\r\n")
+        .await
+        .unwrap();
+    assert!(line(&mut socket).await.starts_with("250 "));
+    socket
+        .write_all(b"RCPT TO:<bob@smtp5.test>\r\n")
+        .await
+        .unwrap();
+    assert!(line(&mut socket).await.starts_with("250 "));
+    socket
+        .write_all(b"MAIL FROM:<alice@smtp5.test>\r\n")
+        .await
+        .unwrap();
+    assert!(line(&mut socket).await.starts_with("250 "));
+    socket.write_all(b"DATA\r\n").await.unwrap();
+    let data_reply = line(&mut socket).await;
+    assert!(
+        data_reply.starts_with("503 "),
+        "second MAIL FROM must clear prior recipients so DATA fails 503: {data_reply}"
+    );
+
+    drop(socket);
+    let _ = stop.send(true);
+    task.await.unwrap().unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+/// #393 items 1 & 3a: TOTP users' account passwords are refused on SMTP submission
+/// (AUTH PLAIN and AUTH LOGIN) while spending a constant-time dummy hash (F7/N3),
+/// whereas their app passwords succeed. Guest app passwords are refused.
+#[tokio::test]
+async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password() {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp5-totp-app-password") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/submission-seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute("UPDATE users SET totp_enabled=true WHERE id=9501011", &[])
+        .await
+        .unwrap();
+    let guest_token = "smtp5-guest-app-token";
+    let guest_hash: String = Sha256::digest(guest_token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    owner
+        .execute(
+            "INSERT INTO app_passwords(user_id, name, label, token_hash) VALUES(9501014, 'g393', 'g393', $1)",
+            &[&guest_hash],
+        )
+        .await
+        .unwrap();
+    let app_exec =
+        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let server = Arc::new(
+        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_app_executor(app_exec)
+            .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let task = tokio::spawn(server.clone().serve(listener, rx));
+    async fn line(socket: &mut BoxStream) -> String {
+        let mut got = Vec::new();
+        loop {
+            let mut byte = [0];
+            socket.read_exact(&mut byte).await.unwrap();
+            got.push(byte[0]);
+            if byte[0] == b'\n' {
+                return String::from_utf8(got).unwrap();
+            }
+        }
+    }
+    let mut socket: BoxStream = Box::new(TcpStream::connect(addr).await.unwrap());
+    line(&mut socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+    socket.write_all(b"STARTTLS\r\n").await.unwrap();
+    line(&mut socket).await;
+    let mut socket = upgrade(socket).await;
+    socket.write_all(b"EHLO c\r\n").await.unwrap();
+    for _ in 0..6 {
+        line(&mut socket).await;
+    }
+    let auth_plain = |u: &str, p: &str| {
+        format!(
+            "AUTH PLAIN {}\r\n",
+            base64::engine::general_purpose::STANDARD.encode(format!("\0{u}\0{p}"))
+        )
+    };
+
+    // 1. TOTP user presenting account password via AUTH PLAIN -> 535 + dummy hash spent.
+    let before = server.dummy_verifications();
+    socket
+        .write_all(auth_plain("alice@smtp5.test", "IMAP1-correct-password!").as_bytes())
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.starts_with("535 "),
+        "TOTP account password on AUTH PLAIN must fail 535: {r}"
+    );
+    assert_eq!(
+        server.dummy_verifications(),
+        before + 1,
+        "#393 F7/N3: TOTP AUTH PLAIN refusal must spend one dummy hash"
+    );
+
+    // 2. TOTP user presenting account password via AUTH LOGIN -> 535 + dummy hash spent.
+    socket.write_all(b"AUTH LOGIN\r\n").await.unwrap();
+    assert!(line(&mut socket).await.starts_with("334 "));
+    socket
+        .write_all(
+            format!(
+                "{}\r\n",
+                base64::engine::general_purpose::STANDARD.encode("alice@smtp5.test")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    assert!(line(&mut socket).await.starts_with("334 "));
+    socket
+        .write_all(
+            format!(
+                "{}\r\n",
+                base64::engine::general_purpose::STANDARD.encode("IMAP1-correct-password!")
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.starts_with("535 "),
+        "TOTP account password on AUTH LOGIN must fail 535: {r}"
+    );
+    assert_eq!(
+        server.dummy_verifications(),
+        before + 2,
+        "#393 F7/N3: TOTP AUTH LOGIN refusal must spend one dummy hash"
+    );
+
+    // 3. Guest user presenting an app password -> 535.
+    socket
+        .write_all(auth_plain("guest@smtp5.test", guest_token).as_bytes())
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.starts_with("535 "),
+        "guest app password must be refused on SMTP submission: {r}"
+    );
+
+    // 4. Same TOTP user presenting their valid app password -> 235.
+    socket
+        .write_all(auth_plain("alice@smtp5.test", "smtp5-app-token-valid").as_bytes())
+        .await
+        .unwrap();
+    let r = line(&mut socket).await;
+    assert!(
+        r.starts_with("235 "),
+        "TOTP user app password must succeed on SMTP submission: {r}"
+    );
+
+    drop(socket);
     let _ = stop.send(true);
     task.await.unwrap().unwrap();
     owner

@@ -1,6 +1,6 @@
 -- Worker-only transport identity; body IDs cannot select another mailbox.
 BEGIN;
-SELECT plan(18);
+SELECT plan(24);
 SELECT mk_account('smtp6-imip-owner') AS mb \gset
 SELECT mk_account('smtp6-imip-foreign') AS other \gset
 INSERT INTO calendars(mailbox_id,name,is_default) VALUES(:mb,'iMIP',true);
@@ -17,11 +17,30 @@ CREATE TEMP TABLE smtp6_imip_ctx AS SELECT rust_smtp_imip_request_gate(jsonb_bui
 SELECT is((SELECT (ctx->>'mailbox')::bigint FROM smtp6_imip_ctx),:mb::bigint,'recipient comes from enabled user primary mailbox');
 SELECT is((SELECT count FROM rate_limit_counters WHERE key='itip:recipient:'||(SELECT user_id FROM mailboxes WHERE id=:mb)),1,'gate charges rate');
 SELECT is(rust_smtp_imip_request_gate('[{"email":"unknown@smtp6.invalid"}]','unknown@smtp6.invalid'),NULL::jsonb,'unknown attendee has no authority');
-CREATE TEMP TABLE smtp6_imip_obj AS SELECT '{"uid":"smtp6-itip-unit","title":"Meeting","start":"2030-01-02T10:00:00Z","end":"2030-01-02T11:00:00Z","isAllDay":false,"timeZone":"UTC","status":"tentative"}'::jsonb AS obj;
+CREATE TEMP TABLE smtp6_imip_obj AS SELECT jsonb_build_object(
+  'uid','smtp6-itip-unit',
+  'title','Meeting',
+  'start','2030-01-02T10:00:00Z',
+  'end','2030-01-02T11:00:00Z',
+  'isAllDay',false,
+  'timeZone','UTC',
+  'status','tentative',
+  'organizerEmail','org@smtp6.invalid',
+  'organizerName','Org Lead',
+  'exdates',jsonb_build_array('2030-01-09T10:00:00Z'),
+  'attendees',jsonb_build_array(
+    jsonb_build_object('email',(SELECT email FROM mailboxes WHERE id=:mb),'name','Owner','role','REQ-PARTICIPANT','status','NEEDS-ACTION','rsvp',true)
+  )
+) AS obj;
 SELECT is(rust_smtp_imip_request_apply(jsonb_set((SELECT ctx FROM smtp6_imip_ctx),'{mailbox}',to_jsonb(:other::bigint)),(SELECT obj FROM smtp6_imip_obj),NULL),NULL::jsonb,'forged foreign mailbox fails same-call owner check');
 SELECT rust_smtp_imip_request_apply((SELECT ctx FROM smtp6_imip_ctx),(SELECT obj FROM smtp6_imip_obj),NULL);
 SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),1,'recipient-owned event imported');
 SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:other),0,'other tenant untouched');
+-- #325: iMIP REQUEST persists organizer, is_meeting, attendees, and exdate
+SELECT is((SELECT e.organizer_email FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),'org@smtp6.invalid','organizer_email preserved on REQUEST');
+SELECT is((SELECT e.is_meeting FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),true,'is_meeting set true on REQUEST');
+SELECT is((SELECT array_length(e.exdate,1) FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),1,'exdate preserved on REQUEST');
+SELECT is((SELECT count(*)::int FROM event_attendees a JOIN calendar_events e ON e.id=a.event_id JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb AND a.role='required' AND a.status='needs-action'),1,'attendees preserved on REQUEST');
 SELECT rust_smtp_imip_request_apply((SELECT ctx FROM smtp6_imip_ctx),(SELECT obj FROM smtp6_imip_obj),NULL);
 SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),1,'UID deduplicates in owning mailbox');
 SELECT is((SELECT status FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),'tentative','import remains tentative');
@@ -29,5 +48,18 @@ SELECT ok(NOT has_function_privilege('setjoin_app','rust_smtp_imip_cancel_occurr
 UPDATE calendar_events e SET organizer_email='organizer@smtp6.invalid' FROM calendars c WHERE c.id=e.calendar_id AND c.mailbox_id=:mb AND e.uid='smtp6-itip-unit';
 SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:other,'organizer@smtp6.invalid','2030-01-02 10:00Z'),NULL::jsonb,'occurrence cannot target foreign mailbox');
 SELECT is(rust_smtp_imip_cancel_occurrence('smtp6-itip-unit',:mb,'forged@smtp6.invalid','2030-01-02 10:00Z'),NULL::jsonb,'organizer re-proved inside mutation');
+-- #271 item 7: smtp_inbound_deliver writes baseline mailbox_audit_log row unless app.skip_audit='true'
+SELECT set_config('app.skip_audit','true',true);
+SELECT message_id FROM smtp_inbound_deliver(
+  jsonb_build_object('p_rcpt_addr',(SELECT email FROM mailboxes WHERE id=:mb),'p_from_addr','s@ex.test','p_from_name','S','p_to_addrs','[]'::jsonb,'p_cc_addrs','[]'::jsonb,'p_bcc_addrs','[]'::jsonb,'p_subject','skip','p_message_id','<skip@ex.test>','p_in_reply_to','','p_references','','p_body_text','hi','p_body_html','','p_size_bytes',10,'p_has_attachments',false,'p_is_encrypted',false,'p_is_external',false,'p_is_name_spoof',false,'p_spam_score',0,'p_spf_result','none','p_dkim_result','none','p_dmarc_result','none','p_crypto_type','none','p_raw_ref','r1'),
+  's@ex.test',(SELECT email FROM mailboxes WHERE id=:mb)
+);
+SELECT is((SELECT count(*)::int FROM mailbox_audit_log WHERE mailbox_id=:mb AND action='message_delivered'),0,'app.skip_audit=true suppresses delivery audit row');
+SELECT set_config('app.skip_audit','false',true);
+SELECT message_id FROM smtp_inbound_deliver(
+  jsonb_build_object('p_rcpt_addr',(SELECT email FROM mailboxes WHERE id=:mb),'p_from_addr','s@ex.test','p_from_name','S','p_to_addrs','[]'::jsonb,'p_cc_addrs','[]'::jsonb,'p_bcc_addrs','[]'::jsonb,'p_subject','audit','p_message_id','<audit@ex.test>','p_in_reply_to','','p_references','','p_body_text','hi','p_body_html','','p_size_bytes',10,'p_has_attachments',false,'p_is_encrypted',false,'p_is_external',false,'p_is_name_spoof',false,'p_spam_score',0,'p_spf_result','none','p_dkim_result','none','p_dmarc_result','none','p_crypto_type','none','p_raw_ref','r2'),
+  's@ex.test',(SELECT email FROM mailboxes WHERE id=:mb)
+);
+SELECT is((SELECT count(*)::int FROM mailbox_audit_log WHERE mailbox_id=:mb AND action='message_delivered' AND actor_user_id IS NULL),1,'enabled audit writes baseline message_delivered row');
 SELECT * FROM finish();
 ROLLBACK;

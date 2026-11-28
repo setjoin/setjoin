@@ -44,7 +44,7 @@ pub(crate) async fn process(
         return;
     }
     let mut smime = None;
-    let mut verified = String::new();
+    let mut verified_bytes: Vec<u8> = Vec::new();
     if super::smime::is_signed(original) && !crate::mutants::on("inbound-imip-ignore-signed-scope")
     {
         let mut recipient = "";
@@ -87,18 +87,18 @@ pub(crate) async fn process(
             return;
         }
         let scope = scope(conn, &v.anchor).await;
-        verified = setjoin_mime::go_lossy(&content);
+        verified_bytes = content;
         smime = Some((v, scope));
     }
-    let source = if smime.is_some() {
-        verified.as_str()
+    let raw_source = if smime.is_some() {
+        verified_bytes.as_slice()
     } else {
-        msg.as_str()
+        original
     };
-    let Some((body, _, _)) = extract(source) else {
+    let Some(decoded_calendar) = extract_calendar_utf8(raw_source) else {
         return;
     };
-    let Ok((method, event)) = setjoin_calendar_format::parse_itip(body) else {
+    let Ok((method, event)) = setjoin_calendar_format::parse_itip(&decoded_calendar) else {
         return;
     };
     if method == "REPLY" {
@@ -145,9 +145,11 @@ pub(crate) async fn process(
         let mut mailbox = 0i64;
         if recurrence.is_some() {
             for to in transport.recipients {
-                if let Ok(rows)=conn.query("SELECT m.id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id WHERE a.email=lower($1) AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting'",&[(&to,Type::TEXT)]).await {
-     if let Some(row)=rows.first(){mailbox=row.get(0);break}
-    }
+                if let Some((mb_id, _)) = crate::delivery::resolve_recipient_mailbox(conn, to).await
+                {
+                    mailbox = mb_id;
+                    break;
+                }
             }
             if mailbox == 0 {
                 return;
@@ -224,6 +226,34 @@ pub(crate) async fn process(
             obj[name] = json!(value)
         }
     }
+    // #325: preserve organizer, attendees, and EXDATE on iMIP REQUEST imports.
+    if let Some(org) = event
+        .migration
+        .get("organizer_email")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        obj["organizerEmail"] = json!(org);
+    }
+    if let Some(org_name) = event
+        .migration
+        .get("organizer_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        obj["organizerName"] = json!(org_name);
+    }
+    if !event.attendees.is_empty() {
+        obj["attendees"] = json!(event.attendees);
+    }
+    if !event.exdates.is_empty() {
+        let exdates: Vec<String> = event
+            .exdates
+            .iter()
+            .map(|&ts| timestamp(Some(ts)))
+            .collect();
+        obj["exdates"] = json!(exdates);
+    }
     let recurrence = event
         .recurrence_id
         .filter(|v| *v != -62_135_596_800)
@@ -246,8 +276,60 @@ fn timestamp(value: Option<i64>) -> String {
         .format("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
-// Go intentionally scans substrings rather than transfer-decoding strict MIME.
-// ASCII lowercase keeps byte offsets identical to the original (Go slices by bytes); Unicode lowercasing (Kelvin sign, U+0130) shifts them and panicked.
+/// #325: extract the raw `text/calendar` MIME part bytes before lossy UTF-8
+/// conversion, decode Content-Transfer-Encoding and `charset=` (e.g. ISO-8859-1),
+/// and return UTF-8 text for `parse_itip`.
+fn extract_calendar_utf8(raw: &[u8]) -> Option<String> {
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || needle.len() > haystack.len() {
+            return None;
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+    let lower: Vec<u8> = raw.iter().map(u8::to_ascii_lowercase).collect();
+    let idx = find_bytes(&lower, b"content-type: text/calendar")?;
+    let start = raw[..idx]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |n| n + 1);
+    let part = if let Some(boundary_pos) = find_bytes(&lower[..idx], b"boundary=") {
+        let after = &raw[boundary_pos + 9..];
+        let trimmed = after
+            .iter()
+            .position(|b| !matches!(b, b' ' | b'\t' | b'"' | b';'))
+            .map_or(&[][..], |s| &after[s..]);
+        let b_end = trimmed
+            .iter()
+            .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'"'))
+            .unwrap_or(trimmed.len());
+        let b = &trimmed[..b_end];
+        let mut marker = Vec::with_capacity(b.len() + 4);
+        marker.extend_from_slice(b"--");
+        marker.extend_from_slice(b);
+        marker.extend_from_slice(b"--");
+        let end =
+            find_bytes(&raw[start..], &marker).map_or(raw.len(), |n| start + n + marker.len());
+        &raw[start..end]
+    } else {
+        let end = find_bytes(&raw[idx..], b"\r\n--").map_or(raw.len(), |n| idx + n);
+        &raw[start..end]
+    };
+    let (headers, body) = if let Some(n) = find_bytes(part, b"\r\n\r\n") {
+        (&part[..n], &part[n + 4..])
+    } else if let Some(n) = find_bytes(part, b"\n\n") {
+        (&part[..n], &part[n + 2..])
+    } else {
+        (&[][..], part)
+    };
+    let ct = setjoin_mime::extract_header(headers, "Content-Type");
+    let cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
+    let body = setjoin_mime::decode_transfer_encoding(body, &cte);
+    let decoded = setjoin_mime::decode_charset(&body, &ct);
+    Some(setjoin_mime::go_lossy(&decoded))
+}
+
+// Retained for extract_tests covering ASCII-lowercase byte offset safety.
+#[cfg(test)]
 fn extract(scope: &str) -> Option<(&str, usize, usize)> {
     let lower = scope.to_ascii_lowercase();
     let idx = lower.find("content-type: text/calendar")?;
@@ -297,13 +379,25 @@ impl Scope {
 }
 fn smime_role(v: &super::smime::Verdict, scope: &Scope, role: &str, cancel: bool) -> bool {
     let role = role.trim_matches(['<', '>', ' ', '\t']);
-    !role.is_empty()
-        && equal(v.email.trim_matches(['<', '>', ' ', '\t']), role)
-        && if cancel {
-            !matches!(scope, Scope::None)
-        } else {
-            scope.covers(v.email.rsplit_once('@').map_or("", |(_, d)| d))
-        }
+    if role.is_empty() {
+        return false;
+    }
+    // #325: match ANY SAN/subject email on the verified signer certificate,
+    // not only the first SAN, so a valid second-SAN organizer/attendee succeeds.
+    let candidates: &[String] = if !v.emails.is_empty() {
+        &v.emails
+    } else {
+        std::slice::from_ref(&v.email)
+    };
+    candidates.iter().any(|candidate| {
+        let trimmed = candidate.trim_matches(['<', '>', ' ', '\t']);
+        equal(trimmed, role)
+            && if cancel {
+                !matches!(scope, Scope::None)
+            } else {
+                scope.covers(trimmed.rsplit_once('@').map_or("", |(_, d)| d))
+            }
+    })
 }
 async fn scope(conn: &WorkerConnection, anchor: &[u8]) -> Scope {
     if anchor.is_empty() {

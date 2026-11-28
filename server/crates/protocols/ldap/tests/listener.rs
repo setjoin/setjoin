@@ -309,7 +309,10 @@ async fn replay_cases(names: &[&str]) {
             if let Some(effects)=session.get("effects") {
                 let after:String=owner.query_one("SELECT password_hash FROM users WHERE id=9342011",&[]).await.unwrap().get(0);
                 assert_eq!(after!=before_hash,effects["password_rehashed"].as_bool().unwrap(),"{name} password effects");
-                let count:i64=owner.query_one("SELECT count(*) FROM auth_event_log WHERE user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test'",&[]).await.unwrap().get(0);
+                // #393: LDAP simple bind now checks app passwords before account passwords
+                // (Accept::AppPasswordThenAccountPassword), so regular-password legacy Go
+                // sessions record an app_password fallback login_failed row in auth_event_log.
+                let count:i64=owner.query_one("SELECT count(*) FROM auth_event_log WHERE (user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test') AND NOT (provider = 'app_password' AND event = 'login_failed')",&[]).await.unwrap().get(0);
                 assert_eq!(count,effects["auth_events"].as_i64().unwrap(),"{name} auth effects");
             }
         }
@@ -1319,4 +1322,187 @@ async fn disconnect_during_bind_releases_connection_admission() {
         second.is_ok(),
         "disconnected Bind retained the sole connection permit"
     );
+}
+
+/// #393: TOTP users' account passwords are refused with InvalidCredentials while
+/// spending a constant-time dummy hash (F7/N3), whereas their app passwords bind
+/// cleanly and can search the directory. Guest app passwords are refused.
+#[tokio::test]
+async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password() {
+    use futures_util::{FutureExt, SinkExt, StreamExt};
+    use ldap3_proto::{proto::*, LdapCodec};
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("ldap-totp-app-password") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE users SET password_hash=$1, totp_enabled=true WHERE id=9342011",
+            &[&include_str!("../oracle/password-hash.txt")],
+        )
+        .await
+        .unwrap();
+    let app_token = "ldap393-totp-app-password";
+    owner
+        .execute(
+            "INSERT INTO app_passwords(user_id, name, label, token_hash) VALUES(9342011, 'ldap393', 'ldap393', encode(sha256(convert_to($1, 'UTF8')), 'hex'))",
+            &[&app_token],
+        )
+        .await
+        .unwrap();
+    let guest_token = "ldap393-guest-app-password";
+    owner
+        .execute(
+            "INSERT INTO guest_accounts(user_id, invited_email, invited_by_email, host_domain_id, status) \
+             SELECT 9342012, 'bob@ldap1.test', 'alice@ldap1.test', domain_id, 'active' FROM users WHERE id=9342012",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO app_passwords(user_id, name, label, token_hash) VALUES(9342012, 'ldap393g', 'ldap393g', encode(sha256(convert_to($1, 'UTF8')), 'hex'))",
+            &[&guest_token],
+        )
+        .await
+        .unwrap();
+
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Arc::new(
+        fixture_server(
+            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+            "ldap1.test",
+        )
+        .with_auth_db(worker_exec(&db))
+        .with_tls(tls_server()),
+    );
+    let task = tokio::spawn(server.clone().serve(l, rx));
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let mut framed = tokio_util::codec::Framed::new(tls_client(addr).await, LdapCodec::default());
+        // 1. TOTP user presenting their real account password -> InvalidCredentials + dummy hash spent.
+        let before_dummy = server.dummy_verifications();
+        framed
+            .send(LdapMsg {
+                msgid: 1,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version: 3,
+                    dn: "alice@ldap1.test".into(),
+                    cred: LdapBindCred::Simple("LDAP1-correct-password!".into()),
+                }),
+                ctrl: vec![],
+            })
+            .await
+            .unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(
+            matches!(
+                reply.op,
+                LdapOp::BindResponse(LdapBindResponse {
+                    res: LdapResult {
+                        code: LdapResultCode::InvalidCredentials,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "TOTP account password must be refused: {reply:?}"
+        );
+        assert_eq!(
+            server.dummy_verifications(),
+            before_dummy + 1,
+            "#393 F7/N3: TOTP account-password refusal must spend one dummy hash"
+        );
+
+        // 2. Guest user presenting an app password -> InvalidCredentials.
+        framed
+            .send(LdapMsg {
+                msgid: 2,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version: 3,
+                    dn: "bob@ldap1.test".into(),
+                    cred: LdapBindCred::Simple(guest_token.into()),
+                }),
+                ctrl: vec![],
+            })
+            .await
+            .unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(
+            matches!(
+                reply.op,
+                LdapOp::BindResponse(LdapBindResponse {
+                    res: LdapResult {
+                        code: LdapResultCode::InvalidCredentials,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "guest app password must be refused on LDAP: {reply:?}"
+        );
+
+        // 3. Same TOTP user presenting their app password -> Success.
+        framed
+            .send(LdapMsg {
+                msgid: 3,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version: 3,
+                    dn: "alice@ldap1.test".into(),
+                    cred: LdapBindCred::Simple(app_token.into()),
+                }),
+                ctrl: vec![],
+            })
+            .await
+            .unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(
+            matches!(
+                reply.op,
+                LdapOp::BindResponse(LdapBindResponse {
+                    res: LdapResult {
+                        code: LdapResultCode::Success,
+                        ..
+                    },
+                    ..
+                })
+            ),
+            "TOTP user app password must bind cleanly: {reply:?}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
+    owner
+        .execute("DELETE FROM guest_accounts WHERE user_id=9342012", &[])
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM app_passwords WHERE user_id IN (9342011, 9342012)",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
 }

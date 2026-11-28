@@ -77,7 +77,11 @@ impl Cape {
                 .send()
                 .await
                 .map_err(|_| ())?;
-            // Frozen Go decodes view bodies without checking the HTTP status.
+            // #325: reject non-2xx HTTP responses on task view instead of
+            // letting a valid JSON error body masquerade as a clean verdict.
+            if response.status().as_u16() >= 300 {
+                return Err(());
+            }
             let body: Value =
                 serde_json::from_slice(&response.bytes().await.map_err(|_| ())?).map_err(|_| ())?;
             object(&body)?;
