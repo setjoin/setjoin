@@ -17,6 +17,234 @@ pub(crate) fn is_digest(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+
+/// Validates a canonical OCI SHA-256 content digest (`sha256:<64 lowercase hex>`).
+pub fn is_oci_digest(s: &str) -> bool {
+    s.strip_prefix("sha256:").is_some_and(is_digest)
+}
+
+static REGISTRY_HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?(?::[0-9]{1,5})?$").unwrap()
+});
+static REPO_SEGMENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9]+(?:[._-][a-z0-9]+)*$").unwrap());
+static IMAGE_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$").unwrap());
+
+/// Currently installed release metadata used for anti-replay validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InstalledRelease<'a> {
+    pub version: Option<&'a str>,
+    pub published_at: Option<&'a str>,
+}
+
+/// Direction of a release transition. Rollbacks are explicitly exempted from
+/// anti-downgrade checks against the currently installed release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseTransition {
+    Upgrade,
+    Rollback,
+}
+
+/// Validates manifest freshness (`published_at`, `expires_at`, optional `not_after`)
+/// and anti-replay monotonicity against the currently installed release.
+pub fn validate_manifest_freshness(
+    manifest: &Manifest,
+    now: DateTime<Utc>,
+    installed: Option<&InstalledRelease<'_>>,
+    transition: ReleaseTransition,
+) -> Result<()> {
+    let published = timestamp(&manifest.published_at)?;
+    let expires = timestamp(&manifest.expires_at)?;
+    ensure!(expires > published, "expires_at must be after published_at");
+    ensure!(now >= published, "release metadata is not yet valid");
+    ensure!(now < expires, "release metadata is expired");
+    if !manifest.not_after.is_empty() {
+        let not_after = timestamp(&manifest.not_after)
+            .map_err(|e| anyhow::anyhow!("invalid not_after timestamp: {e}"))?;
+        ensure!(
+            not_after > published,
+            "not_after must be after published_at"
+        );
+        ensure!(
+            now <= not_after,
+            "release manifest is expired (past not_after)"
+        );
+    }
+    if transition == ReleaseTransition::Upgrade {
+        if let Some(inst) = installed {
+            if let Some(inst_ver) = inst.version.filter(|v| !v.is_empty()) {
+                let candidate_ver = parse_version(&manifest.version)?;
+                let current_ver = parse_version(inst_ver)?;
+                ensure!(
+                    candidate_ver.compare(&current_ver) != Ordering::Less,
+                    "release manifest version {} is older than installed version {}; refusing downgrade",
+                    manifest.version,
+                    inst_ver
+                );
+            }
+            if let Some(inst_pub) = inst.published_at.filter(|s| !s.is_empty()) {
+                let installed_published = timestamp(inst_pub)?;
+                ensure!(
+                    published >= installed_published,
+                    "release manifest published_at {} is older than installed release {}; refusing stale replay",
+                    manifest.published_at,
+                    inst_pub
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates an OCI registry prefix (`host[:port][/namespace...]`), rejecting
+/// URL schemes, embedded credentials, queries, fragments, or traversal segments.
+pub fn validate_registry_prefix(prefix: &str) -> Result<String> {
+    let trimmed = prefix.trim_end_matches('/');
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 256,
+        "registry prefix must be 1..=256 characters"
+    );
+    ensure!(
+        !trimmed.contains("://")
+            && !trimmed.contains(['@', '?', '#', '\\'])
+            && !trimmed.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "registry prefix must be host[:port][/path] without URL scheme or query"
+    );
+    let mut parts = trimmed.split('/');
+    let host = parts.next().unwrap_or_default();
+    ensure!(
+        REGISTRY_HOST.is_match(host) && !host.contains(".."),
+        "invalid registry host {host:?}"
+    );
+    if let Some((_, port_str)) = host.rsplit_once(':') {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid registry port {port_str:?}"))?;
+        ensure!(port > 0, "registry port must be positive");
+    }
+    for seg in parts {
+        ensure!(
+            REPO_SEGMENT.is_match(seg) && seg != "." && seg != "..",
+            "invalid registry namespace segment {seg:?}"
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn split_image_name(name: &str) -> Result<(Option<&str>, &str, Option<&str>)> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 512
+            && !name.contains("://")
+            && !name.contains(['?', '#', '\\', '@'])
+            && !name.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid container image reference {name:?}"
+    );
+    // Split optional `:tag` only after the last `/` so registry `:port` is preserved.
+    let (path_part, tag) = match name.rfind('/') {
+        Some(slash) => match name[slash + 1..].split_once(':') {
+            Some((tail_repo, t)) => (&name[..slash + 1 + tail_repo.len()], Some(t)),
+            None => (name, None),
+        },
+        None => match name.split_once(':') {
+            Some((r, t)) => (r, Some(t)),
+            None => (name, None),
+        },
+    };
+    if let Some(t) = tag {
+        ensure!(IMAGE_TAG.is_match(t), "invalid container image tag {t:?}");
+    }
+    let (registry, repo) = match path_part.split_once('/') {
+        Some((first, rest))
+            if first.contains('.') || first.contains(':') || first == "localhost" =>
+        {
+            ensure!(
+                REGISTRY_HOST.is_match(first) && !first.contains(".."),
+                "invalid image registry {first:?}"
+            );
+            if let Some((_, port_str)) = first.rsplit_once(':') {
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid image registry port {port_str:?}"))?;
+                ensure!(port > 0, "image registry port must be positive");
+            }
+            (Some(first), rest)
+        }
+        _ => (None, path_part),
+    };
+    ensure!(
+        !repo.is_empty() && repo.split('/').all(|seg| REPO_SEGMENT.is_match(seg)),
+        "invalid container image repository {repo:?}"
+    );
+    Ok((registry, repo, tag))
+}
+
+/// Rewrites the registry prefix of a digest-pinned container image reference while
+/// preserving its immutable `@sha256:<64-hex>` digest pin. Refuses unpinned images.
+pub fn rewrite_image_registry(image_ref: &str, registry_prefix: &str) -> Result<String> {
+    let (name_part, digest) = image_ref
+        .split_once('@')
+        .ok_or_else(|| anyhow::anyhow!("container image {image_ref:?} is not digest-pinned"))?;
+    ensure!(
+        is_oci_digest(digest),
+        "container image {image_ref:?} has invalid digest {digest:?} (expected sha256:<64-hex>)"
+    );
+    let (registry, repo, tag) = split_image_name(name_part)?;
+    if registry_prefix.is_empty() {
+        return Ok(image_ref.to_owned());
+    }
+    let prefix = validate_registry_prefix(registry_prefix)?;
+    let normalized_repo = if registry.is_none() && !repo.contains('/') {
+        format!("library/{repo}")
+    } else {
+        repo.to_owned()
+    };
+    Ok(match tag {
+        Some(t) => format!("{prefix}/{normalized_repo}:{t}@{digest}"),
+        None => format!("{prefix}/{normalized_repo}@{digest}"),
+    })
+}
+
+impl ContainerImage {
+    /// Returns the canonical digest-pinned OCI image reference, refusing unpinned images.
+    pub fn pinned_reference(&self) -> Result<String> {
+        match self.reference.split_once('@') {
+            Some((name_part, embedded)) => {
+                ensure!(
+                    is_oci_digest(embedded),
+                    "image {:?} has invalid embedded digest {:?}",
+                    self.id,
+                    embedded
+                );
+                split_image_name(name_part)?;
+                if !self.digest.is_empty() {
+                    ensure!(
+                        self.digest == embedded,
+                        "image {:?} digest field differs from embedded reference digest",
+                        self.id
+                    );
+                }
+                Ok(self.reference.clone())
+            }
+            None => {
+                split_image_name(&self.reference)?;
+                ensure!(
+                    is_oci_digest(&self.digest),
+                    "image {:?} is not digest-pinned (missing valid sha256:<64-hex> digest)",
+                    self.id
+                );
+                Ok(format!("{}@{}", self.reference, self.digest))
+            }
+        }
+    }
+
+    /// Rewrites this image's registry prefix while preserving its immutable `@sha256:...` pin.
+    pub fn with_registry_prefix(&self, registry_prefix: &str) -> Result<String> {
+        let pinned = self.pinned_reference()?;
+        rewrite_image_registry(&pinned, registry_prefix)
+    }
+}
 fn list<T>(v: &Option<Vec<T>>) -> &[T] {
     v.as_deref().unwrap_or_default()
 }
@@ -139,6 +367,14 @@ impl Manifest {
         let published = timestamp(&self.published_at)?;
         let expires = timestamp(&self.expires_at)?;
         ensure!(expires > published, "expires_at must be after published_at");
+        if !self.not_after.is_empty() {
+            let not_after = timestamp(&self.not_after)
+                .map_err(|e| anyhow::anyhow!("invalid not_after timestamp: {e}"))?;
+            ensure!(
+                not_after > published,
+                "not_after must be after published_at"
+            );
+        }
         ensure!(
             self.metadata_version > 0,
             "metadata_version must be positive"
@@ -274,6 +510,54 @@ impl Manifest {
                 artifacts.iter().filter(|a| a.class == c).count() == 1,
                 "release must contain exactly one {c} artifact"
             );
+        }
+        let images = list(&self.images);
+        ensure!(images.len() <= 64, "too many container images");
+        let mut seen_images = HashSet::new();
+        let mut prev_image = "";
+        for img in images {
+            ensure!(
+                identifier(&img.id) && img.id != "." && img.id != "..",
+                "container image id is invalid"
+            );
+            ensure!(seen_images.insert(&img.id), "duplicate container image id");
+            ensure!(
+                prev_image <= img.id.as_str(),
+                "container images must be sorted by id"
+            );
+            prev_image = &img.id;
+            if !img.digest.is_empty() {
+                ensure!(
+                    is_oci_digest(&img.digest),
+                    "container image {:?} has invalid digest",
+                    img.id
+                );
+            }
+            match img.reference.split_once('@') {
+                Some((name_part, embedded)) => {
+                    split_image_name(name_part)?;
+                    ensure!(
+                        is_oci_digest(embedded),
+                        "container image {:?} has invalid embedded digest",
+                        img.id
+                    );
+                    if !img.digest.is_empty() {
+                        ensure!(
+                            img.digest == embedded,
+                            "container image {:?} digest mismatches reference digest",
+                            img.id
+                        );
+                    }
+                }
+                None => {
+                    split_image_name(&img.reference)?;
+                    ensure!(
+                        is_oci_digest(&img.digest),
+                        "container image {:?} must be digest-pinned (embedded @sha256:... or digest field)",
+                        img.id
+                    );
+                }
+            }
         }
         let migrations = list(&self.migrations);
         ensure!(migrations.len() <= 256, "too many migrations");
@@ -567,10 +851,277 @@ mod tests {
             ">1.0.0-18446744073709551616 <1.0.0-99999999999999999999"
         )
         .unwrap());
-        assert!(!version_in_range(
-            "1.0.0-18446744073709551616",
-            ">1.0.0-18446744073709551617"
+        assert!(
+            !version_in_range("1.0.0-18446744073709551616", ">1.0.0-18446744073709551617").unwrap()
+        );
+    }
+
+    #[test]
+    fn not_after_validation_and_freshness_anti_replay() {
+        let mut mv = base_manifest();
+        mv["published_at"] = "2026-11-01T00:00:00Z".into();
+        mv["expires_at"] = "2026-12-01T00:00:00Z".into();
+        mv["version"] = "2.2.0".into();
+
+        // 1. Valid not_after parses, validates, and round-trips cleanly.
+        mv["not_after"] = "2026-11-15T00:00:00Z".into();
+        let valid = Manifest::parse(&serde_json::to_vec(&mv).unwrap()).expect("valid not_after");
+        assert_eq!(valid.not_after, "2026-11-15T00:00:00Z");
+
+        // Freshness passes at or before not_after, fails strictly after not_after.
+        let before_expiry = DateTime::parse_from_rfc3339("2026-11-15T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let after_expiry = DateTime::parse_from_rfc3339("2026-11-15T00:00:01Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        validate_manifest_freshness(&valid, before_expiry, None, ReleaseTransition::Upgrade)
+            .expect("at exact not_after is still valid");
+        let err =
+            validate_manifest_freshness(&valid, after_expiry, None, ReleaseTransition::Upgrade)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("not_after"), "{err}");
+
+        // Anti-replay: newer or equal installed version passes; strictly older manifest version fails on Upgrade.
+        let older_installed = InstalledRelease {
+            version: Some("2.1.0"),
+            published_at: Some("2026-10-15T00:00:00Z"),
+        };
+        validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&older_installed),
+            ReleaseTransition::Upgrade,
         )
-        .unwrap());
+        .expect("upgrade from older version allowed");
+
+        let same_installed = InstalledRelease {
+            version: Some("2.2.0"),
+            published_at: Some("2026-11-01T00:00:00Z"),
+        };
+        validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&same_installed),
+            ReleaseTransition::Upgrade,
+        )
+        .expect("idempotent same-release apply allowed");
+
+        let newer_installed_ver = InstalledRelease {
+            version: Some("2.3.0"),
+            published_at: Some("2026-10-15T00:00:00Z"),
+        };
+        let err = validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&newer_installed_ver),
+            ReleaseTransition::Upgrade,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("older than installed version"), "{err}");
+
+        let newer_installed_pub = InstalledRelease {
+            version: Some("2.2.0"),
+            published_at: Some("2026-11-02T00:00:00Z"),
+        };
+        let err = validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&newer_installed_pub),
+            ReleaseTransition::Upgrade,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("older than installed release"), "{err}");
+
+        // Rollback explicitly allows older version and older published_at.
+        validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&newer_installed_ver),
+            ReleaseTransition::Rollback,
+        )
+        .expect("explicit rollback allowed for older version");
+        validate_manifest_freshness(
+            &valid,
+            before_expiry,
+            Some(&newer_installed_pub),
+            ReleaseTransition::Rollback,
+        )
+        .expect("explicit rollback allowed for older published_at");
+
+        // 2. Malformed not_after values are rejected.
+        for bad in [
+            "not-a-timestamp",
+            "2026-11-15",
+            "2026-11-15T00:00:00+08:00",
+            "2026-11-15T00:00:00.123Z",
+            "2026-11-15T23:59:60Z",
+        ] {
+            let mut m = mv.clone();
+            m["not_after"] = bad.into();
+            assert!(
+                Manifest::parse(&serde_json::to_vec(&m).unwrap()).is_err(),
+                "expected malformed not_after {bad:?} to fail"
+            );
+        }
+
+        // 3. not_after <= published_at is rejected.
+        for bad in ["2026-11-01T00:00:00Z", "2026-10-31T23:59:59Z"] {
+            let mut m = mv.clone();
+            m["not_after"] = bad.into();
+            let err = Manifest::parse(&serde_json::to_vec(&m).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("not_after must be after published_at"),
+                "bad={bad}: {err}"
+            );
+        }
+
+        // 4. Backward compatibility: omitting not_after omits it from marshaled output.
+        mv.as_object_mut().unwrap().remove("not_after");
+        let legacy = Manifest::parse(&serde_json::to_vec(&mv).unwrap()).unwrap();
+        assert!(legacy.not_after.is_empty());
+        let marshaled = String::from_utf8(legacy.marshal().unwrap()).unwrap();
+        assert!(!marshaled.contains("\"not_after\""));
+    }
+
+    #[test]
+    fn container_image_digest_validation_and_registry_rewrite() {
+        let digest = "sha256:980ff439431df2c773573721ab6da19e15bdc1f049ab7cb80e87470bf174c12f";
+        let egress = format!("docker.io/livekit/egress:v1.13.0@{digest}");
+        assert!(is_oci_digest(digest));
+        assert!(!is_oci_digest("sha256:1234"));
+        assert!(!is_oci_digest(
+            "sha256:980FF439431DF2C773573721AB6DA19E15BDC1F049AB7CB80E87470BF174C12F"
+        ));
+        assert!(!is_oci_digest(
+            "sha512:980ff439431df2c773573721ab6da19e15bdc1f049ab7cb80e87470bf174c12f"
+        ));
+
+        // Rewrite preserves repo, tag, and immutable @sha256:... pin.
+        assert_eq!(
+            rewrite_image_registry(&egress, "harbor.corp.internal").unwrap(),
+            format!("harbor.corp.internal/livekit/egress:v1.13.0@{digest}")
+        );
+        assert_eq!(
+            rewrite_image_registry(&egress, "harbor.corp.internal:8443/mirror/").unwrap(),
+            format!("harbor.corp.internal:8443/mirror/livekit/egress:v1.13.0@{digest}")
+        );
+        // Empty registry prefix keeps original pinned reference unchanged.
+        assert_eq!(rewrite_image_registry(&egress, "").unwrap(), egress);
+        // Implicit docker.io single-segment image expands to library/<name>.
+        assert_eq!(
+            rewrite_image_registry(&format!("alpine:3.20@{digest}"), "reg.local:5000").unwrap(),
+            format!("reg.local:5000/library/alpine:3.20@{digest}")
+        );
+        // Tag-less digest-pinned image works too.
+        assert_eq!(
+            rewrite_image_registry(
+                &format!("registry.cn-hangzhou.aliyuncs.com/funasr_repo/funasr@{digest}"),
+                "mirror.internal/oci"
+            )
+            .unwrap(),
+            format!("mirror.internal/oci/funasr_repo/funasr@{digest}")
+        );
+
+        // Unpinned or invalid-digest images MUST be refused.
+        for bad_img in [
+            "docker.io/livekit/egress:v1.13.0",
+            "docker.io/livekit/egress",
+            "docker.io/livekit/egress@sha256:nothex",
+            "CHANGEME-pin-at-deploy",
+        ] {
+            assert!(
+                rewrite_image_registry(bad_img, "harbor.corp.internal").is_err(),
+                "unpinned image {bad_img:?} must be refused"
+            );
+            assert!(
+                rewrite_image_registry(bad_img, "").is_err(),
+                "unpinned image {bad_img:?} must be refused even without override"
+            );
+        }
+
+        // Malicious or scheme-bearing registry prefixes MUST be refused.
+        for bad_prefix in [
+            "https://harbor.corp.internal",
+            "http://proxy.example/https://docker.io",
+            "user:pass@harbor.corp.internal",
+            "harbor.corp.internal/../escape",
+            "harbor.corp.internal?url=evil",
+            "harbor.corp.internal/UPPER",
+            "harbor.corp.internal:0",
+        ] {
+            assert!(
+                rewrite_image_registry(&egress, bad_prefix).is_err(),
+                "bad registry prefix {bad_prefix:?} must be refused"
+            );
+        }
+
+        // Manifest images validation: valid, mismatched digest, invalid digest, unpinned rewrite refused.
+        let mut mv = base_manifest();
+        mv["images"] = serde_json::json!([
+            {
+                "id": "egress",
+                "reference": egress,
+                "digest": digest
+            },
+            {
+                "id": "funasr",
+                "reference": "registry.cn-hangzhou.aliyuncs.com/funasr_repo/funasr:0.1.13",
+                "digest": digest
+            }
+        ]);
+        let parsed = Manifest::parse(&serde_json::to_vec(&mv).unwrap()).expect("valid images");
+        let imgs = parsed.images.as_ref().unwrap();
+        assert_eq!(
+            imgs[1].with_registry_prefix("harbor.local").unwrap(),
+            format!("harbor.local/funasr_repo/funasr:0.1.13@{digest}")
+        );
+
+        // Invalid digest syntax in manifest is rejected.
+        let mut bad = mv.clone();
+        bad["images"][0]["digest"] = "sha256:bad".into();
+        assert!(Manifest::parse(&serde_json::to_vec(&bad).unwrap()).is_err());
+
+        // Conflicting digest vs embedded digest is rejected.
+        let mut mismatch = mv.clone();
+        mismatch["images"][0]["digest"] = format!("sha256:{}", "b".repeat(64)).into();
+        assert!(Manifest::parse(&serde_json::to_vec(&mismatch).unwrap()).is_err());
+
+        // Unpinned image in manifest (mutable tag only, no digest) MUST fail closed at parse time.
+        let mut unpinned_manifest = mv.clone();
+        unpinned_manifest["images"] = serde_json::json!([
+            {
+                "id": "egress",
+                "reference": "docker.io/livekit/egress:v1.13.0"
+            }
+        ]);
+        let err = Manifest::parse(&serde_json::to_vec(&unpinned_manifest).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be digest-pinned"), "{err}");
+
+        // Out-of-range ports on image registry host MUST be rejected.
+        for bad_port_ref in [
+            format!("reg.local:0/livekit/egress:v1.13.0@{digest}"),
+            format!("reg.local:65536/livekit/egress:v1.13.0@{digest}"),
+        ] {
+            assert!(
+                rewrite_image_registry(&bad_port_ref, "harbor.local").is_err(),
+                "expected bad port ref {bad_port_ref} to fail"
+            );
+        }
+
+        // Unpinned ContainerImage refuses with_registry_prefix.
+        let unpinned = ContainerImage {
+            id: "unpinned".into(),
+            reference: "docker.io/livekit/egress:v1.13.0".into(),
+            digest: String::new(),
+        };
+        assert!(unpinned.with_registry_prefix("harbor.local").is_err());
     }
 }

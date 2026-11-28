@@ -70,6 +70,21 @@ pub struct Artifact {
     pub organization_repack: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContainerImage {
+    #[serde(rename = "id", deserialize_with = "null_default")]
+    pub id: String,
+    #[serde(rename = "reference", deserialize_with = "null_default")]
+    pub reference: String,
+    #[serde(
+        rename = "digest",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub digest: String,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Migration {
@@ -154,6 +169,12 @@ pub struct Manifest {
     pub published_at: String,
     #[serde(rename = "expires_at", deserialize_with = "null_default")]
     pub expires_at: String,
+    #[serde(
+        rename = "not_after",
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "null_default"
+    )]
+    pub not_after: String,
     #[serde(rename = "metadata_version", deserialize_with = "null_default")]
     pub metadata_version: u64,
     #[serde(rename = "previous_version_floor", deserialize_with = "null_default")]
@@ -170,6 +191,8 @@ pub struct Manifest {
     pub schema_to: i64,
     #[serde(rename = "artifacts")]
     pub artifacts: Option<Vec<Artifact>>,
+    #[serde(rename = "images", skip_serializing_if = "empty_list")]
+    pub images: Option<Vec<ContainerImage>>,
     #[serde(rename = "migrations")]
     pub migrations: Option<Vec<Migration>>,
     #[serde(rename = "health_gates", deserialize_with = "null_default")]

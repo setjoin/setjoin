@@ -451,3 +451,91 @@ fn signer_deadline_kills_and_reaps_the_helper() {
         "helper was not reaped"
     );
 }
+
+#[test]
+fn build_supports_not_after_and_expiry_days_and_rejects_invalid_expiry() {
+    let dir = tempfile::Builder::new()
+        .prefix("gofree-rel1-not-after-")
+        .tempdir()
+        .unwrap();
+    let v = vector();
+    let mut m: Value = serde_json::from_str(v["input"]["document"].as_str().unwrap()).unwrap();
+    for a in m["artifacts"].as_array_mut().unwrap() {
+        fs::write(dir.path().join(a["id"].as_str().unwrap()), b"abc").unwrap();
+        a["size"] = 0.into();
+        a["sha256"] = "".into();
+    }
+    for a in m["migrations"].as_array_mut().unwrap() {
+        a["sha256"] = "".into();
+    }
+    fs::write(dir.path().join("draft"), serde_json::to_vec(&m).unwrap()).unwrap();
+
+    // 1. Explicit --not-after emits not_after in manifest and inspect.
+    let out = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
+        .args(["manifest", "build", "--draft"])
+        .arg(dir.path().join("draft"))
+        .arg("--artifacts-dir")
+        .arg(dir.path())
+        .args(["--not-after", "2026-08-20T00:00:00Z", "--output"])
+        .arg(dir.path().join("built-explicit"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built = setjoin_release_format::Manifest::parse(
+        &fs::read(dir.path().join("built-explicit")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(built.not_after, "2026-08-20T00:00:00Z");
+
+    let insp = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
+        .args(["manifest", "inspect", "--manifest"])
+        .arg(dir.path().join("built-explicit"))
+        .output()
+        .unwrap();
+    assert!(insp.status.success());
+    let insp_json: Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(insp_json["notAfter"], "2026-08-20T00:00:00Z");
+
+    // 2. --expiry-days computes published_at + N days.
+    let out = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
+        .args(["manifest", "build", "--draft"])
+        .arg(dir.path().join("draft"))
+        .arg("--artifacts-dir")
+        .arg(dir.path())
+        .args(["--expiry-days", "14", "--output"])
+        .arg(dir.path().join("built-days"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built_days =
+        setjoin_release_format::Manifest::parse(&fs::read(dir.path().join("built-days")).unwrap())
+            .unwrap();
+    assert_eq!(built_days.not_after, "2026-08-15T00:00:00Z");
+
+    // 3. Empty, malformed --not-after and not_after <= published_at are rejected.
+    for bad in [
+        "",
+        "not-a-date",
+        "2026-08-01T00:00:00Z",
+        "2026-07-01T00:00:00Z",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
+            .args(["manifest", "build", "--draft"])
+            .arg(dir.path().join("draft"))
+            .arg("--artifacts-dir")
+            .arg(dir.path())
+            .args(["--not-after", bad, "--output"])
+            .arg(dir.path().join("built-bad"))
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected {bad} to fail");
+    }
+}
