@@ -7,7 +7,7 @@
 //! `AD_SYNC_ENABLED` (the database toggle is never consulted), so the runtime
 //! carries that boolean from the process environment.
 use super::ldap_engine::Res;
-use super::ldap_normalized::{sync_with, Connector, Object};
+use super::ldap_normalized::{sync_with, Connector, FetchError, Object};
 use super::ldap_runtime::{load_env_codec, read_prefixed};
 use super::log_warn_ad as log_warn;
 use setjoin_config_secret::ConfigSecretCodec;
@@ -140,9 +140,9 @@ impl AdRuntime {
             return Ok(None);
         }
         let codec = self.codec().await;
-        // `LIKE 'ad_sync_%'`: the underscores are wildcards, as in Go (#377).
+        // Escape literal `_` so non-AD keys cannot over-match (#159).
         let (domain, bind_dn, password, host, interval) =
-            match read_prefixed(&self.db, &codec, "ad_sync_%").await? {
+            match read_prefixed(&self.db, &codec, "ad\\_sync\\_%").await? {
                 None => {
                     // Go keeps the worker `NewADHandler` built from the environment.
                     let e = &self.env;
@@ -233,18 +233,25 @@ impl AdWorker {
 
     /// Go `DryRun`: bind and read the whole user set, zero database writes.
     pub async fn dry_run(&self) -> Res<i64> {
-        let (users, _) = self.read(0).await?;
+        let (users, _) = self.read(0).await.map_err(|e| e.message)?;
         Ok(users.len() as i64)
     }
 
-    async fn read(&self, cursor: i64) -> Res<(Vec<AdUser>, i64)> {
-        let (mut ldap, endpoint) = self.client.connect().await.map_err(|e| e.to_string())?;
-        endpoint.bind(&mut ldap).await.map_err(|e| e.to_string())?;
+    async fn read(&self, cursor: i64) -> Result<(Vec<AdUser>, i64), FetchError> {
+        let (mut ldap, endpoint) = self
+            .client
+            .connect()
+            .await
+            .map_err(|e| FetchError::unreachable(e.to_string()))?;
+        endpoint
+            .bind(&mut ldap)
+            .await
+            .map_err(FetchError::from_client)?;
         let found = self
             .client
             .search_users(&mut ldap, cursor)
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| FetchError::search(e.to_string()));
         let _ = ldap.unbind().await;
         found
     }
@@ -284,10 +291,10 @@ impl Connector for AdConnector<'_> {
     fn encode_cursor(&self, state: &str) -> String {
         serde_json::json!({"usn": state}).to_string()
     }
-    async fn fetch(&self, before: &str) -> Res<(Vec<Object>, String)> {
+    async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
         let cursor: i64 = before
             .parse()
-            .map_err(|_| "AD cursor is invalid".to_owned())?;
+            .map_err(|_| FetchError::other("AD cursor is invalid".to_owned()))?;
         let (users, max_usn) = self.0.read(cursor).await?;
         let after = max_usn.max(cursor);
         let objects = users

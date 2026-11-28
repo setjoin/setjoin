@@ -599,6 +599,48 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
         let wide =
             serde_json::from_str::<serde_json::Value>(&quarantine::admin_stats(&factory, &global_read).await)?;
         assert!(wide["active"].as_i64().unwrap() >= 2, "org-wide stats lost a row: {wide}");
+        // Wave 3C (#230): quarantine list endpoints return populated items (not {"items":null})
+        // and honor scoped-admin reach even with nullable columns (virus_name = NULL).
+        w.owner
+            .execute(
+                "UPDATE quarantined_messages SET virus_name = NULL WHERE id = $1",
+                &[&own],
+            )
+            .await?;
+        let scoped_list = serde_json::from_str::<serde_json::Value>(
+            &quarantine::admin_list(&factory, &scoped_read, "active", "", 50, 0)
+                .await
+                .map_err(|e| e.message)?,
+        )?;
+        let scoped_ids: Vec<i64> = scoped_list["items"]
+            .as_array()
+            .expect("scoped items array")
+            .iter()
+            .filter_map(|v| v["id"].as_i64())
+            .collect();
+        assert!(
+            scoped_ids.contains(&own),
+            "scoped admin_list missing own item: {scoped_list}"
+        );
+        assert!(
+            !scoped_ids.contains(&foreign),
+            "scoped admin_list leaked foreign item: {scoped_list}"
+        );
+        let global_list = serde_json::from_str::<serde_json::Value>(
+            &quarantine::admin_list(&factory, &global_read, "active", "", 50, 0)
+                .await
+                .map_err(|e| e.message)?,
+        )?;
+        let global_ids: Vec<i64> = global_list["items"]
+            .as_array()
+            .expect("global items array")
+            .iter()
+            .filter_map(|v| v["id"].as_i64())
+            .collect();
+        assert!(
+            global_ids.contains(&own) && global_ids.contains(&foreign),
+            "global admin_list missing expected items: {global_list}"
+        );
         // Release and reject: a foreign row answers like a missing one and stays active.
         let state = |id: i64| {
             let owner = &w.owner;
