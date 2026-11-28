@@ -107,3 +107,113 @@ fn updater_manifest_policy_matches_frozen_go_wrong_keys_and_rollback() {
         }
     }
 }
+
+#[test]
+fn updater_verify_enforces_not_after_and_anti_replay_with_rollback_exemption() {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use setjoin_release_format::Manifest;
+
+    let temp = tempfile::tempdir().unwrap();
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+    ))
+    .unwrap();
+    let mut mv = doc["samples"][0]["manifest"].clone();
+    mv["release_id"] = "rel-not-after-2.1.0".into();
+    mv["version"] = "2.1.0".into();
+    mv["published_at"] = "2026-11-01T00:00:00Z".into();
+    mv["expires_at"] = "2026-12-01T00:00:00Z".into();
+    mv["not_after"] = "2026-11-10T00:00:00Z".into();
+    mv["signing"]["threshold"] = 2.into();
+    mv["signatures"] = Value::Null;
+
+    let k1 = Ed25519KeyPair::from_seed_unchecked(&[31u8; 32]).unwrap();
+    let k2 = Ed25519KeyPair::from_seed_unchecked(&[37u8; 32]).unwrap();
+    let mut manifest = Manifest::parse(&serde_json::to_vec(&mv).unwrap()).unwrap();
+    manifest
+        .sign_with("key-1", |b| Ok(k1.sign(b).as_ref().to_vec()))
+        .unwrap();
+    manifest
+        .sign_with("key-2", |b| Ok(k2.sign(b).as_ref().to_vec()))
+        .unwrap();
+    fs::write(
+        temp.path().join("manifest.json"),
+        manifest.marshal().unwrap(),
+    )
+    .unwrap();
+    let roots = json!({
+        "schema_version": 1,
+        "purpose": "release",
+        "keys": [
+            {"id": "key-1", "algorithm": "ed25519", "public_key": STANDARD_NO_PAD.encode(k1.public_key().as_ref())},
+            {"id": "key-2", "algorithm": "ed25519", "public_key": STANDARD_NO_PAD.encode(k2.public_key().as_ref())}
+        ]
+    });
+    fs::write(temp.path().join("roots.json"), roots.to_string()).unwrap();
+
+    // 1. Fresh (now <= not_after) passes.
+    let ok = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
+        .args(["verify", "--manifest"])
+        .arg(temp.path().join("manifest.json"))
+        .arg("--trust-roots")
+        .arg(temp.path().join("roots.json"))
+        .args(["--now", "2026-11-10T00:00:00Z"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // 2. Expired past not_after (even before expires_at) fails.
+    let expired = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
+        .args(["verify", "--manifest"])
+        .arg(temp.path().join("manifest.json"))
+        .arg("--trust-roots")
+        .arg(temp.path().join("roots.json"))
+        .args(["--now", "2026-11-10T00:00:01Z"])
+        .output()
+        .unwrap();
+    assert!(!expired.status.success());
+    assert!(String::from_utf8_lossy(&expired.stderr).contains("expired"));
+
+    // 3. Older than installed version fails without --rollback...
+    let downgrade = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
+        .args(["verify", "--manifest"])
+        .arg(temp.path().join("manifest.json"))
+        .arg("--trust-roots")
+        .arg(temp.path().join("roots.json"))
+        .args([
+            "--now",
+            "2026-11-05T00:00:00Z",
+            "--installed-version",
+            "2.2.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!downgrade.status.success());
+    assert!(String::from_utf8_lossy(&downgrade.stderr).contains("older than installed"));
+
+    // 4. ...and succeeds when --rollback is explicitly passed.
+    let rollback = Command::new(env!("CARGO_BIN_EXE_setjoin-updater"))
+        .args(["verify", "--manifest"])
+        .arg(temp.path().join("manifest.json"))
+        .arg("--trust-roots")
+        .arg(temp.path().join("roots.json"))
+        .args([
+            "--now",
+            "2026-11-05T00:00:00Z",
+            "--installed-version",
+            "2.2.0",
+            "--rollback",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+}

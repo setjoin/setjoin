@@ -158,15 +158,30 @@ die()  { printf 'ERROR: %s\n' "$1" >&2; exit 1; }
 FORCE=false
 NONINTERACTIVE="${NONINTERACTIVE:-0}"
 PERMISSIVE_DSN="${PERMISSIVE_DSN:-0}"
-for arg in "$@"; do
-  case "$arg" in
+SETJOIN_IMAGE_REGISTRY="${SETJOIN_IMAGE_REGISTRY:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --force) FORCE=true ;;
     --non-interactive|--noninteractive) NONINTERACTIVE=1 ;;
+    --image-registry)
+      shift
+      [ "$#" -gt 0 ] || die "--image-registry requires a registry prefix (host[:port][/path])"
+      SETJOIN_IMAGE_REGISTRY="$1"
+      ;;
+    --image-registry=*)
+      SETJOIN_IMAGE_REGISTRY="${1#--image-registry=}"
+      ;;
     --permissive-dsn)
       die "--permissive-dsn was retired in Release N+1 (#547): Setjoin enforces unconditional fail-closed FORCE RLS with least-privilege roles (setjoin_app / setjoin_worker / setjoin_owner). Remove --permissive-dsn and re-run."
       ;;
   esac
+  shift
 done
+
+if [ -n "$SETJOIN_IMAGE_REGISTRY" ]; then
+  rewrite_pinned_image_registry "$EGRESS_IMAGE" "$SETJOIN_IMAGE_REGISTRY" >/dev/null \
+    || die "invalid SETJOIN_IMAGE_REGISTRY / --image-registry value '$SETJOIN_IMAGE_REGISTRY' — expected host[:port][/path] (digest-pinned images only, never a URL-rewriting proxy)."
+fi
 
 if [ "$PERMISSIVE_DSN" != "0" ]; then
   die "PERMISSIVE_DSN was retired in Release N+1 (#547): Setjoin enforces unconditional fail-closed FORCE RLS with least-privilege roles (setjoin_app / setjoin_worker / setjoin_owner). Unset PERMISSIVE_DSN and re-run."
@@ -706,11 +721,22 @@ info "Container runtime: $CONTAINER_BIN"
 # pinned image, so a re-run must not depend on registry availability (on-prem
 # re-runs behind flaky/offline egress — a live aliyuncs manifest 404 killed a
 # re-run on the 2026-07-16 fresh-VM gate while the image sat locally).
-if "$CONTAINER_BIN" image inspect "$EGRESS_IMAGE" >/dev/null 2>&1; then
+EGRESS_IMAGE_REF="$(rewrite_pinned_image_registry "$EGRESS_IMAGE" "${SETJOIN_IMAGE_REGISTRY:-}")" \
+  || die "EGRESS_IMAGE must remain digest-pinned (@sha256:...) when resolving registry override."
+EGRESS_IMAGE_REGISTRY="${SETJOIN_IMAGE_REGISTRY:-}"
+if "$CONTAINER_BIN" image inspect "$EGRESS_IMAGE_REF" >/dev/null 2>&1; then
   info "Pinned Egress image already present locally (digest-addressed) — skipping pull."
 else
-  info "Pulling pinned Egress image $EGRESS_IMAGE (digest-verified — a MITM'd registry cannot satisfy the digest)…"
-  "$CONTAINER_BIN" pull "$EGRESS_IMAGE" >/dev/null || die "failed to pull $EGRESS_IMAGE — check network access / registry credentials."
+  info "Pulling pinned Egress image $EGRESS_IMAGE_REF (digest-verified — a MITM'd registry cannot satisfy the digest)…"
+  if ! "$CONTAINER_BIN" pull "$EGRESS_IMAGE_REF" >/dev/null; then
+    if [ -n "$SETJOIN_IMAGE_REGISTRY" ] && "$CONTAINER_BIN" pull "$EGRESS_IMAGE" >/dev/null; then
+      info "Mirror registry pull failed for $EGRESS_IMAGE_REF; fell back to canonical digest-pinned origin $EGRESS_IMAGE."
+      EGRESS_IMAGE_REF="$EGRESS_IMAGE"
+      EGRESS_IMAGE_REGISTRY=""
+    else
+      die "failed to pull $EGRESS_IMAGE_REF — check network access / registry credentials."
+    fi
+  fi
 fi
 
 # Meet B3 (Task 16): live captions (setjoin-asr-bot + setjoin-funasr) —
@@ -740,11 +766,22 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
     ( cd "$ROOT/server" && CARGO_TARGET_DIR="$ROOT/server/target" cargo build --release --locked -p setjoin-asrbot )
     install -m 0755 "$ROOT/server/target/release/asrbotd" "$ROOT/server/asrbotd"
   fi
-  if "$CONTAINER_BIN" image inspect "$FUNASR_IMAGE" >/dev/null 2>&1; then
+  FUNASR_IMAGE_REF="$(rewrite_pinned_image_registry "$FUNASR_IMAGE" "${SETJOIN_IMAGE_REGISTRY:-}")" \
+    || die "FUNASR_IMAGE must remain digest-pinned (@sha256:...) when resolving registry override."
+  FUNASR_IMAGE_REGISTRY="${SETJOIN_IMAGE_REGISTRY:-}"
+  if "$CONTAINER_BIN" image inspect "$FUNASR_IMAGE_REF" >/dev/null 2>&1; then
     info "Pinned FunASR image already present locally (digest-addressed) — skipping pull."
   else
-    info "Pulling pinned FunASR image $FUNASR_IMAGE (digest-verified)…"
-    "$CONTAINER_BIN" pull "$FUNASR_IMAGE" >/dev/null || die "failed to pull $FUNASR_IMAGE — check network access / registry credentials."
+    info "Pulling pinned FunASR image $FUNASR_IMAGE_REF (digest-verified)…"
+    if ! "$CONTAINER_BIN" pull "$FUNASR_IMAGE_REF" >/dev/null; then
+      if [ -n "$SETJOIN_IMAGE_REGISTRY" ] && "$CONTAINER_BIN" pull "$FUNASR_IMAGE" >/dev/null; then
+        info "Mirror registry pull failed for $FUNASR_IMAGE_REF; fell back to canonical digest-pinned origin $FUNASR_IMAGE."
+        FUNASR_IMAGE_REF="$FUNASR_IMAGE"
+        FUNASR_IMAGE_REGISTRY=""
+      else
+        die "failed to pull $FUNASR_IMAGE_REF — check network access / registry credentials."
+      fi
+    fi
   fi
   info "Installing the pinned FunASR streaming model (see lib-livekit.sh's honesty-ledger note — companion models are NOT pinned by this leg)…"
   install_funasr_models "$FUNASR_MODELS_DIR"
@@ -1893,12 +1930,12 @@ else
   info "systemd not available — start manually (valkey + SFU + egress + auth first):"
   info "  sudo -u setjoin valkey-server $CONFIG_DIR/valkey.conf"
   info "  sudo -u setjoin $INSTALL_DIR/bin/livekit-server --config $LIVEKIT_YAML"
-  info "  sudo $CONTAINER_BIN run --rm --name setjoin-egress --network=host --cap-add=SYS_ADMIN -v $EGRESS_YAML:/etc/egress.yaml:ro -e EGRESS_CONFIG_FILE=/etc/egress.yaml $EGRESS_IMAGE"
+  info "  sudo $CONTAINER_BIN run --rm --name setjoin-egress --network=host --cap-add=SYS_ADMIN -v $EGRESS_YAML:/etc/egress.yaml:ro -e EGRESS_CONFIG_FILE=/etc/egress.yaml ${EGRESS_IMAGE_REF:-$EGRESS_IMAGE}"
   if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
     # Direct-exec, NOT `bash run_server_2pass.sh` — the wrapper backgrounds
     # the server and exits, killing the container (B3 live gate 2026-07-16);
     # keep this in lockstep with setjoin-funasr.service.template's ExecStart.
-    info "  sudo $CONTAINER_BIN run --rm --name setjoin-funasr -p 127.0.0.1:10096:10095 -v $FUNASR_MODELS_DIR:/workspace/models:ro -e GLOG_minloglevel=2 $FUNASR_IMAGE bash -c 'exec /workspace/FunASR/runtime/websocket/build/bin/funasr-wss-server-2pass --download-model-dir /workspace/models --model-dir damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx --online-model-dir damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online-onnx --vad-dir damo/speech_fsmn_vad_zh-cn-16k-common-vocab8404-onnx --punc-dir damo/punc_ct-transformer_zh-cn-common-vocab272727-onnx --itn-dir thuduj12/fst_itn_zh --lm-dir \"\" --decoder-thread-num \$(nproc) --io-thread-num 1 --model-thread-num 1 --port 10095 --certfile \"\" --keyfile \"\" --hotword /workspace/FunASR/runtime/websocket/hotwords.txt'"
+    info "  sudo $CONTAINER_BIN run --rm --name setjoin-funasr -p 127.0.0.1:10096:10095 -v $FUNASR_MODELS_DIR:/workspace/models:ro -e GLOG_minloglevel=2 ${FUNASR_IMAGE_REF:-$FUNASR_IMAGE} bash -c 'exec /workspace/FunASR/runtime/websocket/build/bin/funasr-wss-server-2pass --download-model-dir /workspace/models --model-dir damo/speech_paraformer-large-vad-punc_asr_nat-zh-cn-16k-common-vocab8404-onnx --online-model-dir damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online-onnx --vad-dir damo/speech_fsmn_vad_zh-cn-16k-common-vocab8404-onnx --punc-dir damo/punc_ct-transformer_zh-cn-common-vocab272727-onnx --itn-dir thuduj12/fst_itn_zh --lm-dir \"\" --decoder-thread-num \$(nproc) --io-thread-num 1 --model-thread-num 1 --port 10095 --certfile \"\" --keyfile \"\" --hotword /workspace/FunASR/runtime/websocket/hotwords.txt'"
     info "  sudo -u setjoin bash -c 'set -a; . $CONFIG_DIR/asrbot.env; exec $INSTALL_DIR/bin/asrbotd'"
   fi
   # Secrets stay OUT of argv: `env $(grep -v '^#' file | xargs)` would put every
