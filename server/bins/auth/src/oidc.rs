@@ -548,6 +548,9 @@ impl AuthServer {
                 Ok(Some(r)) if r.user().is_none() && !r.done() => r,
                 _ => return invalid(),
             };
+            if Self::oidc_reauth_required(&session, &pending).is_some() {
+                return login();
+            }
             let page = format!(
                 "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Authorize sign-in</title></head><body>\n<form method=\"post\" action=\"/auth/oidc/op/complete\">\n<p>Allow <b>{}</b> to sign you in as {}?</p>\n<input type=\"hidden\" name=\"id\" value=\"{}\">\n<input type=\"hidden\" name=\"csrf\" value=\"{}\">\n<button type=\"submit\">Continue</button>\n</form></body></html>\n",
                 html_escape(pending.client()),
@@ -609,7 +612,44 @@ impl AuthServer {
                 )))
                 .unwrap();
         }
+        if let Ok(Some(pending)) = oidc::request(&self.auth_db, id).await {
+            if pending.user().is_none() && !pending.done() {
+                if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
+                    return Self::failure(401, detail, "");
+                }
+            }
+        }
         self.oidc_bind(&method, &session, id).await
+    }
+    fn oidc_reauth_required(
+        session: &setjoin_identity::session::Session,
+        pending: &oidc::Authorization,
+    ) -> Option<&'static str> {
+        let auth_time = session
+            .claims()
+            .get("auth_time")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if pending.prompt().split(' ').any(|p| p == "login") {
+            let created = pending
+                .created_at()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            if auth_time <= 0 || auth_time < created {
+                return Some("fresh authentication required");
+            }
+        }
+        if let Some(max_age) = pending.max_age() {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            if auth_time <= 0 || now.saturating_sub(auth_time) > max_age {
+                return Some("authentication age exceeds max_age");
+            }
+        }
+        None
     }
     async fn oidc_bind(
         &self,
@@ -723,7 +763,13 @@ impl AuthServer {
         let _ = dispatch_grant;
         let reply=async {
             if let Some(error)=form_failure{return Self::oidc_plain(400,&format!("ErrorType=invalid_request Description=cannot parse form Parent={error}"));}
-            if fields.get("max_age").is_some_and(|v|v.parse::<u64>().is_err()){return Self::oidc_plain(400,"ErrorType=invalid_request Description=cannot parse auth request Parent=schema: error converting value for \"max_age\"");}
+            let max_age=match fields.get("max_age"){
+                None=>None,
+                Some(v)=>match v.parse::<u64>().ok().and_then(|n|i64::try_from(n).ok()){
+                    Some(n)=>Some(n),
+                    None=>return Self::oidc_plain(400,"ErrorType=invalid_request Description=cannot parse auth request Parent=schema: error converting value for \"max_age\""),
+                },
+            };
             if get("client_id").is_empty(){return Self::oidc_plain(400,"auth request is missing client_id");}
             if get("redirect_uri").is_empty(){return Self::oidc_plain(400,"auth request is missing redirect_uri");}
             let client=match oidc::client(&self.auth_db,get("client_id")).await{Ok(c)=>c,Err(_)=>return Self::oidc_plain(400,"unable to retrieve client by id")};
@@ -742,7 +788,22 @@ impl AuthServer {
             if !client.public&&get("code_challenge").is_empty()&&!setjoin_identity::mutants::on("oidc-confidential-authorize-no-pkce"){return fail("invalid_request","code_challenge is required: PKCE must be used by every client");}
             if !get("id_token_hint").is_empty()&&!self.oidc_key.as_ref().unwrap().verify(get("id_token_hint")).is_some_and(|c|c["iss"]==format!("https://{}",self.config.oidc_hostname)){return fail("login_required","The id_token_hint is invalid. If you have any questions, you may contact the administrator of the application.");}
             if !get("request").is_empty(){return fail("request_not_supported","");}
-            match oidc::create_request(&self.auth_db,&client,get("redirect_uri"),get("state"),get("nonce"),get("code_challenge"),get("code_challenge_method"),&scopes,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes())).await {
+            // #306: prompt=none must never redirect to an interactive login/consent handoff.
+            if get("prompt").split(' ').any(|p|p=="none") {
+                let session=match self.totp_session(&req){
+                    Ok(s) if s.user()>0=>s,
+                    _=>return fail("login_required","user is not authenticated"),
+                };
+                if let Some(max_age)=max_age {
+                    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                    let auth_time=session.claims().get("auth_time").and_then(Value::as_i64).unwrap_or(0);
+                    if auth_time<=0 || now.saturating_sub(auth_time)>max_age {
+                        return fail("login_required","authentication age exceeds max_age");
+                    }
+                }
+                return fail("consent_required","user consent is required");
+            }
+            match oidc::create_request(&self.auth_db,&client,get("redirect_uri"),get("state"),get("nonce"),get("code_challenge"),get("code_challenge_method"),&scopes,get("prompt"),max_age,setjoin_contracts::ids::OperationId(*uuid::Uuid::new_v4().as_bytes())).await {
                 setjoin_pg::CommandOutcome::Committed(id)=>Self::oidc_redirect(&method,&format!("/auth/oidc/op/complete?id={id}")),
                 setjoin_pg::CommandOutcome::Unknown{operation}=>{let mut r=Self::oidc_plain(500,"unable to save auth request");r.headers_mut().insert("x-operation-id",setjoin_pg::operation_hex(operation).parse().unwrap());r},
                 _=>Self::oidc_plain(500,"unable to save auth request"),

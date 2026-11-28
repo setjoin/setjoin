@@ -3,6 +3,32 @@ use super::*;
 #[derive(Clone)]
 struct ReplaceFlowHeaders;
 impl AuthServer {
+    pub(super) fn rp_providers(&self, req: Request<Body>) -> Response<Body> {
+        let names = self
+            .rp
+            .as_ref()
+            .map(|r| r.provider_names())
+            .unwrap_or_default();
+        let providers: Vec<_> = names
+            .into_iter()
+            .map(|name| json!({ "name": name }))
+            .collect();
+        let text = json!({ "providers": providers }).to_string() + "\n";
+        let mut reply = Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .header("cache-control", "no-store");
+        if req.method() == Method::HEAD {
+            reply = reply.header("content-length", text.len());
+        }
+        reply
+            .body(body(if req.method() == Method::HEAD {
+                String::new()
+            } else {
+                text
+            }))
+            .unwrap()
+    }
     pub(super) async fn rp_login(&self, req: Request<Body>) -> Response<Body> {
         // Lax (#548): the IdP's redirect to the callback is a cross-site top-level GET, which a
         // browser does not send SameSite=Strict cookies on. State, nonce and PKCE bind the callback.
@@ -20,8 +46,14 @@ impl AuthServer {
             return Self::not_found();
         };
         let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
-        let provider = query.get("provider").map_or("", String::as_str);
-        let Some(provider) = registry.provider(provider) else {
+        let requested = query.get("provider").map_or("", String::as_str);
+        // #331: when only one OIDC provider is configured, omit ?provider= defaults to it.
+        let provider = if requested.is_empty() {
+            registry.single_provider()
+        } else {
+            registry.provider(requested)
+        };
+        let Some(provider) = provider else {
             return Self::failure(400, "unknown OIDC provider", req.uri().path());
         };
         let flow = match provider.authorization() {
@@ -43,21 +75,32 @@ impl AuthServer {
         if matches!(req.method(), &Method::GET | &Method::HEAD) {
             reply = reply.header("content-type", "text/html; charset=utf-8");
         }
+        let secure = if self.totp_secure(&req) {
+            "; Secure"
+        } else {
+            ""
+        };
         for (name, value) in [
             ("oidc_state", flow.state),
             ("oidc_nonce", flow.nonce),
             ("oidc_provider", flow.provider),
             ("oidc_verifier", flow.verifier),
         ] {
-            let value = format!(
-                "{name}={value}; Max-Age=600; HttpOnly{}; SameSite={site}",
-                if self.totp_secure(&req) {
-                    "; Secure"
-                } else {
-                    ""
-                }
-            );
+            let value = format!("{name}={value}; Max-Age=600; HttpOnly{secure}; SameSite={site}");
             reply = reply.header("set-cookie", value);
+        }
+        if let Some(target) = query
+            .get("return_to")
+            .or_else(|| query.get("continue"))
+            .and_then(|raw| setjoin_identity::rp::safe_return_to(raw))
+        {
+            let encoded =
+                percent_encoding::utf8_percent_encode(&target, percent_encoding::NON_ALPHANUMERIC)
+                    .to_string();
+            reply = reply.header(
+                "set-cookie",
+                format!("oidc_return_to={encoded}; Max-Age=600; HttpOnly{secure}; SameSite={site}"),
+            );
         }
         reply
             .body(body(if req.method() != Method::GET {
@@ -268,6 +311,34 @@ impl AuthServer {
                 .await
             }
         };
+        let response = if response.status() == 200 {
+            // #331: redirect browser callbacks to an allowlisted same-origin path
+            // (default /apps) with the HttpOnly session cookie set and no raw tokens in body.
+            let target = cookie_value(req.headers(), "oidc_return_to")
+                .and_then(|raw| {
+                    percent_encoding::percent_decode_str(&raw)
+                        .decode_utf8()
+                        .ok()
+                        .map(|s| s.into_owned())
+                })
+                .and_then(|decoded| setjoin_identity::rp::safe_return_to(&decoded))
+                .unwrap_or_else(|| "/apps".to_owned());
+            let mut redirect = Response::builder()
+                .status(303)
+                .header("location", target)
+                .header("cache-control", "no-store")
+                .body(body(""))
+                .unwrap();
+            for value in response.headers().get_all("set-cookie") {
+                redirect.headers_mut().append("set-cookie", value.clone());
+            }
+            if response.extensions().get::<ReplaceFlowHeaders>().is_some() {
+                redirect.extensions_mut().insert(ReplaceFlowHeaders);
+            }
+            redirect
+        } else {
+            response
+        };
         self.rp_clear(response, &req, true)
     }
 }
@@ -302,19 +373,25 @@ impl AuthServer {
         } else {
             "Lax"
         };
+        let secure = if self.totp_secure(req) {
+            "; Secure"
+        } else {
+            ""
+        };
         for name in names {
             reply.headers_mut().append(
                 "set-cookie",
-                format!(
-                    "{name}=; Max-Age=0; HttpOnly{}; SameSite={site}",
-                    if self.totp_secure(req) {
-                        "; Secure"
-                    } else {
-                        ""
-                    }
-                )
-                .parse()
-                .unwrap(),
+                format!("{name}=; Max-Age=0; HttpOnly{secure}; SameSite={site}")
+                    .parse()
+                    .unwrap(),
+            );
+        }
+        if cookie_value(req.headers(), "oidc_return_to").is_some() {
+            reply.headers_mut().append(
+                "set-cookie",
+                format!("oidc_return_to=; Max-Age=0; HttpOnly{secure}; SameSite={site}")
+                    .parse()
+                    .unwrap(),
             );
         }
         for value in existing {
@@ -695,7 +772,9 @@ impl AuthServer {
     }
     pub(super) fn rp_namespace(req: Request<Body>) -> Response<Body> {
         let allow = match req.uri().path() {
-            "/auth/oidc/login" | "/auth/oidc/callback" => Some("GET, HEAD"),
+            "/auth/oidc/login" | "/auth/oidc/callback" | "/auth/oidc/providers" => {
+                Some("GET, HEAD")
+            }
             "/auth/oidc/link" => Some("POST"),
             // GET only: a HEAD must not spend the one-use held assertion (#547).
             "/auth/oidc/link/complete" => Some("GET"),

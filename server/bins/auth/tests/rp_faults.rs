@@ -382,7 +382,7 @@ async fn n7_sso_guest_scope() -> Result<(), Err> {
         install_counting_guest(&env.c, "RETURN false;").await?;
         let before = sso_effects(&env.c, a.user).await?;
         let (status, headers, raw) = sso_once(&env, &email, "guest353-n7-subject").await?;
-        if status != 302 && status != 200 {
+        if status != 303 && status != 302 && status != 200 {
             return Err(format!("member SSO status {status}: {raw}").into());
         }
         let jar = flows::cookies(&headers);
@@ -523,7 +523,7 @@ async fn failclosed_sso_risk() -> Result<(), Err> {
             return Err(format!("refused SSO left token/session rows: {before:?} -> {after:?}").into());
         }
         let (status, headers, raw) = sso_once(&env, &email, "failclosed-rp-subject").await?;
-        if status != 302 && status != 200 {
+        if status != 303 && status != 302 && status != 200 {
             return Err(format!("control SSO status {status}: {raw}").into());
         }
         flows::cookies(&headers).get("access_token").filter(|v| !v.is_empty()).ok_or("control SSO set no access cookie")?;

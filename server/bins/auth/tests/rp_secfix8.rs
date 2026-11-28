@@ -395,14 +395,14 @@ async fn the_first_group_grant_records_provider_provenance_so_an_idp_removal_rev
         (row.get::<_, bool>(0), row.get::<_, bool>(1))
     };
     let first = w.callback(json!({})).await;
-    assert_eq!(first.0, 200, "{}", first.2);
+    assert_eq!(first.0, 303, "{}", first.2);
     assert_eq!(
         probe().await,
         (true, true),
         "the first grant must carry provenance"
     );
     let second = w.callback(json!({"groups": []})).await;
-    assert_eq!(second.0, 200, "{}", second.2);
+    assert_eq!(second.0, 303, "{}", second.2);
     assert_eq!(
         probe().await,
         (false, false),
@@ -417,7 +417,7 @@ async fn a_successful_callback_clears_the_flow_cookies_normalized_or_not() {
         let _serial = SERIAL.lock().await;
         let w = World::start(normalized, false).await;
         let (status, headers, text) = w.callback(json!({})).await;
-        assert_eq!(status, 200, "{text}");
+        assert_eq!(status, 303, "{text}");
         let cookies = headers["set-cookie"]
             .as_array()
             .unwrap()

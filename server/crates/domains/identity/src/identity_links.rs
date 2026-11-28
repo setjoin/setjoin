@@ -68,9 +68,9 @@ pub async fn list(exec: &AuthDb, session: &Session) -> Result<Value, StatementFa
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(session.user()) else {
         return Ok(json!([]));
     };
-    // Frozen Go ignores a late Rows.Err; a Scan/type failure is still fatal.
+    // Fail closed on any row-iteration or decode failure (#315).
     let rows = exec
-        .read_user_scoped_iterated_contract(
+        .read_user_scoped_contract(
             actor,
             &crate::sql::IDENTITY_LINKS_L69,
             &[(&session.user(), Type::INT8)],

@@ -163,7 +163,7 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")]).await.unwrap();
     c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG]).await.unwrap();
     c.execute(
-        "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES($1,$2,$3,'https://ignored.invalid/sso',pgp_sym_encrypt($4,$5),$6,'https://ignored.invalid/acs','[]')",
+        "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES($1,$2,$3,'',pgp_sym_encrypt($4,$5),$6,'','[]')",
         &[&REG, &entity, &metadata, &pem, &flows::ENC, &format!("http://127.0.0.1:{sp_port}/saml/metadata")],
     )
     .await

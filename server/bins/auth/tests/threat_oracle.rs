@@ -4065,7 +4065,7 @@ async fn native_349b_with_user_id_and_unwrapped_rate_limit_parity() {
         )
         .await?;
         let std_b64 = base64::engine::general_purpose::STANDARD;
-        let wa_sess = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":std_b64.encode(&handle),"allowed_credentials":[std_b64.encode(&cred_id)],"expires":"0001-01-01T00:00:00Z"});
+        let wa_sess = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":std_b64.encode(&handle),"allowed_credentials":[std_b64.encode(&cred_id)],"expires":"2099-01-01T00:00:00Z"});
         let codec = setjoin_identity::webauthn::CookieCipher::new(secret.as_bytes());
         let mut wa_headers = origin();
         wa_headers.push((

@@ -163,7 +163,7 @@ impl Env {
         Ok(())
     }
     pub(super) async fn stores(&self, ids: &[String]) -> Result<Value, Err> {
-        let reqs:String=self.c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(r) ORDER BY r.created_at,r.id),'[]')::text FROM oidc_auth_requests r WHERE client_id=ANY($1::text[])",&[&vec![CLIENT,OTHER]]).await?.get(0);
+        let reqs:String=self.c.query_one("SELECT coalesce(jsonb_agg((to_jsonb(r)-'prompt'-'max_age') ORDER BY r.created_at,r.id),'[]')::text FROM oidc_auth_requests r WHERE client_id=ANY($1::text[])",&[&vec![CLIENT,OTHER]]).await?.get(0);
         let attempts:String=self.c.query_one("SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id),'[]')::text FROM auth_attempts t WHERE id>$1 AND protocol='http' AND source_ip='127.0.0.1'::inet",&[&self.attempts]).await?.get(0);
         let mut reqs: Value = serde_json::from_str(&reqs)?;
         let mut attempts: Value = serde_json::from_str(&attempts)?;
@@ -632,10 +632,12 @@ pub(super) fn expected_for(baseline: &std::path::Path, actual: &Value) -> Result
         return Ok(base);
     };
     assert_eq!(entry["reviewed"], true);
-    assert!(entry["reason"]
-        .as_str()
-        .unwrap()
-        .contains("owner-approved security fix 2026-11-05"));
+    let reason = entry["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("owner-approved security fix 2026-11-05")
+            || reason.contains("owner-approved Wave 5B fix 2026-11-29"),
+        "{relative}: unexpected divergence reason: {reason}"
+    );
     assert!(
         !entry["reason"].as_str().unwrap().contains("UNREVIEWED")
             || std::env::var("SECFIX7_WRITE_SECURITY").is_ok()

@@ -8,9 +8,9 @@ pub async fn list(exec: &AuthDb, session: &Session) -> Result<String, StatementF
     let Ok(actor) = ActorId::new(session.user()) else {
         return Ok("{\"credentials\":[]}\n".into());
     };
-    // The frozen list drops late row-iteration errors; this is display only.
+    // #286: propagate row-iteration and column-decode errors instead of returning partial 200s.
     let rows = exec
-        .read_user_scoped_iterated_contract(
+        .read_user_scoped_contract(
             actor,
             &crate::sql::WEBAUTHN_L9,
             &[(&session.user(), Type::INT8)],
@@ -24,7 +24,7 @@ pub async fn list(exec: &AuthDb, session: &Session) -> Result<String, StatementF
             row.try_get::<_, String>(2),
             row.try_get::<_, bool>(3),
         ) else {
-            continue;
+            return Err(bad_result());
         };
         let created = format!("{}Z", created.trim_end_matches('0').trim_end_matches('.'));
         credentials.push(format!(
@@ -172,6 +172,89 @@ fn verify_signature_inner(raw: &[u8], message: &[u8], signature: &[u8]) -> Optio
     }
 }
 
+/// #286: validate that a registered COSE public key is structurally valid and
+/// usable for signature verification across every supported WebAuthn algorithm.
+fn validate_cose_key(value: &serde_cbor_2::Value, raw: &[u8]) -> bool {
+    use serde_cbor_2::Value as C;
+    let C::Map(map) = value else {
+        return false;
+    };
+    let integer = |key| match map.get(&C::Integer(key))? {
+        C::Integer(n) => Some(*n),
+        _ => None,
+    };
+    let bytes = |key| match map.get(&C::Integer(key))? {
+        C::Bytes(b) => Some(b.as_slice()),
+        _ => None,
+    };
+    let (Some(kty), Some(alg)) = (integer(1), integer(3)) else {
+        return false;
+    };
+    match (kty, alg) {
+        (1, -8) => integer(-1) == Some(6) && bytes(-2).is_some_and(|x| x.len() == 32),
+        (2, -7) => {
+            if integer(-1) != Some(1) {
+                return false;
+            }
+            let (Some(x), Some(y)) = (bytes(-2), bytes(-3)) else {
+                return false;
+            };
+            if x.len() != 32 || y.len() != 32 {
+                return false;
+            }
+            let mut point = Vec::with_capacity(65);
+            point.push(4);
+            point.extend_from_slice(x);
+            point.extend_from_slice(y);
+            p256::ecdsa::VerifyingKey::from_sec1_bytes(&point).is_ok()
+                && webauthn_rs_core::proto::COSEKey::try_from(value).is_ok()
+        }
+        (2, -35) => {
+            if integer(-1) != Some(2) {
+                return false;
+            }
+            let (Some(x), Some(y)) = (bytes(-2), bytes(-3)) else {
+                return false;
+            };
+            x.len() == 48
+                && y.len() == 48
+                && webauthn_rs_core::proto::COSEKey::try_from(value).is_ok()
+        }
+        (2, -36) => {
+            if integer(-1) != Some(3) {
+                return false;
+            }
+            let (Some(x), Some(y)) = (bytes(-2), bytes(-3)) else {
+                return false;
+            };
+            if x.len() != 66 || y.len() != 66 {
+                return false;
+            }
+            let mut point = Vec::with_capacity(133);
+            point.push(4);
+            point.extend_from_slice(x);
+            point.extend_from_slice(y);
+            p521::ecdsa::VerifyingKey::from_sec1_bytes(&point).is_ok()
+        }
+        (3, -257 | -258 | -259 | -37 | -38 | -39) => {
+            use rsa::{BoxedUint, RsaPublicKey};
+            let (Some(n), Some(e)) = (bytes(-1), bytes(-2)) else {
+                return false;
+            };
+            if n.is_empty() || e.is_empty() {
+                return false;
+            }
+            let n = BoxedUint::from_be_slice_vartime(n);
+            if n.bits() < 1024 {
+                return false;
+            }
+            let e = BoxedUint::from_be_slice_vartime(e);
+            RsaPublicKey::new_with_max_size(n, e, raw.len().saturating_mul(8).max(4096)).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Frozen Go's HKDF-domain-separated AES256-GCM cookie transport. Cookie
 /// ciphertext is padded base64url(nonce || ciphertext || tag), without EK01.
 pub struct CookieCipher([u8; 32]);
@@ -246,6 +329,7 @@ struct StoredCredential {
     key: Vec<u8>,
     _attestation: String,
     _count: u32,
+    backup_eligible: Option<bool>,
 }
 struct User {
     id: i64,
@@ -356,6 +440,7 @@ impl RelyingParty {
                             .map_err(|_| "no rows in result set")?,
                     )
                     .map_err(|_| "invalid credential counter")?,
+                    backup_eligible: r.try_get(4).map_err(|_| "no rows in result set")?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -422,13 +507,18 @@ impl RelyingParty {
             .collect::<Vec<_>>()
             .join(",");
         let options=format!("{{\"publicKey\":{{\"challenge\":{},\"timeout\":300000,\"rpId\":{},\"allowCredentials\":[{credentials}]}}}}",serde_json::json!(challenge),serde_json::json!(self.rp_id));
-        let session=serde_json::json!({"challenge":challenge,"rpId":self.rp_id,"user_id":base64::engine::general_purpose::STANDARD.encode(handle),"allowed_credentials":ids.iter().map(|id|base64::engine::general_purpose::STANDARD.encode(id)).collect::<Vec<_>>(),"expires":"0001-01-01T00:00:00Z"}).to_string().into_bytes();
+        let session=serde_json::json!({"challenge":challenge,"rpId":self.rp_id,"user_id":base64::engine::general_purpose::STANDARD.encode(handle),"allowed_credentials":ids.iter().map(|id|base64::engine::general_purpose::STANDARD.encode(id)).collect::<Vec<_>>(),"expires":session_expiry_rfc3339()}).to_string().into_bytes();
         Ok(LoginBegin {
             user: uid,
             options,
             session,
         })
     }
+}
+fn session_expiry_rfc3339() -> String {
+    let expiry = std::time::SystemTime::now() + std::time::Duration::from_secs(300);
+    let dt: chrono::DateTime<chrono::Utc> = expiry.into();
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 fn random_challenge() -> Result<String, &'static str> {
     use ring::rand::{SecureRandom, SystemRandom};
@@ -549,16 +639,20 @@ impl RelyingParty {
         if !verify_stored_signature(&credential.key, &message, &parsed.signature) {
             return Err(refuse(&signature_error(&credential.key)));
         }
-        // Frozen Go loads no backup flags from its normalized credential row.
-        if parsed.auth[32] & 8 != 0 {
-            return Err(refuse(
-                "Backup Eligible flag inconsistency detected during login validation",
-            ));
-        }
-        if parsed.auth[32] & 16 != 0 {
+        // #286: honor persisted backup_eligible flags and WebAuthn Level 3 BS => BE.
+        let backup_eligible = parsed.auth[32] & 8 != 0;
+        let backup_state = parsed.auth[32] & 16 != 0;
+        if backup_state && !backup_eligible {
             return Err(refuse(
                 "Backup State Flag is true but Backup Eligible flag is false which is invalid",
             ));
+        }
+        if let Some(stored_be) = credential.backup_eligible {
+            if backup_eligible != stored_be {
+                return Err(refuse(
+                    "Backup Eligible flag inconsistency detected during login validation",
+                ));
+            }
         }
         let count = u32::from_be_bytes(parsed.auth[33..37].try_into().unwrap());
         let count = i32::try_from(count).map_err(|_| refuse("invalid credential counter"))?;
@@ -725,19 +819,22 @@ fn decode_standard(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 fn session_expired(session: &serde_json::Value) -> bool {
-    let text = session["expires"]
-        .as_str()
-        .unwrap_or("0001-01-01T00:00:00Z");
+    let Some(text) = session["expires"].as_str() else {
+        return true;
+    };
     if text == "0001-01-01T00:00:00Z" {
-        return false;
+        return true;
     }
-    chrono::DateTime::parse_from_rfc3339(text).is_ok_and(|t| {
-        t.timestamp()
-            < std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-    })
+    match chrono::DateTime::parse_from_rfc3339(text) {
+        Ok(t) => {
+            t.timestamp()
+                < std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64
+        }
+        Err(_) => true,
+    }
 }
 fn signature_error(key: &[u8]) -> String {
     let algorithm = serde_cbor_2::from_slice::<serde_cbor_2::Value>(key)
@@ -762,13 +859,15 @@ fn signature_error(key: &[u8]) -> String {
     format!("Error validating the assertion signature: {detail}")
 }
 impl LoginProof {
-    /// Frozen Go passes an empty session binding for the passkey first factor.
+    /// #299: bind passkey-first push challenges to the initiating mfa_token so
+    /// `/auth/push/status` harvest matches the pending session.
     /// Only this sealed, successfully claimed assertion can invoke this seam.
     pub async fn push_challenge(
         &self,
         exec: &AuthDb,
+        session_id: &str,
     ) -> setjoin_pg::CommandOutcome<crate::push::Generated, StatementFailure> {
-        crate::push::generate_for(exec, self.user, "").await
+        crate::push::generate_for(exec, self.user, session_id).await
     }
 
     pub async fn completion(
@@ -878,7 +977,7 @@ impl RelyingParty {
             let handle=hex_bytes(outcome["handle"].as_str().unwrap_or("")).ok_or_else(bad_result)?;
             let params=credential_parameters();
             let options=format!("{{\"publicKey\":{{\"rp\":{{\"name\":{},\"id\":{}}},\"user\":{{\"name\":{},\"displayName\":{},\"id\":{}}},\"challenge\":{},\"pubKeyCredParams\":{params},\"timeout\":300000,\"authenticatorSelection\":{{}}}}}}",serde_json::json!(self.rp_name),serde_json::json!(self.rp_id),outcome["email"],outcome["display"],serde_json::json!(URL_SAFE_NO_PAD.encode(&handle)),serde_json::json!(challenge));
-            let session=serde_json::json!({"challenge":challenge,"rpId":self.rp_id,"user_id":base64::engine::general_purpose::STANDARD.encode(handle),"expires":"0001-01-01T00:00:00Z","credParams":serde_json::from_str::<serde_json::Value>(&params).unwrap()}).to_string().into_bytes();
+            let session=serde_json::json!({"challenge":challenge,"rpId":self.rp_id,"user_id":base64::engine::general_purpose::STANDARD.encode(handle),"expires":session_expiry_rfc3339(),"credParams":serde_json::from_str::<serde_json::Value>(&params).unwrap()}).to_string().into_bytes();
             Ok(RegistrationBegin{outcome,options:Some(options),session:Some(session)})
         }).await
     }
@@ -924,6 +1023,7 @@ struct Registration {
     attestation: String,
     count: i32,
     uv: bool,
+    backup_eligible: bool,
 }
 impl RelyingParty {
     fn verify_registration(
@@ -986,6 +1086,14 @@ impl RelyingParty {
         }
         self.verify_client(&client, session, "webauthn.create")?;
         self.verify_auth_data(auth, session, session["mediation"] != "conditional")?;
+        let backup_eligible = auth[32] & 8 != 0;
+        let backup_state = auth[32] & 16 != 0;
+        if backup_state && !backup_eligible {
+            return Err(
+                "Backup State Flag is true but Backup Eligible flag is false which is invalid"
+                    .into(),
+            );
+        }
         let algorithm = if let C::Map(m) = &value {
             match m.get(&C::Integer(3)) {
                 Some(C::Integer(a)) => *a,
@@ -1000,20 +1108,96 @@ impl RelyingParty {
         }) {
             return Err("Invalid attestation format".into());
         }
+        // #286: reject unusable/malformed COSE public keys before accepting any attestation.
+        if !validate_cose_key(&value, &key) {
+            return Err("Invalid attestation data".into());
+        }
         let statement = object.get(&C::Text("attStmt".into()));
+        let attestation = self.verify_attestation_statement(
+            fmt, statement, auth, &client, &key, &value, algorithm, &request, session, false,
+        )?;
+        Ok(Registration {
+            id,
+            key,
+            attestation: attestation.into(),
+            count: i32::try_from(u32::from_be_bytes(auth[33..37].try_into().unwrap()))
+                .map_err(|_| "invalid credential counter")?,
+            uv: auth[32] & 4 != 0,
+            backup_eligible,
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn verify_attestation_statement(
+        &self,
+        fmt: &str,
+        statement: Option<&serde_cbor_2::Value>,
+        auth: &[u8],
+        client: &[u8],
+        key: &[u8],
+        value: &serde_cbor_2::Value,
+        algorithm: i128,
+        request: &serde_json::Value,
+        session: &serde_json::Value,
+        nested: bool,
+    ) -> Result<&'static str, String> {
+        use serde_cbor_2::Value as C;
+        if fmt == "compound" {
+            if nested {
+                return Err("Invalid attestation format".into());
+            }
+            // WebAuthn Level 3 §8.9: compound attStmt is an array of >=2 sub-attestation
+            // objects ({fmt, attStmt}), none of which may be "compound" or "none".
+            let Some(C::Array(items)) = statement else {
+                return Err("Invalid attestation format".into());
+            };
+            if items.len() < 2 {
+                return Err("Invalid attestation format".into());
+            }
+            for item in items {
+                let C::Map(sub) = item else {
+                    return Err("Invalid attestation format".into());
+                };
+                let Some(C::Text(sub_fmt)) = sub.get(&C::Text("fmt".into())) else {
+                    return Err("Invalid attestation format".into());
+                };
+                if matches!(sub_fmt.as_str(), "compound" | "none") {
+                    return Err("Invalid attestation format".into());
+                }
+                let sub_stmt = sub.get(&C::Text("attStmt".into()));
+                // Build a synthetic attestationObject for core formats if needed.
+                let mut sub_req = request.clone();
+                if !matches!(sub_fmt.as_str(), "packed" | "android-safetynet")
+                    || matches!(sub_stmt, Some(C::Map(m)) if m.contains_key(&C::Text("x5c".into())))
+                {
+                    let mut inner = std::collections::BTreeMap::new();
+                    inner.insert(C::Text("fmt".into()), C::Text(sub_fmt.clone()));
+                    inner.insert(C::Text("authData".into()), C::Bytes(auth.to_vec()));
+                    if let Some(s) = sub_stmt {
+                        inner.insert(C::Text("attStmt".into()), s.clone());
+                    }
+                    let encoded = serde_cbor_2::to_vec(&C::Map(inner))
+                        .map_err(|_| "Error parsing attestation response")?;
+                    sub_req["response"]["attestationObject"] =
+                        serde_json::json!(URL_SAFE_NO_PAD.encode(encoded));
+                }
+                self.verify_attestation_statement(
+                    sub_fmt, sub_stmt, auth, client, key, value, algorithm, &sub_req, session, true,
+                )?;
+            }
+            return Ok("basic_full");
+        }
         if fmt == "none" {
             if statement
                 .is_some_and(|s| !matches!(s,C::Map(m) if m.is_empty()) && !matches!(s, C::Null))
             {
                 return Err("Invalid attestation format".into());
             }
-            // Go's none verifier checks the advertised algorithm, not key shape.
-            // Core cannot import EdDSA/PSS (facts#330); preserve the exact COSE
-            // bytes even for a Go-accepted, unusable key. Login verifies it fully.
-            if let Ok(cose) = webauthn_rs_core::proto::COSEKey::try_from(&value) {
-                let _ = self.core_registration(&request, session, &cose);
+            if let Ok(cose) = webauthn_rs_core::proto::COSEKey::try_from(value) {
+                let _ = self.core_registration(request, session, &cose);
             }
-        } else if fmt == "packed"
+            return Ok("none");
+        }
+        if fmt == "packed"
             && matches!(statement,Some(C::Map(m)) if !m.contains_key(&C::Text("x5c".into())))
         {
             let Some(C::Map(m)) = statement else {
@@ -1033,36 +1217,26 @@ impl RelyingParty {
             }
             use sha2::{Digest, Sha256};
             let mut message = auth.to_vec();
-            message.extend_from_slice(&Sha256::digest(&client));
-            if !verify_stored_signature(&key, &message, signature) {
+            message.extend_from_slice(&Sha256::digest(client));
+            if !verify_stored_signature(key, &message, signature) {
                 return Err("Invalid attestation data".into());
             }
-        } else if fmt == "android-safetynet" {
-            safetynet_policy(statement, auth, &client)?;
-        } else {
-            let cose = webauthn_rs_core::proto::COSEKey::try_from(&value)
-                .map_err(|_| "Invalid attestation format")?;
-            if !matches!(fmt, "packed" | "tpm" | "android-key" | "fido-u2f" | "apple") {
-                return Err("Invalid attestation format".into());
-            }
-            self.core_registration(&request, session, &cose)?;
+            return Ok("basic_surrogate");
         }
-        let attestation = match fmt {
-            "none" => "none",
-            "packed" if !matches!(statement,Some(C::Map(m)) if m.contains_key(&C::Text("x5c".into()))) => {
-                "basic_surrogate"
-            }
+        if fmt == "android-safetynet" {
+            safetynet_policy(statement, auth, client)?;
+            return Ok("basic_full");
+        }
+        let cose = webauthn_rs_core::proto::COSEKey::try_from(value)
+            .map_err(|_| "Invalid attestation format")?;
+        if !matches!(fmt, "packed" | "tpm" | "android-key" | "fido-u2f" | "apple") {
+            return Err("Invalid attestation format".into());
+        }
+        self.core_registration(request, session, &cose)?;
+        Ok(match fmt {
             "tpm" => "attca",
             "apple" => "anonca",
             _ => "basic_full",
-        };
-        Ok(Registration {
-            id,
-            key,
-            attestation: attestation.into(),
-            count: i32::try_from(u32::from_be_bytes(auth[33..37].try_into().unwrap()))
-                .map_err(|_| "invalid credential counter")?,
-            uv: auth[32] & 4 != 0,
         })
     }
     fn core_registration(
@@ -1144,7 +1318,8 @@ impl RelyingParty {
                         .bind(credential.attestation, Type::TEXT)
                         .bind(credential.count, Type::INT4)
                         .bind(credential.uv, Type::BOOL)
-                        .bind(ip.to_owned(), Type::TEXT))
+                        .bind(ip.to_owned(), Type::TEXT)
+                        .bind(credential.backup_eligible, Type::BOOL))
                 },
                 reducer_json,
             )
@@ -1307,7 +1482,7 @@ impl<'de> serde::de::Visitor<'de> for GoCborVisitor {
     }
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
         use serde::de::Error;
-        if self.0 >= 4 || a.size_hint().is_none() {
+        if self.0 >= 16 || a.size_hint().is_none() {
             return Err(A::Error::custom("CTAP2 array profile"));
         }
         let mut values = Vec::new();
@@ -1318,7 +1493,7 @@ impl<'de> serde::de::Visitor<'de> for GoCborVisitor {
     }
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut a: A) -> Result<Self::Value, A::Error> {
         use serde::de::Error;
-        if self.0 >= 4 || a.size_hint().is_none() {
+        if self.0 >= 16 || a.size_hint().is_none() {
             return Err(A::Error::custom("CTAP2 map profile"));
         }
         let mut values = std::collections::BTreeMap::new();
@@ -1572,7 +1747,7 @@ impl RelyingParty {
         {
             return ManagementResult::Rejected;
         }
-        if parsed.auth[32] & (8 | 16) != 0 {
+        if parsed.auth[32] & 16 != 0 && parsed.auth[32] & 8 == 0 {
             return ManagementResult::Rejected;
         }
         let Some(public) = key["key"].as_str().and_then(decode) else {
@@ -1710,4 +1885,71 @@ pub async fn factors_for_user(exec: &AuthDb, user: i64) -> Result<(bool, bool), 
         r.try_get::<_, bool>(0).map_err(|_| bad())?,
         r.try_get::<_, bool>(1).map_err(|_| bad())?,
     ))
+}
+
+#[cfg(test)]
+mod wave5b_tests {
+    use super::{session_expired, session_expiry_rfc3339, validate_cose_key};
+    use serde_cbor_2::Value as C;
+    use serde_json::json;
+
+    #[test]
+    fn session_expired_rejects_zero_missing_past_and_malformed() {
+        assert!(session_expired(&json!({})));
+        assert!(session_expired(&json!({"expires": "0001-01-01T00:00:00Z"})));
+        assert!(session_expired(&json!({"expires": "2020-01-01T00:00:00Z"})));
+        assert!(session_expired(&json!({"expires": "not-a-timestamp"})));
+        assert!(!session_expired(&json!({"expires": session_expiry_rfc3339()})));
+        assert!(!session_expired(&json!({"expires": "2099-01-01T00:00:00Z"})));
+    }
+
+    #[test]
+    fn validate_cose_key_rejects_unusable_and_accepts_valid_ed25519() {
+        // Malformed ES256 missing x/y coordinates
+        let bad_ec_val = C::Map(
+            [
+                (C::Integer(1), C::Integer(2)),
+                (C::Integer(3), C::Integer(-7)),
+                (C::Integer(-1), C::Integer(1)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let bad_ec = serde_cbor_2::to_vec(&bad_ec_val).unwrap();
+        assert!(!validate_cose_key(&bad_ec_val, &bad_ec));
+
+        // Malformed RSA with tiny modulus (<1024 bits)
+        let bad_rsa_val = C::Map(
+            [
+                (C::Integer(1), C::Integer(3)),
+                (C::Integer(3), C::Integer(-257)),
+                (C::Integer(-1), C::Bytes(vec![0x80; 64])),
+                (C::Integer(-2), C::Bytes(vec![1, 0, 1])),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let bad_rsa = serde_cbor_2::to_vec(&bad_rsa_val).unwrap();
+        assert!(!validate_cose_key(&bad_rsa_val, &bad_rsa));
+
+        // Valid Ed25519 COSE key
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let good_ed_val = C::Map(
+            [
+                (C::Integer(1), C::Integer(1)),
+                (C::Integer(3), C::Integer(-8)),
+                (C::Integer(-1), C::Integer(6)),
+                (
+                    C::Integer(-2),
+                    C::Bytes(ring::signature::KeyPair::public_key(&kp).as_ref().to_vec()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let good_ed = serde_cbor_2::to_vec(&good_ed_val).unwrap();
+        assert!(validate_cose_key(&good_ed_val, &good_ed));
+    }
 }

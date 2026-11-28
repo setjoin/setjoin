@@ -104,6 +104,22 @@
     "sha256": "f09321bcef5b6f126714684bd781ae3aadac3fdaff5394cf4cbb025907d8e79a"
   },
   {
+    "baseline": "goldens/metadata-cross-tenant.json",
+    "expectation": "feature/metadata-cross-tenant.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "f67d4cb241906b1fcbe5c0f6cabeae9d05e3263582d58103096b5b0b15c2d8f9"
+  },
+  {
+    "baseline": "goldens/metadata-success.json",
+    "expectation": "feature/metadata-success.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "94cfa734592d51b9bf9378def5813c9d5c879bdf88f00c7a107d85e7131c31de"
+  },
+  {
     "baseline": "legacy-rsa1024.json",
     "expectation": "feature/legacy-rsa1024.json",
     "reason": "owner-approved feature 2026-11-08 (#534): login advertises the working ACS URL (/auth/saml/{idp}/acs) in the AuthnRequest and scopes the tracking cookie to it, where Go advertised the unmounted /saml/acs; the AuthnRequest no longer asks for a transient NameID, which cannot key a link. The tracking cookie is SameSite=None; Secure and its signed claims add purpose, registration and link flow.",
@@ -248,6 +264,22 @@
     "sha256": "521cfb20e0cd256d99907994bedf77438b1a768e6cfe72a6910ce34a33604ce7"
   },
   {
+    "baseline": "qualified/gateway-metadata--metadata-cross-tenant.json",
+    "expectation": "feature/gateway-metadata--metadata-cross-tenant.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "3fe10a49e507a33d8c1b4b1243c1b8acd8c2a9047ed2e5585c94f7faa5905e56"
+  },
+  {
+    "baseline": "qualified/gateway-metadata--metadata-success.json",
+    "expectation": "feature/gateway-metadata--metadata-success.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "2ccc1a2632f8e9b0538670cdc792b5aedfaf89c655ef203331bb26cf1f7b2d44"
+  },
+  {
     "baseline": "qualified/link--link-cross-tenant.json",
     "expectation": "feature/link--link-cross-tenant.json",
     "reason": "owner-approved feature 2026-11-08 (#534): login advertises the working ACS URL (/auth/saml/{idp}/acs) in the AuthnRequest and scopes the tracking cookie to it, where Go advertised the unmounted /saml/acs; the AuthnRequest no longer asks for a transient NameID, which cannot key a link. The tracking cookie is SameSite=None; Secure and its signed claims add purpose, registration and link flow.",
@@ -318,6 +350,22 @@
     "reviewed": true,
     "reviewer": "diff reviewed by the #546 implementer; owner decision 2026-11-08 (#534); Opus review before merge (#546)",
     "sha256": "c1dae14822b328b996d7dd8b46c74eec55745025f6d1e52084dc2b4a6563d430"
+  },
+  {
+    "baseline": "qualified/metadata--metadata-cross-tenant.json",
+    "expectation": "feature/metadata--metadata-cross-tenant.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "acc65309b105570195add936a3f5d09020fcff19edc9d7f17e0b3d036c35f2f6"
+  },
+  {
+    "baseline": "qualified/metadata--metadata-success.json",
+    "expectation": "feature/metadata--metadata-success.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#315): GET/HEAD /auth/saml/{idp}/metadata now serves SAML 2.0 SPSSODescriptor XML instead of 404.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "3b660e7bd39d39ff6a87a170927ea550bf69c31f1bfb5bbbd16d674984ac7c15"
   },
   {
     "baseline": "worker-go-json.json",

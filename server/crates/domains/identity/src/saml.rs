@@ -171,17 +171,15 @@ impl Registry {
             let id: i64 = row.try_get(0).map_err(|_| "SAML registration ID")?;
             let name: String = row.try_get(1).map_err(|_| "SAML registration entity")?;
             let metadata: String = row.try_get(2).map_err(|_| "SAML registration metadata")?;
-            for index in [3, 4, 6, 10] {
-                row.try_get::<_, String>(index)
-                    .map_err(|_| "SAML registration string")?;
-            }
+            let idp_sso_url: String = row.try_get(3).map_err(|_| "SAML registration string")?;
+            let cert_text: String = row.try_get(4).map_err(|_| "SAML registration string")?;
             let sp: String = row.try_get(5).map_err(|_| "SAML SP entity")?;
+            let sp_acs_url: String = row.try_get(6).map_err(|_| "SAML registration string")?;
             let attributes: String = row.try_get(7).map_err(|_| "SAML attribute map")?;
             let attribute_map =
                 serde_json::from_str::<Option<BTreeMap<String, String>>>(&attributes)
                     .map_err(|_| "SAML attribute map type")?
                     .unwrap_or_default();
-            let cert_text: String = row.try_get(4).map_err(|_| "SAML registration string")?;
             let jit: bool = row.try_get(8).map_err(|_| "SAML JIT flag")?;
             let group_attribute: String =
                 row.try_get(10).map_err(|_| "SAML registration string")?;
@@ -214,66 +212,99 @@ impl Registry {
                     root.query().map(|q| format!("?{q}")).unwrap_or_default(),
                     root.fragment().map(|f| format!("#{f}")).unwrap_or_default()
                 );
-                let bindings = match parse_metadata(&metadata) {
-                    Ok(bindings) => bindings,
-                    Err(_) => {
-                        let url =
-                            url::Url::parse(&metadata).map_err(|_| "invalid SAML metadata")?;
-                        if (url.scheme() != "https" && !crate::mutants::on("saml-metadata-http"))
-                            || url.host_str().is_none()
-                        {
-                            return Err("SAML metadata requires https".into());
-                        }
-                        // A literal private address is refused before any transport
-                        // is asked, whatever transport an embedding supplies.
-                        if !crate::mutants::on("saml-metadata-ssrf")
-                            && url
-                                .host_str()
-                                .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
-                                .is_some_and(setjoin_authz::ssrf::blocked)
-                        {
-                            return Err("SAML metadata destination is not public".into());
-                        }
-                        let request = openidconnect::http::Request::builder()
-                            .uri(url.as_str())
-                            .body(Vec::new())
-                            .map_err(|_| "SAML metadata request")?;
-                        let response = self
-                            .http
-                            .send(request)
-                            .await
-                            .map_err(|_| "SAML metadata fetch")?;
-                        if response.status().as_u16() >= 400 {
-                            return Err("SAML metadata status".into());
-                        }
-                        // The 1 MiB cap holds for any transport an embedding supplies.
-                        if response.body().len() > crate::rp::MAX_IDP_BODY
-                            && !crate::mutants::on("saml-metadata-uncapped")
-                        {
-                            return Err("SAML metadata too large".into());
-                        }
-                        parse_metadata(
-                            std::str::from_utf8(response.body())
-                                .map_err(|_| "SAML metadata UTF-8")?,
-                        )?
+                let stored_sso = idp_sso_url.trim();
+                let (binding, destination) = if metadata.trim().is_empty() && !stored_sso.is_empty()
+                {
+                    let parsed =
+                        url::Url::parse(stored_sso).map_err(|_| "invalid SAML IdP SSO URL")?;
+                    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                        return Err("invalid SAML IdP SSO URL".into());
                     }
-                };
-                let (binding, destination) =
-                    if let Some(v) = bindings.get(REDIRECT).filter(|s| !s.is_empty()) {
-                        (REDIRECT, v.clone())
-                    } else {
-                        (POST, bindings.get(POST).cloned().unwrap_or_default())
+                    (REDIRECT, stored_sso.to_owned())
+                } else {
+                    let bindings = match parse_metadata(&metadata) {
+                        Ok(bindings) => bindings,
+                        Err(_) => {
+                            let url =
+                                url::Url::parse(&metadata).map_err(|_| "invalid SAML metadata")?;
+                            if (url.scheme() != "https"
+                                && !crate::mutants::on("saml-metadata-http"))
+                                || url.host_str().is_none()
+                            {
+                                return Err("SAML metadata requires https".into());
+                            }
+                            // A literal private address is refused before any transport
+                            // is asked, whatever transport an embedding supplies.
+                            if !crate::mutants::on("saml-metadata-ssrf")
+                                && url
+                                    .host_str()
+                                    .and_then(|h| h.trim_matches(['[', ']']).parse().ok())
+                                    .is_some_and(setjoin_authz::ssrf::blocked)
+                            {
+                                return Err("SAML metadata destination is not public".into());
+                            }
+                            let request = openidconnect::http::Request::builder()
+                                .uri(url.as_str())
+                                .body(Vec::new())
+                                .map_err(|_| "SAML metadata request")?;
+                            let response = self
+                                .http
+                                .send(request)
+                                .await
+                                .map_err(|_| "SAML metadata fetch")?;
+                            if response.status().as_u16() >= 400 {
+                                return Err("SAML metadata status".into());
+                            }
+                            // The 1 MiB cap holds for any transport an embedding supplies.
+                            if response.body().len() > crate::rp::MAX_IDP_BODY
+                                && !crate::mutants::on("saml-metadata-uncapped")
+                            {
+                                return Err("SAML metadata too large".into());
+                            }
+                            parse_metadata(
+                                std::str::from_utf8(response.body())
+                                    .map_err(|_| "SAML metadata UTF-8")?,
+                            )?
+                        }
                     };
+                    let (binding, mut destination) =
+                        if let Some(v) = bindings.get(REDIRECT).filter(|s| !s.is_empty()) {
+                            (REDIRECT, v.clone())
+                        } else {
+                            (POST, bindings.get(POST).cloned().unwrap_or_default())
+                        };
+                    if !stored_sso.is_empty() {
+                        let parsed =
+                            url::Url::parse(stored_sso).map_err(|_| "invalid SAML IdP SSO URL")?;
+                        if !matches!(parsed.scheme(), "http" | "https")
+                            || parsed.host_str().is_none()
+                        {
+                            return Err("invalid SAML IdP SSO URL".into());
+                        }
+                        destination = stored_sso.to_owned();
+                    }
+                    (binding, destination)
+                };
                 let issuer = root
                     .join("saml/metadata")
                     .map_err(|_| "SAML metadata URL")?;
-                let mut acs = root.clone();
-                acs.set_query(None);
-                acs.set_fragment(None);
-                acs.path_segments_mut()
-                    .map_err(|_| "SAML ACS URL")?
-                    .clear()
-                    .extend(["auth", "saml", name.as_str(), "acs"]);
+                let stored_acs = sp_acs_url.trim();
+                let acs = if !stored_acs.is_empty() {
+                    let parsed = url::Url::parse(stored_acs).map_err(|_| "invalid SAML ACS URL")?;
+                    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+                        return Err("invalid SAML ACS URL".into());
+                    }
+                    parsed
+                } else {
+                    let mut acs = root.clone();
+                    acs.set_query(None);
+                    acs.set_fragment(None);
+                    acs.path_segments_mut()
+                        .map_err(|_| "SAML ACS URL")?
+                        .clear()
+                        .extend(["auth", "saml", name.as_str(), "acs"]);
+                    acs
+                };
                 Ok(Registration {
                     id,
                     root: root_text,
@@ -353,6 +384,14 @@ pub struct Authorization {
 impl Registration {
     pub fn key(&self) -> String {
         format!("saml:{}", self.id)
+    }
+    pub fn metadata_xml(&self) -> String {
+        let cert = STANDARD.encode(&self.key.certificate);
+        format!(
+            "<EntityDescriptor xmlns=\"{MD}\" entityID=\"{}\"><SPSSODescriptor AuthnRequestsSigned=\"true\" WantAssertionsSigned=\"true\" protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><KeyDescriptor use=\"signing\"><KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><X509Data><X509Certificate>{cert}</X509Certificate></X509Data></KeyInfo></KeyDescriptor><AssertionConsumerService Binding=\"{POST}\" Location=\"{}\" index=\"1\" isDefault=\"true\"/></SPSSODescriptor></EntityDescriptor>",
+            escape(self.issuer.as_str()),
+            escape(self.acs.as_str()),
+        )
     }
     /// `purpose` is `login` or `link`; a link names the link flow it belongs to. Both and the
     /// registration id are SP-signed into the tracking JWT and verified at the ACS.
@@ -562,11 +601,11 @@ pub use listener::Listener;
 // These configuration structs use Go encoding/json's folded names and null
 // no-op behavior; unknown fields are skipped without numeric conversion.
 #[derive(Clone, Copy)]
-enum ConfigType {
+pub(crate) enum ConfigType {
     Text,
     Integer,
 }
-struct GoConfig<'a>(&'a [(&'a str, ConfigType)]);
+pub(crate) struct GoConfig<'a>(pub(crate) &'a [(&'a str, ConfigType)]);
 impl<'de> serde::de::DeserializeSeed<'de> for GoConfig<'_> {
     type Value = BTreeMap<String, Value>;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {

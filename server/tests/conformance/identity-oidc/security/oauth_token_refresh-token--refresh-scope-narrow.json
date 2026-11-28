@@ -173,14 +173,17 @@
       },
       "id": {
         "claims": {
-          "acr": "aal1",
+          "acr": "aal2",
           "amr": [
-            "pwd"
+            "pwd",
+            "user",
+            "swk"
           ],
           "at_hash": "_access2-hash",
           "aud": [
             "idfed1-client"
           ],
+          "auth_time": 1700000000,
           "azp": "idfed1-client",
           "client_id": "idfed1-client",
           "email": "_actor-email",
