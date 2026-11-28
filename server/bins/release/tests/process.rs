@@ -520,8 +520,13 @@ fn build_supports_not_after_and_expiry_days_and_rejects_invalid_expiry() {
             .unwrap();
     assert_eq!(built_days.not_after, "2026-08-15T00:00:00Z");
 
-    // 3. Malformed --not-after and not_after <= published_at are rejected.
-    for bad in ["not-a-date", "2026-08-01T00:00:00Z", "2026-07-01T00:00:00Z"] {
+    // 3. Empty, malformed --not-after and not_after <= published_at are rejected.
+    for bad in [
+        "",
+        "not-a-date",
+        "2026-08-01T00:00:00Z",
+        "2026-07-01T00:00:00Z",
+    ] {
         let out = Command::new(env!("CARGO_BIN_EXE_setjoin-release"))
             .args(["manifest", "build", "--draft"])
             .arg(dir.path().join("draft"))

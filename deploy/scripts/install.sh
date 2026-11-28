@@ -723,6 +723,7 @@ info "Container runtime: $CONTAINER_BIN"
 # re-run on the 2026-07-16 fresh-VM gate while the image sat locally).
 EGRESS_IMAGE_REF="$(rewrite_pinned_image_registry "$EGRESS_IMAGE" "${SETJOIN_IMAGE_REGISTRY:-}")" \
   || die "EGRESS_IMAGE must remain digest-pinned (@sha256:...) when resolving registry override."
+# shellcheck disable=SC2034  # consumed by render_egress_unit in lib-livekit.sh
 EGRESS_IMAGE_REGISTRY="${SETJOIN_IMAGE_REGISTRY:-}"
 if "$CONTAINER_BIN" image inspect "$EGRESS_IMAGE_REF" >/dev/null 2>&1; then
   info "Pinned Egress image already present locally (digest-addressed) — skipping pull."
@@ -732,6 +733,7 @@ else
     if [ -n "$SETJOIN_IMAGE_REGISTRY" ] && "$CONTAINER_BIN" pull "$EGRESS_IMAGE" >/dev/null; then
       info "Mirror registry pull failed for $EGRESS_IMAGE_REF; fell back to canonical digest-pinned origin $EGRESS_IMAGE."
       EGRESS_IMAGE_REF="$EGRESS_IMAGE"
+      # shellcheck disable=SC2034  # consumed by render_egress_unit in lib-livekit.sh
       EGRESS_IMAGE_REGISTRY=""
     else
       die "failed to pull $EGRESS_IMAGE_REF — check network access / registry credentials."
@@ -768,6 +770,7 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
   fi
   FUNASR_IMAGE_REF="$(rewrite_pinned_image_registry "$FUNASR_IMAGE" "${SETJOIN_IMAGE_REGISTRY:-}")" \
     || die "FUNASR_IMAGE must remain digest-pinned (@sha256:...) when resolving registry override."
+  # shellcheck disable=SC2034  # consumed by render_funasr_unit in lib-livekit.sh
   FUNASR_IMAGE_REGISTRY="${SETJOIN_IMAGE_REGISTRY:-}"
   if "$CONTAINER_BIN" image inspect "$FUNASR_IMAGE_REF" >/dev/null 2>&1; then
     info "Pinned FunASR image already present locally (digest-addressed) — skipping pull."
@@ -777,6 +780,7 @@ if [ "$MEET_CAPTIONS_ENABLED" = "true" ]; then
       if [ -n "$SETJOIN_IMAGE_REGISTRY" ] && "$CONTAINER_BIN" pull "$FUNASR_IMAGE" >/dev/null; then
         info "Mirror registry pull failed for $FUNASR_IMAGE_REF; fell back to canonical digest-pinned origin $FUNASR_IMAGE."
         FUNASR_IMAGE_REF="$FUNASR_IMAGE"
+        # shellcheck disable=SC2034  # consumed by render_funasr_unit in lib-livekit.sh
         FUNASR_IMAGE_REGISTRY=""
       else
         die "failed to pull $FUNASR_IMAGE_REF — check network access / registry credentials."

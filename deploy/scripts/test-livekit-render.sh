@@ -552,7 +552,7 @@ for _bad_img in "docker.io/livekit/egress:v1.13.0" "docker.io/livekit/egress" "d
     printf 'ok   - %s\n' "rewrite_pinned_image_registry refuses unpinned image $_bad_img"
   fi
 done
-for _bad_reg in "https://harbor.corp.internal" "http://proxy.example/https://docker.io" "user:pass@harbor.corp.internal" "harbor.corp.internal/../escape" "harbor.corp.internal?url=x"; do
+for _bad_reg in "https://harbor.corp.internal" "http://proxy.example/https://docker.io" "user:pass@harbor.corp.internal" "harbor.corp.internal/../escape" "harbor.corp.internal?url=x" "harbor.corp.internal:0" "harbor.corp.internal:65536"; do
   if rewrite_pinned_image_registry "$EGRESS_IMAGE" "$_bad_reg" >/dev/null 2>&1; then
     printf 'FAIL - %s\n' "rewrite_pinned_image_registry must refuse bad prefix $_bad_reg"
     fail=1
@@ -560,6 +560,12 @@ for _bad_reg in "https://harbor.corp.internal" "http://proxy.example/https://doc
     printf 'ok   - %s\n' "rewrite_pinned_image_registry refuses bad prefix $_bad_reg"
   fi
 done
+if rewrite_pinned_image_registry "$EGRESS_IMAGE" "harbor.corp.internal:65535/cache" >/dev/null 2>&1; then
+  printf 'ok   - %s\n' "rewrite_pinned_image_registry accepts max valid port 65535"
+else
+  printf 'FAIL - %s\n' "rewrite_pinned_image_registry rejected valid port 65535"
+  fail=1
+fi
 
 export CONTAINER_BIN="/usr/bin/podman"
 SETJOIN_IMAGE_REGISTRY="harbor.corp.internal/cache" render_egress_unit "$EGRESS_UNIT_TMPL" "$WORK/setjoin-egress-mirror.service"
@@ -569,13 +575,24 @@ assert_contains "$WORK/setjoin-funasr-mirror.service" "harbor.corp.internal/cach
 
 # ── Case 18: release mirror URL validation & fallback with SHA-256 verification (#147) ──
 if validate_release_mirror_url "https://mirror.corp.internal/setjoin/" >/dev/null 2>&1 \
-  && validate_release_mirror_url "http://127.0.0.1:18080/releases" >/dev/null 2>&1; then
-  printf 'ok   - %s\n' "validate_release_mirror_url accepts https and loopback http"
+  && validate_release_mirror_url "http://127.0.0.1:18080/releases" >/dev/null 2>&1 \
+  && validate_release_mirror_url "http://[::1]:18080/releases" >/dev/null 2>&1; then
+  printf 'ok   - %s\n' "validate_release_mirror_url accepts https, IPv4 loopback, and IPv6 loopback http"
 else
   printf 'FAIL - %s\n' "validate_release_mirror_url rejected valid mirror URL"
   fail=1
 fi
-for _bad_mirror in "http://mirror.example.com/releases" "https://user:pw@mirror.example.com/r" "https://mirror.example.com/r?url=x" "https://proxy.example/https://github.com/livekit"; do
+for _bad_mirror in \
+  "http://mirror.example.com/releases" \
+  "https://user:pw@mirror.example.com/r" \
+  "https://mirror.example.com/r?url=x" \
+  "https://proxy.example/https://github.com/livekit" \
+  "https://proxy.example/a%3a%2fb" \
+  "https://proxy.example/http:%2fexample" \
+  'https://mirror.example.com/a\b' \
+  "http://[::1]:0/releases" \
+  "http://[::1]:70000/releases" \
+  "http://[::1]:notaport/releases"; do
   if validate_release_mirror_url "$_bad_mirror" >/dev/null 2>&1; then
     printf 'FAIL - %s\n' "validate_release_mirror_url must refuse $_bad_mirror"
     fail=1
@@ -639,6 +656,25 @@ if SETJOIN_RELEASE_MIRRORS="http://127.0.0.1:${M1_PORT},http://127.0.0.1:${M2_PO
 else
   printf 'FAIL - %s\n' "download_pinned_asset failed to fall back to origin"
   cat "$WORK/mirror.log" >&2
+  fail=1
+fi
+# Empty comma-separated entries fail closed; IPv6 brackets do not pathname-glob.
+for _bad_csv in "http://127.0.0.1:${M1_PORT},,http://127.0.0.1:${M2_PORT}" "http://127.0.0.1:${M1_PORT},"; do
+  if SETJOIN_RELEASE_MIRRORS="$_bad_csv" \
+    download_pinned_asset "$WORK/should-fail-empty" "livekit/v1.13.5/test.tar.gz" "http://127.0.0.1:${ORIGIN_PORT}/test.tar.gz" "$_expected_sha" 2>/dev/null; then
+    printf 'FAIL - %s\n' "download_pinned_asset must reject empty mirror list entry ($_bad_csv)"
+    fail=1
+  else
+    printf 'ok   - %s\n' "download_pinned_asset rejects empty mirror list entry ($_bad_csv)"
+  fi
+done
+# Create a decoy file matching glob pattern `http://1:*` wouldn't exist, and verify IPv6 [::1] passes without globbing and falls back cleanly to origin.
+if SETJOIN_RELEASE_MIRRORS="http://[::1]:1" \
+  download_pinned_asset "$WORK/downloaded-ipv6-fallback" "livekit/v1.13.5/test.tar.gz" "http://127.0.0.1:${ORIGIN_PORT}/test.tar.gz" "$_expected_sha" 2>/dev/null \
+  && cmp -s "$WORK/expected-asset" "$WORK/downloaded-ipv6-fallback"; then
+  printf 'ok   - %s\n' "download_pinned_asset handles IPv6 bracket mirror without globbing and falls back to origin"
+else
+  printf 'FAIL - %s\n' "download_pinned_asset failed with IPv6 bracket mirror"
   fail=1
 fi
 kill "$_mirror_py_pid" 2>/dev/null || true

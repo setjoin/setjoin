@@ -76,6 +76,14 @@ LIVEKIT_SHA256_ARM64="332015305518765fe05bad74fc3a9d9583e635e7dd130de3c4fc563d69
 if ! declare -F info >/dev/null 2>&1; then info() { printf '    %s\n' "$1"; }; fi
 if ! command -v die  >/dev/null 2>&1; then die()  { printf 'ERROR: %s\n' "$1" >&2; exit 1; }; fi
 
+# _validate_port PORT — validates a decimal TCP port in 1..=65535.
+_validate_port() {
+  local p="${1:-}"
+  [[ "$p" =~ ^[0-9]{1,5}$ ]] || return 1
+  local n=$((10#$p))
+  [ "$n" -ge 1 ] && [ "$n" -le 65535 ]
+}
+
 # rewrite_pinned_image_registry IMAGE_REF [REGISTRY_PREFIX] — rewrites only the
 # registry prefix of an immutable digest-pinned OCI image reference while
 # preserving its `@sha256:<64-hex>` pin verbatim (#147). Refuses unpinned images,
@@ -98,10 +106,16 @@ rewrite_pinned_image_registry() {
     echo "rewrite_pinned_image_registry: invalid digest '$digest' in '$image_ref' (expected sha256:<64-hex>)" >&2
     return 1
   fi
-  if [ -z "$name_part" ] || [[ "$name_part" == *"://"* ]] || [[ "$name_part" == *@* ]] || [[ "$name_part" =~ [[:space:][:cntrl:]\?#\\] ]]; then
+  if [ -z "$name_part" ] || [[ "$name_part" == *"://"* ]] || [[ "$name_part" == *@* ]] || [[ "$name_part" =~ [[:space:][:cntrl:]] ]]; then
     echo "rewrite_pinned_image_registry: invalid image name '$name_part'" >&2
     return 1
   fi
+  case "$name_part" in
+    *\?*|*\#*|*\\*)
+      echo "rewrite_pinned_image_registry: invalid image name '$name_part'" >&2
+      return 1
+      ;;
+  esac
   if [ -z "$prefix" ]; then
     printf '%s\n' "$image_ref"
     return 0
@@ -113,19 +127,36 @@ rewrite_pinned_image_registry() {
     echo "rewrite_pinned_image_registry: registry prefix must be 1..=256 characters" >&2
     return 1
   fi
-  if [[ "$prefix" == *"://"* ]] || [[ "$prefix" == *".."* ]] || [[ "$prefix" == *"//"* ]] || [[ "$prefix" =~ [[:space:][:cntrl:]@\?#\\] ]]; then
+  if [[ "$prefix" == *"://"* ]] || [[ "$prefix" == *".."* ]] || [[ "$prefix" == *"//"* ]] || [[ "$prefix" =~ [[:space:][:cntrl:]] ]]; then
     echo "rewrite_pinned_image_registry: invalid registry prefix '$prefix' (expected host[:port][/path], never a URL-rewriting proxy or scheme)" >&2
     return 1
   fi
+  case "$prefix" in
+    *@*|*\?*|*\#*|*\\*)
+      echo "rewrite_pinned_image_registry: invalid registry prefix '$prefix' (expected host[:port][/path], never a URL-rewriting proxy or scheme)" >&2
+      return 1
+      ;;
+  esac
   if [[ ! "$prefix" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)*$ ]]; then
     echo "rewrite_pinned_image_registry: malformed registry prefix '$prefix'" >&2
     return 1
+  fi
+  local prefix_host="${prefix%%/*}"
+  if [[ "$prefix_host" == *:* ]]; then
+    if ! _validate_port "${prefix_host##*:}"; then
+      echo "rewrite_pinned_image_registry: invalid registry port in '$prefix' (expected 1..=65535)" >&2
+      return 1
+    fi
   fi
   local repo_and_tag="$name_part"
   if [[ "$name_part" == */* ]]; then
     local first="${name_part%%/*}"
     local rest="${name_part#*/}"
     if [[ "$first" == *.* ]] || [[ "$first" == *:* ]] || [ "$first" = "localhost" ]; then
+      if [[ "$first" == *:* ]] && ! _validate_port "${first##*:}"; then
+        echo "rewrite_pinned_image_registry: invalid image registry port in '$image_ref'" >&2
+        return 1
+      fi
       repo_and_tag="$rest"
     fi
   else
@@ -136,7 +167,7 @@ rewrite_pinned_image_registry() {
 
 # validate_release_mirror_url URL — validates an optional mirror base URL for
 # SETJOIN_RELEASE_MIRRORS (#147). Requires https:// (or http:// on loopback only),
-# rejects embedded credentials, queries, fragments, and URL-rewriting proxy paths.
+# rejects embedded credentials, queries, fragments, backslashes, and URL-rewriting proxy paths.
 validate_release_mirror_url() {
   local raw="${1:-}"
   if [ -z "$raw" ] || [ "${#raw}" -gt 2048 ] || [[ "$raw" =~ [[:space:][:cntrl:]] ]]; then
@@ -153,8 +184,8 @@ validate_release_mirror_url() {
       ;;
   esac
   case "$rest" in
-    *\?*|*\#*)
-      echo "validate_release_mirror_url: mirror URL must not contain query or fragment: '$raw'" >&2
+    *\?*|*\#*|*\\*)
+      echo "validate_release_mirror_url: mirror URL must not contain query, fragment, or backslash: '$raw'" >&2
       return 1
       ;;
   esac
@@ -169,14 +200,38 @@ validate_release_mirror_url() {
     echo "validate_release_mirror_url: mirror URL must not contain embedded credentials or empty host: '$raw'" >&2
     return 1
   fi
+  local host="" port=""
+  case "$authority" in
+    \[*\]:*)
+      host="${authority%%]:*}]"
+      port="${authority##*]:}"
+      if ! _validate_port "$port"; then
+        echo "validate_release_mirror_url: invalid port in mirror URL '$raw'" >&2
+        return 1
+      fi
+      ;;
+    \[*\])
+      host="$authority"
+      ;;
+    *:*)
+      host="${authority%%:*}"
+      port="${authority#*:}"
+      if ! _validate_port "$port"; then
+        echo "validate_release_mirror_url: invalid port in mirror URL '$raw'" >&2
+        return 1
+      fi
+      ;;
+    *)
+      host="$authority"
+      ;;
+  esac
+  if [ -z "$host" ]; then
+    echo "validate_release_mirror_url: empty host in mirror URL '$raw'" >&2
+    return 1
+  fi
   if [ "$scheme" = "http" ]; then
-    local host="$authority"
     case "$host" in
-      \[::1\]|\[::1\]:*) host="::1" ;;
-      *) host="${host%%:*}" ;;
-    esac
-    case "$host" in
-      127.0.0.1|::1|localhost) ;;
+      127.0.0.1|"[::1]"|localhost) ;;
       *)
         echo "validate_release_mirror_url: cleartext http:// mirror is allowed only on loopback: '$raw'" >&2
         return 1
@@ -186,7 +241,7 @@ validate_release_mirror_url() {
   local lower_path
   lower_path="$(printf '%s' "$path" | tr '[:upper:]' '[:lower:]')"
   case "$lower_path" in
-    *http://* | *https://* | *http:/* | *https:/* | *%3a%2f%2f* | *%2f%2f* | *//* | */../* | */.. | */./* | */.)
+    *http://* | *https://* | *http:/* | *https:/* | *%3a%2f* | *:%2f* | *%2f%2f* | *//* | */../* | */.. | */./* | */.)
       echo "validate_release_mirror_url: mirror URL path contains traversal or URL-rewriting proxy pattern: '$raw'" >&2
       return 1
       ;;
@@ -206,7 +261,8 @@ _sha256_file() {
 # download_pinned_asset DEST_FILE REL_PATH ORIGIN_URL EXPECTED_SHA256 — tries
 # ordered mirrors from SETJOIN_RELEASE_MIRRORS (if configured) and falls back
 # to ORIGIN_URL, verifying the exact SHA-256 locally regardless of source (#147).
-# Mirrors never follow redirects (--max-redirs 0) to avoid SSRF across hops.
+# Splits mirrors without pathname globbing, fails closed on empty entries, applies
+# explicit connect/transfer timeouts, and disables redirects on mirrors (--max-redirs 0).
 download_pinned_asset() {
   local dest="$1" rel_path="$2" origin_url="$3" expected_sha256="$4"
   if [[ ! "$expected_sha256" =~ ^[0-9a-f]{64}$ ]]; then
@@ -215,20 +271,31 @@ download_pinned_asset() {
   fi
   local tmp_file="${dest}.download.$$"
   local got=""
-  if [ -n "${SETJOIN_RELEASE_MIRRORS:-}" ]; then
-    local _old_ifs="$IFS"
+  local raw_mirrors="${SETJOIN_RELEASE_MIRRORS:-}"
+  local trimmed_mirrors="${raw_mirrors#"${raw_mirrors%%[![:space:]]*}"}"
+  trimmed_mirrors="${trimmed_mirrors%"${trimmed_mirrors##*[![:space:]]}"}"
+  if [ -n "$trimmed_mirrors" ]; then
+    case "$raw_mirrors" in
+      *,)
+        echo "download_pinned_asset: SETJOIN_RELEASE_MIRRORS contains a trailing empty entry" >&2
+        return 1
+        ;;
+    esac
+    local -a _mirrors=()
+    IFS=',' read -r -a _mirrors <<< "$raw_mirrors"
     local entry mirror_base mirror_url
-    IFS=','
-    for entry in $SETJOIN_RELEASE_MIRRORS; do
-      IFS="$_old_ifs"
+    for entry in "${_mirrors[@]}"; do
       entry="${entry#"${entry%%[![:space:]]*}"}"
       entry="${entry%"${entry##*[![:space:]]}"}"
-      [ -n "$entry" ] || { IFS=','; continue; }
+      if [ -z "$entry" ]; then
+        echo "download_pinned_asset: SETJOIN_RELEASE_MIRRORS contains an empty entry" >&2
+        return 1
+      fi
       mirror_base="$(validate_release_mirror_url "$entry")" || return 1
       mirror_url="${mirror_base}/${rel_path#/}"
       info "Trying release mirror ${mirror_url}..."
       rm -f "$tmp_file"
-      if curl -fsS --max-redirs 0 -o "$tmp_file" "$mirror_url"; then
+      if curl -fsS --connect-timeout 15 --max-time 300 --max-redirs 0 -o "$tmp_file" "$mirror_url"; then
         got="$(_sha256_file "$tmp_file")"
         if [ "$got" = "$expected_sha256" ]; then
           mv -f "$tmp_file" "$dest"
@@ -240,12 +307,10 @@ download_pinned_asset() {
         rm -f "$tmp_file"
         echo "WARN: mirror $mirror_url failed — trying next source" >&2
       fi
-      IFS=','
     done
-    IFS="$_old_ifs"
   fi
   rm -f "$tmp_file"
-  if ! curl -fsSL -o "$tmp_file" "$origin_url"; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 300 -o "$tmp_file" "$origin_url"; then
     rm -f "$tmp_file"
     return 1
   fi

@@ -58,20 +58,26 @@ impl MirrorList {
         })
     }
 
-    /// Builds a `MirrorList` from an explicit origin URL and either an explicit comma-separated
-    /// mirror list or the `SETJOIN_RELEASE_MIRRORS` environment variable.
-    pub fn from_origin_and_env(origin: &str, explicit_csv: Option<&str>) -> Result<Self> {
-        let env_val;
-        let csv = match explicit_csv {
-            Some(v) => Some(v),
-            None => {
-                env_val = std::env::var(ENV_RELEASE_MIRRORS).ok();
-                env_val.as_deref()
-            }
-        };
-        let mirrors = match csv {
-            Some(raw) => parse_mirror_csv(raw)?,
-            None => Vec::new(),
+    /// Builds a `MirrorList` with strict source precedence:
+    /// - Origin: `--origin` > `execution.json` `releaseOrigin`.
+    /// - Mirrors: `--mirrors` > `SETJOIN_RELEASE_MIRRORS` > `execution.json` `releaseMirrors`.
+    pub fn from_sources(
+        cli_origin: Option<&str>,
+        cli_mirrors: Option<&str>,
+        env_mirrors: Option<&str>,
+        config_origin: Option<&str>,
+        config_mirrors: &[String],
+    ) -> Result<Self> {
+        let origin = cli_origin
+            .filter(|v| !v.is_empty())
+            .or_else(|| config_origin.filter(|v| !v.is_empty()))
+            .ok_or_else(|| anyhow!("--origin or --execution-config with releaseOrigin required"))?;
+        let mirrors = if let Some(raw) = cli_mirrors {
+            parse_mirror_csv(raw)?
+        } else if let Some(raw) = env_mirrors.filter(|v| !v.trim().is_empty()) {
+            parse_mirror_csv(raw)?
+        } else {
+            config_mirrors.to_vec()
         };
         Self::new(origin, &mirrors)
     }
@@ -127,9 +133,11 @@ fn contains_url_rewriting_proxy_pattern(path: &str) -> bool {
         || lower.contains("https://")
         || lower.contains("http:/")
         || lower.contains("https:/")
-        || lower.contains("%3a%2f%2f")
+        || lower.contains("%3a%2f")
+        || lower.contains(":%2f")
         || lower.contains("%2f%2f")
         || lower.contains("//")
+        || path.contains('\\')
         || path.split('/').any(|seg| seg == ".." || seg == ".")
 }
 
@@ -260,11 +268,15 @@ pub struct ReleaseFetcher {
 }
 
 impl ReleaseFetcher {
-    pub fn new(mirrors: MirrorList, timeout: Duration) -> Result<Self> {
+    /// Builds a streaming-safe HTTP fetcher: 15s connect timeout and per-read idle timeout
+    /// (`read_timeout`, default 30s) so stalled mirrors fail fast while steady large-artifact
+    /// downloads succeed without hitting a short total-request wall-clock cap.
+    pub fn new(mirrors: MirrorList, read_timeout: Duration) -> Result<Self> {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .timeout(timeout)
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(read_timeout)
             .build()
             .context("build release fetcher HTTP client")?;
         Ok(Self { mirrors, client })
@@ -499,6 +511,7 @@ impl ReleaseFetcher {
         transition: ReleaseTransition,
         dest_dir: &Path,
     ) -> Result<FetchedRelease> {
+        check_dest_dir_not_symlink(dest_dir)?;
         let fetched_manifest = self
             .fetch_verified_manifest(
                 release_id,
@@ -545,8 +558,17 @@ impl ReleaseFetcher {
                 artifact_sources.insert(artifact.id.clone(), fetched.source);
             }
             sync_dir(&staging)?;
-            if dest_dir.try_exists()? {
-                fs::remove_dir_all(dest_dir)?;
+            match fs::symlink_metadata(dest_dir) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_dir(),
+                        "destination {} must be a real directory, not a symlink or file",
+                        dest_dir.display()
+                    );
+                    fs::remove_dir_all(dest_dir)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
             fs::rename(&staging, dest_dir)?;
             sync_dir(parent)?;
@@ -566,12 +588,26 @@ impl ReleaseFetcher {
     }
 }
 
+fn check_dest_dir_not_symlink(dest_dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dest_dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "destination {} must be a real directory, not a symlink or file",
+                dest_dir.display()
+            );
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// CLI entrypoint for `setjoin-updater fetch ...`.
 pub async fn execute_fetch(mut f: BTreeMap<String, String>) -> Result<()> {
-    let origin = f
-        .remove("--origin")
-        .ok_or_else(|| anyhow!("--origin required"))?;
+    let origin_flag = f.remove("--origin");
     let mirrors_flag = f.remove("--mirrors");
+    let config_flag = f.remove("--execution-config");
     let release_id = f
         .remove("--release-id")
         .ok_or_else(|| anyhow!("--release-id required"))?;
@@ -582,6 +618,19 @@ pub async fn execute_fetch(mut f: BTreeMap<String, String>) -> Result<()> {
         f.remove("--dest")
             .ok_or_else(|| anyhow!("--dest required"))?,
     );
+    let read_timeout_secs: u64 = match f.remove("--read-timeout-seconds") {
+        Some(raw) => {
+            let secs: u64 = raw
+                .parse()
+                .context("--read-timeout-seconds must be a positive integer")?;
+            ensure!(
+                (1..=3600).contains(&secs),
+                "--read-timeout-seconds must be between 1 and 3600"
+            );
+            secs
+        }
+        None => 30,
+    };
     #[cfg(debug_assertions)]
     let allow_test = f.remove("--allow-test-roots").is_some();
     #[cfg(not(debug_assertions))]
@@ -614,7 +663,18 @@ pub async fn execute_fetch(mut f: BTreeMap<String, String>) -> Result<()> {
         ReleaseTransition::Upgrade
     };
     ensure!(f.is_empty(), "unknown fetch flags: {:?}", f.keys());
-    let mirror_list = MirrorList::from_origin_and_env(&origin, mirrors_flag.as_deref())?;
+    let (config_origin, config_mirrors) = match config_flag {
+        Some(path) => crate::run::read_release_mirror_config(Path::new(&path))?,
+        None => (String::new(), Vec::new()),
+    };
+    let env_mirrors = std::env::var(ENV_RELEASE_MIRRORS).ok();
+    let mirror_list = MirrorList::from_sources(
+        origin_flag.as_deref(),
+        mirrors_flag.as_deref(),
+        env_mirrors.as_deref(),
+        (!config_origin.is_empty()).then_some(config_origin.as_str()),
+        &config_mirrors,
+    )?;
     let store = TrustStore::parse_roots(
         &fs::read(roots)?,
         setjoin_release_format::Purpose::Release,
@@ -628,7 +688,7 @@ pub async fn execute_fetch(mut f: BTreeMap<String, String>) -> Result<()> {
     } else {
         None
     };
-    let fetcher = ReleaseFetcher::new(mirror_list, Duration::from_secs(30))?;
+    let fetcher = ReleaseFetcher::new(mirror_list, Duration::from_secs(read_timeout_secs))?;
     let fetched = fetcher
         .fetch_release_tree(
             &release_id,
@@ -1017,5 +1077,105 @@ mod tests {
             )
             .await
             .expect("explicit rollback should be allowed");
+    }
+
+    #[tokio::test]
+    async fn from_sources_precedence_proxy_escapes_and_symlink_dest_refusal() {
+        // Precedence: --mirrors > SETJOIN_RELEASE_MIRRORS > execution.json releaseMirrors.
+        let cfg_mirrors = vec!["https://cfg.mirror.example/r".to_owned()];
+        let from_cfg = MirrorList::from_sources(
+            None,
+            None,
+            None,
+            Some("https://origin.example/r"),
+            &cfg_mirrors,
+        )
+        .unwrap();
+        assert_eq!(
+            from_cfg.candidates()[0].as_str(),
+            "https://cfg.mirror.example/r"
+        );
+        let from_env = MirrorList::from_sources(
+            None,
+            None,
+            Some("https://env.mirror.example/r"),
+            Some("https://origin.example/r"),
+            &cfg_mirrors,
+        )
+        .unwrap();
+        assert_eq!(
+            from_env.candidates()[0].as_str(),
+            "https://env.mirror.example/r"
+        );
+        let from_cli = MirrorList::from_sources(
+            Some("https://cli-origin.example/r"),
+            Some("https://cli.mirror.example/r"),
+            Some("https://env.mirror.example/r"),
+            Some("https://origin.example/r"),
+            &cfg_mirrors,
+        )
+        .unwrap();
+        assert_eq!(
+            from_cli.candidates()[0].as_str(),
+            "https://cli.mirror.example/r"
+        );
+        assert_eq!(from_cli.origin().as_str(), "https://cli-origin.example/r");
+        assert!(MirrorList::from_sources(None, None, None, None, &cfg_mirrors).is_err());
+
+        // Single-slash encoded proxy patterns and backslashes are rejected.
+        for bad in [
+            "https://proxy.example/a%3a%2fb",
+            "https://proxy.example/http:%2fexample.com",
+            "https://mirror.example/a\\b",
+        ] {
+            assert!(
+                validate_base_url(bad).is_err(),
+                "expected bad URL {bad:?} to fail"
+            );
+        }
+
+        // fetch_release_tree MUST refuse replacing a symlink destination.
+        let rid = "rel-symlink-2.2.0";
+        let (raw_manifest, _, store, _) = signed_manifest_fixture(
+            rid,
+            "2.2.0",
+            "2026-11-01T00:00:00Z",
+            "2026-12-01T00:00:00Z",
+            Some("2026-11-20T00:00:00Z"),
+        );
+        let mut routes = BTreeMap::new();
+        routes.insert(format!("/{rid}/manifest.json"), (200, raw_manifest));
+        let origin = spawn_http_server(routes).await;
+        let fetcher = ReleaseFetcher::new(
+            MirrorList::new(&origin, &[]).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let real_target = tmp.path().join("victim");
+        fs::create_dir(&real_target).unwrap();
+        let link_dest = tmp.path().join("dest-link");
+        std::os::unix::fs::symlink(&real_target, &link_dest).unwrap();
+        let opts = VerifyOptions {
+            now: chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z")
+                .unwrap()
+                .into(),
+            minimum_threshold: 2,
+            ..Default::default()
+        };
+        let err = fetcher
+            .fetch_release_tree(
+                rid,
+                &store,
+                &opts,
+                None,
+                ReleaseTransition::Upgrade,
+                &link_dest,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(real_target.exists(), "symlink target must not be deleted");
     }
 }

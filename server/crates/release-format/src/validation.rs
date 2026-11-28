@@ -163,6 +163,12 @@ fn split_image_name(name: &str) -> Result<(Option<&str>, &str, Option<&str>)> {
                 REGISTRY_HOST.is_match(first) && !first.contains(".."),
                 "invalid image registry {first:?}"
             );
+            if let Some((_, port_str)) = first.rsplit_once(':') {
+                let port: u16 = port_str
+                    .parse()
+                    .map_err(|_| anyhow::anyhow!("invalid image registry port {port_str:?}"))?;
+                ensure!(port > 0, "image registry port must be positive");
+            }
             (Some(first), rest)
         }
         _ => (None, path_part),
@@ -545,6 +551,11 @@ impl Manifest {
                 }
                 None => {
                     split_image_name(&img.reference)?;
+                    ensure!(
+                        is_oci_digest(&img.digest),
+                        "container image {:?} must be digest-pinned (embedded @sha256:... or digest field)",
+                        img.id
+                    );
                 }
             }
         }
@@ -1080,6 +1091,30 @@ mod tests {
         let mut mismatch = mv.clone();
         mismatch["images"][0]["digest"] = format!("sha256:{}", "b".repeat(64)).into();
         assert!(Manifest::parse(&serde_json::to_vec(&mismatch).unwrap()).is_err());
+
+        // Unpinned image in manifest (mutable tag only, no digest) MUST fail closed at parse time.
+        let mut unpinned_manifest = mv.clone();
+        unpinned_manifest["images"] = serde_json::json!([
+            {
+                "id": "egress",
+                "reference": "docker.io/livekit/egress:v1.13.0"
+            }
+        ]);
+        let err = Manifest::parse(&serde_json::to_vec(&unpinned_manifest).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be digest-pinned"), "{err}");
+
+        // Out-of-range ports on image registry host MUST be rejected.
+        for bad_port_ref in [
+            format!("reg.local:0/livekit/egress:v1.13.0@{digest}"),
+            format!("reg.local:65536/livekit/egress:v1.13.0@{digest}"),
+        ] {
+            assert!(
+                rewrite_image_registry(&bad_port_ref, "harbor.local").is_err(),
+                "expected bad port ref {bad_port_ref} to fail"
+            );
+        }
 
         // Unpinned ContainerImage refuses with_registry_prefix.
         let unpinned = ContainerImage {

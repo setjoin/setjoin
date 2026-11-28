@@ -41,6 +41,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 "--not-after and --expiry-days are mutually exclusive"
             );
             if let Some(not_after) = flags.get("not-after") {
+                ensure!(!not_after.is_empty(), "--not-after must not be empty");
                 manifest.not_after = not_after.clone();
             } else if let Some(days_raw) = flags.get("expiry-days") {
                 let days: i64 = days_raw

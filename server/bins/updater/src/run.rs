@@ -103,6 +103,13 @@ impl Config {
         Ok(c)
     }
 }
+
+/// Reads and validates optional `releaseOrigin` / `releaseMirrors` from an updater
+/// `execution.json` file for use by `setjoin-updater fetch --execution-config`.
+pub(crate) fn read_release_mirror_config(path: &Path) -> Result<(String, Vec<String>)> {
+    let cfg = Config::read(path)?;
+    Ok((cfg.release_origin, cfg.release_mirrors))
+}
 fn normalized_endpoint(raw: &str) -> Result<String> {
     let explicit = raw.contains("://");
     let normalized = if explicit {
