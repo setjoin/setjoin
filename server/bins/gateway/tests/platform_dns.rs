@@ -92,6 +92,7 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
     use std::sync::Arc;
     use tokio::net::UdpSocket;
 
+    let _serial = platform_oracle::SERIAL.lock().await;
     let Some(db) = Db::for_case("dns-dkim-selectors-243") else {
         return Ok(());
     };
@@ -195,134 +196,138 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
         }
     });
 
-    owner
-        .batch_execute("DELETE FROM domains WHERE name = 'dkim-243.test'")
-        .await?;
-    let domain_id: i64 = owner
-        .query_one(
-            "INSERT INTO domains(name,is_local,is_primary,dmarc_policy,mta_sts_policy) \
-             VALUES ('dkim-243.test',true,false,'quarantine','none') RETURNING id",
-            &[],
-        )
-        .await?
-        .get(0);
-    owner
-        .execute(
-            "INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,active,created_at) VALUES \
-             ($1,'sel1','pub1','priv1',true,'2026-10-01 10:00:00+00'), \
-             ($1,'sel2','pub2','priv2',true,'2026-10-02 10:00:00+00'), \
-             ($1,'retired','pub3','priv3',false,'2026-10-03 10:00:00+00')",
-            &[&domain_id],
-        )
-        .await?;
+    let result: Result<(), common::BoxError> = async {
+        owner
+            .batch_execute("DELETE FROM domains WHERE name = 'dkim-243.test'")
+            .await?;
+        let domain_id: i64 = owner
+            .query_one(
+                "INSERT INTO domains(name,is_local,is_primary,dmarc_policy,mta_sts_policy) \
+                 VALUES ('dkim-243.test',true,false,'quarantine','none') RETURNING id",
+                &[],
+            )
+            .await?
+            .get(0);
+        owner
+            .execute(
+                "INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,active,created_at) VALUES \
+                 ($1,'sel1','pub1','priv1',true,'2026-10-01 10:00:00+00'), \
+                 ($1,'sel2','pub2','priv2',true,'2026-10-02 10:00:00+00'), \
+                 ($1,'retired','pub3','priv3',false,'2026-10-03 10:00:00+00')",
+                &[&domain_id],
+            )
+            .await?;
 
-    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-    let worker = common::patient_exec(&db.dsn, 4)?;
-    let route =
-        PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
-            .with_worker(worker)
-            .with_resolver(setjoin_platform::dns::Resolver::Server(dns_addr));
-    let upstream = common::fake_upstream(|_| async {
-        hyper::Response::builder()
-            .status(502)
-            .body(common::full("unexpected proxy"))
-            .unwrap()
-    })
-    .await;
-    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
-    let token = platform_oracle::admin_token(admin.user);
+        let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        let worker = common::patient_exec(db.worker_dsn(), 4)?;
+        let route =
+            PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+                .with_worker(worker)
+                .with_resolver(setjoin_platform::dns::Resolver::Server(dns_addr));
+        let upstream = common::fake_upstream(|_| async {
+            hyper::Response::builder()
+                .status(502)
+                .body(common::full("unexpected proxy"))
+                .unwrap()
+        })
+        .await;
+        let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+        let token = platform_oracle::admin_token(admin.user);
 
-    // 1. /admin/dns/records lists active selectors (case-insensitive domain match), omitting inactive.
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/admin/dns/records?domain=DKIM-243.Test")
-        .header("host", "mail.test")
-        .header("origin", "http://mail.test")
-        .header("authorization", format!("Bearer {token}"))
-        .body(common::full(""))?;
-    let resp = common::send(gw, req).await;
-    assert_eq!(resp.status().as_u16(), 200);
-    let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
-    let selectors: Vec<&str> = body["dkim"]
-        .as_array()
-        .expect("dkim array")
-        .iter()
-        .map(|entry| entry["selector"].as_str().expect("selector"))
-        .collect();
-    assert_eq!(selectors, vec!["sel1", "sel2"]);
-
-    // 2. /admin/dns/verify verifies the newest active selector (`sel2`) and passes.
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/admin/dns/verify?domain=dkim-243.test")
-        .header("host", "mail.test")
-        .header("origin", "http://mail.test")
-        .header("authorization", format!("Bearer {token}"))
-        .body(common::full(""))?;
-    let resp = common::send(gw, req).await;
-    assert_eq!(resp.status().as_u16(), 200);
-    let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
-    assert_eq!(body["allPass"], serde_json::json!(true));
-    let dkim_check = body["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
-        .find(|c| c["type"] == "DKIM")
-        .expect("DKIM check present");
-    assert_eq!(dkim_check["name"], "sel2._domainkey.dkim-243.test");
-    assert_eq!(dkim_check["status"], "pass");
-
-    // 3. A newer active selector missing in DNS fails DKIM verification (`allPass = false`).
-    owner
-        .execute(
-            "INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,active,created_at) \
-             VALUES ($1,'missing-sel','pub4','priv4',true,'2026-10-04 10:00:00+00')",
-            &[&domain_id],
-        )
-        .await?;
-    let req = Request::builder()
-        .method("GET")
-        .uri("/api/admin/dns/verify?domain=dkim-243.test")
-        .header("host", "mail.test")
-        .header("origin", "http://mail.test")
-        .header("authorization", format!("Bearer {token}"))
-        .body(common::full(""))?;
-    let resp = common::send(gw, req).await;
-    assert_eq!(resp.status().as_u16(), 200);
-    let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
-    assert_eq!(body["allPass"], serde_json::json!(false));
-    let dkim_check = body["checks"]
-        .as_array()
-        .expect("checks")
-        .iter()
-        .find(|c| c["type"] == "DKIM")
-        .expect("DKIM check present");
-    assert_eq!(dkim_check["name"], "missing-sel._domainkey.dkim-243.test");
-    assert_eq!(dkim_check["status"], "fail");
-
-    // 4. DB errors on selector lookup propagate as 500 (NUL byte rejected by PostgreSQL text).
-    for path in [
-        "/api/admin/dns/records?domain=ok%00.test",
-        "/api/admin/dns/verify?domain=ok%00.test",
-    ] {
+        // 1. /admin/dns/records lists active selectors (case-insensitive domain match), omitting inactive.
         let req = Request::builder()
             .method("GET")
-            .uri(path)
+            .uri("/api/admin/dns/records?domain=DKIM-243.Test")
             .header("host", "mail.test")
             .header("origin", "http://mail.test")
             .header("authorization", format!("Bearer {token}"))
             .body(common::full(""))?;
         let resp = common::send(gw, req).await;
-        assert_eq!(
-            resp.status().as_u16(),
-            500,
-            "{path} must propagate DB error"
-        );
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        let selectors: Vec<&str> = body["dkim"]
+            .as_array()
+            .expect("dkim array")
+            .iter()
+            .map(|entry| entry["selector"].as_str().expect("selector"))
+            .collect();
+        assert_eq!(selectors, vec!["sel1", "sel2"]);
+
+        // 2. /admin/dns/verify verifies the newest active selector (`sel2`) and passes.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/admin/dns/verify?domain=dkim-243.test")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let resp = common::send(gw, req).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        assert_eq!(body["allPass"], serde_json::json!(true));
+        let dkim_check = body["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|c| c["type"] == "DKIM")
+            .expect("DKIM check present");
+        assert_eq!(dkim_check["name"], "sel2._domainkey.dkim-243.test");
+        assert_eq!(dkim_check["status"], "pass");
+
+        // 3. A newer active selector missing in DNS fails DKIM verification (`allPass = false`).
+        owner
+            .execute(
+                "INSERT INTO domain_signing_keys(domain_id,selector,public_key_pem,private_key_pem,active,created_at) \
+                 VALUES ($1,'missing-sel','pub4','priv4',true,'2026-10-04 10:00:00+00')",
+                &[&domain_id],
+            )
+            .await?;
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/admin/dns/verify?domain=dkim-243.test")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let resp = common::send(gw, req).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+        assert_eq!(body["allPass"], serde_json::json!(false));
+        let dkim_check = body["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|c| c["type"] == "DKIM")
+            .expect("DKIM check present");
+        assert_eq!(dkim_check["name"], "missing-sel._domainkey.dkim-243.test");
+        assert_eq!(dkim_check["status"], "fail");
+
+        // 4. DB errors on selector lookup propagate as 500 (NUL byte rejected by PostgreSQL text).
+        for path in [
+            "/api/admin/dns/records?domain=ok%00.test",
+            "/api/admin/dns/verify?domain=ok%00.test",
+        ] {
+            let req = Request::builder()
+                .method("GET")
+                .uri(path)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?;
+            let resp = common::send(gw, req).await;
+            assert_eq!(
+                resp.status().as_u16(),
+                500,
+                "{path} must propagate DB error"
+            );
+        }
+        Ok(())
     }
+    .await;
 
     dns_task.abort();
     owner
-        .execute("DELETE FROM domains WHERE id = $1", &[&domain_id])
+        .batch_execute("DELETE FROM domains WHERE name = 'dkim-243.test'")
         .await?;
     owner
         .execute(
@@ -334,5 +339,5 @@ async fn dkim_selectors_listed_and_verified_from_domain_signing_keys(
         .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
         .await?;
     common::remove_blob_account(&owner, &admin).await?;
-    Ok(())
+    result
 }

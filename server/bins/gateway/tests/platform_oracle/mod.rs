@@ -31,7 +31,7 @@ pub mod monitor;
 pub mod setup;
 pub mod terms;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Probe {
     inner: PlatformRoute<setjoin_gateway::jmap::jwks::Jwks>,
