@@ -1,5 +1,5 @@
 BEGIN;
-SELECT plan(18);
+SELECT plan(19);
 SELECT mk_account('m7-aux') AS mailbox_id \gset
 SELECT user_id AS user_id FROM mailboxes WHERE id=:mailbox_id \gset
 INSERT INTO calendars(mailbox_id,name,is_default) VALUES(:mailbox_id,'Migration',true);
