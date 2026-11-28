@@ -12,9 +12,12 @@ one per `AD_SYNC_INTERVAL_MIN` / `LDAP_SYNC_INTERVAL_MIN`, default 15) and runs 
 `ldap::normalized::sync_with` under the catalog key (`ldap:*`/`ad:*`). Reconcile order is Go's:
 build what is new or moved, stop what left or moved (a failed build still stops the old
 generation) with every stale worker signalled first and joined against ONE shared 5 s deadline
-(stragglers aborted; `catalog::tests` prove 8 stalled workers stop in ~5 s, not 40 s), start what built; an unreadable catalog or a closed gate stops everything; a source
-whose secrets/envelope cannot be decoded or validated is isolated and logged, not fatal; a build
-error fails the reconcile (and the first one fails startup, as Go's `Start` ends the process).
+(stragglers aborted; `catalog::tests` prove 8 stalled workers stop in ~5 s, not 40 s), start what built; an unreadable catalog or a closed gate stops everything; a source whose secrets/envelope
+cannot be decoded or validated or whose directory client fails to build is isolated, logged,
+and stamped with `last_failure_at`/`last_error_code = 'SOURCE_BUILD_FAILED'` (while any
+stale prior generation is still stopped), rather than aborting boot or reconcile (#186).
+Fetch/bind errors and blocked batch completions also record `last_failure_at` and
+`last_error_code` on `identity_sources` (#186).
 `Notify` wakes it (the `identity-toggle-observer`'s signal), a 30 s poll closes the lost-notification
 window. The decoder is `admin_identity::idv2_source::decode_runtime` passed in by the gateway
 (family crates do not depend on each other); the bind password never reaches `Debug`.

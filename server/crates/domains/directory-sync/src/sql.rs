@@ -21,7 +21,7 @@ pub const CONSOLE_DENIED: SqlContract = SqlContract {
 pub const CONFIG_AD: SqlContract = SqlContract {
     id: "directory_sync.config_ad",
     domain: "directory-sync",
-    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ad_sync_%' OR key LIKE 'enable_%_reset'",
+    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ad\\_sync\\_%' ESCAPE '\\'",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -36,7 +36,7 @@ pub const CONFIG_AD: SqlContract = SqlContract {
 pub const CONFIG_LDAP: SqlContract = SqlContract {
     id: "directory_sync.config_ldap",
     domain: "directory-sync",
-    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ldap_sync_%'",
+    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'ldap\\_sync\\_%' ESCAPE '\\'",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -150,7 +150,7 @@ pub const CONFLICTS_LIST: SqlContract = SqlContract {
         "WHERE sc.resolved_at IS NULL AND sc.source = 'ad' ",
         "AND ($2::boolean OR admin_org_wide_grant($1, '{users.read,identity.write,access.policy_read,access.policy_write}'::text[]) ",
         "     OR admin_can_reach_perm($1, sc.user_id, '{users.read,identity.write,access.policy_read,access.policy_write}'::text[])) ",
-        "ORDER BY sc.detected_at DESC LIMIT 200"
+        "ORDER BY sc.detected_at DESC, sc.id DESC LIMIT 200"
     ),
     params: &[Type::INT8, Type::BOOL],
     columns: &[
@@ -171,11 +171,17 @@ pub const CONFLICT_RESOLVE_ONE: SqlContract = SqlContract {
     id: "directory_sync.conflict_resolve_one",
     domain: "directory-sync",
     sql: "WITH resolved AS ( \
-          UPDATE sync_conflicts sc SET resolved_at = now(), resolution = $3 \
+          UPDATE sync_conflicts sc SET resolved_at = now(), resolved_by = $1, resolution = $3 \
           WHERE sc.id = $2 AND sc.resolved_at IS NULL AND sc.source = 'ad' AND $1::bigint > 0 \
             AND ($4::boolean OR admin_org_wide_grant($1, '{identity.write}'::text[]) \
                  OR admin_can_reach_perm($1, sc.user_id, '{identity.write}'::text[])) \
-          RETURNING 1) SELECT count(*)::bigint FROM resolved",
+          RETURNING sc.id, sc.user_id, sc.field), \
+          audited AS ( \
+          SELECT audit_write($1, 'ad_conflict_resolve', 'sync_conflict', r.id, NULL, \
+                 jsonb_build_object('user_id', r.user_id, 'field', r.field, 'resolution', $3), \
+                 NULL, NULL, 'core') \
+          FROM resolved r) \
+          SELECT (SELECT count(*)::bigint FROM resolved) FROM (SELECT count(*) FROM audited) _a",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -187,11 +193,18 @@ pub const CONFLICT_RESOLVE_ALL: SqlContract = SqlContract {
     id: "directory_sync.conflict_resolve_all",
     domain: "directory-sync",
     sql: "WITH resolved AS ( \
-          UPDATE sync_conflicts sc SET resolved_at = now(), resolution = $2 \
+          UPDATE sync_conflicts sc SET resolved_at = now(), resolved_by = $1, resolution = $2 \
           WHERE sc.resolved_at IS NULL AND sc.source = 'ad' AND $1::bigint > 0 \
             AND ($3::boolean OR admin_org_wide_grant($1, '{identity.write}'::text[]) \
                  OR admin_can_reach_perm($1, sc.user_id, '{identity.write}'::text[])) \
-          RETURNING 1) SELECT count(*)::bigint FROM resolved",
+          RETURNING sc.id), \
+          summary AS (SELECT count(*)::bigint AS n FROM resolved), \
+          audited AS ( \
+          SELECT audit_write($1, 'ad_conflict_resolve_all', 'sync_conflict', NULL, NULL, \
+                 jsonb_build_object('resolution', $2, 'count', s.n), \
+                 NULL, NULL, 'core') \
+          FROM summary s WHERE s.n > 0) \
+          SELECT (SELECT n FROM summary) FROM (SELECT count(*) FROM audited) _a",
     params: &[Type::INT8, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -271,7 +284,14 @@ pub const FIELD_POLICY_DELETE: SqlContract = SqlContract {
           DELETE FROM field_policy WHERE user_id = $2 AND field = $3 \
             AND (CASE WHEN $4::boolean THEN public.admin_can_reach($1, $2) \
                       ELSE public.admin_can_reach_perm($1, $2, '{identity.write}'::text[]) END) \
-          RETURNING 1) SELECT count(*)::bigint FROM removed",
+          RETURNING user_id, field, policy), \
+          audited AS ( \
+          SELECT audit_write($1, 'ad_field_policy_clear', 'user', r.user_id, \
+                 jsonb_build_object('field', r.field, 'policy', r.policy), \
+                 jsonb_build_object('field', r.field, 'policy', 'ad_managed'), \
+                 NULL, NULL, 'core') \
+          FROM removed r) \
+          SELECT (SELECT count(*)::bigint FROM removed) FROM (SELECT count(*) FROM audited) _a",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -283,12 +303,18 @@ pub const FIELD_POLICY_UPSERT: SqlContract = SqlContract {
     id: "directory_sync.field_policy_upsert",
     domain: "directory-sync",
     sql: "WITH written AS ( \
-          INSERT INTO field_policy (user_id, field, policy) \
-          SELECT $2, $3, $4 \
+          INSERT INTO field_policy (user_id, field, policy, set_by) \
+          SELECT $2, $3, $4, $1 \
           WHERE (CASE WHEN $5::boolean THEN public.admin_can_reach($1, $2) \
                       ELSE public.admin_can_reach_perm($1, $2, '{identity.write}'::text[]) END) \
-          ON CONFLICT (user_id, field) DO UPDATE SET policy = $4, set_at = now() \
-          RETURNING 1) SELECT count(*)::bigint FROM written",
+          ON CONFLICT (user_id, field) DO UPDATE SET policy = $4, set_at = now(), set_by = $1 \
+          RETURNING user_id, field, policy), \
+          audited AS ( \
+          SELECT audit_write($1, 'ad_field_policy_set', 'user', w.user_id, NULL, \
+                 jsonb_build_object('field', w.field, 'policy', w.policy), \
+                 NULL, NULL, 'core') \
+          FROM written w) \
+          SELECT (SELECT count(*)::bigint FROM written) FROM (SELECT count(*) FROM audited) _a",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
