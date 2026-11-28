@@ -25,13 +25,17 @@ modified UTF-7, folder tags incl. the i18n table) over a small protocol client; 
   still fails every running job when a Go process restarts: keep the two on separate hosts' lifetimes.
 - IMAP, EWS, M365 and compound/upload phases run in Rust (#446); there is no provider-specific
   Go fallback. Microsoft I/O, callback and auxiliary transactions: [MICROSOFT.md](MICROSOFT.md).
-- Go quirks mirrored: `start` inserts every job under the admin's own user id, so the one-active-job
-  index refuses all but the first target (`failed to create job for ...`); a retry of a terminal job
-  fails the `start` phase (ignored) yet keeps running and leaves the status; a retry of a completed
-  or cancelled job (config NULLed) fails with `connector: decrypt job config: migration: ciphertext
-  too short`; a pause of a running job parks it for good (Go sends on an unbuffered `pauseAck` nobody
-  reads, `shouldPause` is never set); cancel/pause of a job that is not running is a 500, resume of
-  one starts it, retry of a missing job is a 202.
+- Runner lifecycle semantics (#212): `DELETE /admin/migration/jobs/{id}` cancels
+  any active in-process job before deleting the row; `cancel`, `pause`, and
+  `resume` answer `404 job not found` for missing jobs and `409` for
+  non-running/terminal jobs (`cancel` also cancels `pending`/`paused` rows via
+  `migration_orchestrate`). Remaining Go quirks: `start` inserts every job under
+  the admin's own user id, so the one-active-job index refuses all but the first
+  target (`failed to create job for ...`); a retry of a terminal job fails the
+  `start` phase (ignored) yet keeps running; a retry of a completed/cancelled
+  job (config NULLed) fails with `connector: decrypt job config: migration:
+  ciphertext too short`; a pause of a running job parks it for good; retry of a
+  missing job is a 202.
 - Oracle: `bins/gateway/tests/migration_runner{.rs,_oracle/}` with the scripted source
   `tests/common/fake_imap.rs` and the fake S3 of `drive_workers_oracle`. Record mode needs
   `172.17.0.1 gofree-mbox6-imap.test` in `/etc/hosts` (Go refuses loopback and wants a named private
@@ -67,7 +71,11 @@ Every sensitive Exchange permission (including the audit GET) also requires Go's
 fresh AAL2 recipe: signed `iat` within five minutes, at most 30 seconds future,
 `acr=aal2`, a nonempty JTI, `mfa` and two distinct known factors, at most 16 distinct
 nonempty AMR values. Write middleware checks `audit_policy`'s `exchange` reason
-area first and durably audits a missing header. Reads need no reason header.
+area first and durably audits a missing header. Reads need no reason header; `GET /admin/exchange-replacement/runs/{runId}/audit`
+answers `404 assessment run not found` when a run is missing or out of scope (#216),
+and `V301__exchange_runs_drop_project_generation_unique.sql` drops the broken
+`(project_id, generation)` unique constraint so multiple runs in one project can
+transition independently (#216).
 Error bodies use the shared Go-ordered problem helper and primary language tag.
 Parity quirks and permanent corpus instructions: [Exchange oracle](../../../tests/conformance/exchange/README.md).
 

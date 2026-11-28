@@ -13,7 +13,8 @@ BEGIN
   IF NOT FOUND THEN RETURN jsonb_build_object('status',404,'detail','mailbox not found'); END IF;
   IF v_domain<>p_domain_scope THEN RETURN jsonb_build_object('status',403,'detail','access denied: mailbox not in domain scope'); END IF;
  END IF;
- IF p_parent IS NOT NULL AND p_parent>0 THEN
+ IF p_parent IS NOT NULL THEN
+  IF p_parent<=0 THEN RETURN jsonb_build_object('status',400,'detail','parent folder not found'); END IF;
   SELECT path INTO v_parent_path FROM folders WHERE id=p_parent AND mailbox_id=p_mailbox;
   IF NOT FOUND THEN RETURN jsonb_build_object('status',400,'detail','parent folder not found'); END IF;
  END IF;

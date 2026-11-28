@@ -56,3 +56,93 @@ case!(push_empty_body, "updates-push", "empty-body");
 case!(push_folded, "updates-push", "folded");
 case!(push_unknown_key, "updates-push", "unknown-key");
 case!(push_status_mutant, "updates-push", "success-status-mutant");
+
+/// #238: `POST /admin/updates/push` must enqueue a durable `updates.push_notify` job in
+/// `work_items` alongside `pg_notify('update_available', ...)`.
+#[tokio::test]
+async fn push_enqueues_durable_work_item() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{platform_updates::PlatformUpdatesRoute, RouteTable};
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("updates-push-durable-work-item") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let admin = fixture::account(&owner, "updpush-admin").await?;
+    let role = format!("updpush-role-{}", admin.user);
+    let perms = vec!["system.upgrade"];
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &perms],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&admin.user, &role],
+        )
+        .await?;
+    let exec = common::patient_exec(&db.dsn, 4)?;
+    let worker = common::patient_exec(&db.dsn, 4)?;
+    let route = PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+        .with_worker(worker);
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(502)
+            .body(common::full("unexpected proxy"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    owner
+        .batch_execute(
+            "DELETE FROM work_items WHERE kind='updates.push_notify'; \
+             DELETE FROM notify_intents WHERE channel='work' AND payload='updates.push_notify'",
+        )
+        .await?;
+    let mut notify = db.listen("update_available").await?;
+    let token = platform_oracle::admin_token(admin.user);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/updates/push")
+        .header("host", "mail.test")
+        .header("origin", "http://mail.test")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full(
+            r#"{"device_ids":[101,202],"version":"2.4.0","message":"Security update"}"#,
+        ))?;
+    let resp = common::send(gw, req).await;
+    assert_eq!(resp.status().as_u16(), 204);
+    let row = owner
+        .query_one(
+            "SELECT payload::text FROM work_items WHERE kind='updates.push_notify' ORDER BY id DESC LIMIT 1",
+            &[],
+        )
+        .await?;
+    let payload: serde_json::Value = serde_json::from_str(&row.get::<_, String>(0))?;
+    assert_eq!(payload["actor_id"], serde_json::json!(admin.user));
+    assert_eq!(payload["device_ids"], serde_json::json!([101, 202]));
+    assert_eq!(payload["version"], serde_json::json!("2.4.0"));
+    assert_eq!(payload["message"], serde_json::json!("Security update"));
+    assert_eq!(payload["count"], serde_json::json!(2));
+    let events = notify.drain(&owner).await?;
+    assert_eq!(events, vec!["2".to_owned()]);
+    owner
+        .batch_execute(
+            "DELETE FROM work_items WHERE kind='updates.push_notify'; \
+             DELETE FROM notify_intents WHERE channel='work' AND payload='updates.push_notify'",
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_assignments WHERE user_id=$1", &[&admin.user])
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await?;
+    common::remove_blob_account(&owner, &admin).await?;
+    Ok(())
+}

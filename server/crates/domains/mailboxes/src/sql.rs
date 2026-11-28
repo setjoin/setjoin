@@ -167,7 +167,7 @@ pub const MAILBOX_CREATE: SqlContract = SqlContract {
     id: "mailboxes.create",
     domain: "mailboxes",
     sql: "INSERT INTO mailboxes (user_id, domain_id, email, display_name, type, is_primary, quota_bytes) \
-         SELECT u.id, u.domain_id, $2, $3, 'personal', FALSE, $4::bigint FROM users u \
+         SELECT u.id, u.domain_id, $2, $3, 'personal', FALSE, COALESCE($4::bigint, 53687091200::bigint) FROM users u \
          WHERE u.id = $1 AND ($5::bigint = 0 OR u.domain_id = $5) RETURNING id",
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::named("id", Type::INT8)],
@@ -829,6 +829,17 @@ pub const MIGRATION_JOB_GET: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const MIGRATION_JOB_STATUS: SqlContract = SqlContract {
+    id: "mailboxes.migration_job_status",
+    domain: "mailboxes",
+    sql: "SELECT status FROM migration_jobs WHERE id = $1",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::named("status", Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const MIGRATION_JOB_DELETE: SqlContract = SqlContract {
     id: "mailboxes.migration_job_delete",
     domain: "mailboxes",
@@ -995,6 +1006,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     EXCHANGE_PUBLISH,
     MIGRATION_JOBS_LIST,
     MIGRATION_JOB_GET,
+    MIGRATION_JOB_STATUS,
     MIGRATION_JOB_DELETE,
     MIGRATION_HAS_GLOBAL,
     MIGRATION_MAILBOX_FOR_EMAIL,
