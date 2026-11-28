@@ -5,8 +5,8 @@ use serde_json::Value;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
-/// `GET /admin/alerts`: checks with at least three consecutive failures. A row whose
-/// last error is NULL does not scan into Go's `string`, which ends the list there.
+/// `GET /admin/alerts`: checks with at least three consecutive failures. NULL `details`
+/// omits `lastError` instead of truncating the list; scan errors propagate as 500 (#243).
 pub async fn list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -14,20 +14,17 @@ pub async fn list(
     let rows = factory
         .run_admin_read_contract(admin, &sql::ALERTS_LIST, &[])
         .await?;
+    let bad = |_| invalid();
     let mut out = Vec::new();
     for row in &rows {
-        let (Ok(name), Ok(consecutive), Ok(checked), Ok(Some(error)), Ok(sent), Ok(suppressed)) = (
-            row.try_get::<_, String>(0),
-            row.try_get::<_, i64>(1),
-            row.try_get::<_, Option<String>>(2),
-            row.try_get::<_, Option<String>>(3),
-            row.try_get::<_, Option<String>>(4),
-            row.try_get::<_, bool>(5),
-        ) else {
-            break;
-        };
+        let name: String = row.try_get(0).map_err(bad)?;
+        let consecutive: i64 = row.try_get(1).map_err(bad)?;
+        let checked: Option<String> = row.try_get(2).map_err(bad)?;
+        let error: Option<String> = row.try_get(3).map_err(bad)?;
+        let sent: Option<String> = row.try_get(4).map_err(bad)?;
+        let suppressed: bool = row.try_get(5).map_err(bad)?;
         let mut item = format!("{{\"checkName\":{},\"consecutive\":{consecutive}", s(&name));
-        if !error.is_empty() {
+        if let Some(error) = error.filter(|e| !e.is_empty()) {
             item += &format!(",\"lastError\":{}", s(&error));
         }
         if let Some(at) = checked {

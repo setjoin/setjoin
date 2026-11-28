@@ -270,13 +270,23 @@ one existing reducer, run as a receipted command with the verified actor.
 
 - `domains`: Go writes through the pool with no audit; a domain-scoped principal is checked in
   the handler and again in the write's WHERE (R3). Names are trimmed and lower-cased, then
-  `validate.ValidateDomain`; SQLSTATE 23505 is the only create error with its own answer (409).
-  `Get` scans four text columns into `string`, so a NULL there is Go's 500.
+  `validate.ValidateDomain`. Post-Go fixes (#243, pinned in `divergences.json`): `Get` scans
+  nullable DNS columns (`dkim_selector`, `spf_record`, `dmarc_rua`, `dmarc_ruf`) as optional
+  fields and answers 200 instead of 500; `PUT` maps SQLSTATE `23505` unique violations
+  (duplicate name or second primary domain) to `409 Conflict`; `DELETE` of a missing id returns
+  `404 Not Found` instead of `204`.
 - `alerts`: reads are `audit.read`; `config` is one `jsonb_each` upsert standing for Go's pgx
   batch (one implicit transaction); values are re-marshalled like `json.Marshal` of a decoded
-  `any`. `?` patterns keep Go's unescaped `_` wildcard.
+  `any`. Post-Go fixes (#243, pinned in `divergences.json`): `List` scans nullable `details`
+  as optional (omitting `lastError` instead of truncating the list) and propagates scan errors
+  as 500; `GetConfig` escapes `_` (`LIKE 'hc\_%' ESCAPE '\' OR key LIKE 'alert\_%' ESCAPE '\'`)
+  so `hcX*`/`alertX*` keys do not leak; `ack`/`unsuppress` enforce a 64 KiB body cap and
+  `SetConfig` enforces a 1 MiB body cap.
 - `monitor`: live counters run on the worker credential (`messages` is RLS) and ignore errors
-  as Go does (zero, `null` lists); `traced_at` does not exist, so threats stay zero.
+  as Go does (zero, `null` lists). Post-Go fix (#243): live threat counters query real schema
+  columns/tables (`auth_event_log` `event = 'login_failed'` on `occurred_at` for `authFailures`,
+  and `message_trace` `event = 'spam_filtered'` on `occurred_at` plus `messages.spam_headers`
+  `RBL_*` entries for `rblBlocks`) instead of nonexistent `traced_at` / invalid enum values.
 - `apps`: one reducer call per route; reads need `apps.view|apps.manage`, writes
   `apps.manage` plus the `apps` required-reason policy. Bodies are strict (unknown field,
   trailing value, 64 KiB cap), the raw `request` member is passed to the reducer verbatim.
@@ -286,10 +296,14 @@ one existing reducer, run as a receipted command with the verified actor.
   stay in the adapter. The list writes its `federation_peers_list` audit row best effort.
 - `dns`: verification asks `dns::Resolver` (hickory; `/etc/resolv.conf` in production, one
   fixed server in tests) and renders Go's `lookup <name> on <server>: <reason>` text.
-  Go's DKIM reads query a column that does not exist, so selectors are never listed.
+  Post-Go fix (#243, #303 item 3): DKIM selector reads join `domain_signing_keys.domain_id`
+  against `domains.id` (`lower(d.name) = lower($1)` and `active = true`) and propagate DB
+  errors as 500 instead of querying a nonexistent `domain` column and ignoring errors.
 - `branding`: multipart read as `ParseMultipartForm(2 MiB)` (query values come first; a bad
-  query escape fails the form), logo to `branding/logo` in object storage, config upserts
-  whose errors are ignored: the value must itself be JSON, so a bare name is silently unsaved.
+  query escape fails the form), logo to `branding/logo` in object storage. Post-Go fix (#243,
+  pinned in `divergences.json`): `brand_name` and `brand_logo_url` are JSON-string-encoded
+  before upserting into `system_config.value` (`jsonb`), and DB errors / unknown commit outcomes
+  propagate instead of being silently ignored.
 
 Oracle (the `dns` cases need root for the fake zone server on 127.0.0.77:53): `tests/platform_oracle/<group>.rs` hold the case tables, `terms.rs::run` is the shared
 runner (placeholders `{a_domain}`..., run-specific ids/dates/uuids masked, fake zone server

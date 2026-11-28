@@ -43,8 +43,15 @@ impl<'de> serde::Deserialize<'de> for CheckName {
     }
 }
 
+/// Bounded body cap for alert `ack` / `unsuppress` JSON payloads (#243).
+const ALERT_ACTION_BODY_CAP: usize = 64 << 10;
+/// Bounded body cap for alert config `PUT /admin/alerts/config` JSON payloads (#243).
+const ALERT_CONFIG_BODY_CAP: usize = 1 << 20;
+
 async fn check_name(r: &mut Request<Body>) -> Result<String, ()> {
-    super::json_body::<CheckName>(r, 1 << 30).await.map(|c| c.0)
+    super::json_body::<CheckName>(r, ALERT_ACTION_BODY_CAP)
+        .await
+        .map(|c| c.0)
 }
 
 pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Response<Body> {
@@ -76,7 +83,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             }
         }
         _ => {
-            let Ok(value) = super::json_body::<Value>(&mut r, 1 << 30).await else {
+            let Ok(value) = super::json_body::<Value>(&mut r, ALERT_CONFIG_BODY_CAP).await else {
                 return e.bare(400, "invalid JSON");
             };
             let map = match value {
