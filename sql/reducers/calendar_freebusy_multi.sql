@@ -69,10 +69,11 @@ BEGIN
             CONTINUE;
         END IF;
 
-        -- Get email and user_id for the mailbox owner
-        SELECT u.email, u.id INTO v_email, v_user_id
-        FROM users u
-        JOIN mailboxes m ON m.user_id = u.id
+        -- Get email and user_id for the mailbox owner (always via v_cal.mailbox_id,
+        -- never mixing calendar_id with mailbox_id; LEFT JOIN covers ownerless mailboxes)
+        SELECT COALESCE(u.email, m.email), u.id INTO v_email, v_user_id
+        FROM mailboxes m
+        LEFT JOIN users u ON u.id = m.user_id
         WHERE m.id = v_cal.mailbox_id;
 
         -- Determine entity type

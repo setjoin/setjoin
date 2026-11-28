@@ -314,13 +314,14 @@ pub async fn audit(
     proof: &AdminPermissionProof,
     run: i64,
     domain: i64,
-) -> Result<String, StatementFailure> {
+) -> Result<Option<String>, StatementFailure> {
     let rows = factory
         .run_admin_read_contract(proof, &sql::EXCHANGE_AUDIT, &[&run, &domain])
         .await?;
-    rows.first()
-        .and_then(|r| r.try_get::<_, String>(0).ok())
-        .ok_or_else(invalid)
+    match rows.first() {
+        None => Ok(None),
+        Some(r) => r.try_get::<_, String>(0).map(Some).map_err(|_| invalid()),
+    }
 }
 
 /// Go's per-request RequireReason policy lookup fails open on a database error.

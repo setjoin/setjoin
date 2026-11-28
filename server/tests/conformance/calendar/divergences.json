@@ -1,0 +1,38 @@
+[
+  {
+    "baseline": "goldens/public-book-bad-start.json",
+    "sha256": "b53cf09993242a11df05caa7af8596537d2a884fda2ff06e812798390ef5289e",
+    "expectation": "reviewed/public-book-bad-start.json",
+    "reason": "Wave 4A bug fix (#205): public booking validates start as RFC 3339 upfront, rejecting Postgres special timestamps ('tomorrow') with 400 invalid start instead of 409 BZ136",
+    "issue": "#205",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/public-book-bad-start-row-effects.json",
+    "sha256": "438039b6b6479d7d9c4f21fbc09cb54d9f32312538430c87db7c3cb5bc6def94",
+    "expectation": "reviewed/public-book-bad-start-row-effects.json",
+    "reason": "Wave 4A bug fix (#205): public booking validates start as RFC 3339 upfront, rejecting Postgres special timestamps ('tomorrow') with 400 invalid start instead of 409 BZ136",
+    "issue": "#205",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/public-book-unparseable-email.json",
+    "sha256": "48e0faf22032132c8f13940cd7eec363542b5ee1fbc27b1b045bd3103d104413",
+    "expectation": "reviewed/public-book-unparseable-email.json",
+    "reason": "Wave 4A bug fix (#205): public booking rejects RFC 5322-unparseable email addresses (a..b@x.test) with 400 invalid email and never stores an empty S3 object or queues an empty outbound_queue row",
+    "issue": "#205",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/public-book-unparseable-email-row-effects.json",
+    "sha256": "fc8ec9a8c9f8e14153059edfccc76bb90b1920fb1597b79dc331933600105884",
+    "expectation": "reviewed/public-book-unparseable-email-row-effects.json",
+    "reason": "Wave 4A bug fix (#205): public booking rejects RFC 5322-unparseable email addresses (a..b@x.test) with 400 invalid email and never stores an empty S3 object or queues an empty outbound_queue row",
+    "issue": "#205",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  }
+]
