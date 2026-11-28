@@ -29,7 +29,7 @@ CREATE TEMP TABLE smtp6_imip_obj AS SELECT jsonb_build_object(
   'organizerName','Org Lead',
   'exdates',jsonb_build_array('2030-01-09T10:00:00Z'),
   'attendees',jsonb_build_array(
-    jsonb_build_object('email',(SELECT email FROM mailboxes WHERE id=:mb),'name','Owner','role','OPT-PARTICIPANT','status','TENTATIVE','rsvp',false)
+    jsonb_build_object('email',(SELECT email FROM mailboxes WHERE id=:mb),'name','Owner','role','optional','participationStatus','tentative','expectReply',false)
   )
 ) AS obj;
 SELECT is(rust_smtp_imip_request_apply(jsonb_set((SELECT ctx FROM smtp6_imip_ctx),'{mailbox}',to_jsonb(:other::bigint)),(SELECT obj FROM smtp6_imip_obj),NULL),NULL::jsonb,'forged foreign mailbox fails same-call owner check');
