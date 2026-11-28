@@ -319,8 +319,9 @@ impl ForwardPreparation {
             }
             "quoted-printable" => {
                 // #325: preserve raw high bytes (0x80..=0xFF) instead of letting
-                // quoted_printable::ParseMode::Robust silently drop them.
-                mime::decode_quoted_printable_lossless(body)
+                // quoted_printable::ParseMode::Robust silently drop them, while still
+                // rejecting malformed `=` escapes (e.g. `=ZZ`) so malformed bodies stay untouched.
+                decode_quoted_printable_strict(body)?
             }
             "" | "7bit" | "8bit" | "binary" => body.to_vec(),
             _ => return Err("unsupported transfer encoding".into()),
@@ -486,6 +487,49 @@ fn header(raw: &[u8], name: &str) -> Vec<u8> {
     Vec::new()
 }
 
+/// Decode quoted-printable while preserving raw high bytes (`0x80..=0xFF`, #325)
+/// and rejecting malformed `=` escapes (e.g. `=ZZ` or truncated escapes) with
+/// `Err("invalid quoted-printable body")` so malformed bodies are left untouched.
+fn decode_quoted_printable_strict(input: &[u8]) -> Result<Vec<u8>, &'static str> {
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'=' {
+            let mut j = i + 1;
+            while j < input.len() && matches!(input[j], b' ' | b'\t') {
+                j += 1;
+            }
+            if j < input.len() && input[j] == b'\n' {
+                i = j + 1;
+                continue;
+            }
+            if j + 1 < input.len() && input[j] == b'\r' && input[j + 1] == b'\n' {
+                i = j + 2;
+                continue;
+            }
+            if i + 2 < input.len() {
+                if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            return Err("invalid quoted-printable body");
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -548,5 +592,16 @@ mod tests {
             decoded_str.contains("Café https://external.test/img.png"),
             "raw high bytes in QP must survive unwrap: {decoded_str:?}"
         );
+
+        // 3. Malformed QP escapes (e.g. `literal=ZZ`) must return Err so ForwardPreparation
+        //    leaves malformed bodies untouched rather than rewriting them.
+        let malformed_qp = format!(
+            "From: a@test\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nliteral=ZZ {}\r\n",
+            tok.replace('=', "=3D")
+        );
+        let err = prep
+            .apply(malformed_qp.as_bytes())
+            .expect_err("malformed QP escape =ZZ must return Err");
+        assert_eq!(err, "invalid quoted-printable body");
     }
 }
