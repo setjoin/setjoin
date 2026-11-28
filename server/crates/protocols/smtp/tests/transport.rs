@@ -251,6 +251,13 @@ async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
                         "id-without-version-fetches: TXT without v=STSv1 must not fetch (#282): {seen:?}"
                     );
                 }
+                "duration-overflow-disables-cache" => {
+                    assert_eq!(
+                        seen,
+                        vec!["GET mta-sts.dest.test /.well-known/mta-sts.txt"],
+                        "duration-overflow-disables-cache: i128 max_age avoids int64 wrap and reuses cache (#282)"
+                    );
+                }
                 "unknown-mode-is-cached" | "empty-mx-is-still-a-field" => {
                     assert_eq!(
                         seen,
@@ -608,6 +615,199 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
 
     owner
         .execute("DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'", &[])
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+/// #282 B2 + Polish 2:
+/// - When DNS TXT `id` rotates and the HTTPS policy refresh fails, the valid non-expired
+///   cached `enforce` policy MUST be retained (never downgraded to cleartext, RFC 8461 §5.1).
+/// - When a fetched policy transitions to `mode: none`, the persisted DB row is deleted so
+///   restarts do not resurrect stale `enforce` rows.
+#[tokio::test]
+async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and_mode_none_clears_db(
+) {
+    use futures_util::future::BoxFuture;
+    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_smtp::{
+        mail_auth::{Dns, DnsError, DnsType},
+        outbound::{transport::TransportSecurity, Network, OutboundWorker, PolicyFetch, RawSource},
+    };
+    use std::sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::net::TcpStream;
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-mtasts-downgrade") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute("DELETE FROM mta_sts_policies WHERE domain = 'strict.test'", &[])
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\
+             INSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) \
+               VALUES (9350001,9348021,9350021,'thread-b2','<b2-1@smtp3.test>',now(),'B2','sender@smtp3.test','fixture');\
+             INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+               VALUES (9350011,'<b2-1@smtp3.test>','sender@smtp3.test',ARRAY['u@strict.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001);",
+        )
+        .await
+        .unwrap();
+
+    struct RotatingDns(Mutex<String>);
+    impl Dns for RotatingDns {
+        fn lookup<'a>(
+            &'a self,
+            kind: DnsType,
+            name: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<String>, DnsError>> {
+            let txt = format!("v=STSv1; id={}", self.0.lock().unwrap());
+            Box::pin(async move {
+                if kind == DnsType::Txt && name == "_mta-sts.strict.test" {
+                    Ok(vec![txt])
+                } else {
+                    Ok(vec![])
+                }
+            })
+        }
+    }
+    struct FlakyFetch {
+        calls: AtomicUsize,
+        fail: AtomicBool,
+        body: Mutex<String>,
+    }
+    impl PolicyFetch for FlakyFetch {
+        fn get<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let fail = self.fail.load(Ordering::SeqCst);
+            let body = self.body.lock().unwrap().as_bytes().to_vec();
+            Box::pin(async move {
+                if fail {
+                    Err("simulated HTTPS outage".into())
+                } else {
+                    Ok(body)
+                }
+            })
+        }
+    }
+    struct NeverConnectNet;
+    impl Network for NeverConnectNet {
+        fn mx<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(vec!["rogue.evil.test.".into()]) })
+        }
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+            Box::pin(async { Err("must not dial rogue MX when enforce policy is active".into()) })
+        }
+    }
+    struct NoRaw;
+    impl RawSource for NoRaw {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Err("inline".into()) })
+        }
+    }
+
+    let dns = Arc::new(RotatingDns(Mutex::new("v1".into())));
+    let fetch = Arc::new(FlakyFetch {
+        calls: AtomicUsize::new(0),
+        fail: AtomicBool::new(false),
+        body: Mutex::new(
+            "version: STSv1\nmode: enforce\nmx: *.strict.test\nmax_age: 86400\n".into(),
+        ),
+    });
+    let security = Arc::new(
+        TransportSecurity::new(Arc::new(FailedLookup))
+            .with_dane(false)
+            .with_policy_fetch(
+                WorkerDatabase::new(&db.dsn).unwrap(),
+                dns.clone(),
+                fetch.clone(),
+            ),
+    );
+    let worker = OutboundWorker::new(
+        WorkerDatabase::new(&db.dsn).unwrap(),
+        Arc::new(NoRaw),
+        Arc::new(NeverConnectNet),
+        "fixture.local".into(),
+    )
+    .with_transport_security(security);
+
+    // Tick 1: fetches enforce policy (*.strict.test) -> rejects rogue.evil.test before dial.
+    worker.tick().await.unwrap();
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    let err1: String = owner
+        .query_one("SELECT last_error FROM outbound_queue WHERE id=9350011", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(err1.contains("MTA-STS enforce: MX rogue.evil.test. not in policy"));
+
+    // Tick 2: rotate TXT id to v2 AND fail HTTPS refresh -> MUST retain cached enforce policy (B2)!
+    *dns.0.lock().unwrap() = "v2".into();
+    fetch.fail.store(true, Ordering::SeqCst);
+    owner
+        .execute(
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+             VALUES (9350012,'<b2-2@smtp3.test>','sender@smtp3.test',ARRAY['u@strict.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001)",
+            &[],
+        )
+        .await
+        .unwrap();
+    worker.tick().await.unwrap();
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 2);
+    let err2: String = owner
+        .query_one("SELECT last_error FROM outbound_queue WHERE id=9350012", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        err2.contains("MTA-STS enforce: MX rogue.evil.test. not in policy"),
+        "failed refresh after TXT id change must keep cached enforce policy (RFC 8461 §5.1 / B2): {err2}"
+    );
+
+    // Tick 3: rotate TXT id to v3 with valid `mode: none` -> clears cached & persisted DB row!
+    *dns.0.lock().unwrap() = "v3".into();
+    fetch.fail.store(false, Ordering::SeqCst);
+    *fetch.body.lock().unwrap() = "version: STSv1\nmode: none\nmax_age: 86400\n".into();
+    owner
+        .execute(
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+             VALUES (9350013,'<b2-3@smtp3.test>','sender@smtp3.test',ARRAY['u@strict.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001)",
+            &[],
+        )
+        .await
+        .unwrap();
+    worker.tick().await.unwrap();
+    worker.close().await;
+
+    let persisted: i64 = owner
+        .query_one(
+            "SELECT COUNT(*) FROM mta_sts_policies WHERE domain = 'strict.test'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(persisted, 0, "mode: none must delete persisted mta_sts_policies row");
+
+    owner
+        .execute("DELETE FROM mta_sts_policies WHERE domain = 'strict.test'", &[])
         .await
         .unwrap();
     owner

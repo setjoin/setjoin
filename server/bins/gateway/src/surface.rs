@@ -14,9 +14,9 @@ use setjoin_pg::ScopedExecutor;
 use setjoin_static::{downloads, health::HealthGate, metrics, openapi, wellknown};
 use std::sync::Arc;
 
-/// Process configuration Go reads from its environment/koanf layers. The
-/// executable resolves Go's YAML/environment layers before constructing the
-/// startup snapshot. Reload does not rebuild these handlers, as in Go.
+/// Process configuration loaded from environment/YAML layers. The executable
+/// constructs a startup snapshot (including auto-detected `network_mode`), and
+/// `ReloadingSurfaceRoute` overlays hot-reloaded `Runtime` snapshots per request (#284).
 #[derive(Clone)]
 pub struct SurfaceConfig {
     pub network_mode: String,
@@ -35,8 +35,12 @@ impl SurfaceConfig {
     }
 
     /// Overlay reloadable configuration fields onto this surface snapshot (#284).
+    /// Preserves startup auto-detected `network_mode` when `network.mode` is empty.
     pub fn apply_settings(&mut self, settings: &crate::configuration::Settings) {
-        self.network_mode = settings.string("network.mode");
+        let mode = settings.string("network.mode");
+        if !mode.is_empty() {
+            self.network_mode = mode;
+        }
         self.website_dir = !settings.string("website.dir").is_empty();
         self.imap_tls = !settings.string("imap.tls_addr").is_empty();
         self.setjoin.crypto_profile = settings.string("crypto.algorithm_profile");
@@ -763,4 +767,41 @@ pub(crate) fn unregistered(r: &Request<Body>, proto: &'static str) -> Response<B
         .headers_mut()
         .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn apply_settings_preserves_detected_network_mode_when_config_is_empty() {
+        let mut cfg = SurfaceConfig::from_env();
+        cfg.network_mode = "china".into();
+
+        let empty_mode = crate::configuration::Settings::parse(
+            "crypto:\n  algorithm_profile: hybrid\nauth:\n  login_field: upn\n  login_domain_hint: corp.test\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.apply_settings(&empty_mode);
+        assert_eq!(
+            cfg.network_mode, "china",
+            "empty network.mode must not clobber startup auto-detected mode"
+        );
+        assert_eq!(cfg.setjoin.crypto_profile, "hybrid");
+        assert_eq!(cfg.setjoin.login_field, "upn");
+        assert_eq!(cfg.setjoin.login_domain_hint, "corp.test");
+
+        let explicit_mode = crate::configuration::Settings::parse(
+            "network:\n  mode: airgap\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.apply_settings(&explicit_mode);
+        assert_eq!(
+            cfg.network_mode, "airgap",
+            "explicit non-empty network.mode must override startup mode"
+        );
+    }
 }

@@ -46,8 +46,9 @@ impl Runtime {
     pub fn current_settings(&self) -> Settings {
         self.current.read().expect("config snapshot").clone()
     }
-    /// Go stores the newly validated pointer, then refreshes the proxy cache.
-    /// Boot handlers retain their original snapshot; no environment is mutated.
+    /// Publish the newly validated configuration snapshot and refresh the proxy cache.
+    /// Reloadable surface handlers read `current_settings()` live per request (#284);
+    /// static boot registrations retain startup config and no environment is mutated.
     pub async fn reload(&self, exec: Option<&ScopedExecutor>) -> Result<(), String> {
         self.reload_for(setjoin_boot::Subsystems::ALL, exec).await
     }

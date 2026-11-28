@@ -548,3 +548,79 @@ async fn toggle_default_is_on_and_a_stored_row_wins() -> Result<(), BoxError> {
     assert!(default && !off && on, "default={default} off={off} on={on}");
     Ok(())
 }
+
+/// #282 B4: comma-separated `rua=` entries must try `https://` first, never enqueue `mailto:`
+/// when primary `https://` returns 2xx, and fall back in order on primary failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> Result<(), BoxError>
+{
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(db) = Db::for_case("tls-rpt-rua-fallback") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    owner
+        .batch_execute(
+            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+        )
+        .await?;
+    owner.batch_execute(DDL).await?;
+    let recv = receiver().await?;
+    let ok_uri = format!("https://127.0.0.1:{}/ok", recv.port);
+    let fail_uri = format!("https://127.0.0.1:{}/five", recv.port);
+    let cases = [
+        ("p1.test", format!("{ok_uri},mailto:unused@p1.test")),
+        ("p2.test", format!("{fail_uri},mailto:fallback@p2.test")),
+        ("p3.test", format!("{fail_uri},{ok_uri}")),
+    ];
+    for (domain, rua) in &cases {
+        owner
+            .execute(
+                "INSERT INTO tls_rpt_sessions (policy_domain, mx_host, mx_ip, result, failure_reason, session_count, report_uri, report_date) \
+                 VALUES ($1,'mx1.remote.test','192.0.2.1','success',NULL,1,$2,(now() AT TIME ZONE 'UTC')::date - 1)",
+                &[domain, rua],
+            )
+            .await?;
+    }
+    let worker = TlsRptReport::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?, HOST.into());
+    worker.tick().await;
+
+    let remaining: i64 = owner
+        .query_one("SELECT COUNT(*) FROM tls_rpt_sessions", &[])
+        .await?
+        .get(0);
+    let queued: Vec<Vec<String>> = owner
+        .query(
+            "SELECT rcpt_addrs FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test' ORDER BY id",
+            &[],
+        )
+        .await?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let seen = recv.seen.lock().unwrap().clone();
+
+    owner
+        .batch_execute(
+            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+        )
+        .await?;
+
+    assert_eq!(remaining, 0, "all 3 domains must succeed via primary or fallback");
+    // Only p2.test should enqueue a mailto report; p1.test succeeded via primary https://!
+    assert_eq!(
+        queued,
+        vec![vec!["fallback@p2.test".to_string()]],
+        "mailto must be enqueued only when primary https fails (B4): {queued:?}"
+    );
+    // p1 -> /ok; p2 -> /five; p3 -> /five then /ok (4 total HTTPS requests).
+    let mut paths: Vec<&str> = seen
+        .iter()
+        .map(|r| r["path"].as_str().unwrap_or(""))
+        .collect();
+    paths.sort();
+    assert_eq!(paths, vec!["/five", "/five", "/ok", "/ok"]);
+    Ok(())
+}

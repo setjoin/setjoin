@@ -40,19 +40,13 @@ impl Policy {
                 return false;
             }
             if let Some(rest) = allowed.strip_prefix("*.") {
-                if rest.is_empty() {
+                if rest.is_empty() || rest.starts_with('.') {
                     return false;
                 }
-                let suffix_len = rest.len() + 1; // '.' + rest
-                if host.len() <= suffix_len {
+                let Some((label, tail)) = host.split_once('.') else {
                     return false;
-                }
-                let split = host.len() - suffix_len;
-                let (label, tail) = host.split_at(split);
-                !label.is_empty()
-                    && !label.contains('.')
-                    && tail.starts_with('.')
-                    && tail[1..].eq_ignore_ascii_case(rest)
+                };
+                !label.is_empty() && tail.eq_ignore_ascii_case(rest)
             } else {
                 allowed.eq_ignore_ascii_case(host)
             }
@@ -118,7 +112,7 @@ impl Policy {
     }
     fn valid(&self) -> bool {
         let now = i128::from(chrono::Utc::now().timestamp_nanos_opt().unwrap());
-        now - self.fetched < i128::from(self.max_age.wrapping_mul(1_000_000_000))
+        now - self.fetched < i128::from(self.max_age) * 1_000_000_000
     }
     fn from_json(raw: &str, fetched: i128) -> Option<Self> {
         let value: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -236,8 +230,10 @@ impl MtaSts {
             .and_then(|txt| discover_policy_id(&txt));
         // If we have a valid cached policy, check whether DNS advertises a new
         // policy id (RFC 8461 §3.3 / #282 item 5). If the id matches or DNS
-        // has no newer id, reuse the valid cached policy.
-        if let Some(mut policy) = cached {
+        // has no newer id, reuse the valid cached policy. If DNS advertises a
+        // new id, keep `fallback` so a refresh failure never downgrades a valid
+        // non-expired cached policy to cleartext (RFC 8461 §5.1).
+        let fallback = if let Some(mut policy) = cached {
             let version_changed = match (&policy.id, &discovered_id) {
                 (Some(prev), Some(next)) => prev != next,
                 _ => false,
@@ -254,20 +250,37 @@ impl MtaSts {
                 }
                 return Some(policy);
             }
-        }
-        let id = discovered_id?;
-        let body = fetch
+            Some(policy)
+        } else {
+            None
+        };
+        let Some(id) = discovered_id else {
+            return fallback;
+        };
+        let Ok(body) = fetch
             .get(&format!("https://mta-sts.{domain}/.well-known/mta-sts.txt"))
             .await
-            .ok()?;
+        else {
+            return fallback;
+        };
         let at = chrono::Utc::now();
-        let policy = Policy::from_body(
-            &body[..body.len().min(65536)],
-            i128::from(at.timestamp_nanos_opt()?),
-            Some(id),
-        )?;
+        let Some(fetched_ns) = at.timestamp_nanos_opt().map(i128::from) else {
+            return fallback;
+        };
+        let Some(policy) = Policy::from_body(&body[..body.len().min(65536)], fetched_ns, Some(id))
+        else {
+            return fallback;
+        };
         if policy.mode == "none" {
             self.cache.lock().await.as_mut().unwrap().remove(domain);
+            if let Ok(connection) = self.db.connect_session().await {
+                let _ = connection
+                    .execute(
+                        "DELETE FROM mta_sts_policies WHERE domain = $1",
+                        &[(&domain, Type::TEXT)],
+                    )
+                    .await;
+            }
             return None;
         }
         self.cache
@@ -308,6 +321,24 @@ mod tests {
             "wildcard matches single leftmost label only"
         );
         assert!(!p.matches("evil-example.com"));
+        // Multi-byte UTF-8 hosts must never panic on split boundaries (B1).
+        assert!(p.matches("ü.example.com"));
+        assert!(p.matches("日本語.example.com"));
+        assert!(!p.matches("a.ü.example.com"));
+        assert!(!p.matches("ü-example.com"));
+
+        // Malformed double-dot wildcard pattern must never match (B1).
+        let bad_wildcard = Policy {
+            version: "STSv1".into(),
+            mode: "enforce".into(),
+            mx: vec!["*..example.com".into()],
+            max_age: 3600,
+            fetched: 0,
+            id: None,
+        };
+        assert!(!bad_wildcard.matches("mail..example.com"));
+        assert!(!bad_wildcard.matches("mail.example.com"));
+        assert!(!bad_wildcard.matches("a.b.example.com"));
     }
 
     #[test]

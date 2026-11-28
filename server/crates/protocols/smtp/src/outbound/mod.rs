@@ -534,7 +534,7 @@ impl OutboundWorker {
                     "WITH updated AS (\
                         UPDATE outbound_queue \
                         SET status='delivered', delivered_at=now(), attempt_count=attempt_count+1 \
-                        WHERE id=$1 \
+                        WHERE id=$1 AND status='sending' \
                         RETURNING id\
                      ) \
                      INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) \
@@ -552,7 +552,7 @@ impl OutboundWorker {
         } else {
             connection
                 .execute(
-                    "UPDATE outbound_queue SET status='delivered',delivered_at=now(),attempt_count=attempt_count+1 WHERE id=$1",
+                    "UPDATE outbound_queue SET status='delivered',delivered_at=now(),attempt_count=attempt_count+1 WHERE id=$1 AND status='sending'",
                     &[(&item.id, Type::INT8)],
                 )
                 .await
