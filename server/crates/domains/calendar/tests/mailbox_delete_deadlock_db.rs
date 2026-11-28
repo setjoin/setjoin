@@ -532,12 +532,12 @@ async fn users_to_mailboxes_calendar_share_and_subscribe_vs_admin_user_delete() 
             assert_ok_or_race(r1, &[], "jmap_calendar_share_set");
             let r2 = c
                 .execute(
-                    "SELECT * FROM rust_calendar_subscribe($1, $2, 'Feed', 'https://example.test/x.ics')",
+                    "SELECT * FROM calendar_subscription_create($1, $2, 'Feed', 'https://example.test/x.ics')",
                     &[&t_mb, &t_uid],
                 )
                 .await;
             // BZ006 when target user/mailbox was already deleted by t2.
-            assert_ok_or_race(r2, &["BZ006"], "rust_calendar_subscribe");
+            assert_ok_or_race(r2, &["BZ006"], "calendar_subscription_create");
         });
         let t2 = tokio::spawn(async move {
             let c = connect(&d2).await;

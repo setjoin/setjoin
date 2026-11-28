@@ -35,16 +35,16 @@ token, which must answer exactly like an unknown slug.
 | DELETE calendar/subscriptions/{id} | success, repeat 404, bad id 400, foreign id 404 (row kept), missing 404 |
 | POST calendar/subscriptions | recorded for the first-fetch worker (stays OFF in the inventory): create, validation, webcal rewrite, name cut, cap |
 
-Go quirks mirrored (ARCH-029): the public dispatch tests the path suffix, so
-`GET /public/booking/slots` is the slots handler; `answers` absent is stored as JSON
-`null`; an address that does not parse produces an empty stored message and a queue
-row with an empty message id; free/busy compares a calendar id with `mailboxes.id`
-when it looks up the e-mail; an unparseable or oversized body is always 400 on the owner
-routes, 413 only on the public ones.
+Go quirks still mirrored: the public dispatch tests the path suffix, so
+`GET /public/booking/slots` is the slots handler; an unparseable or oversized
+body is always 400 on the owner routes, 413 only on the public ones.
+Reviewed post-parity fixes (#205, `divergences.json` + `reviewed/`): omitted or
+`null` `answers` coalesce to `{}`; unparseable booker email answers `400 invalid
+email` without storing/queueing an empty MIME message; non-RFC3339 `start`
+values (e.g. `"tomorrow"`) answer `400 invalid start`; free/busy resolves email
+via `calendars.mailbox_id`; and the per-user subscription cap runs under
+`SqlScope::UserScoped` (SECFIX6, #512).
 
 Known limits: every recorded page is UTC, so the iMIP `DTSTART;TZID` branch (zone
 known only through the host zoneinfo, as Go without an embedded database) and a page
-timezone other than UTC are unit-level only. Go's per-user subscription cap counts
-without a user scope, so under the RLS-constrained `setjoin_app` credential it never
-trips (it works only with the owner credential); Rust mirrors the same query, so the
-cap is not recorded.
+timezone other than UTC are unit-level only.

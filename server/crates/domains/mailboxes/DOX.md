@@ -20,20 +20,22 @@ F05 has four slices; the inventory assigns every route to exactly one:
   mailbox and folder writes and import `users.create`, lifecycle/purge `users.delete`,
   export `mail.export`. A refusal writes Go's durable `console.denied` audit row and answers
   the bare 403. The domain scope is the live minimum over active assignments.
-- Reads run on the request pool with Go's SQL (`mailbox_effective_type`, tag-sourced folder
-  counts). Go skips rows it cannot scan: a folder with NULL `role` never lists, and
-  `GET /admin/mailboxes/{id}` of a row it cannot scan is a 500.
+- Reads run on the request pool (`mailbox_effective_type`, tag-sourced folder
+  counts). `ListFolders` reads nullable `role` as `""` so user-created folders
+  are included rather than skipped (#206).
 - Writes: create and update are one receipted statement each (the user's domain and the
-  admin's scope ride in the same WHERE). Delete (worker credential) and the folder
-  writes call `rust_admin_mailbox_delete` / `rust_admin_folder_*`, which reproduce Go's
-  multi-statement handlers; the paired tag statement's failure is swallowed as Go only logs it.
+  admin's scope ride in the same WHERE). Create defaults missing/non-positive
+  `quotaBytes` to 50 GiB (`COALESCE($4, 53687091200)`, #206). Delete (worker
+  credential) and the folder writes call `rust_admin_mailbox_delete` /
+  `rust_admin_folder_*`; `parentId <= 0` returns 400 and delete of a missing
+  mailbox returns 404 for both global and domain-scoped admins (#206); the paired
+  tag statement's failure is swallowed as Go only logs it.
 - Create validates the address natively via `setjoin_mime::parse_address` (mirroring Go
   1.26 `net/mail.ParseAddress`: dot-atom/quoted local parts, groups, comments, RFC 2047 words,
   bracketed IP literals); invalid addresses answer 400 natively.
-- Go quirks kept: create without a positive `quotaBytes` binds NULL and hits the column's
-  NOT NULL (500); update NULLs both purge-day columns when absent; folder update/delete of a
-  missing folder answer 204; delete of a missing mailbox (global admin) answers 204;
-  `deletedPurgeDays` outside int4 is a 500 before any SQL (pgx range check).
+- Remaining Go quirks: update NULLs both purge-day columns when absent; folder
+  update/delete of a missing folder answer 204; `deletedPurgeDays` outside int4
+  is a 500 before any SQL (pgx range check).
 
 - Lifecycle console (8 routes, `users.delete`): each is one reducer call on the worker
   credential (`mailbox_lifecycle_*`, `mailbox_retained_list`, `mailbox_purge_*`). Reads return
@@ -41,11 +43,11 @@ F05 has four slices; the inventory assigns every route to exactly one:
   the raw bytes. Writes use one receipted command, so a BZ business error rolls back with no
   receipt. BZ300-BZ313 and the approval codes BZ106-BZ110 project like `reducererr`
   (`lifecycle::classify`); any other error is Go's fixed per-route 500 text.
-  Bodies decode strictly (`DisallowUnknownFields`, one value, 64 KiB); the request digest
+  Bodies decode strictly (`DisallowUnknownFields`, one value, 64 KiB) and return a
+  single 400 RFC 7807 problem on decode failure (#206); the request digest
   is SHA-256 of Go's `json.Marshal` of the decoded struct (unit-tested against Go output);
   UUIDs parse like `github.com/google/uuid`. `auth_time` comes from the signed claim.
-- Go quirk kept: `mailbox_purge_execute` has no reach check, so any `users.delete` admin can
-  execute another domain's approved purge (reported as a security bug, not fixed here).
+- `mailbox_purge_execute` enforces requester / `admin_can_manage_with_permission(..., 'users.delete')` / superadmin reach (SECFIX6, #512).
 - Import and export (#425) are native; see the next section.
 
 ## Import and export (#425)
@@ -114,13 +116,15 @@ The [provider oracle](../../../tests/conformance/migration/README.md) documents 
   key HKDF-SHA256(raw `DB_ENCRYPTION_KEY`, no salt, info `system`), exactly Go's
   `migration.EncryptConfigAny`. The oracle seeds with the Rust codec, so frozen Go opening it and
   the Rust replay opening Go-written rows prove both directions.
-- Go quirks kept: job get is a Go `map` (sorted keys); progress/error_log are compacted jsonb;
-  the list's `user_id` filter is bound as text (a non-number is a 500 `query failed`); `GET
-  source/imap` returns the stored jsonb text verbatim and ignores `encrypted`; a sealed profile
-  that cannot be opened is `404 config not found`; `PUT` profile validation uses ports of
+- Post-parity fixes (#212) and remaining conventions: job get is a Go `map`
+  (sorted keys); progress/error_log are compacted jsonb; `GET /admin/migration/jobs`
+  validates `user_id` as an integer (`400 invalid user_id`) and propagates query
+  errors; `DELETE /admin/migration/jobs/{id}` cancels an active running job in
+  the orchestrator before deleting the row; `GET source/imap` unseals rows when
+  `encrypted=true` (and returns `404 config not found` when unreadable, never
+  leaking `{"_enc": ...}`); `PUT` profile validation uses ports of
   `ssrf.CompilePrivatePolicy`, `validateEWSServerURL` and Go's `url.Parse`/`net.ParseCIDR`
-  (unit-tested); `tests/migration_startup.rs` proves all migration shapes native; the consent redirect writes Go's `http.Redirect` body and
-  `m365_oauth_state` cookie (`Secure` follows the client-facing scheme).
+  (unit-tested); `tests/migration_startup.rs` proves all migration shapes native; the consent redirect escapes `client_id` and derives `redirect_uri` from `HOSTNAME` (SECFIX6, #512), writing Go's `http.Redirect` body and `m365_oauth_state` cookie.
 
 ## Oracle
 
