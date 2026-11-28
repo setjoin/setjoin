@@ -930,9 +930,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_settings_signature_put` | rust_settings_signature.sql | Frozen-Go PUT /settings/signatures: cap check, default clear, upsert, role flip. Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
+| `rust_settings_signature_put` | rust_settings_signature.sql | PUT /settings/signatures: `FOR UPDATE` user lock, 100-row cap check, default clear, upsert, role flip (#232). Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
 | `rust_settings_undo_delay_put` | rust_settings_undo_delay.sql | Frozen-Go PUT /settings/undo-send: merge `undoSendDelay` into `users.view_prefs` (non-object replaced). | actor, delay | none |
-| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers over `vip_sender_set`/`vip_senders_list` matching frozen Go's missing user GUC (FORCE-RLS: Go lists nothing and add is refused under setjoin_app). | actor, email, on / actor | existing reducer effects, none under the app role |
+| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers delegating to `vip_sender_set`/`vip_senders_list` under the caller's user GUC (#235). | actor, email, on / actor | existing reducer effects |
 | `rust_session_revoke_one`, `rust_sessions_revoke_all`, `rust_secure_account_self` | rust_settings_sessions.sql | Frozen-Go DELETE /user/sessions/{id}, POST /user/sessions/revoke-all and POST /user/sign-ins/secure-account as one transaction each, composing `revoke_user_sessions` / `secure_account`. | actor, session id / actor / actor, client ip | `session_revocations`, audit, `session_revoke` / `admin:alert` notify |
 
 ### Rust platform system transactions (#443)
@@ -940,7 +940,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `rust_platform_sod_mode_set` | rust_platform_sod_mode_set.sql | Frozen-Go PUT /admin/dengbao/sod-mode: precheck + flip + core audit in one transaction. Returns `{enabled}` or `{violations}` (nothing written). | actor, enabled, ip | `config_changed` (toggle trigger) |
-| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Frozen-Go welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()`. Mirrors Go's RLS refusal (500). | actor, subject, text, html | none under Go's scope |
+| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()` into caller's inbox (#236). | actor, subject, text, html | `deliver()` message/state/notify |
 
 ### Rust MAM data transactions (#311)
 

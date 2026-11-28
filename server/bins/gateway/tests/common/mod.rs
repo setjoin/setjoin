@@ -346,20 +346,30 @@ pub fn security_expected(
         .find(|e| e["baseline"] == relative)
         .expect("reviewed security divergence");
     assert_eq!(entry["reviewed"], true);
-    assert!(["2026-11-05", "2026-11-06", "2026-11-07", "2026-11-26"]
-        .iter()
-        .any(|day| entry["reason"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("owner-approved security fix {day}"))));
-    assert_eq!(
-        entry["sha256"],
-        format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))
+    let reason = entry["reason"].as_str().unwrap();
+    assert!(
+        ["2026-11-05", "2026-11-06", "2026-11-07", "2026-11-26", "2026-11-28"]
+            .iter()
+            .any(|day| reason.contains(&format!("owner-approved security fix {day}"))
+                || reason.contains(&format!("owner-approved functional fix {day}"))),
+        "unapproved divergence reason: {reason}"
     );
-    serde_json::from_str(
-        &std::fs::read_to_string(family.join(entry["expectation"].as_str().unwrap())).unwrap(),
-    )
-    .unwrap()
+    let raw_baseline = std::fs::read(baseline).unwrap();
+    assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&raw_baseline)));
+    if let Some(expectation) = entry.get("expectation").and_then(|v| v.as_str()) {
+        return serde_json::from_str(&std::fs::read_to_string(family.join(expectation)).unwrap())
+            .unwrap();
+    }
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw_baseline).unwrap();
+    for r in entry["replace"]
+        .as_array()
+        .expect("divergence must have expectation or replace")
+    {
+        let pointer = r["pointer"].as_str().expect("replace pointer");
+        *doc.pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("{relative}: stale pointer {pointer}")) = r["value"].clone();
+    }
+    doc
 }
 
 /// The document a replay compares with. A baseline pinned in its family's divergences.json
