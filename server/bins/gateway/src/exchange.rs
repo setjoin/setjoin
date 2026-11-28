@@ -489,18 +489,22 @@ impl<K: KeySource + 'static> Intercept for ExchangeRoute<K> {
                     }
                 }
             }
-            if what == Action::Audit && !fresh_aal2(&auth) {
-                return problem(403, "fresh AAL2 authority is required");
+            if what == Action::Audit {
+                if !fresh_aal2(&auth) {
+                    return problem(403, "fresh AAL2 authority is required");
+                }
+                let Ok(run) = crate::mailboxes::segment(r.uri().path(), 5).parse::<i64>() else {
+                    return problem(400, "invalid run id");
+                };
+                return match setjoin_mailboxes::exchange::audit(&factory, &proof, run, scope).await
+                {
+                    Ok(Some(raw)) => json_reply(&raw, r.method() == Method::HEAD, &c, id),
+                    Ok(None) => problem(404, "assessment run not found"),
+                    Err(_) => problem(500, "database error"),
+                };
             }
             let result = match what {
-                Action::Bundle | Action::Publish => unreachable!(),
-                Action::Audit => {
-                    let Ok(run) = crate::mailboxes::segment(r.uri().path(), 5).parse::<i64>()
-                    else {
-                        return problem(400, "invalid run id");
-                    };
-                    setjoin_mailboxes::exchange::audit(&factory, &proof, run, scope).await
-                }
+                Action::Bundle | Action::Publish | Action::Audit => unreachable!(),
                 Action::CreateProject
                 | Action::CreateRun
                 | Action::Transition
