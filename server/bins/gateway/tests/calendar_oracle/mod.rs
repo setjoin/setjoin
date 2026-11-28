@@ -1004,7 +1004,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
             }
         } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let mut expected: Value = reviewed_golden_doc(&file, "observation", &observation);
             // Historical Go recordings omitted the declared fixture-day mask only
             // in request metadata. Keep immutable files and their remaining bytes.
             if let Some(Value::String(body)) = expected.pointer_mut("/observation/request/body") {
@@ -1027,7 +1027,8 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             }
             compared?;
             if row_file.exists() {
-                let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+                let expected: Value =
+                    reviewed_golden_doc(&row_file, "effects", &observation["effects"]);
                 golden::compare(&expected["effects"], &observation["effects"])?;
             }
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
@@ -1146,6 +1147,47 @@ fn normalize_mail_mime_size(obs: &mut Value) -> Result<(), BoxError> {
         }
     }
     Ok(())
+}
+
+fn reviewed_golden_doc(baseline: &std::path::Path, key: &str, actual: &Value) -> Value {
+    let family = baseline.parent().unwrap().parent().unwrap();
+    let relative = baseline.strip_prefix(family).unwrap().to_str().unwrap();
+    if let Ok(text) = std::fs::read_to_string(family.join("divergences.json")) {
+        if let Ok(entries) = serde_json::from_str::<Value>(&text) {
+            if let Some(entry) = entries
+                .as_array()
+                .and_then(|a| a.iter().find(|e| e["baseline"] == relative))
+            {
+                if entry
+                    .get("expectation")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| p.starts_with("reviewed/"))
+                {
+                    assert_eq!(entry["reviewed"], true);
+                    assert_eq!(
+                        entry["sha256"],
+                        format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))
+                    );
+                    let exp_path = family.join(entry["expectation"].as_str().unwrap());
+                    if std::env::var_os("WAVE4_WRITE_REVIEWED").is_some() {
+                        std::fs::create_dir_all(exp_path.parent().unwrap()).unwrap();
+                        let stem = baseline.file_stem().unwrap().to_str().unwrap();
+                        let mut doc = json!({"format": 1, "case": stem});
+                        doc[key] = actual.clone();
+                        std::fs::write(
+                            &exp_path,
+                            format!("{}\n", serde_json::to_string_pretty(&doc).unwrap()),
+                        )
+                        .unwrap();
+                        return json!({"REGENERATED": "review diff and rerun without WAVE4_WRITE_REVIEWED"});
+                    }
+                    return serde_json::from_str(&std::fs::read_to_string(exp_path).unwrap())
+                        .unwrap();
+                }
+            }
+        }
+    }
+    common::golden_doc(baseline, key, actual)
 }
 
 /// Verification mode compares immutable Go observations instead of rewriting them.

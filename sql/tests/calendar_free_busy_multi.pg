@@ -13,7 +13,7 @@
 -- the requested calendar's busy intervals. This test PASSES with the fix and would
 -- have raised BZ006 without it, so it genuinely guards the change.
 BEGIN;
-SELECT plan(4);
+SELECT plan(5);
 
 -- A real account with divergent user_id != mailbox_id.
 CREATE TEMP TABLE _a AS SELECT mk_account('fbm') AS mb_id;
@@ -91,6 +91,24 @@ SELECT is(
       '2026-06-23 00:00:00+00'::TIMESTAMPTZ) -> 0 -> 'intervals'),
   3,
   'recurrence-exception child folded into the series once, not double-counted'
+);
+
+-- (5) #205: email resolution uses calendars.mailbox_id (and falls back to
+--     mailboxes.email when ownerless), never calendars.id.
+INSERT INTO mailboxes (id, domain_id, email, display_name, type)
+VALUES (94199, (SELECT domain_id FROM mailboxes WHERE id = (SELECT mb_id FROM _a)),
+        'room-94199@fbm.test', 'Conf Room', 'personal');
+INSERT INTO calendars (id, mailbox_id, name, is_default, resource_type)
+VALUES (94200, 94199, 'Conf Room', TRUE, 'room');
+
+SELECT is(
+  (calendar_free_busy_multi(
+      (SELECT mb_id FROM _a),
+      ARRAY[94200]::BIGINT[],
+      '2026-06-15 00:00:00+00'::TIMESTAMPTZ,
+      '2026-06-16 00:00:00+00'::TIMESTAMPTZ) -> 0 ->> 'email'),
+  'room-94199@fbm.test',
+  'free/busy email resolves via calendars.mailbox_id even when ownerless and cal_id != mailbox_id (#205)'
 );
 
 SELECT * FROM finish();

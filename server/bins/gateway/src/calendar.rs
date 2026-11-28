@@ -641,11 +641,17 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 if !body.website.is_empty() {
                     return out.ok(SUCCESS.into());
                 }
+                if crate::go_time::parse_rfc3339(&body.start).is_err() {
+                    return out.bare(400, "invalid start");
+                }
+                if !crate::booking_mail::valid_address(&body.email) {
+                    return out.bare(400, "invalid email");
+                }
                 let Some((token, hash)) = crate::booking_mail::token() else {
                     return out.problem(500, "request failed");
                 };
                 let answers = match &body.answers {
-                    None => "null".to_owned(),
+                    None => "{}".to_owned(),
                     Some(Texts(map)) => {
                         let items: Vec<String> = map
                             .iter()
