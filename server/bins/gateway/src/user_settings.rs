@@ -240,11 +240,34 @@ fields!(NewsletterBody {
     bundle: Option<bool> = "bundlenewsletters",
     lists: Option<Texts> = "optedoutlists",
 });
+/// `is_default`: accepts both JSON booleans (`true`/`false`) and legacy JSON strings
+/// (`"true"`/`"false"`) (Issue #232).
+#[derive(Default)]
+struct BoolOrString(bool);
+impl<'de> serde::Deserialize<'de> for BoolOrString {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = BoolOrString;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a boolean or boolean string")
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<BoolOrString, E> {
+                Ok(BoolOrString(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<BoolOrString, E> {
+                Ok(BoolOrString(v == "true"))
+            }
+        }
+        decoder.deserialize_any(V)
+    }
+}
+
 fields!(SignatureBody {
     alias: String = "alias_email",
     html: String = "signature_html",
     text: String = "signature_text",
-    is_default: String = "is_default",
+    is_default: BoolOrString = "is_default",
     default_for: String = "default_for",
 });
 
@@ -586,7 +609,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                         &body.alias,
                         &body.html,
                         &body.text,
-                        body.is_default == "true",
+                        body.is_default.0,
                         default_for,
                         operation,
                     )
@@ -718,7 +741,10 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     };
                     saved(
                         prefs::vacation_put(&factory, &mutate_cap, &put, operation).await,
-                        Some((&["BZ046", "BZ047"], "invalid automatic-reply settings")),
+                        Some((
+                            &["BZ046", "BZ047", "22007", "22008"],
+                            "invalid automatic-reply settings",
+                        )),
                     )
                 }
                 Action::DelegationGet => {
@@ -762,7 +788,10 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                     saved(
                         prefs::delegation_put(&factory, &user, delegate, &starts, &ends, operation)
                             .await,
-                        Some((&["BZ119"], "invalid approval-delegation settings")),
+                        Some((
+                            &["BZ119", "22007", "22008"],
+                            "invalid approval-delegation settings",
+                        )),
                     )
                 }
                 Action::SyncPut => {

@@ -1,49 +1,467 @@
 [
   {
     "baseline": "goldens/m365-connect-escape-client-id.json",
-    "sha256": "42f2425a24cf30ce8465ba84b666093ef9dada754d58806dec894eaa5a66c50f",
     "expectation": "security/m365-connect-escape-client-id.json",
-    "reason": "owner-approved security fix 2026-11-05 (#430: the M365 consent URL query-escapes the stored client id)",
     "issue": "#430",
-    "reviewer": "owner 2026-11-05",
-    "reviewed": true,
+    "mutant": "m365-consent-untrusted",
+    "reason": "owner-approved security fix 2026-11-05 (#430: the M365 consent URL query-escapes the stored client id)",
     "review": "owner-approved security fix 2026-11-05",
+    "reviewed": true,
+    "reviewer": "owner 2026-11-05",
     "secure_test": "bins/gateway/tests/secfix6.rs::m365_consent_url_is_built_from_trusted_inputs",
-    "mutant": "m365-consent-untrusted"
+    "sha256": "42f2425a24cf30ce8465ba84b666093ef9dada754d58806dec894eaa5a66c50f"
   },
   {
     "baseline": "goldens/start-ews-legacy.json",
-    "sha256": "2fd595557dcff7b7ed397e325ae671a2ca1ec7ad837c88dacb2706fdf6825b11",
     "expectation": "security/start-ews-legacy.json",
-    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
     "issue": "#536",
-    "reviewer": "owner 2026-11-07",
-    "reviewed": true,
+    "mutant": "m365-aux-mailbox-as-calendar",
+    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
     "review": "owner-approved security fix 2026-11-07",
+    "reviewed": true,
+    "reviewer": "owner 2026-11-07",
     "secure_test": "bins/gateway/tests/secfix9.rs::legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar",
-    "mutant": "m365-aux-mailbox-as-calendar"
+    "sha256": "2fd595557dcff7b7ed397e325ae671a2ca1ec7ad837c88dacb2706fdf6825b11"
   },
   {
     "baseline": "goldens/start-ews-legacy-row-effects.json",
-    "sha256": "ac243f834c068ed29fb0996673250ccfd99b7bc647d3c546f4fe91bdebcca140",
     "expectation": "security/start-ews-legacy-row-effects.json",
-    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
     "issue": "#536",
-    "reviewer": "owner 2026-11-07",
-    "reviewed": true,
+    "mutant": "m365-aux-mailbox-as-calendar",
+    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
     "review": "owner-approved security fix 2026-11-07",
+    "reviewed": true,
+    "reviewer": "owner 2026-11-07",
     "secure_test": "bins/gateway/tests/secfix9.rs::legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar",
-    "mutant": "m365-aux-mailbox-as-calendar"
+    "sha256": "ac243f834c068ed29fb0996673250ccfd99b7bc647d3c546f4fe91bdebcca140"
   },
   {
     "baseline": null,
-    "kind": "failure-only",
-    "reason": "owner-approved functional divergence 2026-11-12 (#472): a legacy calendar/contact import whose conflict probe query fails fails that row (nothing is inserted); frozen Go reads the probe error as 'no conflict' and goes on to insert (bool-only exists(): mailserver/internal/migration/vcf_import.go:171-181, ics_import.go:~166-176). Only reachable when the database errors; no recorded case exercises it.",
     "issue": "#472",
-    "reviewer": "owner 2026-11-12",
-    "reviewed": true,
+    "kind": "failure-only",
+    "mutant": "m365-probe-error-ignored",
+    "reason": "owner-approved functional divergence 2026-11-12 (#472): a legacy calendar/contact import whose conflict probe query fails fails that row (nothing is inserted); frozen Go reads the probe error as 'no conflict' and goes on to insert (bool-only exists(): mailserver/internal/migration/vcf_import.go:171-181, ics_import.go:~166-176). Only reachable when the database errors; no recorded case exercises it.",
     "review": "owner-approved 2026-11-12",
-    "secure_test": "bins/gateway/tests/secfix9.rs::a_failed_conflict_probe_fails_the_row_and_inserts_nothing",
-    "mutant": "m365-probe-error-ignored"
+    "reviewed": true,
+    "reviewer": "owner 2026-11-12",
+    "secure_test": "bins/gateway/tests/secfix9.rs::a_failed_conflict_probe_fails_the_row_and_inserts_nothing"
+  },
+  {
+    "baseline": "goldens/jobs-invalid.json",
+    "expectation": "reviewed/jobs-invalid.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/jobs validates user_id and propagates query errors, returning 400 invalid user_id for non-numeric user_id instead of 200 []",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "35863c2cffffcd5e14cd805123287cd4ac4424c87e7d10a332e53f302203d660"
+  },
+  {
+    "baseline": "goldens/jobs-invalid-row-effects.json",
+    "expectation": "reviewed/jobs-invalid-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/jobs validates user_id and propagates query errors, returning 400 invalid user_id for non-numeric user_id instead of 200 []",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "dd24c0e121764d7013fcceb156425a7601ad3580a8a8657ff89562ad1b10db65"
+  },
+  {
+    "baseline": "goldens/jobs-spaced.json",
+    "expectation": "reviewed/jobs-spaced.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/jobs validates user_id and propagates query errors, returning 400 invalid user_id for whitespace user_id instead of 200 []",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "c5e193386ed5832b7eeb19d50e0876fac4889acb701df303ffc4cfc56205e536"
+  },
+  {
+    "baseline": "goldens/jobs-spaced-row-effects.json",
+    "expectation": "reviewed/jobs-spaced-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/jobs validates user_id and propagates query errors, returning 400 invalid user_id for whitespace user_id instead of 200 []",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "1b6dcf524867da0fc6168ab4bd2a98c6a4ff7ad4427a5fab4e08313abc4c32b9"
+  },
+  {
+    "baseline": "goldens/source-get-imap-sealed.json",
+    "expectation": "reviewed/source-get-imap-sealed.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/source/imap respects the encrypted flag instead of returning raw {\"_enc\": ...} ciphertext wrappers verbatim",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "1a7cb7c782b07209470409ab6a7cf4935a3ecd6df2d2f6c6bdabb3981f84d34a"
+  },
+  {
+    "baseline": "goldens/source-get-imap-sealed-row-effects.json",
+    "expectation": "reviewed/source-get-imap-sealed-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): GET /admin/migration/source/imap respects the encrypted flag instead of returning raw {\"_enc\": ...} ciphertext wrappers verbatim",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "018386415ce9eae212630057477f66f0f908d446aa5a314125d51bc243479fd9"
+  },
+  {
+    "baseline": "goldens/cancel-completed.json",
+    "expectation": "reviewed/cancel-completed.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "aa05fae01c390453400a84b50fdea5f184c1a3227942504562419fdf2c26e396"
+  },
+  {
+    "baseline": "goldens/cancel-completed-row-effects.json",
+    "expectation": "reviewed/cancel-completed-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "8c589941b8d9c6b98085a5e2ee232d77c8a9b6964bdee5a83ec033e985a1cb7b"
+  },
+  {
+    "baseline": "goldens/cancel-failed.json",
+    "expectation": "reviewed/cancel-failed.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "2837a953ec5194dc93df5f01586137194d7157f3e00aca0deea3df3fa8799a0e"
+  },
+  {
+    "baseline": "goldens/cancel-failed-row-effects.json",
+    "expectation": "reviewed/cancel-failed-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "ec4ff8a32763f151f93260f2dcbb8154995f50e5153f8860b46c0e32efea2411"
+  },
+  {
+    "baseline": "goldens/cancel-repeat.json",
+    "expectation": "reviewed/cancel-repeat.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "500d2bffe265f9cf332459a8ead34e784b3cdc5738b3407eb623e1d4470da92b"
+  },
+  {
+    "baseline": "goldens/cancel-repeat-row-effects.json",
+    "expectation": "reviewed/cancel-repeat-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "d17ff0e98fff37af8be0ba6fdc63b259b19a2a71a4fc71da65dbe20c1a93a3c9"
+  },
+  {
+    "baseline": "goldens/cancel-missing.json",
+    "expectation": "reviewed/cancel-missing.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "31b4581c95d96ab2dde57c9d0359306a244d270016c3289dec8d6994c5ae0b4f"
+  },
+  {
+    "baseline": "goldens/cancel-missing-row-effects.json",
+    "expectation": "reviewed/cancel-missing-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "9fcd9c59ecc9fed64db74946dfb3c2b25db89fece5225c5bf757846db1f602ac"
+  },
+  {
+    "baseline": "goldens/cancel-negative.json",
+    "expectation": "reviewed/cancel-negative.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "4ee8b61425626e1d571ca59243be25da9f7cf0f1eee58acfac544b49c8b94a55"
+  },
+  {
+    "baseline": "goldens/cancel-negative-row-effects.json",
+    "expectation": "reviewed/cancel-negative-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "63f62b05f5927970acf20a739d4bfef37d87183ee48c2738356f78dcfd9bf9ac"
+  },
+  {
+    "baseline": "goldens/cancel-plus.json",
+    "expectation": "reviewed/cancel-plus.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "96a88bd739b4a9710b861867d58992344dda2dd5b67d94265547c9c3f220fe90"
+  },
+  {
+    "baseline": "goldens/cancel-plus-row-effects.json",
+    "expectation": "reviewed/cancel-plus-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "5382908f421f30844d746d0a992c3fb05c62e1929acc300857517465951a5f8a"
+  },
+  {
+    "baseline": "goldens/cancel-zero.json",
+    "expectation": "reviewed/cancel-zero.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "47d28620173181bc52f212ca72119f9cd20cbbe6614dcb5c6638daf9333da9f5"
+  },
+  {
+    "baseline": "goldens/cancel-zero-row-effects.json",
+    "expectation": "reviewed/cancel-zero-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "a493ae807f454879e78d2500986f314e524d3ba2da4f545ba1dffd23e3a8b6a1"
+  },
+  {
+    "baseline": "goldens/pause-failed.json",
+    "expectation": "reviewed/pause-failed.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "438f00f248bdb0463deb16cc644f05f0f96ac830fd3024d6dac5a8923bb69d56"
+  },
+  {
+    "baseline": "goldens/pause-failed-row-effects.json",
+    "expectation": "reviewed/pause-failed-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "ab363963389f61c868ee4a7f75cee49a4d4d0b08380db6c3097b08e78d710dd4"
+  },
+  {
+    "baseline": "goldens/pause-repeat.json",
+    "expectation": "reviewed/pause-repeat.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "644ddba10c9af55b59d87fb3f4af59caf2ba34e40068a3ee218ad938e8f69e3d"
+  },
+  {
+    "baseline": "goldens/pause-repeat-row-effects.json",
+    "expectation": "reviewed/pause-repeat-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "56cfcb3ab0a42c799da8ad24195904a1e9d5aa9bd0a7ecca924a7d7b8813a33f"
+  },
+  {
+    "baseline": "goldens/pause-missing.json",
+    "expectation": "reviewed/pause-missing.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "7a02916907e0351fb8d913168c918bd6f6f2e26838ec9bda9fe8d3887d3a397e"
+  },
+  {
+    "baseline": "goldens/pause-missing-row-effects.json",
+    "expectation": "reviewed/pause-missing-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 404 job not found for missing jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "aa10c58b34081ac0fea4ca6f4b577a1ca9fab8f7b9d99cffd51e251232048861"
+  },
+  {
+    "baseline": "goldens/resume-missing.json",
+    "expectation": "reviewed/resume-missing.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 404 job not found for missing jobs instead of spawning a task and returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "4653ae57506c12a0840d2e498e4b67ebf31e4d9b671482ef5ff4f0df64291bb7"
+  },
+  {
+    "baseline": "goldens/resume-missing-row-effects.json",
+    "expectation": "reviewed/resume-missing-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 404 job not found for missing jobs instead of spawning a task and returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "ec4928d4981b6f181e8ba63dcacf8d34f173bc9683ab2ec6771e1670fb5c7f63"
+  },
+  {
+    "baseline": "goldens/resume-repeat.json",
+    "expectation": "reviewed/resume-repeat.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for an already-completed job instead of corrupting it to failed with 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "998c4b6501c9133e1b951a5b94701c19933b9bf53984316702688e7219f1abee"
+  },
+  {
+    "baseline": "goldens/resume-repeat-row-effects.json",
+    "expectation": "reviewed/resume-repeat-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for an already-completed job instead of corrupting it to failed with 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "d36405bb284916f261b990ed1ea5f56b2ead67b31009612a8ee6fbb4e2484140"
+  },
+  {
+    "baseline": "goldens/cancel-ews-success.json",
+    "expectation": "reviewed/cancel-ews-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "dd3f4d440e8c485a7b66f75db731aa7045b57d8d6a8da5f77fcd069d34215737"
+  },
+  {
+    "baseline": "goldens/cancel-ews-success-row-effects.json",
+    "expectation": "reviewed/cancel-ews-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "eb9c14f1afa76c8cbe356c7754924e5ac31639ac134574671ce40aa35f616080"
+  },
+  {
+    "baseline": "goldens/cancel-m365-success.json",
+    "expectation": "reviewed/cancel-m365-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "5418549a387f77bc677f9fb650b797e965430e5692e49aeda385b04c11b1c79a"
+  },
+  {
+    "baseline": "goldens/cancel-m365-success-row-effects.json",
+    "expectation": "reviewed/cancel-m365-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/cancel returns 409 job is not running for terminal non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "ead44769878fbd39271d829f688f5cc6b263b628d4ab4c0e28cae0aa07d4e120"
+  },
+  {
+    "baseline": "goldens/pause-ews-success.json",
+    "expectation": "reviewed/pause-ews-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "5665794ab9d755261d3e79e4cf6a4667b60cb621a3ce318bf721e0466ee7f9f2"
+  },
+  {
+    "baseline": "goldens/pause-ews-success-row-effects.json",
+    "expectation": "reviewed/pause-ews-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "8915f93372fb1656e9660ea396eaf61a53623e6bc1a739ac692ed355dc75ef01"
+  },
+  {
+    "baseline": "goldens/pause-m365-success.json",
+    "expectation": "reviewed/pause-m365-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "d387aa83227ae530fd61558a6ef1ae72f061efbe33102391145b80049a31e008"
+  },
+  {
+    "baseline": "goldens/pause-m365-success-row-effects.json",
+    "expectation": "reviewed/pause-m365-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/pause returns 409 job is not running for non-running jobs instead of generic 500",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "946342597ac536c44485579f9169b05e6c73bf1b04f6af059640dd15b663719e"
+  },
+  {
+    "baseline": "goldens/resume-ews-success.json",
+    "expectation": "reviewed/resume-ews-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for terminal failed jobs instead of returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "234e45e6debdb1a43472da01199a9335c7e03225369b9f092fd6dce9cfc03040"
+  },
+  {
+    "baseline": "goldens/resume-ews-success-row-effects.json",
+    "expectation": "reviewed/resume-ews-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for terminal failed jobs instead of returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "aea2ec8e88d2f3ed9e93fe021e4e85edb99f684259cd89bcfa9b4c0e29739fb4"
+  },
+  {
+    "baseline": "goldens/resume-m365-success.json",
+    "expectation": "reviewed/resume-m365-success.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for terminal failed jobs instead of returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "a110f2793a89c3839376ae8524e88221197553238ff35461ff3a8bcaea32c750"
+  },
+  {
+    "baseline": "goldens/resume-m365-success-row-effects.json",
+    "expectation": "reviewed/resume-m365-success-row-effects.json",
+    "issue": "#212",
+    "reason": "Wave 4A bug fix (#212): POST /admin/migration/jobs/{id}/resume returns 409 job is not running or paused for terminal failed jobs instead of returning 202",
+    "reviewed": true,
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "sha256": "4152091882a3ce8bc41c56d6d1bf06d3b5c4d6760b88ad64731bce6de7793c81"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-repeat.json",
+    "case": "upload-ics-repeat",
+    "expectation": "reviewed/resume-upload-ics-repeat.json",
+    "issue": "#212",
+    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reviewed": true,
+    "route": "POST /admin/migration/jobs/{id}/resume",
+    "sha256": "640d37e2b22b6fcf2be3505d5e61bdb785ef9ba87a52984de567c9a37a901cfe"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-repeat-row-effects.json",
+    "case": "upload-ics-repeat-row-effects",
+    "expectation": "reviewed/resume-upload-ics-repeat-row-effects.json",
+    "issue": "#212",
+    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reviewed": true,
+    "route": "POST /admin/migration/jobs/{id}/resume",
+    "sha256": "afd48da50d1187f18426123193664cd894aa50b00215e48525c43db0315acbae"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-repeat.json",
+    "case": "upload-vcf-repeat",
+    "expectation": "reviewed/resume-upload-vcf-repeat.json",
+    "issue": "#212",
+    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reviewed": true,
+    "route": "POST /admin/migration/jobs/{id}/resume",
+    "sha256": "7687156191624c98bd472af02bbf0064432485bd8d7e41d78cf47639a4294baa"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-repeat-row-effects.json",
+    "case": "upload-vcf-repeat-row-effects",
+    "expectation": "reviewed/resume-upload-vcf-repeat-row-effects.json",
+    "issue": "#212",
+    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reviewed": true,
+    "route": "POST /admin/migration/jobs/{id}/resume",
+    "sha256": "99160a29a145aab4dbad7f753bb6d6934bb2978fd3fe4264671493f0cae5a8b2"
   }
 ]

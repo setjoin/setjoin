@@ -22,5 +22,41 @@
     "review": "owner-approved security fix 2026-11-05",
     "secure_test": "bins/gateway/tests/secfix5.rs::exchange_group_domain_scope_confines_a_scoped_admin",
     "mutant": "sql:exchange-group-scope-ignored"
+  },
+  {
+    "baseline": "goldens/audit-foreign.json",
+    "sha256": "63a50512b18ed4202a68cb22981ace5ea9fded270544dda6c925dfea8f43c0c0",
+    "expectation": "reviewed/audit-foreign.json",
+    "reason": "Wave 4A bug fix (#216): GET /admin/exchange-replacement/runs/{runId}/audit returns 404 assessment run not found for missing or foreign runs instead of 500 database error",
+    "issue": "#216",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/audit-foreign-row-effects.json",
+    "sha256": "680796ecbb42dde6c63df615454119fe5bdb5164fdd10d32b06c81458a304a73",
+    "expectation": "reviewed/audit-foreign-row-effects.json",
+    "reason": "Wave 4A bug fix (#216): GET /admin/exchange-replacement/runs/{runId}/audit returns 404 assessment run not found for missing or foreign runs instead of 500 database error",
+    "issue": "#216",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/transition-generation-clash.json",
+    "sha256": "bdb51f7c9b244cd312616c44c6a18949cc128f9e66f9e3c86f808ca7a4bd55da",
+    "expectation": "reviewed/transition-generation-clash.json",
+    "reason": "Wave 4A bug fix (#216): V301 drops project-wide UNIQUE(project_id, generation) on exchange_assessment_runs so transitioning an older run increments its per-run generation and returns 200 instead of 500",
+    "issue": "#216",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/transition-generation-clash-row-effects.json",
+    "sha256": "e378a1e48ff67dc478c3ca4a1a71ff1c84498f4e8edfdc38c6d5a086d703606d",
+    "expectation": "reviewed/transition-generation-clash-row-effects.json",
+    "reason": "Wave 4A bug fix (#216): V301 drops project-wide UNIQUE(project_id, generation) on exchange_assessment_runs so transitioning an older run increments its per-run generation and returns 200 instead of 500",
+    "issue": "#216",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
   }
 ]

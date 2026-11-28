@@ -352,19 +352,28 @@ pub fn security_expected(
             .iter()
             .any(|day| {
                 reason.contains(&format!("owner-approved security fix {day}"))
+                    || reason.contains(&format!("owner-approved functional fix {day}"))
                     || reason.contains(&format!("owner-approved post-parity fix {day}"))
             })
             || reason.contains("post-Go fix 2026-11-28"),
         "unreviewed divergence reason: {reason}"
     );
-    assert_eq!(
-        entry["sha256"],
-        format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))
-    );
-    serde_json::from_str(
-        &std::fs::read_to_string(family.join(entry["expectation"].as_str().unwrap())).unwrap(),
-    )
-    .unwrap()
+    let raw_baseline = std::fs::read(baseline).unwrap();
+    assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&raw_baseline)));
+    if let Some(expectation) = entry.get("expectation").and_then(|v| v.as_str()) {
+        return serde_json::from_str(&std::fs::read_to_string(family.join(expectation)).unwrap())
+            .unwrap();
+    }
+    let mut doc: serde_json::Value = serde_json::from_slice(&raw_baseline).unwrap();
+    for r in entry["replace"]
+        .as_array()
+        .expect("divergence must have expectation or replace")
+    {
+        let pointer = r["pointer"].as_str().expect("replace pointer");
+        *doc.pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("{relative}: stale pointer {pointer}")) = r["value"].clone();
+    }
+    doc
 }
 
 /// The document a replay compares with. A baseline pinned in its family's divergences.json

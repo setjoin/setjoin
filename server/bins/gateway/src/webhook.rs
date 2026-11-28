@@ -1024,11 +1024,19 @@ impl Dispatcher {
             }
             Ok(mut response) => {
                 code = i32::from(response.status().as_u16());
-                // One read of at most 1 KiB, like Go's single `Body.Read`.
-                if let Ok(Some(chunk)) = response.chunk().await {
-                    let take = chunk.len().min(1024);
-                    body = String::from_utf8_lossy(&chunk[..take]).into_owned();
+                // Read up to 1 KiB across chunks so chunked responses are not truncated at the
+                // first network frame (Issue #240).
+                let mut buf = Vec::with_capacity(1024);
+                while buf.len() < 1024 {
+                    match response.chunk().await {
+                        Ok(Some(chunk)) => {
+                            let take = chunk.len().min(1024 - buf.len());
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                        _ => break,
+                    }
                 }
+                body = String::from_utf8_lossy(&buf).into_owned();
                 if code >= 500 || code == 429 {
                     status = "failed";
                 } else if code >= 400 {
