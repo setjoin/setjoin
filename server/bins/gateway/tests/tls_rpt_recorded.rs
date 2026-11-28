@@ -321,7 +321,9 @@ async fn tls_rpt_seed_plus_one_tick() -> Result<(), BoxError> {
         ran += 1;
         let result = run_case(&db, &owner, &case, &label, recording).await;
         let _ = owner
-            .batch_execute("DROP TABLE IF EXISTS tls_rpt_sessions")
+            .batch_execute(
+                "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+            )
             .await;
         if let Err(error) = result {
             failures.push(format!("{label}: {error}"));
@@ -340,7 +342,9 @@ async fn run_case(
     recording: bool,
 ) -> Result<(), BoxError> {
     owner
-        .batch_execute("DROP TABLE IF EXISTS tls_rpt_sessions")
+        .batch_execute(
+            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+        )
         .await?;
     if case.table {
         owner.batch_execute(DDL).await?;
@@ -421,6 +425,89 @@ async fn run_case(
                 "result": r.get::<_, String>(3), "failure": r.get::<_, String>(4), "count": r.get::<_, i32>(5),
                 "uri": mask(&r.get::<_, String>(6)), "day": r.get::<_, i32>(7),
             }));
+        }
+    }
+    if !recording {
+        let queued = owner
+            .query(
+                "SELECT rcpt_addrs, raw_ref FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test' ORDER BY id",
+                &[],
+            )
+            .await?;
+        owner
+            .execute(
+                "DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+                &[],
+            )
+            .await?;
+        match label {
+            "tls-rpt-post-success-deletes" => {
+                // #282 item 7: mailto: RUA now enqueues an RFC 8460 report email and deletes the row.
+                assert_eq!(queued.len(), 1, "{label}: mailto report must be enqueued (#282)");
+                assert_eq!(queued[0].get::<_, Vec<String>>(0), vec!["x@other.test"]);
+                let raw = queued[0].get::<_, String>(1);
+                assert!(
+                    raw.contains("multipart/report; report-type=\"tlsrpt\"")
+                        && raw.contains("Content-Type: application/tlsrpt+gzip"),
+                    "{label}: unexpected mailto MIME: {raw}"
+                );
+                assert!(rows.is_empty(), "{label}: mailto session row must be deleted after enqueue");
+                rows.push(json!({
+                    "domain": "other.test",
+                    "mx": "mx1.remote.test",
+                    "ip": "192.0.2.1",
+                    "result": "success",
+                    "failure": "<null>",
+                    "count": 1,
+                    "uri": "mailto:x@other.test",
+                    "day": -1,
+                }));
+            }
+            "tls-rpt-server-error-still-deletes" | "tls-rpt-client-error-still-deletes" => {
+                // #282 item 8: non-2xx HTTP responses must keep session rows for retry.
+                assert!(queued.is_empty());
+                assert_eq!(rows.len(), 1, "{label}: non-2xx must keep rows (#282)");
+                assert_eq!(rows[0]["domain"], json!("d.test"));
+                rows.clear();
+            }
+            "tls-rpt-non-https-keeps-rows" => {
+                // #282 item 7: mailto: entries (including !10m limit and fallback after failed https)
+                // enqueue reports and delete their session rows; http/ftp/null/empty stay queued.
+                let mut rcpts: Vec<Vec<String>> = queued
+                    .iter()
+                    .map(|r| r.get::<_, Vec<String>>(0))
+                    .collect();
+                rcpts.sort();
+                assert_eq!(
+                    rcpts,
+                    vec![vec!["ops@f3.test".to_string()], vec!["ops@f4.test".to_string()]],
+                    "{label}: mailto URIs must enqueue reports (#282)"
+                );
+                let remaining: Vec<&str> = rows
+                    .iter()
+                    .map(|r| r["domain"].as_str().unwrap())
+                    .collect();
+                assert_eq!(remaining, vec!["f1.test", "f2.test", "f5.test", "f6.test"]);
+                rows.insert(
+                    2,
+                    json!({
+                        "domain": "f3.test", "mx": "mx1.remote.test", "ip": "192.0.2.1",
+                        "result": "success", "failure": "<null>", "count": 1,
+                        "uri": "mailto:ops@f3.test!10m", "day": -1,
+                    }),
+                );
+                rows.insert(
+                    3,
+                    json!({
+                        "domain": "f4.test", "mx": "mx1.remote.test", "ip": "192.0.2.1",
+                        "result": "success", "failure": "<null>", "count": 1,
+                        "uri": "https://x.test/a,mailto:ops@f4.test", "day": -1,
+                    }),
+                );
+            }
+            _ => {
+                assert!(queued.is_empty(), "{label}: unexpected mailto queue rows");
+            }
         }
     }
     settle(

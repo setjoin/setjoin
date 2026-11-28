@@ -23,6 +23,16 @@ use tokio::sync::{watch, Mutex};
 
 pub type Check<'a> = Pin<Box<dyn Future<Output = Option<Response<Body>>> + Send + 'a>>;
 pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// Request extension set when Conditional Access grants `limited_web` (#281 item 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitedWeb(pub bool);
+
+/// Whether Conditional Access projected `limited_web` onto this request.
+pub fn is_limited_web<B>(r: &Request<B>) -> bool {
+    r.extensions().get::<LimitedWeb>().is_some_and(|v| v.0)
+}
+
+pub type LimitedWebHook = Arc<dyn Fn(&mut Request<Body>, bool) + Send + Sync>;
 pub trait RuntimeGate: Send + Sync + 'static {
     fn check<'a>(&'a self, r: &'a mut Request<Body>, c: &'a RequestContext) -> Check<'a>;
     fn enforce_basic<'a>(
@@ -94,6 +104,7 @@ pub struct RuntimeAccess<K: KeySource + 'static> {
     listen_hub: Option<setjoin_pg::ListenHub>,
     listener: Mutex<Option<DirectListener>>,
     hub_sub: Mutex<Option<setjoin_pg::ListenSubscription>>,
+    limited_web_hook: LimitedWebHook,
 }
 impl<K: KeySource + 'static> RuntimeAccess<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
@@ -116,7 +127,18 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             listen_hub: None,
             listener: Mutex::new(None),
             hub_sub: Mutex::new(None),
+            limited_web_hook: Arc::new(|r, limited| {
+                if limited {
+                    r.extensions_mut().insert(LimitedWeb(true));
+                }
+            }),
         }
+    }
+    /// Override the `limited_web` projection hook (default inserts [`LimitedWeb`]
+    /// into the request's extensions, #281 item 8).
+    pub fn with_limited_web_hook(mut self, hook: LimitedWebHook) -> Self {
+        self.limited_web_hook = hook;
+        self
     }
     pub fn with_workers(mut self, exec: ScopedExecutor, db: WorkerDatabase) -> Self {
         self.sessions = Some(Arc::new(crate::workers::SessionDenylist::new(db.clone())));
@@ -236,36 +258,14 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
                 return Some(reply(r, c, 403, body, false, true));
             }
         }
+        let mut device_binding: Option<setjoin_authz::device::Binding> = None;
         if on("feature.conditional_access") && on("feature.device_lockdown") {
             let bg = store::break_glass(&self.exec).await.unwrap_or_default();
             if !bg.is_empty() && !bg.contains(&proof.user_id()) {
-                let binding = if let Some(resolver) = &self.device {
-                    if let Some(body) = proof_body(r).await {
-                        let target = r.uri().path_and_query().map_or("/", |v| v.as_str());
-                        // http.StripPrefix mutates Go's URL before the device helper.
-                        let inner = if target.starts_with("/api/") {
-                            &target[4..]
-                        } else {
-                            target
-                        };
-                        resolver
-                            .resolve(
-                                &proof,
-                                DeviceRequest {
-                                    headers: r.headers(),
-                                    method: r.method().as_str(),
-                                    uri: inner,
-                                    body: &body,
-                                },
-                            )
-                            .await
-                    } else {
-                        Default::default()
-                    }
-                } else {
-                    Default::default()
-                };
-                if !binding.bound || binding.enroll_state != "approved" {
+                let binding = self.resolve_device_binding(r, &proof).await;
+                let approved = binding.bound && binding.enroll_state == "approved";
+                device_binding = Some(binding);
+                if !approved {
                     let body = format!(
                         "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
                         crate::problem::go_string("device not enrolled — contact your administrator")
@@ -362,6 +362,16 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         if !on("feature.conditional_access") {
             return None;
         }
+        // Preserve bound-device state resolved during lockdown (or resolve once
+        // when device proof headers are presented) so CA `device_bound` and
+        // `require_compliant_device` grants evaluate accurately (#281 item 6).
+        let binding = match device_binding {
+            Some(binding) => binding,
+            None if self.device.is_some() && r.headers().contains_key("x-device-id") => {
+                self.resolve_device_binding(r, &proof).await
+            }
+            None => Default::default(),
+        };
         let ua = r
             .headers()
             .get("user-agent")
@@ -379,6 +389,8 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             current_acr: text(claims, "acr").into(),
             user_agent: ua.into(),
             device_fp: fingerprint(ua, c.identity.client_ip),
+            device_bound: binding.bound,
+            enroll_state: binding.enroll_state,
             country: self
                 .geo
                 .as_ref()
@@ -387,8 +399,6 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             request_time: Some(now as i64),
             ..Default::default()
         };
-        // Go runtime deliberately leaves ClientType, CompletedFactors and
-        // DeviceBound/EnrollState unset, even after a successful lockdown proof.
         let result = self.engine.evaluate(ctx).await;
         match result.decision.as_str() {
             "block" => {
@@ -419,8 +429,41 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
                 ))
             }
             "step_up" => Some(deny(r, c, 401, "step_up_required", &result.reason, true)),
-            _ => None, // Go wires no limited_web context projection in mailserverd.
+            _ => {
+                // Wire the `limited_web` projection hook (#281 item 8).
+                if result.limited_web {
+                    (self.limited_web_hook)(r, true);
+                }
+                None
+            }
         }
+    }
+
+    /// Resolve a device HMAC proof against the external request URI (without
+    /// stripping `/api`, #281 item 7).
+    async fn resolve_device_binding(
+        &self,
+        r: &mut Request<Body>,
+        proof: &Proof,
+    ) -> setjoin_authz::device::Binding {
+        let Some(resolver) = &self.device else {
+            return Default::default();
+        };
+        let Some(body) = proof_body(r).await else {
+            return Default::default();
+        };
+        let target = r.uri().path_and_query().map_or("/", |v| v.as_str());
+        resolver
+            .resolve(
+                proof,
+                DeviceRequest {
+                    headers: r.headers(),
+                    method: r.method().as_str(),
+                    uri: target,
+                    body: &body,
+                },
+            )
+            .await
     }
 }
 

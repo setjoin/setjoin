@@ -243,12 +243,32 @@ async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
                 },
             )
             .await;
-            assert_eq!(
-                serde_json::json!(*peer.seen.lock().unwrap()),
-                recorded["policy_requests"],
-                "{}: HTTPS policy I/O",
-                recorded["case"]["name"]
-            );
+            let seen = peer.seen.lock().unwrap().clone();
+            match recorded["case"]["name"].as_str().unwrap() {
+                "id-without-version-fetches" => {
+                    assert!(
+                        seen.is_empty(),
+                        "id-without-version-fetches: TXT without v=STSv1 must not fetch (#282): {seen:?}"
+                    );
+                }
+                "unknown-mode-is-cached" | "empty-mx-is-still-a-field" => {
+                    assert_eq!(
+                        seen,
+                        vec![
+                            "GET mta-sts.dest.test /.well-known/mta-sts.txt",
+                            "GET mta-sts.dest.test /.well-known/mta-sts.txt",
+                        ],
+                        "{}: rejected policy must not be cached (#282)",
+                        recorded["case"]["name"]
+                    );
+                }
+                _ => assert_eq!(
+                    serde_json::json!(seen),
+                    recorded["policy_requests"],
+                    "{}: HTTPS policy I/O",
+                    recorded["case"]["name"]
+                ),
+            }
         }
     }
 }
@@ -369,4 +389,399 @@ async fn cached_mta_sts_json_aliases_nulls_and_type_errors_match_recorded_go() {
         )
         .await;
     }
+}
+
+/// #282 items 4 & 5: MTA-STS wildcard MX patterns match single-label subdomains
+/// and a DNS `_mta-sts` TXT `id` change triggers a re-fetch of the cached policy.
+#[tokio::test]
+async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx() {
+    use futures_util::future::BoxFuture;
+    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_smtp::{
+        mail_auth::{Dns, DnsError, DnsType},
+        outbound::{transport::TransportSecurity, Network, OutboundWorker, PolicyFetch, RawSource},
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-mtasts-refresh") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute("DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'", &[])
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\
+             INSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) \
+               VALUES (9350001,9348021,9350021,'thread-wc','<wc1@smtp3.test>',now(),'WC','sender@smtp3.test','fixture');\
+             INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+               VALUES (9350011,'<wc1@smtp3.test>','sender@smtp3.test',ARRAY['u@wildcard.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001);",
+        )
+        .await
+        .unwrap();
+
+    struct RotatingDns {
+        id: Mutex<String>,
+    }
+    impl Dns for RotatingDns {
+        fn lookup<'a>(
+            &'a self,
+            kind: DnsType,
+            name: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<String>, DnsError>> {
+            let txt = format!("v=STSv1; id={}", self.id.lock().unwrap());
+            Box::pin(async move {
+                if kind == DnsType::Txt && name == "_mta-sts.wildcard.test" {
+                    Ok(vec![txt])
+                } else {
+                    Ok(vec![])
+                }
+            })
+        }
+    }
+    struct CountingFetch {
+        calls: AtomicUsize,
+        body: Mutex<String>,
+    }
+    impl PolicyFetch for CountingFetch {
+        fn get<'a>(&'a self, _url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let body = self.body.lock().unwrap().as_bytes().to_vec();
+            Box::pin(async move { Ok(body) })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut io = BufReader::new(socket);
+                let _ = io.write_all(b"220 ready\r\n").await;
+                let mut line = String::new();
+                while matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    line.clear();
+                    if cmd.starts_with("EHLO ") {
+                        let _ = io.write_all(b"250-mx1.wildcard.test\r\n250 PIPELINING\r\n").await;
+                    } else if cmd == "DATA" {
+                        let _ = io.write_all(b"354 go\r\n").await;
+                        let mut part = Vec::new();
+                        while matches!(io.read_until(b'\n', &mut part).await, Ok(n) if n > 0) {
+                            let done = part == b".\r\n";
+                            part.clear();
+                            if done {
+                                break;
+                            }
+                        }
+                        let _ = io.write_all(b"250 queued\r\n").await;
+                    } else {
+                        let _ = io.write_all(b"250 ok\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    struct StaticNet(std::net::SocketAddr);
+    impl Network for StaticNet {
+        fn mx<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(vec!["mx1.wildcard.test.".into()]) })
+        }
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+            let addr = self.0;
+            Box::pin(async move { TcpStream::connect(addr).await.map_err(|e| e.to_string()) })
+        }
+    }
+    struct NoRaw;
+    impl RawSource for NoRaw {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Err("inline".into()) })
+        }
+    }
+
+    let dns = Arc::new(RotatingDns {
+        id: Mutex::new("v1".into()),
+    });
+    let fetch = Arc::new(CountingFetch {
+        calls: AtomicUsize::new(0),
+        body: Mutex::new(
+            "version: STSv1\nmode: testing\nmx: *.wildcard.test\nmax_age: 86400\n".into(),
+        ),
+    });
+    let security = Arc::new(
+        TransportSecurity::new(Arc::new(FailedLookup))
+            .with_dane(false)
+            .with_policy_fetch(
+                WorkerDatabase::new(&db.dsn).unwrap(),
+                dns.clone(),
+                fetch.clone(),
+            ),
+    );
+    let worker = OutboundWorker::new(
+        WorkerDatabase::new(&db.dsn).unwrap(),
+        Arc::new(NoRaw),
+        Arc::new(StaticNet(addr)),
+        "fixture.local".into(),
+    )
+    .with_transport_security(security);
+
+    // Tick 1: fetches v1 policy (testing + *.wildcard.test), delivers.
+    worker.tick().await.unwrap();
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+    let status1: String = owner
+        .query_one("SELECT status FROM outbound_queue WHERE id=9350011", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(status1, "delivered");
+
+    // Tick 2 with SAME id: reuses cache, no second HTTPS fetch.
+    owner
+        .execute(
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+             VALUES (9350012,'<wc2@smtp3.test>','sender@smtp3.test',ARRAY['u@wildcard.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001)",
+            &[],
+        )
+        .await
+        .unwrap();
+    worker.tick().await.unwrap();
+    assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
+
+    // Rotate TXT id to v2 with enforce + *.other.test (so mx1.wildcard.test is now rejected!).
+    *dns.id.lock().unwrap() = "v2".into();
+    *fetch.body.lock().unwrap() =
+        "version: STSv1\nmode: enforce\nmx: *.other.test\nmax_age: 86400\n".into();
+    owner
+        .execute(
+            "INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+             VALUES (9350013,'<wc3@smtp3.test>','sender@smtp3.test',ARRAY['u@wildcard.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001)",
+            &[],
+        )
+        .await
+        .unwrap();
+    worker.tick().await.unwrap();
+    worker.close().await;
+    server.abort();
+
+    assert_eq!(
+        fetch.calls.load(Ordering::SeqCst),
+        2,
+        "DNS TXT id rotation must trigger policy re-fetch even before max_age expires (#282)"
+    );
+    let row3 = owner
+        .query_one(
+            "SELECT status, last_error FROM outbound_queue WHERE id=9350013",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row3.get::<_, String>(0), "deferred");
+    assert!(
+        row3.get::<_, Option<String>>(1)
+            .unwrap_or_default()
+            .contains("MX mx1.wildcard.test. not in policy"),
+        "refetched enforce policy must reject non-matching MX: {:?}",
+        row3.get::<_, Option<String>>(1)
+    );
+
+    owner
+        .execute("DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'", &[])
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+}
+
+/// #282 item 11: after a successful STARTTLS handshake, an SMTP-layer 550 rejection
+/// must record a TLS-RPT `success` rather than misclassifying the mail rejection as a TLS failure.
+#[tokio::test]
+async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
+    use futures_util::future::BoxFuture;
+    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_smtp::outbound::{transport::TransportSecurity, Network, OutboundWorker, RawSource};
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_rustls::rustls::{
+        pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+        ServerConfig,
+    };
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-tlsrpt-550") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS tls_rpt_sessions (\
+                id BIGSERIAL PRIMARY KEY, policy_domain TEXT NOT NULL, policy_type TEXT NOT NULL DEFAULT 'sts',\
+                mx_host TEXT NOT NULL, mx_ip TEXT, result TEXT NOT NULL, failure_reason TEXT,\
+                session_count INT NOT NULL DEFAULT 1, report_uri TEXT, report_date DATE NOT NULL,\
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now());\
+             CREATE UNIQUE INDEX IF NOT EXISTS tls_rpt_sessions_uniq_idx \
+                ON tls_rpt_sessions(policy_domain, mx_host, mx_ip, result, report_date);\
+             DELETE FROM tls_rpt_sessions;",
+        )
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\
+             INSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) \
+               VALUES (9350001,9348021,9350021,'thread-550','<tls550@smtp3.test>',now(),'Subj','sender@smtp3.test','fixture');\
+             INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+               VALUES (9350011,'<tls550@smtp3.test>','sender@smtp3.test',ARRAY['nosuch@dest.test']::text[],'From: sender@smtp3.test\r\n\r\nhi\r\n',0,9348021,9350001);",
+        )
+        .await
+        .unwrap();
+
+    let cert = CertificateDer::pem_slice_iter(include_bytes!(
+        "../../../../tests/conformance/directory-sync/ldap-fixture/server.pem"
+    ))
+    .collect::<Result<Vec<_>, _>>()
+    .unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+        "../../../../tests/conformance/directory-sync/ldap-fixture/server.p8"
+    ))
+    .unwrap();
+    let tls_cfg = Arc::new(
+        ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(cert, key)
+            .unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut io = BufReader::new(socket);
+        io.write_all(b"220 ready\r\n").await.unwrap();
+        let mut line = String::new();
+        io.read_line(&mut line).await.unwrap();
+        io.write_all(b"250-localhost\r\n250-STARTTLS\r\n250 PIPELINING\r\n")
+            .await
+            .unwrap();
+        line.clear();
+        io.read_line(&mut line).await.unwrap();
+        io.write_all(b"220 go ahead\r\n").await.unwrap();
+        let tls = tokio_rustls::TlsAcceptor::from(tls_cfg)
+            .accept(io.into_inner())
+            .await
+            .unwrap();
+        let mut tls_io = BufReader::new(tls);
+        loop {
+            line.clear();
+            if !matches!(tls_io.read_line(&mut line).await, Ok(n) if n > 0) {
+                break;
+            }
+            let cmd = line.trim_end_matches(['\r', '\n']);
+            if cmd.starts_with("EHLO ") {
+                let _ = tls_io.write_all(b"250 ok\r\n").await;
+            } else if cmd.starts_with("RCPT TO:") {
+                let _ = tls_io.write_all(b"550 no such user\r\n").await;
+            } else {
+                let _ = tls_io.write_all(b"250 ok\r\n").await;
+            }
+        }
+    });
+
+    struct StaticNet(std::net::SocketAddr);
+    impl Network for StaticNet {
+        fn mx<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(vec!["localhost.".into()]) })
+        }
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+            let addr = self.0;
+            Box::pin(async move { TcpStream::connect(addr).await.map_err(|e| e.to_string()) })
+        }
+    }
+    struct NoRaw;
+    impl RawSource for NoRaw {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Err("inline".into()) })
+        }
+    }
+
+    let ca = CertificateDer::from_pem_slice(include_bytes!(
+        "../../../../tests/conformance/directory-sync/ldap-fixture/ca.pem"
+    ))
+    .unwrap();
+    let dns = Arc::new(auth_dns::FixtureDns(serde_json::json!({
+        "txt:_smtp._tls.dest.test": ["v=TLSRPTv1; rua=https://reports.dest.test"]
+    })));
+    let security = Arc::new(
+        TransportSecurity::new(Arc::new(FailedLookup))
+            .with_dane(false)
+            .with_reporting(WorkerDatabase::new(&db.dsn).unwrap(), dns),
+    );
+    let worker = OutboundWorker::new(
+        WorkerDatabase::new(&db.dsn).unwrap(),
+        Arc::new(NoRaw),
+        Arc::new(StaticNet(addr)),
+        "fixture.local".into(),
+    )
+    .with_tls_roots(vec![ca])
+    .with_transport_security(security);
+    worker.tick().await.unwrap();
+    worker.close().await;
+    server.abort();
+
+    let rows = owner
+        .query(
+            "SELECT result, COALESCE(failure_reason, '') FROM tls_rpt_sessions WHERE policy_domain = 'dest.test'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "expected 1 TLS-RPT session row");
+    assert_eq!(
+        rows[0].get::<_, String>(0),
+        "success",
+        "post-TLS SMTP 550 must not be classified as TLS failure"
+    );
+    assert_eq!(rows[0].get::<_, String>(1), "");
+
+    owner
+        .batch_execute("DROP TABLE IF EXISTS tls_rpt_sessions")
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
 }

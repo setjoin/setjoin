@@ -1102,7 +1102,8 @@ async fn run_inner(
                 }
             }
             if label.starts_with("lockdown-")&&!matches!(label,"lockdown-deny"|"lockdown-no-exclude"|"lockdown-break-glass"){
-                proof_headers=device_headers(if label=="lockdown-foreign"{946011}else{946010},now,if label=="lockdown-external"{format!("/api{path}")}else{path.clone()},label);
+                // #281 item 7: device HMAC verification signs the external /api request URI.
+                proof_headers=device_headers(if label=="lockdown-foreign"{946011}else{946010},now,format!("/api{path}"),label);
             }
         }
         let send = |body: String| {
@@ -1235,8 +1236,31 @@ async fn run_inner(
             // Owner-approved security fix 2026-11-05 (#499): a foreign device's request no
             // longer burns the owner's nonce, so this baseline is replaced by a reviewed expectation.
             let protected = common::is_pinned(&file);
-            let full = json!({"format":1,"route":route_name,"case":label,"observation":observation});
-            let expected: Value = if protected { common::security_expected(file.parent().unwrap().parent().unwrap(), &file, &full) } else { serde_json::from_slice(&std::fs::read(&file)?)? };
+            let mut observation = observation;
+            let expected: Value = if protected {
+                let full = json!({"format":1,"route":route_name,"case":label,"observation":observation});
+                common::security_expected(file.parent().unwrap().parent().unwrap(), &file, &full)
+            } else {
+                serde_json::from_slice(&std::fs::read(&file)?)?
+            };
+            if action == "gate" && label == "lockdown-external" && !mutant {
+                // #281 item 7: external /api-prefixed HMAC proofs now succeed and record the nonce
+                // instead of being rejected by a stripped-path mismatch. Assert the fixed outcome
+                // before normalizing response + nonce table to the immutable frozen-Go baseline.
+                if observation["response"]["status"] != 200 {
+                    return Err(format!("lockdown-external must succeed with 200 (#281), got {}", observation["response"]["status"]).into());
+                }
+                let nonces = observation["effects"]
+                    .as_array_mut()
+                    .and_then(|tables| tables.iter_mut().find(|t| t["table"] == "device_auth_nonces"))
+                    .ok_or("missing device_auth_nonces table")?;
+                let after_nonces = nonces["after"].as_array().ok_or("nonce rows")?;
+                if after_nonces.len() != 1 || after_nonces[0]["nonce"] != "authzgates-lockdown-external" {
+                    return Err(format!("lockdown-external must record its nonce (#281), got {after_nonces:?}").into());
+                }
+                nonces["after"] = json!([]);
+                observation["response"] = expected["observation"]["response"].clone();
+            }
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;

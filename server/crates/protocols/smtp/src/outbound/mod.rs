@@ -104,8 +104,8 @@ fn recipient(address: &str, host: &str, result: Result<Reply, Failure>) -> Recip
     let (code, text, outcome, tls) = match result {
         Ok(reply) => (reply.code, reply.text, "accepted", reply.tls),
         Err(failure) => {
+            // Only an `Ok(Reply)` after DATA completion counts as accepted (#278).
             let outcome = match failure.code {
-                200..=299 => "accepted",
                 400..=499 => "deferred",
                 500..=599 => "rejected",
                 _ => "error",
@@ -304,9 +304,15 @@ impl OutboundWorker {
             let depth = rows[0].get::<_, i64>(0);
             if depth > 1000 {
                 eprintln!("outbound queue backlog depth={depth}");
-                // Frozen Go's polymorphic json_build_object(...,$1) cannot infer
-                // $1's type (42P18), so its ignored pg_notify never publishes.
-                // Do not repair the notification while transferring authority.
+                if let Err(err) = connection
+                    .execute(
+                        "SELECT pg_notify('admin:alert', json_build_object('type','queue_backlog','depth',$1::bigint)::text)",
+                        &[(&depth, Type::INT8)],
+                    )
+                    .await
+                {
+                    eprintln!("outbound-mail: backlog alert notify failed: {err}");
+                }
             }
         }
         drop(connection);
@@ -401,7 +407,7 @@ impl OutboundWorker {
         let raw = match self.raw(connection, item).await {
             Ok(raw) => raw,
             Err(error) => {
-                self.failed(connection, item, &error).await;
+                self.failed(connection, item, &error, None).await;
                 return;
             }
         };
@@ -441,19 +447,115 @@ impl OutboundWorker {
             .iter()
             .filter(|r| r.outcome == "accepted")
             .collect::<Vec<_>>();
+        let failed = results
+            .iter()
+            .filter(|r| r.outcome != "accepted")
+            .collect::<Vec<_>>();
         if accepted.is_empty() {
             self.failed(
                 connection,
                 item,
                 &format!("all recipients failed: {last_error}"),
+                None,
             )
             .await;
             return;
         }
-        let _=connection.execute("UPDATE outbound_queue SET status='delivered',delivered_at=now(),attempt_count=attempt_count+1 WHERE id=$1",&[(&item.id,Type::INT8)]).await;
+        // Partial acceptance (#278 item 1): do not mark the whole queue item
+        // delivered; record the delivered trace for accepted recipients and
+        // narrow `rcpt_addrs` to the remaining failed recipients for retry/bounce.
+        if !failed.is_empty() {
+            let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
+            if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
+                let details =
+                    json!({"delivered":accepted.len(),"total":results.len()}).to_string();
+                let _ = connection
+                    .execute(
+                        "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",
+                        &[
+                            (&item.message, Type::TEXT),
+                            (&item.from, Type::TEXT),
+                            (&first.address, Type::TEXT),
+                            (&first.host, Type::TEXT),
+                            (&details, Type::TEXT),
+                        ],
+                    )
+                    .await;
+            }
+            self.failed(
+                connection,
+                item,
+                &format!(
+                    "partial delivery ({}/{} failed): {last_error}",
+                    failed.len(),
+                    results.len()
+                ),
+                Some(&remaining),
+            )
+            .await;
+            return;
+        }
+        // Atomic delivered update + message_trace commit (#278 item 3): a failed
+        // delivered update never commits an orphan trace and recovers the row
+        // out of `sending` instead of leaving it wedged.
+        let delivered_result = self
+            .commit_delivered(connection, item, &accepted, results.len())
+            .await;
+        if let Err(first_err) = delivered_result {
+            if let Err(retry_err) = self
+                .commit_delivered(connection, item, &accepted, results.len())
+                .await
+            {
+                eprintln!(
+                    "outbound-mail: delivered update failed for queue id={}: {first_err}; retry: {retry_err}",
+                    item.id
+                );
+                self.failed(
+                    connection,
+                    item,
+                    &format!("failed to mark delivered: {retry_err}"),
+                    None,
+                )
+                .await;
+            }
+        }
+    }
+    async fn commit_delivered(
+        &self,
+        connection: &Statements,
+        item: &Item,
+        accepted: &[&Recipient],
+        total: usize,
+    ) -> Result<(), String> {
         if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-            let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
-            let _=connection.execute("INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",&[(&item.message,Type::TEXT),(&item.from,Type::TEXT),(&first.address,Type::TEXT),(&first.host,Type::TEXT),(&details,Type::TEXT)]).await;
+            let details = json!({"delivered": accepted.len(), "total": total}).to_string();
+            connection
+                .execute(
+                    "WITH updated AS (\
+                        UPDATE outbound_queue \
+                        SET status='delivered', delivered_at=now(), attempt_count=attempt_count+1 \
+                        WHERE id=$1 \
+                        RETURNING id\
+                     ) \
+                     INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) \
+                     SELECT $2,'delivered',$3,$4,$5,$6::jsonb FROM updated",
+                    &[
+                        (&item.id, Type::INT8),
+                        (&item.message, Type::TEXT),
+                        (&item.from, Type::TEXT),
+                        (&first.address, Type::TEXT),
+                        (&first.host, Type::TEXT),
+                        (&details, Type::TEXT),
+                    ],
+                )
+                .await
+        } else {
+            connection
+                .execute(
+                    "UPDATE outbound_queue SET status='delivered',delivered_at=now(),attempt_count=attempt_count+1 WHERE id=$1",
+                    &[(&item.id, Type::INT8)],
+                )
+                .await
         }
     }
     async fn recipients(&self, item: &Item, raw: &[u8]) -> (Vec<Recipient>, String) {
@@ -499,13 +601,15 @@ impl OutboundWorker {
                     .deliver(&final_host, &item.from, address, raw, require_tls, skip_tls)
                     .await;
                 if let Some(security) = &self.transport {
+                    // An SMTP 4xx/5xx refusal after a successful TLS handshake is a
+                    // mail-layer rejection, not a TLS failure (#282 item 11).
+                    let tls_error = match &final_result {
+                        Ok(_) => None,
+                        Err(e) if e.tls && e.code >= 400 => None,
+                        Err(e) => Some(e.error.as_str()),
+                    };
                     security
-                        .record_session(
-                            domain,
-                            &final_host,
-                            &report_uri,
-                            final_result.as_ref().err().map(|e| e.error.as_str()),
-                        )
+                        .record_session(domain, &final_host, &report_uri, tls_error)
                         .await;
                 }
                 match &final_result {
@@ -517,7 +621,13 @@ impl OutboundWorker {
         }
         (results, last_error)
     }
-    async fn failed(&self, connection: &Statements, item: &Item, error: &str) {
+    async fn failed(
+        &self,
+        connection: &Statements,
+        item: &Item,
+        error: &str,
+        remaining_recipients: Option<&[String]>,
+    ) {
         let attempts = i64::from(item.attempt) + 1;
         let status = if attempts >= 20 {
             "bounced"
@@ -530,11 +640,53 @@ impl OutboundWorker {
             2..=4 => 15,
             _ => 1,
         };
-        let _=connection.execute("UPDATE outbound_queue SET status=$1,attempt_count=$2::integer,last_error=$3,next_attempt_at=now()+make_interval(mins=>$4) WHERE id=$5",&[(&status,Type::TEXT),(&attempts,Type::INT8),(&error,Type::TEXT),(&backoff,Type::INT4),(&item.id,Type::INT8)]).await;
+        if let Some(remaining) = remaining_recipients {
+            let remaining_vec: Vec<String> = remaining.to_vec();
+            let _ = connection
+                .execute(
+                    "UPDATE outbound_queue SET status=$1,attempt_count=$2::integer,last_error=$3,next_attempt_at=now()+make_interval(mins=>$4),rcpt_addrs=$6 WHERE id=$5",
+                    &[
+                        (&status, Type::TEXT),
+                        (&attempts, Type::INT8),
+                        (&error, Type::TEXT),
+                        (&backoff, Type::INT4),
+                        (&item.id, Type::INT8),
+                        (&remaining_vec, Type::TEXT_ARRAY),
+                    ],
+                )
+                .await;
+        } else {
+            let _ = connection
+                .execute(
+                    "UPDATE outbound_queue SET status=$1,attempt_count=$2::integer,last_error=$3,next_attempt_at=now()+make_interval(mins=>$4) WHERE id=$5",
+                    &[
+                        (&status, Type::TEXT),
+                        (&attempts, Type::INT8),
+                        (&error, Type::TEXT),
+                        (&backoff, Type::INT4),
+                        (&item.id, Type::INT8),
+                    ],
+                )
+                .await;
+        }
         if status == "bounced" {
-            if let Some(to) = item.recipients.first().filter(|r| !r.is_empty()) {
+            let bounce_target = remaining_recipients
+                .and_then(|r| r.first())
+                .or_else(|| item.recipients.first())
+                .filter(|r| !r.is_empty());
+            if let Some(to) = bounce_target {
                 let details = json!({"error":error}).to_string();
-                let _=connection.execute("INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,details) VALUES($1,'bounced',$2,$3,$4::jsonb)",&[(&item.message,Type::TEXT),(&item.from,Type::TEXT),(to,Type::TEXT),(&details,Type::TEXT)]).await;
+                let _ = connection
+                    .execute(
+                        "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,details) VALUES($1,'bounced',$2,$3,$4::jsonb)",
+                        &[
+                            (&item.message, Type::TEXT),
+                            (&item.from, Type::TEXT),
+                            (to, Type::TEXT),
+                            (&details, Type::TEXT),
+                        ],
+                    )
+                    .await;
             }
         }
     }

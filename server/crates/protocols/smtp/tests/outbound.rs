@@ -124,3 +124,174 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
         assert!(message.contains("committed effects"), "a transport/setup error is not a rejected mutant: {message}");
     }
 }
+
+/// #278 item 1: partial delivery records the accepted recipient, narrows `rcpt_addrs`
+/// to ONLY the remaining failed recipient, and never duplicates the already-delivered
+/// recipient on the subsequent retry tick.
+#[tokio::test]
+async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient() {
+    use futures_util::future::BoxFuture;
+    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+
+    let _serial = support::SERIAL.lock().await;
+    let Some(db) = setjoin_conformance::harness::Db::for_case("smtp3-partial-narrow") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "INSERT INTO folders(id,mailbox_id,name,path,role) VALUES (9350021,9348021,'Sent','Sent','sent');\
+             INSERT INTO messages(id,mailbox_id,folder_id,thread_id,message_id,received_at,subject,from_addr,raw_ref) \
+               VALUES (9350001,9348021,9350021,'thread-partial','<partial@smtp3.test>',now(),'Partial','sender@smtp3.test','fixture');\
+             INSERT INTO outbound_queue(id,message_id,from_addr,rcpt_addrs,raw_ref,attempt_count,mailbox_id,message_pk) \
+               VALUES (9350011,'<partial@smtp3.test>','sender@smtp3.test',ARRAY['one@dest.test','two@dest.test']::text[],'From: sender@smtp3.test\r\nSubject: partial\r\n\r\nbody\r\n',0,9348021,9350001);",
+        )
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_rcpts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let one_attempts = Arc::new(AtomicUsize::new(0));
+    let seen_clone = seen_rcpts.clone();
+    let one_clone = one_attempts.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                break;
+            };
+            let seen = seen_clone.clone();
+            let one_count = one_clone.clone();
+            tokio::spawn(async move {
+                let mut io = BufReader::new(socket);
+                let _ = io.write_all(b"220 fake ready\r\n").await;
+                let mut line = String::new();
+                while matches!(io.read_line(&mut line).await, Ok(n) if n > 0) {
+                    let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
+                    line.clear();
+                    if cmd.starts_with("EHLO ") {
+                        let _ = io.write_all(b"250-fake\r\n250 PIPELINING\r\n").await;
+                    } else if cmd.starts_with("RCPT TO:") {
+                        seen.lock().unwrap().push(cmd.clone());
+                        if cmd == "RCPT TO:<one@dest.test>"
+                            && one_count.fetch_add(1, Ordering::SeqCst) == 0
+                        {
+                            let _ = io.write_all(b"450 try again later\r\n").await;
+                        } else {
+                            let _ = io.write_all(b"250 ok\r\n").await;
+                        }
+                    } else if cmd == "DATA" {
+                        let _ = io.write_all(b"354 go\r\n").await;
+                        let mut part = Vec::new();
+                        while matches!(io.read_until(b'\n', &mut part).await, Ok(n) if n > 0) {
+                            let done = part == b".\r\n";
+                            part.clear();
+                            if done {
+                                break;
+                            }
+                        }
+                        let _ = io.write_all(b"250 queued\r\n").await;
+                    } else {
+                        let _ = io.write_all(b"250 ok\r\n").await;
+                    }
+                }
+            });
+        }
+    });
+
+    struct StaticNet(std::net::SocketAddr);
+    impl Network for StaticNet {
+        fn mx<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<String>, String>> {
+            Box::pin(async { Ok(vec!["mx.dest.test.".into()]) })
+        }
+        fn connect<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<TcpStream, String>> {
+            let addr = self.0;
+            Box::pin(async move { TcpStream::connect(addr).await.map_err(|e| e.to_string()) })
+        }
+    }
+    struct NoRaw;
+    impl RawSource for NoRaw {
+        fn get<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+            Box::pin(async { Err("inline".into()) })
+        }
+    }
+
+    let worker = OutboundWorker::new(
+        WorkerDatabase::new(&db.dsn).unwrap(),
+        Arc::new(NoRaw),
+        Arc::new(StaticNet(addr)),
+        "fixture.local".into(),
+    );
+    // Tick 1: one@dest.test fails (450), two@dest.test succeeds (250).
+    worker.tick().await.unwrap();
+    let row = owner
+        .query_one(
+            "SELECT status, rcpt_addrs, attempt_count, last_error FROM outbound_queue WHERE id=9350011",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "deferred");
+    assert_eq!(row.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
+    assert_eq!(row.get::<_, i32>(2), 1);
+    assert!(row
+        .get::<_, Option<String>>(3)
+        .unwrap_or_default()
+        .starts_with("partial delivery (1/2 failed): "));
+
+    // Make row due immediately and run tick 2.
+    owner
+        .execute(
+            "UPDATE outbound_queue SET next_attempt_at = now() - interval '1 minute' WHERE id=9350011",
+            &[],
+        )
+        .await
+        .unwrap();
+    worker.tick().await.unwrap();
+    worker.close().await;
+    server.abort();
+
+    let row2 = owner
+        .query_one(
+            "SELECT status, rcpt_addrs FROM outbound_queue WHERE id=9350011",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row2.get::<_, String>(0), "delivered");
+    assert_eq!(row2.get::<_, Vec<String>>(1), vec!["one@dest.test"]);
+
+    let seen = seen_rcpts.lock().unwrap().clone();
+    assert_eq!(
+        seen.iter().filter(|r| r.as_str() == "RCPT TO:<two@dest.test>").count(),
+        1,
+        "already-accepted recipient must not be re-delivered on retry: {seen:?}"
+    );
+    assert_eq!(
+        seen.iter().filter(|r| r.as_str() == "RCPT TO:<one@dest.test>").count(),
+        2,
+        "failed recipient must be retried on tick 2: {seen:?}"
+    );
+
+    owner
+        .batch_execute(include_str!("../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+}

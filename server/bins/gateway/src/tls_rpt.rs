@@ -135,8 +135,12 @@ impl TlsRptReport {
         let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
             .format("%Y-%m-%d")
             .to_string();
-        let Ok(connection) = self.db.connect().await else {
-            return;
+        let connection = match self.db.connect().await {
+            Ok(connection) => connection,
+            Err(err) => {
+                eprintln!("tls-rpt: failed to connect to database: {err}");
+                return;
+            }
         };
         let pairs: Vec<(String, String)> = match connection
             .query(
@@ -150,7 +154,10 @@ impl TlsRptReport {
                 .iter()
                 .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
                 .collect(),
-            Err(_) => return,
+            Err(err) => {
+                eprintln!("tls-rpt: failed to query tls_rpt_sessions: {err}");
+                return;
+            }
         };
         for (domain, uri) in pairs {
             let Some(report) = self.build_report(&connection, &domain, &yesterday).await else {
@@ -248,8 +255,22 @@ impl TlsRptReport {
         if uri.is_empty() {
             return;
         }
-        if !parse_rua(uri).is_empty() {
-            eprintln!("tls-rpt: submitting via SMTP domain={domain}");
+        let email = parse_rua(uri);
+        if !email.is_empty() {
+            // Enqueue RFC 8460 mailto TLS-RPT report into outbound_queue (#282 item 7).
+            if let Err(err) = self
+                .enqueue_mailto(connection, domain, &email, &data, date)
+                .await
+            {
+                eprintln!("tls-rpt: mailto enqueue failed domain={domain} to={email}: {err}");
+                return;
+            }
+            let _ = connection
+                .execute(
+                    "DELETE FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
+                    &[(&domain, Type::TEXT), (&date, Type::TEXT)],
+                )
+                .await;
             return;
         }
         if !uri.starts_with("https://") {
@@ -271,17 +292,94 @@ impl TlsRptReport {
                 Some(url::Host::Ipv6(ip)) => crate::ssrf::blocked(std::net::IpAddr::V6(ip)),
                 _ => false,
             };
-        if refused || self.client.execute(request).await.is_err() {
-            eprintln!("tls-rpt: HTTPS POST failed uri={uri}");
+        if refused {
+            eprintln!("tls-rpt: HTTPS POST refused by SSRF guard uri={uri}");
             return;
         }
-        // Any answer, whatever its status, clears the date's sessions for the domain.
+        let response = match self.client.execute(request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                eprintln!("tls-rpt: HTTPS POST failed uri={uri}: {err}");
+                return;
+            }
+        };
+        // Only delete sessions after a 2xx acknowledgement (#282 item 8).
+        if !response.status().is_success() {
+            eprintln!(
+                "tls-rpt: HTTPS POST returned non-2xx status={} uri={uri}; keeping sessions",
+                response.status().as_u16()
+            );
+            return;
+        }
         let _ = connection
             .execute(
                 "DELETE FROM tls_rpt_sessions WHERE policy_domain = $1 AND report_date = $2::text::date",
                 &[(&domain, Type::TEXT), (&date, Type::TEXT)],
             )
             .await;
+    }
+
+    async fn enqueue_mailto(
+        &self,
+        connection: &setjoin_pg::workers::WorkerConnection,
+        domain: &str,
+        to: &str,
+        data: &str,
+        date: &str,
+    ) -> Result<(), String> {
+        use base64::Engine;
+        use std::io::Write;
+        let now = chrono::Utc::now();
+        let report_id = format!("{}.{domain}", date.replace('-', ""));
+        let message_id = format!("<tls-rpt-{domain}-{date}-{}@{}>", now.timestamp(), self.hostname);
+        let from = format!("tls-rpt@{}", self.hostname);
+        let boundary = format!("tlsrpt-{}", now.timestamp_nanos_opt().unwrap_or(0));
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+        let compressed = gz.finish().map_err(|e| e.to_string())?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&compressed);
+        let filename = format!("{}!{domain}!{date}.json.gz", self.hostname);
+        let raw = format!(
+            "From: TLS-RPT Reporter <{from}>\r\n\
+To: {to}\r\n\
+Subject: Report Domain: {domain} Submitter: {} Report-ID: <{report_id}>\r\n\
+Date: {}\r\n\
+Message-ID: {message_id}\r\n\
+TLS-Report-Domain: {domain}\r\n\
+TLS-Report-Submitter: {}\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/report; report-type=\"tlsrpt\"; boundary=\"{boundary}\"\r\n\
+\r\n\
+--{boundary}\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+This is a TLS-RPT aggregate report for {domain} ({date}).\r\n\
+\r\n\
+--{boundary}\r\n\
+Content-Type: application/tlsrpt+gzip; name=\"{filename}\"\r\n\
+Content-Disposition: attachment; filename=\"{filename}\"\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+{encoded}\r\n\
+--{boundary}--\r\n",
+            self.hostname,
+            now.format("%a, %d %b %Y %H:%M:%S +0000"),
+            self.hostname,
+        );
+        let rcpts = vec![to.to_owned()];
+        connection
+            .execute(
+                "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) \
+                 VALUES ($1, $2, $3, $4, 'pending')",
+                &[
+                    (&message_id, Type::TEXT),
+                    (&from, Type::TEXT),
+                    (&rcpts, Type::TEXT_ARRAY),
+                    (&raw, Type::TEXT),
+                ],
+            )
+            .await
+            .map(|_| ())
     }
 }
 
