@@ -256,9 +256,7 @@ async fn send_request(
     }
     req = req.header("authorization", auth);
     if let Some((device_id, secret, nonce)) = device {
-        let inner_uri = uri.strip_prefix("/api").unwrap_or(uri);
-        for (name, value) in device_hmac_headers(device_id, secret, method, inner_uri, body, nonce)
-        {
+        for (name, value) in device_hmac_headers(device_id, secret, method, uri, body, nonce) {
             req = req.header(name, value);
         }
     }

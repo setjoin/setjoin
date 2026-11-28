@@ -246,3 +246,348 @@ async fn run_fault(fault: &str, flag: &str) -> Result<(), common::BoxError> {
     }
     Ok(())
 }
+
+/// #281 items 6 & 7:
+/// - External `/api`-prefixed request URI is verified by device HMAC (stripped-`/api` proofs fail).
+/// - Bound device state survives lockdown into Conditional Access evaluation (`require_compliant_device`).
+#[tokio::test]
+async fn lockdown_preserves_bound_device_for_conditional_access_and_verifies_external_api_uri(
+) -> Result<(), common::BoxError> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("runtime-access-lockdown-ca") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "authz-lockdown-ca").await?;
+    let toggles = vec![
+        "feature.cae_runtime",
+        "feature.device_lockdown",
+        "feature.conditional_access",
+    ];
+    let prev_toggles = owner
+        .query(
+            "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
+        .await?;
+    for key in &toggles {
+        owner
+            .execute(
+                "INSERT INTO feature_toggles(key, enabled) VALUES($1, true) ON CONFLICT(key) DO UPDATE SET enabled=true",
+                &[key],
+            )
+            .await?;
+    }
+    let prev_bg = owner
+        .query_opt(
+            "SELECT value::text, encrypted, description FROM system_config WHERE key='ca_break_glass_user_ids'",
+            &[],
+        )
+        .await?;
+    owner
+        .batch_execute(
+            "INSERT INTO system_config(key, value) VALUES('ca_break_glass_user_ids', '[99999999]'::jsonb) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        )
+        .await?;
+    let device_id: i64 = 946890;
+    let policy_id: i64 = 946891;
+    owner
+        .execute("DELETE FROM devices WHERE id=$1", &[&device_id])
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO devices(id, user_id, fingerprint, enroll_state, credential_kind, hmac_secret) \
+             VALUES($1, $2, 'lockdown-ca-fp', 'approved', 'hmac', 'lockdown-ca-secret')",
+            &[&device_id, &account.user],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO conditional_access_policies(id, name, priority, scope_type, scope_target, state, conditions, actions) \
+             VALUES($1, 'require-bound-device-281', 1, 'user', $2, 'on', '{\"device_bound\":false}'::jsonb, '{\"grants\":[{\"type\":\"block\"}]}'::jsonb)",
+            &[&policy_id, &account.user.to_string()],
+        )
+        .await?;
+
+    let mut server = None;
+    let result = std::panic::AssertUnwindSafe(async {
+        let runtime = Arc::new(
+            RuntimeAccess::new(
+                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
+                Arc::new(common::recovery_keys()),
+                "mailserver".into(),
+            )
+            .with_workers(
+                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
+                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
+            )
+            .with_device_secret(
+                b"blobs1-test-jwt-secret-for-recording".to_vec(),
+                setjoin_config_secret::CryptoProfile::Standard,
+            ),
+        );
+        setjoin_gateway::runtime_access::RuntimeGate::initialize(runtime.as_ref()).await;
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all()
+                .with(HealthyAdapter)
+                .with_runtime(runtime),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        server = Some(tokio::spawn(gateway.serve(listener)));
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        let token = common::recovery_token_with(account.user, json!({"jti": "lockdown-ca-jti"}));
+        let sign = |uri: &str, nonce: &str| {
+            let ts = now.to_string();
+            let hash = format!("{:x}", Sha256::digest(b""));
+            let challenge = format!("{device_id}:{ts}:GET:{uri}:{hash}:{nonce}");
+            let mut mac = Hmac::<Sha256>::new_from_slice(b"lockdown-ca-secret").unwrap();
+            mac.update(challenge.as_bytes());
+            (ts, hash, format!("{:x}", mac.finalize().into_bytes()))
+        };
+
+        // 1. Stripped /api path must be rejected (403) because clients sign external /api URI.
+        let (ts1, hash1, sig1) = sign("/admin/conditional-access/break-glass", "nonce-stripped-281");
+        let req1 = Request::get("/api/admin/conditional-access/break-glass")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-device-id", device_id.to_string())
+            .header("x-device-timestamp", ts1)
+            .header("x-device-body-sha256", hash1)
+            .header("x-device-nonce", "nonce-stripped-281")
+            .header("x-device-hmac", sig1)
+            .body(common::full(""))?;
+        let resp1 = common::send(address, req1).await;
+        assert_eq!(resp1.status().as_u16(), 403, "stripped-/api proof must fail (#281)");
+        common::body_bytes(resp1).await;
+
+        // 2. External /api URI must pass lockdown AND satisfy CA require_compliant_device (200).
+        let (ts2, hash2, sig2) = sign(
+            "/api/admin/conditional-access/break-glass",
+            "nonce-external-281",
+        );
+        let req2 = Request::get("/api/admin/conditional-access/break-glass")
+            .header("authorization", format!("Bearer {token}"))
+            .header("x-device-id", device_id.to_string())
+            .header("x-device-timestamp", ts2)
+            .header("x-device-body-sha256", hash2)
+            .header("x-device-nonce", "nonce-external-281")
+            .header("x-device-hmac", sig2)
+            .body(common::full(""))?;
+        let resp2 = common::send(address, req2).await;
+        let status2 = resp2.status().as_u16();
+        let body2 = common::body_bytes(resp2).await;
+        assert_eq!(
+            status2,
+            200,
+            "external /api proof must pass lockdown and preserve device_bound for CA (#281): {:?}",
+            String::from_utf8_lossy(&body2)
+        );
+        assert_eq!(body2.as_ref(), b"adapter ran");
+        Ok::<_, common::BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    if let Some(server) = server {
+        server.abort();
+        let _ = server.await;
+    }
+    owner
+        .execute("DELETE FROM device_auth_nonces WHERE device_id=$1", &[&device_id])
+        .await?;
+    owner
+        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .await?;
+    owner
+        .execute("DELETE FROM devices WHERE id=$1", &[&device_id])
+        .await?;
+    owner
+        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .await?;
+    for row in prev_toggles {
+        owner
+            .execute(
+                "INSERT INTO feature_toggles(key, enabled) VALUES($1, $2)",
+                &[&row.get::<_, String>(0), &row.get::<_, bool>(1)],
+            )
+            .await?;
+    }
+    owner
+        .execute(
+            "DELETE FROM system_config WHERE key='ca_break_glass_user_ids'",
+            &[],
+        )
+        .await?;
+    if let Some(row) = prev_bg {
+        owner
+            .execute(
+                "INSERT INTO system_config(key, value, encrypted, description) VALUES('ca_break_glass_user_ids', $1::text::jsonb, $2, $3)",
+                &[
+                    &row.get::<_, String>(0),
+                    &row.get::<_, bool>(1),
+                    &row.get::<_, Option<String>>(2),
+                ],
+            )
+            .await?;
+    }
+    fixture::remove(&owner, &account).await?;
+    result.map_err(|_| "lockdown-ca test panicked")??;
+    Ok(())
+}
+
+/// #281 item 8: Conditional Access `limited_web` grant projects `LimitedWeb(true)` onto
+/// request extensions and invokes the configured `limited_web` hook before dispatch.
+#[tokio::test]
+async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
+) -> Result<(), common::BoxError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LimitedWebProbe;
+    impl Intercept for LimitedWebProbe {
+        fn matches(&self, r: &Request<Body>) -> bool {
+            r.uri().path() == "/api/admin/conditional-access/break-glass"
+        }
+        fn handle(&self, r: Request<Body>, _: RequestContext) -> BoxFuture<Response<Body>> {
+            let limited = setjoin_gateway::runtime_access::is_limited_web(&r);
+            Box::pin(async move {
+                Response::new(common::full(if limited { "limited" } else { "full" }))
+            })
+        }
+    }
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("runtime-access-limited-web") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "authz-limited-web").await?;
+    let toggles = vec!["feature.cae_runtime", "feature.conditional_access"];
+    let prev_toggles = owner
+        .query(
+            "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1)",
+            &[&toggles],
+        )
+        .await?;
+    for key in &toggles {
+        owner
+            .execute(
+                "INSERT INTO feature_toggles(key, enabled) VALUES($1, true) ON CONFLICT(key) DO UPDATE SET enabled=true",
+                &[key],
+            )
+            .await?;
+    }
+    let policy_id: i64 = 946892;
+    owner
+        .execute(
+            "DELETE FROM conditional_access_policies WHERE id=$1",
+            &[&policy_id],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO conditional_access_policies(id, name, priority, scope_type, scope_target, state, conditions, actions) \
+             VALUES($1, 'limited-web-281', 1, 'user', $2, 'on', '{}'::jsonb, '{\"grants\":[{\"type\":\"limited_web\"}]}'::jsonb)",
+            &[&policy_id, &account.user.to_string()],
+        )
+        .await?;
+
+    let hook_called = Arc::new(AtomicBool::new(false));
+    let hook_flag = hook_called.clone();
+    let mut server = None;
+    let result = std::panic::AssertUnwindSafe(async {
+        let runtime = Arc::new(
+            RuntimeAccess::new(
+                ScopedExecutor::from_dsn(db.app_dsn(), 2).map_err(|e| e.0)?,
+                Arc::new(common::recovery_keys()),
+                "mailserver".into(),
+            )
+            .with_workers(
+                ScopedExecutor::from_dsn(db.worker_dsn(), 2).map_err(|e| e.0)?,
+                setjoin_pg::workers::WorkerDatabase::new(db.worker_dsn())?,
+            )
+            .with_limited_web_hook(Arc::new(move |r, limited| {
+                if limited {
+                    hook_flag.store(true, Ordering::SeqCst);
+                    r.extensions_mut()
+                        .insert(setjoin_gateway::runtime_access::LimitedWeb(true));
+                }
+            })),
+        );
+        setjoin_gateway::runtime_access::RuntimeGate::initialize(runtime.as_ref()).await;
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all()
+                .with(LimitedWebProbe)
+                .with_runtime(runtime),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        server = Some(tokio::spawn(gateway.serve(listener)));
+
+        let token = common::recovery_token_with(account.user, json!({"jti": "limited-web-jti"}));
+        let req = Request::get("/api/admin/conditional-access/break-glass")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let resp = common::send(address, req).await;
+        assert_eq!(resp.status().as_u16(), 200);
+        let body = common::body_bytes(resp).await;
+        assert_eq!(
+            body.as_ref(),
+            b"limited",
+            "downstream handler must see LimitedWeb(true) (#281)"
+        );
+        assert!(
+            hook_called.load(Ordering::SeqCst),
+            "limited_web projection hook must be invoked (#281)"
+        );
+        Ok::<_, common::BoxError>(())
+    })
+    .catch_unwind()
+    .await;
+
+    if let Some(server) = server {
+        server.abort();
+        let _ = server.await;
+    }
+    owner
+        .execute("DELETE FROM conditional_access_policies WHERE id=$1", &[&policy_id])
+        .await?;
+    owner
+        .execute("DELETE FROM feature_toggles WHERE key = ANY($1)", &[&toggles])
+        .await?;
+    for row in prev_toggles {
+        owner
+            .execute(
+                "INSERT INTO feature_toggles(key, enabled) VALUES($1, $2)",
+                &[&row.get::<_, String>(0), &row.get::<_, bool>(1)],
+            )
+            .await?;
+    }
+    fixture::remove(&owner, &account).await?;
+    result.map_err(|_| "limited-web test panicked")??;
+    Ok(())
+}

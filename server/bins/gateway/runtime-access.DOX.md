@@ -19,10 +19,12 @@ covers cross-site GET refusals for lockdown and device trust.
 
 Order matches Go: signed device compliance, device revocation, conditional-access lockdown,
 positive session revocation (even CAE OFF), then CAE cold-cache refusal, DPoP, sign-in frequency
-and policy re-evaluation. Break-glass bypasses policy and lockdown only in Go's respective
+and policy re-evaluation. Break-glass bypasses policy and lockdown only in their respective
 places. Lockdown is active only with conditional_access and a nonempty break-glass exclusion.
-Go supplies no runtime client type, completed factors or bound-device state to its evaluator;
-Go main also installs no limited_web context projection. Preserve those facts.
+Bound-device state resolved during lockdown (or via `X-Device-Id` headers when lockdown is off)
+is preserved into Conditional Access evaluation (`ctx.device_bound`, `ctx.enroll_state`), and
+`limited_web` grants invoke `limited_web_hook` (default inserting `LimitedWeb(true)` into
+request extensions, `#281`).
 
 `DB_DSN` request credential reads flags, org policy, membership and device proof reducers.
 `DB_WORKER_DSN` supplies explicit cross-user session/device revocations and pending terms.
@@ -38,7 +40,8 @@ on gateway cancellation; normal shutdown signals and joins tasks with a bounded 
 
 All runtime problem/map bodies are built in `problem.rs`, including Go's machine titles,
 sorted map keys, empty remediation and newline. Device denial maps keep Go's JSON media type.
-DPoP uses the external path without query; device HMAC uses Go's `/api`-stripped path+query.
+DPoP uses the external path without query; device HMAC verifies the external request URI
+path+query without stripping `/api` (`#281`).
 
 Verification and recorded effects: [AUTHZGATES corpus](../../tests/conformance/authzgates/README.md).
 `ca_remaining` proves 28 ON-gate cases (including NOTIFY), seven simulator cases and two

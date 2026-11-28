@@ -285,7 +285,7 @@ async fn run_inner(
     let codec = codec(&deployment)?;
     let saved_config = owner
         .query(
-            "SELECT key,value::text,encrypted FROM system_config WHERE key LIKE 'ldap_sync_%'",
+            "SELECT key,value::text,encrypted,description FROM system_config WHERE key LIKE 'ldap_sync_%'",
             &[],
         )
         .await?;
@@ -697,7 +697,7 @@ async fn cleanup(
         )
         .await?;
     for row in saved_config {
-        owner.execute("INSERT INTO system_config(key,value,encrypted) VALUES($1,$2::text::jsonb,$3) ON CONFLICT (key) DO NOTHING", &[&row.get::<_, String>(0), &row.get::<_, String>(1), &row.get::<_, bool>(2)]).await?;
+        owner.execute("INSERT INTO system_config(key,value,encrypted,description) VALUES($1,$2::text::jsonb,$3,$4) ON CONFLICT (key) DO NOTHING", &[&row.get::<_, String>(0), &row.get::<_, String>(1), &row.get::<_, bool>(2), &row.get::<_, Option<String>>(3)]).await?;
     }
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&role]).await?;
     owner
