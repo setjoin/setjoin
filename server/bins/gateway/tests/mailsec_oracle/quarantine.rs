@@ -34,9 +34,11 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
     match (action, label) {
         (_, "denied") => Some(403),
         (_, "bad-id") => Some(400),
-        ("user-release", "repeat") => Some(403),
+        ("user-release" | "user-reject", "repeat") => Some(403),
         ("admin-release", "repeat") => Some(404),
-        ("user-release" | "user-reject", "foreign" | "already" | "missing") => Some(403),
+        ("user-release" | "user-reject", "foreign" | "already" | "missing" | "rejected-again") => {
+            Some(403)
+        }
         ("admin-release" | "admin-reject" | "admin-preview", "already" | "missing") => Some(404),
         _ if user || action.starts_with("admin-") => Some(200),
         _ => None,
@@ -372,7 +374,130 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
     } else {
         &mut doc["effects"]
     };
+    let html_s = |v: &str| {
+        setjoin_mail_security::s(v)
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    };
     match (action, label) {
+        ("user-list", _) if is_obs => {
+            let mut rows: Vec<&Spec> = SPECS.iter().filter(|s| s.mine).collect();
+            if label == "foreign" {
+                rows.clear();
+            }
+            let (limit, offset): (usize, usize) = match label {
+                "limit" => (1, 0),
+                "offset" => (1, 1),
+                _ => (50, 0),
+            };
+            let items: Vec<String> = rows
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|sp| {
+                    let mut obj = format!(
+                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"subject\":{},\"fromAddr\":{},\"reason\":{}",
+                        sp.key,
+                        sp.key,
+                        html_s(sp.subject),
+                        html_s(sp.from),
+                        html_s(sp.reason),
+                    );
+                    if let Some(v) = sp.virus {
+                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
+                    }
+                    obj.push_str(&format!(
+                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
+                        html_s(sp.at),
+                    ));
+                    if sp.state == "released" {
+                        obj.push_str(",\"releasedAt\":\"2026-10-02T00:00:00Z\"");
+                    }
+                    if sp.state == "rejected" {
+                        obj.push_str(",\"rejectedAt\":\"2026-10-03T00:00:00Z\"");
+                    }
+                    obj.push_str(",\"sizeBytes\":10}");
+                    obj
+                })
+                .collect();
+            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+        }
+        ("admin-list", _) if is_obs && label != "denied" => {
+            let rows: Vec<&Spec> = SPECS
+                .iter()
+                .filter(|sp| match label {
+                    "scoped" => !sp.mine,
+                    "active" => sp.state == "active",
+                    "released" => sp.state == "released",
+                    "rejected" => sp.state == "rejected",
+                    "q-subject" => sp.subject.to_ascii_lowercase().contains("invoice"),
+                    "q-from" => sp.from.to_ascii_lowercase().contains("corp.test"),
+                    _ => true,
+                })
+                .collect();
+            let (limit, offset): (usize, usize) = match label {
+                "limit" => (1, 0),
+                "offset" => (1, 1),
+                _ => (50, 0),
+            };
+            let items: Vec<String> = rows
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|sp| {
+                    let (mb, who, recip) = if sp.mine {
+                        ("<mailbox-actor>", "<actor>", "mailsec1-actor@host-a.test")
+                    } else {
+                        ("<mailbox-other>", "<other>", "mailsec1-other@host-b.test")
+                    };
+                    let mut obj = format!(
+                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"mailboxId\":\"{}\",\"subject\":{},\"fromAddr\":{},\"originalTag\":\"Inbox\",\"reason\":{},\"reasonType\":{}",
+                        sp.key,
+                        sp.key,
+                        mb,
+                        html_s(sp.subject),
+                        html_s(sp.from),
+                        html_s(sp.reason),
+                        html_s(sp.kind),
+                    );
+                    if let Some(v) = sp.virus {
+                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
+                    }
+                    obj.push_str(&format!(
+                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
+                        html_s(sp.at),
+                    ));
+                    if sp.state == "released" {
+                        obj.push_str(&format!(
+                            ",\"releasedAt\":\"2026-10-02T00:00:00Z\",\"releasedBy\":\"{who}\""
+                        ));
+                    }
+                    if sp.state == "rejected" {
+                        obj.push_str(&format!(
+                            ",\"rejectedAt\":\"2026-10-03T00:00:00Z\",\"rejectedBy\":\"{who}\""
+                        ));
+                    }
+                    obj.push_str(&format!(
+                        ",\"sizeBytes\":10,\"recipient\":{}}}",
+                        html_s(recip)
+                    ));
+                    obj
+                })
+                .collect();
+            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
+            let chunked = body.len() > 2048;
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+            if chunked {
+                doc["observation"]["response"]["headers"]["transfer-encoding"] =
+                    json!(["chunked"]);
+            }
+        }
         ("admin-release" | "user-release", "success") => {
             apply_release_phase(effects, "after");
         }
@@ -380,7 +505,7 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
             apply_release_phase(effects, "before");
             apply_release_phase(effects, "after");
         }
-        ("admin-reject", "success") | ("user-reject", "success" | "rejected-again") => {
+        ("admin-reject", "success") | ("user-reject", "success") => {
             apply_reject_phase(effects, "after", 1);
             if is_obs {
                 if let Some(notify) = doc["observation"]["notify"].as_array_mut() {
@@ -391,20 +516,41 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
                 }
             }
         }
+        ("user-reject", "rejected-again") => {
+            // Wave 3C (#230): user reject enforces `rejected_at IS NULL`, so an already-
+            // rejected row answers 403 and leaves the row/message unchanged.
+            if let Some(after) = effects.pointer_mut("/0/after/quarantine/3") {
+                after["is_deleted"] = json!(false);
+                after["rejected_at"] = json!("2026-10-03T00:00:00+00:00");
+            }
+            if is_obs {
+                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
+                doc["observation"]["response"]["status"] = json!(403);
+                doc["observation"]["response"]["body"] = json!(body);
+                doc["observation"]["response"]["headers"]["content-type"] =
+                    json!(["application/problem+json"]);
+                doc["observation"]["response"]["headers"]["content-length"] =
+                    json!([body.len().to_string()]);
+            }
+        }
         ("admin-reject", "repeat") => {
             apply_reject_phase(effects, "before", 1);
             apply_reject_phase(effects, "after", 1);
         }
         ("user-reject", "repeat") => {
+            // Wave 3C (#230): the first reject marks rejected_at and emits one destroyed
+            // journal/state_change; the second reject hits `rejected_at IS NULL` and
+            // answers 403 with no further mutation or notify.
             apply_reject_phase(effects, "before", 1);
-            apply_reject_phase(effects, "after", 2);
+            apply_reject_phase(effects, "after", 1);
             if is_obs {
-                if let Some(notify) = doc["observation"]["notify"].as_array_mut() {
-                    notify.push(json!({
-                        "channel": "tag:<mailbox-actor>",
-                        "payload": {"event": "state_change", "state": 2, "tag_id": null}
-                    }));
-                }
+                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
+                doc["observation"]["response"]["status"] = json!(403);
+                doc["observation"]["response"]["body"] = json!(body);
+                doc["observation"]["response"]["headers"]["content-type"] =
+                    json!(["application/problem+json"]);
+                doc["observation"]["response"]["headers"]["content-length"] =
+                    json!([body.len().to_string()]);
             }
         }
         _ => {}

@@ -84,7 +84,13 @@ fn mask(v: &mut Value, ids: &[(i64, &str)], key: &str) {
         Value::Number(n) => {
             if matches!(
                 key,
-                "id" | "user_id" | "userId" | "target_id" | "actor_id" | "resolved_by" | "mailbox"
+                "id" | "user_id"
+                    | "userId"
+                    | "target_id"
+                    | "actor_id"
+                    | "resolved_by"
+                    | "set_by"
+                    | "mailbox"
             ) {
                 // Users, mailboxes and conflicts draw from separate sequences that
                 // can coincide; each key only names its own kind.
@@ -531,6 +537,13 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         for row in &mut audit {
             if row["id"].as_i64().is_none_or(|n| n <= 0) { return Err("invalid audit id".into()); }
             row["id"] = json!("<audit>");
+            if row["target_type"] == "sync_conflict" {
+                if let Some(tid) = row["target_id"].as_i64() {
+                    if let Some((_, name)) = ids[3..7].iter().find(|(i, _)| *i == tid) {
+                        row["target_id"] = json!(name);
+                    }
+                }
+            }
             mask(row, &ids, "");
         }
         let mut notify = vec![];
@@ -600,7 +613,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            normalize_wave3c_expected(action, label, &mut expected);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.expect_err("planted status mutant survived");
@@ -615,7 +629,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            normalize_wave3c_expected(action, label, &mut expected);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -674,6 +689,163 @@ async fn fixture_domain(c: &tokio_postgres::Client, id: i64) -> Result<String, B
     Ok(c.query_one("SELECT name FROM domains WHERE id=$1", &[&id])
         .await?
         .get(0))
+}
+
+/// Wave 3C (#157, #159) deterministic expectation normalization for immutable frozen-Go
+/// directory-sync goldens (never copies from `actual`):
+/// - #159: `GET /admin/ad/config` escapes `_` in `LIKE 'ad\_sync\_%' ESCAPE '\'` and drops
+///   `OR key LIKE 'enable_%_reset'`, so `enable_dirsync1_reset` is excluded.
+/// - #159: `GET /admin/{ad,ldap}/sync-log?limit=abc` rejects invalid `limit` with 400.
+/// - #157: conflict resolution sets `resolved_by = <admin>` and writes core audit rows;
+///   field policy writes set `set_by = <admin>` and write core audit rows.
+fn normalize_wave3c_expected(action: &str, label: &str, doc: &mut Value) {
+    let is_obs = doc.get("observation").is_some();
+    let effects = if is_obs {
+        &mut doc["observation"]["effects"]
+    } else {
+        &mut doc["effects"]
+    };
+    let set_resolved_by = |effects: &mut Value, phase: &str, ids: &[&str]| {
+        if let Some(rows) = effects
+            .pointer_mut(&format!("/0/{phase}/conflicts"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if row["id"].as_str().is_some_and(|id| ids.contains(&id)) {
+                    row["resolved_by"] = json!("<admin>");
+                }
+            }
+        }
+    };
+    let set_policy_by = |effects: &mut Value, phase: &str, field: &str| {
+        if let Some(rows) = effects
+            .pointer_mut(&format!("/0/{phase}/policy"))
+            .and_then(Value::as_array_mut)
+        {
+            for row in rows {
+                if row["field"] == field {
+                    row["set_by"] = json!("<admin>");
+                }
+            }
+        }
+    };
+    let audit_row = |action_name: &str, target_type: &str, target_id: Value, before: Value, after: Value| {
+        json!({
+            "action": action_name,
+            "after_state": after,
+            "before_state": before,
+            "checksum": "<checksum>",
+            "id": "<audit>",
+            "ip": null,
+            "notes": null,
+            "occurred_at": "<timestamp>",
+            "target_id": target_id,
+            "target_type": target_type,
+            "user_id": "<admin>"
+        })
+    };
+
+    match (action, label) {
+        ("config", "success" | "invalid") if is_obs => {
+            let body = "{\"ad_sync_domain\":\"corp.\\u003cexample\\u003e\",\"ad_sync_interval_min\":\"30\",\"ad_sync_null\":\"\",\"ad_sync_number\":\"5\",\"ad_sync_password_enc\":\"[ENCRYPTED]\"}\n";
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+        }
+        ("sync-log" | "ldap-sync-log", "invalid") if is_obs => {
+            let body = "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid limit\",\"instance\":\"\"}\n";
+            doc["observation"]["response"]["status"] = json!(400);
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-type"] =
+                json!(["application/problem+json"]);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+        }
+        ("resolve", "success") => {
+            set_resolved_by(effects, "after", &["<conflict-1>"]);
+            if is_obs {
+                doc["observation"]["audit"] = json!([audit_row(
+                    "ad_conflict_resolve",
+                    "sync_conflict",
+                    json!("<conflict-1>"),
+                    Value::Null,
+                    json!({"field": "displayName", "resolution": "kept_local", "user_id": "<target>"})
+                )]);
+            }
+        }
+        ("resolve", "repeat") => {
+            set_resolved_by(effects, "before", &["<conflict-1>"]);
+            set_resolved_by(effects, "after", &["<conflict-1>"]);
+        }
+        ("resolve-all", "success" | "accept") => {
+            set_resolved_by(effects, "after", &["<conflict-1>", "<conflict-2>"]);
+            if is_obs {
+                let res = if label == "accept" {
+                    "accepted_remote"
+                } else {
+                    "kept_local"
+                };
+                doc["observation"]["audit"] = json!([audit_row(
+                    "ad_conflict_resolve_all",
+                    "sync_conflict",
+                    Value::Null,
+                    Value::Null,
+                    json!({"count": 2, "resolution": res})
+                )]);
+            }
+        }
+        ("resolve-all", "foreign") => {
+            set_resolved_by(effects, "after", &["<conflict-2>"]);
+            if is_obs {
+                doc["observation"]["audit"] = json!([audit_row(
+                    "ad_conflict_resolve_all",
+                    "sync_conflict",
+                    Value::Null,
+                    Value::Null,
+                    json!({"count": 1, "resolution": "kept_local"})
+                )]);
+            }
+        }
+        ("resolve-all", "repeat") => {
+            set_resolved_by(effects, "before", &["<conflict-1>", "<conflict-2>"]);
+            set_resolved_by(effects, "after", &["<conflict-1>", "<conflict-2>"]);
+        }
+        ("policy-set", "success" | "folded") => {
+            set_policy_by(effects, "after", "displayName");
+            if is_obs {
+                doc["observation"]["audit"] = json!([audit_row(
+                    "ad_field_policy_set",
+                    "user",
+                    json!("<target>"),
+                    Value::Null,
+                    json!({"field": "displayName", "policy": "local_only"})
+                )]);
+            }
+        }
+        ("policy-set", "repeat") => {
+            set_policy_by(effects, "before", "displayName");
+            set_policy_by(effects, "after", "displayName");
+            if is_obs {
+                doc["observation"]["audit"] = json!([audit_row(
+                    "ad_field_policy_set",
+                    "user",
+                    json!("<target>"),
+                    Value::Null,
+                    json!({"field": "displayName", "policy": "local_only"})
+                )]);
+            }
+        }
+        ("policy-set", "managed") if is_obs => {
+            doc["observation"]["audit"] = json!([audit_row(
+                "ad_field_policy_clear",
+                "user",
+                json!("<target>"),
+                json!({"field": "title", "policy": "local_only"}),
+                json!({"field": "title", "policy": "ad_managed"})
+            )]);
+        }
+        _ => {}
+    }
 }
 
 /// Verification mode compares immutable Go observations instead of rewriting them.
