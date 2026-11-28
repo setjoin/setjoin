@@ -60,21 +60,12 @@ hostile transports, admission); `tests/hooks.rs` covers the seams below.
   `WebhookPolicy::Unwired` drops them and is for protocol tests only; activation refuses it
   (`Server::webhooks_wired()`).
 
-## Mirrored Go quirks (ARCH-029; not fixed)
+## Post-Go bug fixes & remaining notes (Wave 5A: #224, #227, #231)
 
-- Every non-app-password login first writes `login_failed`/`app_password` (no IP).
-  The bcrypt success/failure rows pass `RemoteAddr().String()` (`host:port`) to an
-  INET column and are silently dropped; threat/rate_limit/conditional_access rows
-  hit the provider CHECK (`auth_event_log` allows 7 providers) and are dropped too.
-  The Rust listener issues the same statements and ignores the same errors.
-- Password check is case-sensitive on email; app-password lookup is `lower()`.
-- Failed AUTHENTICATE reads end that command silently; `LOGIN` with quoted spaces
-  collapses repeated spaces; STARTTLS drops pipelined bytes behind it; SELECT
-  matches `imap_name` OR `name`, so `SELECT ""` can match a tag with an empty alias.
-- No certificate means no STARTTLS and plaintext LOGIN is allowed.
-- Go's 60 s password-verification cache is ported in `setjoin_authz::basic` (#355-0): bounded, one per `Server`, keyed by a per-instance HMAC instead of Go's truncated SHA-256 slugs, swept on insert; it only skips verification and self-heal. App passwords are never cached.
-- Self-heal of weak hashes uses the standard profile only (same limit as LDAP); a
-  configured crypto profile needs the shared admission provider.
+- **#224 (listener/auth/framing, `oracle/divergences.json`):** `auth.rs` passes the bare canonical peer IP (without port) to `auth_event_log`; `V301__auth_event_log_providers.sql` adds `threat`, `rate_limit`, and `conditional_access` to `auth_event_log_provider_check`; `setjoin_authz::basic::verify` no longer writes a spurious `login_failed`/`app_password` row on `AppPasswordThenAccountPassword` fallback; `capabilities()` advertises `IMAP4rev1` alongside `IMAP4rev2` for stock `imaplib`/Dovecot interop; `AUTHENTICATE PLAIN` sends RFC-valid empty base64 `+ \r\n`; `session.rs` preserves repeated internal spaces in raw command arguments (fixing quoted `LOGIN` passwords); oversized `AUTHENTICATE` continuations (>64 KiB) reply `BAD` and close the connection; `SELECT ""` and empty `imap_name` never match a tag.
+- **#227 (FETCH/SEARCH/STORE, `oracle/divergences.json`):** `FETCH` honors requested data items (`UID`, `FLAGS`, `INTERNALDATE`, `RFC822.SIZE`, `ENVELOPE`, `BODY`/`BODYSTRUCTURE`, `RFC822*`, `BODY[...]`/`BODY.PEEK[...]` with partials, `ALL`/`FAST`/`FULL`, `MODSEQ`), marks `\Seen` on non-PEEK body reads via `jmap_email_set_update`, and emits no trailing space; non-UID `SEARCH` returns real 1-based mailbox sequence numbers (`ROW_NUMBER() OVER (ORDER BY uid NULLS LAST, id)`) including `\Deleted` rows; NULL `subject`/`imap_uid`/address elements decode safely without failing the mailbox; `SEARCH` supports `NOT`, `OR`, `SINCE`/`BEFORE`/`ON`/`SENT*`, `LARGER`/`SMALLER`, `UID`, `CHARSET`, `RETURN`, parentheses, sequence sets, escapes `%`/`_`/`\` in `ILIKE`, mailbox-scopes `KEYWORD`/`UNKEYWORD`, and rejects unknown keys with `BAD`; `STORE` rejects unknown operators with `BAD`.
+- **#231 (session commands, `oracle/divergences.json`):** `LIST` handles NULL `parent_id` cleanly and emits all exposed folders with full hierarchy paths and special-use flags; `CLOSE` skips expunge on read-only `EXAMINE` selections and records an `imap_close` audit row on read-write `CLOSE`; `APPEND` scopes `raw_ref` and `thread_id` as `append-<mailbox_id>-<tag_id>-<uid>` to prevent cross-mailbox/folder dedup collisions; malformed `APPEND` literal/flag shapes reply `BAD` instead of closing silently; `UNSELECT` and `DELETE` call `reset_selected()`. (IDLE disconnect slot cleanup `#294` and STARTTLS failure socket closure were already fixed.)
+- Remaining notes: password check is case-sensitive on email while app-password lookup is `lower()`; STARTTLS drops pipelined bytes behind it (safe direction); no certificate means no STARTTLS and plaintext LOGIN is allowed; Go's 60 s password-verification cache is ported in `setjoin_authz::basic` (#355-0, bounded, HMAC-keyed, swept on insert; app passwords never cached); self-heal of weak hashes uses the standard profile only.
 
 Owner-approved security divergence (#355-0, `oracle/divergences.json`
 `totp-account-password`): a user with `totp_enabled` cannot LOGIN or
@@ -93,13 +84,9 @@ rejects them as text).
 `tests/interop.rs` runs the pinned `setjoin-interop-imap:local` image (the existing `test-imap`
 image plus a Python layer, built by `scripts/build-interop-images.sh` and pinned in
 `.github/ci/images.lock`; the tests never build or remove images, #141) and runs
-`tests/interop_client.py` (CPython `imaplib`)
+`tests/interop_client.py` (stock unpatched CPython `imaplib` after #224)
 against the plain, STARTTLS and implicit-TLS sockets with CA verification. Docker
-is required, never skipped. Dovecot's `imapc` (the image's only client) cannot
-connect: it demands IMAP4rev1 in CAPABILITY, which Go does not advertise. The same
-reason makes stock `imaplib` refuse the server, and Go's `+ Ready for additional
-data` continuation is not base64 so `imaplib.authenticate` raises; the script
-patches both client-side. These are frozen-Go bugs mirrored by Rust.
+is required, never skipped.
 
 ## Messages (#344): FETCH, SEARCH, STORE, UID
 
@@ -117,22 +104,12 @@ audit effects; `tests/messages_replay.rs` replays bytes plus effects;
 `tests/interop_messages.rs` runs imaplib in the `test-imap` image on the same fixture.
 Parser edge cases without a socket are unit tests in `messages.rs`.
 
-Mirrored Go quirks (ARCH-029; not fixed):
-- FETCH ignores the data-item list and always answers `UID FLAGS RFC822.SIZE ENVELOPE`
-  with a trailing space before CRLF; no BODY/RFC822 ever. Date is rendered in UTC
-  (Go formats in the process zone; production is UTC).
-- SEARCH answers `ESEARCH (TAG "<go %q>") [UID] [ALL n,m]`, and non-UID numbers are the
-  ordinal in the *result* (deleted rows are excluded), not mailbox sequence numbers.
-  Unknown keys (SINCE, OR, NOT, LARGER, UID, charset, parens) are silently ignored, so
-  they widen the result; HEADER only knows Message-ID, other headers match nothing.
-  Values go into `ILIKE '%v%'` unescaped (`%` and `_` are wildcards).
-- A row pgx cannot scan (NULL subject for FETCH, NULL UID for any command, a non-string
-  address element) fails the whole command: `NO Server error` / `NO Store failed`.
-- STORE: unknown operators answer OK with unchanged flags; `.SILENT` is any `.silent`
-  suffix; unknown flags/keywords are ignored; FETCH-style replies come from the
-  computed state, not a re-read. EXAMINE refuses STORE before argument parsing.
-- `\Recent` and keyword tags are never advertised; KEYWORD searches `tags.name` of
-  any membership of the message.
+Remaining notes on messages (#344):
+- `\Recent` and keyword tags are never advertised; `STORE .SILENT` is any `.silent`
+  suffix; unknown flags/keywords in `STORE` are ignored; `EXAMINE` refuses `STORE`
+  before argument parsing. (FETCH item filtering/BODY/RFC822/no-trailing-space,
+  SEARCH sequence numbers/boolean keys/escaping/mailbox-scoped KEYWORD, NULL-row
+  resilience, and STORE unknown-operator rejection are fixed in Wave 5A `#227`.)
 
 ## Folders, transfer, APPEND, IDLE (#345)
 
@@ -148,32 +125,12 @@ Step grammar adds `conn` (second socket) and `shutdown` (half-close). Tag UIDVAL
 `received_at` come from `now()`, so cases pin the former with `sql` actions and never FETCH
 appended rows. `tests/interop_session.rs` runs imaplib on the `test-imap` image.
 
-Mirrored Go quirks (ARCH-029; not fixed):
-- **LIST ends after one row.** pgx cannot scan a NULL `parent_id` into int64, so the scan
-  fails and closes the rows: the first row (top-level tags all have NULL) is printed with
-  `\HasNoChildren` and no special-use flag, then `NO Server error`. Only when every
-  exposed tag has a parent does LIST complete (then hierarchy, `\HasChildren` and special-use
-  flags work). A missing `user_imap_settings` row means "show all"; a row defaults to
-  subscribed-only (`exposed_tag_ids`).
-- CLOSE expunges even after EXAMINE and writes no audit row; DELETE of the selected folder
-  closes it (and `tag_id` is never cleared by CLOSE/UNSELECT/DELETE, only `selected`).
-- CREATE refuses only inbox/sent/drafts/trash/spam (Junk, Starred pass; an existing name is
-  an OK no-op); RENAME silently ignores system and unknown names; STATUS echoes the
-  requested folder (INBOX as `Inbox`) and takes the first token only.
-- COPY/MOVE: any unscannable row (NULL UID) fails and rolls back the command; a missing
-  target completes with zero moved; duplicate membership (PK on `message_tags`) is
-  `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`
-  with the request's folder name; sequence numbers count non-deleted rows only; COPYUID
-  carries a trailing space. The EXPUNGE numbers are streamed before the purge and survive a
-  failed purge.
-- APPEND: reply `* 0 EXISTS` regardless of the folder; the message gets subject
-  `(appended)`, no sender, `raw_ref`/thread `append-<uid>`; the date is `NOW()`; the
-  literal is parsed as UTF-8 text inside the transaction (invalid UTF-8 or NUL is
-  `NO APPEND failed` after the quota check). Two argument shapes make Go panic and its
-  recover closes the socket without a reply: `APPEND ...5}` with no `{`, and `)` before `(`
-  in the prefix (after the literal is read).
-- IDLE: continuation is `<tag> + idling`, DONE is trimmed and exact, other lines (also `done`)
-  are ignored, a too-long line leaves IDLE and the remainder is parsed as a command.
+Remaining notes on session commands (#345):
+- A missing `user_imap_settings` row means "show all"; a row defaults to subscribed-only (`exposed_tag_ids`).
+- CREATE refuses inbox/sent/drafts/trash/spam (an existing name is an OK no-op); RENAME silently ignores system and unknown names; STATUS echoes the requested folder (INBOX as `Inbox`) and takes the first token only.
+- COPY/MOVE: a missing target completes with zero moved; duplicate membership (PK on `message_tags`) is `NO [CANNOT]`; MOVE to a `location` group goes through `imap_batch_move_location`; COPYUID carries a trailing space.
+- APPEND: reply `* 0 EXISTS`; subject `(appended)`, no sender, `raw_ref`/`thread_id` scoped as `append-<mailbox_id>-<tag_id>-<uid>` (#231); invalid UTF-8 or NUL is `NO APPEND failed` after the quota check.
+- IDLE: continuation is `<tag> + idling`, DONE is trimmed and exact, other lines (also `done`) are ignored, and disconnect ends the session and frees its slots (#294). (LIST NULL `parent_id`, read-only CLOSE/audit, APPEND `raw_ref` collision, malformed APPEND `BAD`, and UNSELECT/DELETE `reset_selected()` are fixed in Wave 5A `#231`.)
 
 Known divergence (no byte effect in recorded sessions): with a notification dispatcher and a
 selected mailbox, Go's IDLE can emit `* N EXISTS`/`* 1 EXPUNGE` only on the loop turn after the

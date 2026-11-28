@@ -114,7 +114,10 @@ async fn implicit_tls_follows_gos_cipher_and_version_policy() {
     )
     .await
     .unwrap();
-    assert!(hello.starts_with("* OK [CAPABILITY IMAP4rev2"), "{hello}");
+    assert!(
+        hello.starts_with("* OK [CAPABILITY IMAP4rev1 IMAP4rev2"),
+        "{hello}"
+    );
     for name in [
         S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,

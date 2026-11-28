@@ -1,7 +1,7 @@
 //! FETCH, SEARCH, STORE and UID (#344): a port of frozen Go's `handleFetch`,
 //! `handleSearch`, `handleStore` and `handleUID` over the selected tag. The wire
 //! contract is Go's bytes, quirks included (see DOX.md "Mirrored Go quirks").
-use crate::session::{query_vanished_uids_in_tx, split_args, Session};
+use crate::session::{query_vanished_uids_in_tx, Session};
 use setjoin_contracts::ids::OperationId;
 use setjoin_pg::{CommandOutcome, MailboxTx, Param, ReadOnly, ReadWrite, StatementFailure, Type};
 use sha2::{Digest as _, Sha256};
@@ -369,8 +369,9 @@ struct Delta {
     deleted: bool,
 }
 
-/// `parseStoreFlags`: returns the delta and whether `.SILENT` was given.
-fn parse_store_flags(op: &str, flags: &str) -> (Delta, bool) {
+/// `parseStoreFlags`: returns the delta and whether `.SILENT` was given,
+/// rejecting unknown STORE operators with `BAD` (#227).
+fn parse_store_flags(op: &str, flags: &str) -> Result<(Delta, bool), &'static str> {
     let op = op.to_uppercase();
     let silent = op.ends_with(".SILENT");
     let op = op.strip_suffix(".SILENT").unwrap_or(&op);
@@ -379,7 +380,7 @@ fn parse_store_flags(op: &str, flags: &str) -> (Delta, bool) {
         "+FLAGS" => d.add = true,
         "-FLAGS" => d.remove = true,
         "FLAGS" => d.replace = true,
-        _ => {}
+        _ => return Err("BAD Unknown STORE operator"),
     }
     for f in flags
         .trim_matches(|c| c == '(' || c == ')')
@@ -394,7 +395,7 @@ fn parse_store_flags(op: &str, flags: &str) -> (Delta, bool) {
             _ => {}
         }
     }
-    (d, silent)
+    Ok((d, silent))
 }
 
 fn apply_delta(m: &Msg, d: &Delta) -> Msg {
@@ -474,16 +475,23 @@ fn address_tuples(addrs: &[String]) -> String {
     format!("({})", parts.join(" "))
 }
 
-/// A jsonb address array scanned into Go's `[]string`: SQL/JSON null is empty,
-/// a JSON null element is "", any other non-string element fails the scan.
-fn decode_addresses(text: &str) -> Option<Vec<String>> {
-    let list: Option<Vec<Option<String>>> = serde_json::from_str(text).ok()?;
-    Some(
-        list.unwrap_or_default()
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect(),
-    )
+/// Leniently decode a jsonb address array: SQL/JSON null or malformed value
+/// yields an empty list, and non-string elements are skipped so one corrupted
+/// row never makes the entire mailbox unreadable (#227).
+fn decode_addresses(text: &str) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| match item {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Null => Some(String::new()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Go's `%q` (strconv.Quote) for the ESEARCH tag.
@@ -520,88 +528,532 @@ fn is_format(c: char) -> bool {
         | 0xe000..=0xf8ff | 0xf0000..=0x10ffff)
 }
 
-/// `buildSearchClause`: placeholders start at `$first`; every value is TEXT.
-fn build_search_clause(args: &str, first: usize) -> (String, Vec<String>) {
-    if args.is_empty() {
-        return (String::new(), Vec::new());
+/// Escape PostgreSQL `ILIKE` metacharacters (`\`, `%`, `_`) so user search
+/// terms match literally when paired with `ESCAPE '\'` (#227).
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
     }
-    let keys = split_args(args);
-    let (mut clauses, mut params): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
-    let mut n = first;
-    let trim = |s: &str| s.trim_matches('"').to_string();
-    let mut i = 0;
-    while i < keys.len() {
-        match keys[i].to_uppercase().as_str() {
-            "SEEN" => clauses.push("m.is_read = TRUE".into()),
-            "UNSEEN" | "NEW" => clauses.push("m.is_read = FALSE".into()),
-            "DELETED" => clauses.push("m.is_deleted = TRUE".into()),
-            "UNDELETED" => clauses.push("m.is_deleted = FALSE".into()),
-            "ANSWERED" => clauses.push("m.is_answered = TRUE".into()),
-            "UNANSWERED" => clauses.push("m.is_answered = FALSE".into()),
-            "FLAGGED" => clauses.push("m.is_flagged = TRUE".into()),
-            "UNFLAGGED" => clauses.push("m.is_flagged = FALSE".into()),
-            "DRAFT" => clauses.push("m.is_draft = TRUE".into()),
-            "UNDRAFT" => clauses.push("m.is_draft = FALSE".into()),
-            "RECENT" => clauses.push("FALSE".into()),
-            key @ ("FROM" | "SUBJECT" | "TEXT" | "BODY") if i + 1 < keys.len() => {
-                clauses.push(match key {
-                    "FROM" => format!("m.from_addr ILIKE ${n}"),
-                    "SUBJECT" => format!("m.subject ILIKE ${n}"),
-                    _ => format!("(m.subject ILIKE ${n} OR m.body_text ILIKE ${n})"),
-                });
-                params.push(format!("%{}%", trim(keys[i + 1])));
-                n += 1;
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SearchTok {
+    LParen,
+    RParen,
+    Atom(String),
+    Quoted(String),
+}
+
+impl SearchTok {
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            SearchTok::Atom(s) | SearchTok::Quoted(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
+    let bytes = args.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        match bytes[i] {
+            b'(' => {
+                out.push(SearchTok::LParen);
                 i += 1;
             }
-            "HEADER" if i + 2 < keys.len() => {
-                let field = keys[i + 1].trim_matches('"').to_uppercase();
-                if field == "MESSAGE-ID" {
-                    clauses.push(format!("m.message_id = ${n}"));
-                    params.push(trim(keys[i + 2]));
-                    n += 1;
-                } else {
-                    // An unsupported header cannot safely mean ALL.
-                    clauses.push("FALSE".into());
-                }
-                i += 2;
-            }
-            "KEYWORD" if i + 1 < keys.len() => {
-                clauses.push(format!(
-                    "EXISTS (SELECT 1 FROM message_tags mt JOIN tags t ON t.id = mt.tag_id \
-                     WHERE mt.message_id = m.id AND t.name = ${n})"
-                ));
-                params.push(keys[i + 1].to_string());
-                n += 1;
+            b')' => {
+                out.push(SearchTok::RParen);
                 i += 1;
             }
-            "MODSEQ" if i + 1 < keys.len() => {
-                // RFC 7162 §3.1.5: MODSEQ [<entry-name> <entry-type-req>] <mod-sequence-valzer>
-                if let Ok(val) = keys[i + 1].parse::<i64>() {
-                    if val >= 0 {
-                        clauses.push(format!("COALESCE(m.imap_modseq, 1) >= ${n}::bigint"));
-                        params.push(val.to_string());
-                        n += 1;
+            b'"' => {
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        s.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    } else {
+                        let ch = args[i..].chars().next().unwrap();
+                        s.push(ch);
+                        i += ch.len_utf8();
                     }
+                }
+                if !closed {
+                    return Err("BAD Unterminated quoted string in SEARCH");
+                }
+                out.push(SearchTok::Quoted(s));
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'('
+                    && bytes[i] != b')'
+                {
                     i += 1;
-                } else if i + 3 < keys.len() {
-                    if let Ok(val) = keys[i + 3].parse::<i64>() {
-                        if val >= 0 {
-                            clauses.push(format!("COALESCE(m.imap_modseq, 1) >= ${n}::bigint"));
-                            params.push(val.to_string());
-                            n += 1;
+                }
+                out.push(SearchTok::Atom(args[start..i].to_string()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Parse an IMAP SEARCH date (`[D]D-Mon-YYYY`, RFC 3501 §9) into ISO `YYYY-MM-DD`.
+fn parse_imap_date(raw: &str) -> Option<String> {
+    let mut parts = raw.trim().split('-');
+    let day_s = parts.next()?;
+    let mon_s = parts.next()?;
+    let year_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let day: u32 = day_s.parse().ok()?;
+    let year: u32 = year_s.parse().ok()?;
+    if !(1..=31).contains(&day) || !(1900..=9999).contains(&year) {
+        return None;
+    }
+    let month: u32 = match mon_s.to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let max_day = match month {
+        2 => {
+            let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100))
+                || year.is_multiple_of(400);
+            if leap { 29 } else { 28 }
+        }
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day > max_day {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+/// Strict sequence-set parser for SEARCH `<sequence-set>` / `UID <uid-set>`.
+fn parse_search_seq_set(raw: &str) -> Option<Vec<Range>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let atom = |s: &str| -> Option<i64> {
+        if s == "*" {
+            return Some(STAR);
+        }
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = s.parse::<i64>().ok()?;
+        (n >= 1).then_some(n)
+    };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if part.is_empty() {
+            return None;
+        }
+        match part.split_once(':') {
+            None => {
+                let n = atom(part)?;
+                out.push(Range { lo: n, hi: n });
+            }
+            Some((lo, hi)) => {
+                if hi.contains(':') {
+                    return None;
+                }
+                out.push(Range {
+                    lo: atom(lo)?,
+                    hi: atom(hi)?,
+                });
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn seq_ranges_sql(col: &str, star_col: &str, ranges: &[Range]) -> String {
+    let mut parts = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        let lo = if r.lo == STAR {
+            star_col.to_string()
+        } else {
+            r.lo.to_string()
+        };
+        let hi = if r.hi == STAR {
+            star_col.to_string()
+        } else {
+            r.hi.to_string()
+        };
+        if lo == hi {
+            parts.push(format!("{col} = {lo}"));
+        } else {
+            parts.push(format!(
+                "{col} BETWEEN LEAST({lo}, {hi}) AND GREATEST({lo}, {hi})"
+            ));
+        }
+    }
+    format!("({})", parts.join(" OR "))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedSearch {
+    clause: String,
+    params: Vec<String>,
+    has_modseq: bool,
+}
+
+struct SearchParser {
+    tokens: Vec<SearchTok>,
+    pos: usize,
+    next_param: usize,
+    params: Vec<String>,
+    has_modseq: bool,
+}
+
+impl SearchParser {
+    fn push_param(&mut self, value: String) -> usize {
+        let idx = self.next_param;
+        self.next_param += 1;
+        self.params.push(value);
+        idx
+    }
+
+    fn next_string(&mut self) -> Result<String, &'static str> {
+        let Some(tok) = self.tokens.get(self.pos) else {
+            return Err("BAD Missing SEARCH argument");
+        };
+        let Some(s) = tok.as_str() else {
+            return Err("BAD Expected string argument in SEARCH");
+        };
+        self.pos += 1;
+        Ok(s.to_string())
+    }
+
+    fn parse_and_list(&mut self, stop_at_rparen: bool) -> Result<String, &'static str> {
+        let mut clauses = Vec::new();
+        while let Some(tok) = self.tokens.get(self.pos) {
+            if matches!(tok, SearchTok::RParen) {
+                if stop_at_rparen {
+                    break;
+                }
+                return Err("BAD Unexpected ')' in SEARCH");
+            }
+            clauses.push(self.parse_key()?);
+        }
+        if clauses.is_empty() {
+            return Err("BAD Empty SEARCH criteria");
+        }
+        if clauses.len() == 1 {
+            Ok(clauses.pop().unwrap())
+        } else {
+            Ok(clauses.join(" AND "))
+        }
+    }
+
+    fn parse_key(&mut self) -> Result<String, &'static str> {
+        let Some(tok) = self.tokens.get(self.pos).cloned() else {
+            return Err("BAD Missing SEARCH key");
+        };
+        self.pos += 1;
+        match tok {
+            SearchTok::LParen => {
+                let inner = self.parse_and_list(true)?;
+                if !matches!(self.tokens.get(self.pos), Some(SearchTok::RParen)) {
+                    return Err("BAD Unterminated '(' in SEARCH");
+                }
+                self.pos += 1;
+                Ok(format!("({inner})"))
+            }
+            SearchTok::RParen => Err("BAD Unexpected ')' in SEARCH"),
+            SearchTok::Quoted(_) => Err("BAD Unexpected string where SEARCH key expected"),
+            SearchTok::Atom(atom) => {
+                let key = atom.to_ascii_uppercase();
+                match key.as_str() {
+                    "ALL" | "OLD" => Ok("TRUE".into()),
+                    "SEEN" => Ok("m.is_read = TRUE".into()),
+                    "UNSEEN" | "NEW" => Ok("m.is_read = FALSE".into()),
+                    "DELETED" => Ok("m.is_deleted = TRUE".into()),
+                    "UNDELETED" => Ok("m.is_deleted = FALSE".into()),
+                    "ANSWERED" => Ok("m.is_answered = TRUE".into()),
+                    "UNANSWERED" => Ok("m.is_answered = FALSE".into()),
+                    "FLAGGED" => Ok("m.is_flagged = TRUE".into()),
+                    "UNFLAGGED" => Ok("m.is_flagged = FALSE".into()),
+                    "DRAFT" => Ok("m.is_draft = TRUE".into()),
+                    "UNDRAFT" => Ok("m.is_draft = FALSE".into()),
+                    "RECENT" => Ok("FALSE".into()),
+                    "NOT" => {
+                        let inner = self.parse_key()?;
+                        Ok(format!("NOT ({inner})"))
+                    }
+                    "OR" => {
+                        let left = self.parse_key()?;
+                        let right = self.parse_key()?;
+                        Ok(format!("(({left}) OR ({right}))"))
+                    }
+                    "FROM" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!("COALESCE(m.from_addr, '') ILIKE ${n} ESCAPE '\\'"))
+                    }
+                    "TO" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!(
+                            "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.to_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
+                        ))
+                    }
+                    "CC" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!(
+                            "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.cc_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
+                        ))
+                    }
+                    "BCC" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!(
+                            "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.bcc_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
+                        ))
+                    }
+                    "SUBJECT" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!("COALESCE(m.subject, '') ILIKE ${n} ESCAPE '\\'"))
+                    }
+                    "BODY" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!(
+                            "(COALESCE(m.body_text, '') ILIKE ${n} ESCAPE '\\' OR COALESCE(m.body_html, '') ILIKE ${n} ESCAPE '\\')"
+                        ))
+                    }
+                    "TEXT" => {
+                        let val = self.next_string()?;
+                        let n = self.push_param(format!("%{}%", escape_like(&val)));
+                        Ok(format!(
+                            "(COALESCE(m.subject, '') ILIKE ${n} ESCAPE '\\' OR COALESCE(m.from_addr, '') ILIKE ${n} ESCAPE '\\' OR COALESCE(m.body_text, '') ILIKE ${n} ESCAPE '\\' OR COALESCE(m.body_html, '') ILIKE ${n} ESCAPE '\\')"
+                        ))
+                    }
+                    "HEADER" => {
+                        let field = self.next_string()?.to_ascii_uppercase();
+                        let val = self.next_string()?;
+                        match field.as_str() {
+                            "MESSAGE-ID" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!("COALESCE(m.message_id, '') ILIKE ${n} ESCAPE '\\'"))
+                            }
+                            "SUBJECT" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!("COALESCE(m.subject, '') ILIKE ${n} ESCAPE '\\'"))
+                            }
+                            "FROM" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!("COALESCE(m.from_addr, '') ILIKE ${n} ESCAPE '\\'"))
+                            }
+                            "TO" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!(
+                                    "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.to_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
+                                ))
+                            }
+                            "CC" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!(
+                                    "EXISTS (SELECT 1 FROM jsonb_array_elements_text(COALESCE(m.cc_addrs, '[]'::jsonb)) AS a WHERE a ILIKE ${n} ESCAPE '\\')"
+                                ))
+                            }
+                            "IN-REPLY-TO" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!(
+                                    "COALESCE(m.in_reply_to, '') ILIKE ${n} ESCAPE '\\'"
+                                ))
+                            }
+                            "REFERENCES" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!(
+                                    "COALESCE(m.references_hdr, '') ILIKE ${n} ESCAPE '\\'"
+                                ))
+                            }
+                            "REPLY-TO" => {
+                                let n = self.push_param(format!("%{}%", escape_like(&val)));
+                                Ok(format!("COALESCE(m.reply_to, '') ILIKE ${n} ESCAPE '\\'"))
+                            }
+                            _ => Ok("FALSE".into()),
                         }
                     }
-                    i += 3;
+                    "KEYWORD" | "UNKEYWORD" => {
+                        let kw = self.next_string()?;
+                        let n = self.push_param(kw);
+                        // Mailbox-scoped KEYWORD subquery with partition key (#227, R1).
+                        let exists = format!(
+                            "EXISTS (SELECT 1 FROM message_tags mt2 JOIN tags t2 ON t2.id = mt2.tag_id \
+                             WHERE mt2.message_id = m.id AND mt2.received_at = m.received_at \
+                               AND t2.mailbox_id = $2 AND t2.name = ${n})"
+                        );
+                        if key == "UNKEYWORD" {
+                            Ok(format!("NOT ({exists})"))
+                        } else {
+                            Ok(exists)
+                        }
+                    }
+                    "LARGER" | "SMALLER" => {
+                        let raw = self.next_string()?;
+                        let Ok(sz) = raw.parse::<i64>() else {
+                            return Err("BAD Invalid size in SEARCH");
+                        };
+                        if sz < 0 {
+                            return Err("BAD Invalid size in SEARCH");
+                        }
+                        let n = self.push_param(sz.to_string());
+                        let op = if key == "LARGER" { ">" } else { "<" };
+                        Ok(format!("COALESCE(m.size_bytes, 0) {op} ${n}::bigint"))
+                    }
+                    "BEFORE" | "ON" | "SINCE" | "SENTBEFORE" | "SENTON" | "SENTSINCE" => {
+                        let raw = self.next_string()?;
+                        let Some(iso) = parse_imap_date(&raw) else {
+                            return Err("BAD Invalid date in SEARCH");
+                        };
+                        let n = self.push_param(iso);
+                        let col = if key.starts_with("SENT") {
+                            "(COALESCE(m.sent_at, m.received_at) AT TIME ZONE 'UTC')::date"
+                        } else {
+                            "(m.received_at AT TIME ZONE 'UTC')::date"
+                        };
+                        let op = if key.ends_with("BEFORE") {
+                            "<"
+                        } else if key.ends_with("ON") {
+                            "="
+                        } else {
+                            ">="
+                        };
+                        Ok(format!("{col} {op} ${n}::date"))
+                    }
+                    "UID" => {
+                        let raw = self.next_string()?;
+                        let Some(ranges) = parse_search_seq_set(&raw) else {
+                            return Err("BAD Invalid UID set in SEARCH");
+                        };
+                        let cond = seq_ranges_sql("m.effective_uid", "m.max_uid", &ranges);
+                        Ok(format!("(m.effective_uid > 0 AND {cond})"))
+                    }
+                    "MODSEQ" => {
+                        // RFC 7162 §3.1.5: MODSEQ [<entry-name> <entry-type-req>] <mod-sequence-valzer>
+                        self.has_modseq = true;
+                        let first_arg = self.next_string()?;
+                        let val = if let Ok(v) = first_arg.parse::<i64>() {
+                            v
+                        } else {
+                            let _entry_type = self.next_string()?;
+                            let val_s = self.next_string()?;
+                            val_s
+                                .parse::<i64>()
+                                .map_err(|_| "BAD Invalid MODSEQ value in SEARCH")?
+                        };
+                        if val < 0 {
+                            return Err("BAD Invalid MODSEQ value in SEARCH");
+                        }
+                        let n = self.push_param(val.to_string());
+                        Ok(format!("COALESCE(m.imap_modseq, 1) >= ${n}::bigint"))
+                    }
+                    _ => {
+                        if let Some(ranges) = parse_search_seq_set(&atom) {
+                            Ok(seq_ranges_sql("m.seq_num", "m.max_seq", &ranges))
+                        } else {
+                            Err("BAD Unsupported or invalid SEARCH key")
+                        }
+                    }
                 }
             }
-            _ => {}
         }
-        i += 1;
     }
-    if clauses.is_empty() {
-        return (String::new(), Vec::new());
+}
+
+/// RFC 3501 / RFC 9051 / RFC 7162 recursive-descent SEARCH parser (#227).
+/// Placeholders start at `$first`; every parameter is bound as TEXT.
+fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static str> {
+    let tokens = tokenize_search(args)?;
+    let mut parser = SearchParser {
+        tokens,
+        pos: 0,
+        next_param: first,
+        params: Vec::new(),
+        has_modseq: false,
+    };
+    // Optional RFC 4731 / RFC 9051 `RETURN (...)` clause.
+    if matches!(
+        parser.tokens.get(parser.pos),
+        Some(SearchTok::Atom(a)) if a.eq_ignore_ascii_case("RETURN")
+    ) {
+        parser.pos += 1;
+        if !matches!(parser.tokens.get(parser.pos), Some(SearchTok::LParen)) {
+            return Err("BAD Invalid RETURN option in SEARCH");
+        }
+        parser.pos += 1;
+        while let Some(tok) = parser.tokens.get(parser.pos) {
+            if matches!(tok, SearchTok::RParen) {
+                parser.pos += 1;
+                break;
+            }
+            let Some(opt) = tok.as_str() else {
+                return Err("BAD Invalid RETURN option in SEARCH");
+            };
+            if !matches!(
+                opt.to_ascii_uppercase().as_str(),
+                "ALL" | "MIN" | "MAX" | "COUNT"
+            ) {
+                return Err("BAD Unsupported RETURN option in SEARCH");
+            }
+            parser.pos += 1;
+        }
     }
-    (format!(" AND {}", clauses.join(" AND ")), params)
+    // Optional `CHARSET <charset>` prefix.
+    if matches!(
+        parser.tokens.get(parser.pos),
+        Some(SearchTok::Atom(a)) if a.eq_ignore_ascii_case("CHARSET")
+    ) {
+        parser.pos += 1;
+        let charset = parser.next_string()?;
+        if !charset.eq_ignore_ascii_case("UTF-8") && !charset.eq_ignore_ascii_case("US-ASCII") {
+            return Err("NO [BADCHARSET (UTF-8 US-ASCII)] Unsupported charset");
+        }
+    }
+    let clause = parser.parse_and_list(false)?;
+    Ok(ParsedSearch {
+        clause,
+        params: parser.params,
+        has_modseq: parser.has_modseq,
+    })
 }
 
 pub(crate) fn failure(message: &str) -> StatementFailure {
@@ -800,59 +1252,69 @@ impl Session {
         let all: Vec<Msg> = rows.iter().map(|r| r.msg.clone()).collect();
         let include_modseq =
             req.wants_modseq || req.changed_since.is_some() || self.condstore_enabled;
+        let sets_seen = !self.read_only && req.items.iter().any(FetchItem::sets_seen);
+        let mut matched: Vec<(Msg, usize)> = Vec::new();
         for target in resolve_seq_set(&ranges, &all, is_uid) {
             if let Some(since) = req.changed_since {
                 if target.modseq <= since {
                     continue;
                 }
             }
-            let Some(row) = rows.iter().find(|r| r.msg.id == target.id) else {
-                continue;
-            };
-            let from = address_tuple(&row.from);
-            let to = match address_tuples(&row.to) {
-                t if t == "NIL" => "((NIL NIL \"\" \"\"))".to_string(),
-                t => t,
-            };
-            let date = if row.date.is_empty() {
-                "NIL".to_string()
-            } else {
-                quote(&row.date)
-            };
-            // Go sends this through reply(line, ""): a trailing space before CRLF.
-            let line = if include_modseq {
-                format!(
-                    "* {} FETCH (UID {} FLAGS ({}) MODSEQ ({}) RFC822.SIZE {} ENVELOPE ({} {} {} {} {} {} {} NIL NIL NIL)) \r\n",
-                    target.seq,
-                    target.uid,
-                    flag_names(&target).join(" "),
-                    target.modseq,
-                    row.size,
-                    date,
-                    quote(&row.subject),
-                    from,
-                    from,
-                    from,
-                    to,
-                    address_tuples(&row.cc),
-                )
-            } else {
-                format!(
-                    "* {} FETCH (UID {} FLAGS ({}) RFC822.SIZE {} ENVELOPE ({} {} {} {} {} {} {} NIL NIL NIL)) \r\n",
-                    target.seq,
-                    target.uid,
-                    flag_names(&target).join(" "),
-                    row.size,
-                    date,
-                    quote(&row.subject),
-                    from,
-                    from,
-                    from,
-                    to,
-                    address_tuples(&row.cc),
-                )
-            };
-            self.out.extend_from_slice(line.as_bytes());
+            if let Some(idx) = rows.iter().position(|r| r.msg.id == target.id) {
+                matched.push((target, idx));
+            }
+        }
+        // RFC 3501 §6.4.5: non-PEEK BODY[...]/RFC822/RFC822.TEXT implicitly set
+        // \Seen on fetched unread messages (when selected read-write) through the
+        // jmap_email_set_update reducer so state/counters/MODSEQ stay consistent.
+        let mut seen_marked = std::collections::HashSet::<i64>::new();
+        let mut updated_modseqs = std::collections::HashMap::<i64, i64>::new();
+        if sets_seen {
+            let unread_ids: Vec<i64> = matched
+                .iter()
+                .filter(|(t, _)| !t.read)
+                .map(|(t, _)| t.id)
+                .collect();
+            if !unread_ids.is_empty() {
+                if let Some(ms_map) = self.mark_fetched_seen(&unread_ids).await {
+                    for id in unread_ids {
+                        seen_marked.insert(id);
+                    }
+                    updated_modseqs = ms_map;
+                }
+            }
+        }
+        for (mut target, idx) in matched {
+            if seen_marked.contains(&target.id) {
+                target.read = true;
+                if let Some(&ms) = updated_modseqs.get(&target.id) {
+                    target.modseq = ms;
+                }
+            }
+            let row = &rows[idx];
+            let mut render_items = req.items.clone();
+            if is_uid && !render_items.iter().any(|i| matches!(i, FetchItem::Uid)) {
+                render_items.insert(0, FetchItem::Uid);
+            }
+            if seen_marked.contains(&target.id)
+                && !render_items.iter().any(|i| matches!(i, FetchItem::Flags))
+            {
+                render_items.push(FetchItem::Flags);
+            }
+            if include_modseq
+                && !render_items.iter().any(|i| matches!(i, FetchItem::Modseq))
+            {
+                render_items.push(FetchItem::Modseq);
+            }
+            self.out
+                .extend_from_slice(format!("* {} FETCH (", target.seq).as_bytes());
+            for (pos, item) in render_items.iter().enumerate() {
+                if pos > 0 {
+                    self.out.push(b' ');
+                }
+                render_fetch_item(&mut self.out, &target, row, item);
+            }
+            self.out.extend_from_slice(b")\r\n");
             if include_modseq {
                 self.selected_highest_modseq = Some(
                     self.selected_highest_modseq
@@ -864,33 +1326,65 @@ impl Session {
         self.audit("imap_fetch").await;
     }
 
+    async fn mark_fetched_seen(&self, ids: &[i64]) -> Option<std::collections::HashMap<i64, i64>> {
+        let (tx_factory, mutate_cap) = (self.tx_factory()?, self.mutate_cap()?);
+        let mailbox = mutate_cap.mailbox().get();
+        let mut patch = serde_json::Map::new();
+        for &id in ids {
+            patch.insert(
+                id.to_string(),
+                serde_json::json!({ "keywords": { "$seen": true } }),
+            );
+        }
+        let patch_str = serde_json::Value::Object(patch).to_string();
+        let envelope = self.mailbox_envelope(&mutate_cap, patch_str.as_bytes());
+        let ids_vec = ids.to_vec();
+        let outcome = tx_factory
+            .run_mailbox_write(
+                &mutate_cap,
+                &envelope,
+                Instant::now() + STORE_DEADLINE,
+                async |tx: &mut MailboxTx<ReadWrite>| -> Result<std::collections::HashMap<i64, i64>, StatementFailure> {
+                    tx.execute(
+                        "SELECT id FROM mailboxes WHERE id = $1 FOR UPDATE",
+                        &[(&mailbox, Type::INT8)],
+                    )
+                    .await?;
+                    tx.execute(
+                        "SELECT jmap_email_set_update($1, $2::jsonb)",
+                        &[(&mailbox, Type::INT8), (&patch_str, Type::TEXT)],
+                    )
+                    .await?;
+                    let rows = tx
+                        .query(
+                            "SELECT id, COALESCE(imap_modseq, 1)::bigint FROM messages \
+                             WHERE id = ANY($1) AND mailbox_id = $2",
+                            &[(&ids_vec, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
+                        )
+                        .await?;
+                    let mut map = std::collections::HashMap::with_capacity(rows.len());
+                    for row in &rows {
+                        if let (Ok(id), Ok(ms)) =
+                            (row.try_get::<_, i64>(0), row.try_get::<_, i64>(1))
+                        {
+                            map.insert(id, ms.max(1));
+                        }
+                    }
+                    Ok(map)
+                },
+            )
+            .await;
+        match outcome {
+            CommandOutcome::Committed(map) => Some(map),
+            _ => None,
+        }
+    }
+
     pub(crate) async fn read_fetch_rows(&self) -> Option<Vec<FetchRow>> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
-        // The received date is rendered in UTC: Go formats pgx's local-zone time
-        // and the production gateway runs in UTC.
-        let sql = if self.use_membership_uid {
-            "SELECT m.id, mt.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
-                    m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                    m.size_bytes, \
-                    to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
-                    COALESCE(m.imap_modseq, 1)::bigint \
-             FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-             ORDER BY mt.imap_uid"
-        } else {
-            "SELECT m.id, m.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
-                    m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                    m.size_bytes, \
-                    to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
-                    COALESCE(m.imap_modseq, 1)::bigint \
-             FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-             ORDER BY m.imap_uid"
-        };
+        let sql = fetch_rows_sql(self.use_membership_uid);
         let rows = tx_factory
             .run_mailbox_read_pipelined(
                 &read_cap,
@@ -899,7 +1393,7 @@ impl Session {
             )
             .await
             .ok()?;
-        decode_fetch_rows(&rows)
+        Some(decode_fetch_rows(&rows))
     }
 
     pub(crate) async fn search(&mut self, tag: &str, is_uid: bool, args: &str) {
@@ -907,24 +1401,27 @@ impl Session {
             self.reply(tag, "NO No mailbox selected");
             return;
         }
-        let has_modseq_criterion = split_args(args)
-            .iter()
-            .any(|k| k.eq_ignore_ascii_case("MODSEQ"));
-        if has_modseq_criterion {
+        let parsed = match parse_search_query(args, 3) {
+            Ok(p) => p,
+            Err(msg) => {
+                self.reply(tag, msg);
+                return;
+            }
+        };
+        if parsed.has_modseq {
             self.activate_condstore().await;
         }
-        let Some((uids, max_modseq)) = self.read_search_uids(args).await else {
+        let Some((matches, max_modseq)) = self.read_search_matches(&parsed).await else {
             self.reply(tag, "NO Server error");
             return;
         };
-        let nums: Vec<String> = uids
+        let nums: Vec<String> = matches
             .iter()
-            .enumerate()
-            .map(|(i, uid)| {
+            .filter_map(|&(uid, seq)| {
                 if is_uid {
-                    uid.to_string()
+                    (uid > 0).then(|| uid.to_string())
                 } else {
-                    (i + 1).to_string()
+                    Some(seq.to_string())
                 }
             })
             .collect();
@@ -935,7 +1432,7 @@ impl Session {
         if !nums.is_empty() {
             response.push_str(" ALL ");
             response.push_str(&nums.join(","));
-            if has_modseq_criterion {
+            if parsed.has_modseq {
                 if let Some(m) = max_modseq {
                     response.push_str(&format!(" MODSEQ {m}"));
                 }
@@ -945,33 +1442,54 @@ impl Session {
         self.reply(tag, "OK SEARCH completed");
     }
 
-    async fn read_search_uids(&self, args: &str) -> Option<(Vec<i64>, Option<i64>)> {
+    /// Returns `(uid, real_mailbox_seq_num)` pairs and max MODSEQ over the
+    /// selected folder (#227: real 1-based mailbox sequence numbers, includes
+    /// `\Deleted` messages for SEARCH DELETED, tolerates NULL `imap_uid`).
+    async fn read_search_matches(
+        &self,
+        parsed: &ParsedSearch,
+    ) -> Option<(Vec<(i64, i64)>, Option<i64>)> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
         let mailbox = read_cap.mailbox().get();
         let uid = self.uid_column();
-        let (clause, values) = build_search_clause(args, 3);
         let sql = format!(
-            "SELECT {uid}, COALESCE(m.imap_modseq, 1)::bigint FROM messages m \
-             JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-             WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-               AND NOT m.is_deleted{clause} ORDER BY {uid}"
+            "SELECT m.effective_uid, m.seq_num, COALESCE(m.imap_modseq, 1)::bigint \
+             FROM ( \
+               SELECT m.id, m.mailbox_id, m.received_at, m.sent_at, m.subject, m.from_addr, \
+                      m.to_addrs, m.cc_addrs, m.bcc_addrs, m.message_id, m.in_reply_to, \
+                      m.references_hdr, m.reply_to, m.body_text, m.body_html, m.size_bytes, \
+                      m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
+                      m.imap_modseq, \
+                      COALESCE({uid}, 0)::bigint AS effective_uid, \
+                      ROW_NUMBER() OVER (ORDER BY {uid} NULLS LAST, m.id)::bigint AS seq_num, \
+                      COUNT(*) OVER ()::bigint AS max_seq, \
+                      COALESCE(MAX({uid}) OVER (), 0)::bigint AS max_uid \
+               FROM messages m \
+               JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+               WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
+             ) m \
+             WHERE ({clause}) \
+             ORDER BY m.seq_num",
+            clause = parsed.clause
         );
         let mut params: Vec<Param<'_>> = vec![(&self.tag_id, Type::INT8), (&mailbox, Type::INT8)];
-        for value in &values {
+        for value in &parsed.params {
             params.push((value, Type::TEXT));
         }
         let mut tx = tx_factory.begin_mailbox_read(&read_cap).await.ok()?;
         let rows = tx.query(&sql, &params).await.ok()?;
         tx.finish().await.ok()?;
-        let mut uids = Vec::with_capacity(rows.len());
+        let mut out = Vec::with_capacity(rows.len());
         let mut max_modseq: Option<i64> = None;
         for row in &rows {
-            uids.push(row.try_get::<_, Option<i64>>(0).ok()??);
-            let ms = row.try_get::<_, i64>(1).unwrap_or(1).max(1);
+            let row_uid = row.try_get::<_, Option<i64>>(0).ok().flatten().unwrap_or(0);
+            let row_seq = row.try_get::<_, i64>(1).ok()?;
+            let ms = row.try_get::<_, i64>(2).unwrap_or(1).max(1);
+            out.push((row_uid, row_seq));
             max_modseq = Some(max_modseq.map_or(ms, |cur| cur.max(ms)));
         }
-        Some((uids, max_modseq))
+        Some((out, max_modseq))
     }
 
     pub(crate) async fn store(&mut self, tag: &str, is_uid: bool, args: &str) {
@@ -995,7 +1513,13 @@ impl Session {
             self.reply(tag, "BAD Invalid sequence number");
             return;
         }
-        let (delta, silent) = parse_store_flags(&req.op, &req.flags);
+        let (delta, silent) = match parse_store_flags(&req.op, &req.flags) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                self.reply(tag, msg);
+                return;
+            }
+        };
         if req.unchanged_since.is_some() {
             self.activate_condstore().await;
         }
@@ -1085,32 +1609,75 @@ impl Session {
     }
 }
 
-pub(crate) fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Option<Vec<FetchRow>> {
+fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
+    if use_membership_uid {
+        "SELECT m.id, mt.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
+                m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
+                m.size_bytes, \
+                to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
+                COALESCE(m.imap_modseq, 1)::bigint, \
+                to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
+                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to, \
+                m.body_text, m.body_html, m.raw_ref \
+         FROM messages m \
+         JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+         WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
+         ORDER BY mt.imap_uid NULLS LAST, m.id"
+    } else {
+        "SELECT m.id, m.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
+                m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
+                m.size_bytes, \
+                to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
+                COALESCE(m.imap_modseq, 1)::bigint, \
+                to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
+                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to, \
+                m.body_text, m.body_html, m.raw_ref \
+         FROM messages m \
+         JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
+         WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
+         ORDER BY m.imap_uid NULLS LAST, m.id"
+    }
+}
+
+/// Decode FETCH rows tolerantly so a single NULL `subject`, NULL `imap_uid`,
+/// or malformed address element never renders the mailbox unreadable (#227).
+pub(crate) fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Vec<FetchRow> {
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        // pgx fails the whole command on a row it cannot scan (NULL subject
-        // or UID, a non-string address element).
+        let Ok(id) = row.try_get::<_, i64>(0) else {
+            continue;
+        };
+        let to_raw = row.try_get::<_, Option<String>>(4).ok().flatten().unwrap_or_default();
+        let cc_raw = row.try_get::<_, Option<String>>(5).ok().flatten().unwrap_or_default();
         out.push(FetchRow {
             msg: Msg {
-                id: row.try_get(0).ok()?,
-                uid: row.try_get::<_, Option<i64>>(1).ok()??,
+                id,
+                uid: row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0),
                 seq: i as i64 + 1,
-                read: row.try_get(6).ok()?,
-                flagged: row.try_get(7).ok()?,
-                answered: row.try_get(8).ok()?,
-                draft: row.try_get(9).ok()?,
-                deleted: row.try_get(10).ok()?,
+                read: row.try_get::<_, Option<bool>>(6).ok().flatten().unwrap_or(false),
+                flagged: row.try_get::<_, Option<bool>>(7).ok().flatten().unwrap_or(false),
+                answered: row.try_get::<_, Option<bool>>(8).ok().flatten().unwrap_or(false),
+                draft: row.try_get::<_, Option<bool>>(9).ok().flatten().unwrap_or(false),
+                deleted: row.try_get::<_, Option<bool>>(10).ok().flatten().unwrap_or(false),
                 modseq: row.try_get::<_, i64>(13).unwrap_or(1).max(1),
             },
-            subject: row.try_get::<_, Option<String>>(2).ok()??,
-            from: row.try_get(3).ok()?,
-            to: decode_addresses(&row.try_get::<_, String>(4).ok()?)?,
-            cc: decode_addresses(&row.try_get::<_, String>(5).ok()?)?,
-            size: row.try_get(11).ok()?,
-            date: row.try_get(12).ok()?,
+            subject: row.try_get::<_, Option<String>>(2).ok().flatten().unwrap_or_default(),
+            from: row.try_get::<_, Option<String>>(3).ok().flatten().unwrap_or_default(),
+            to: decode_addresses(&to_raw),
+            cc: decode_addresses(&cc_raw),
+            size: row.try_get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0),
+            date: row.try_get::<_, Option<String>>(12).ok().flatten().unwrap_or_default(),
+            internal_date: row.try_get::<_, Option<String>>(14).ok().flatten().unwrap_or_default(),
+            message_id: row.try_get::<_, Option<String>>(15).ok().flatten().unwrap_or_default(),
+            in_reply_to: row.try_get::<_, Option<String>>(16).ok().flatten().unwrap_or_default(),
+            references_hdr: row.try_get::<_, Option<String>>(17).ok().flatten().unwrap_or_default(),
+            reply_to: row.try_get::<_, Option<String>>(18).ok().flatten().unwrap_or_default(),
+            body_text: row.try_get::<_, Option<String>>(19).ok().flatten().unwrap_or_default(),
+            body_html: row.try_get::<_, Option<String>>(20).ok().flatten().unwrap_or_default(),
+            raw_ref: row.try_get::<_, Option<String>>(21).ok().flatten().unwrap_or_default(),
         });
     }
-    Some(out)
+    out
 }
 
 pub(crate) async fn read_fetch_rows_in_tx(
@@ -1119,23 +1686,14 @@ pub(crate) async fn read_fetch_rows_in_tx(
     mailbox_id: i64,
     uid_col: &str,
 ) -> Result<Vec<FetchRow>, StatementFailure> {
-    let sql = format!(
-        "SELECT m.id, {uid_col}, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
-                m.is_read, m.is_flagged, m.is_answered, m.is_draft, m.is_deleted, \
-                m.size_bytes, \
-                to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
-                COALESCE(m.imap_modseq, 1)::bigint \
-         FROM messages m \
-         JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
-         WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-         ORDER BY {uid_col}"
-    );
+    let sql = fetch_rows_sql(uid_col == "mt.imap_uid");
     let rows = tx
-        .query(&sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
+        .query(sql, &[(&tag_id, Type::INT8), (&mailbox_id, Type::INT8)])
         .await?;
-    decode_fetch_rows(&rows).ok_or_else(|| failure("fetch row scan failed"))
+    Ok(decode_fetch_rows(&rows))
 }
 
+#[derive(Default)]
 pub(crate) struct FetchRow {
     pub(crate) msg: Msg,
     subject: String,
@@ -1144,20 +1702,550 @@ pub(crate) struct FetchRow {
     cc: Vec<String>,
     size: i64,
     date: String,
+    internal_date: String,
+    message_id: String,
+    in_reply_to: String,
+    references_hdr: String,
+    reply_to: String,
+    body_text: String,
+    body_html: String,
+    raw_ref: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum BodySectionSpec {
+    All,
+    Header,
+    Text,
+    HeaderFields(Vec<String>),
+    HeaderFieldsNot(Vec<String>),
+    Part(usize),
+    PartMime(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FetchItem {
+    Uid,
+    Flags,
+    InternalDate,
+    Rfc822Size,
+    Envelope,
+    BodyStructure,
+    BodySummary,
+    Rfc822,
+    Rfc822Header,
+    Rfc822Text,
+    BodySection {
+        section: BodySectionSpec,
+        label: String,
+        peek: bool,
+        partial: Option<(usize, usize)>,
+    },
+    Modseq,
+}
+
+impl FetchItem {
+    fn sets_seen(&self) -> bool {
+        matches!(
+            self,
+            FetchItem::Rfc822
+                | FetchItem::Rfc822Text
+                | FetchItem::BodySection { peek: false, .. }
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct FetchRequest {
     seq_set: String,
+    items: Vec<FetchItem>,
     wants_modseq: bool,
     changed_since: Option<i64>,
     vanished: bool,
+}
+
+fn normalize_crlf(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_cr = false;
+    for ch in s.chars() {
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    out
+}
+
+/// Synthesize canonical RFC 5322 `(headers_lines, body_bytes)` for IMAP BODY /
+/// RFC822 downloads (#227). Appended raw RFC 5322 messages preserve their
+/// header/body split verbatim.
+fn synthesize_rfc822(row: &FetchRow) -> (Vec<(String, String)>, Vec<u8>) {
+    if row.raw_ref.starts_with("append-")
+        && row.from.is_empty()
+        && row.subject == "(appended)"
+        && !row.body_text.is_empty()
+    {
+        let norm = normalize_crlf(&row.body_text);
+        if let Some(split) = norm.find("\r\n\r\n") {
+            let hdr_block = &norm[..split];
+            let first_line = hdr_block.lines().next().unwrap_or("");
+            if first_line.contains(':') {
+                let mut headers = Vec::new();
+                for line in hdr_block.split("\r\n") {
+                    if let Some((name, val)) = line.split_once(':') {
+                        headers.push((name.trim().to_string(), val.trim_start().to_string()));
+                    } else if let Some(last) = headers.last_mut() {
+                        last.1.push_str("\r\n");
+                        last.1.push_str(line);
+                    }
+                }
+                if !headers.is_empty() {
+                    return (headers, norm.as_bytes()[split + 4..].to_vec());
+                }
+            }
+        }
+    }
+    let mut headers = Vec::new();
+    if !row.date.is_empty() {
+        headers.push(("Date".into(), row.date.clone()));
+    }
+    if !row.from.is_empty() {
+        headers.push(("From".into(), row.from.clone()));
+    }
+    if !row.to.is_empty() {
+        headers.push(("To".into(), row.to.join(", ")));
+    }
+    if !row.cc.is_empty() {
+        headers.push(("Cc".into(), row.cc.join(", ")));
+    }
+    if !row.subject.is_empty() {
+        headers.push(("Subject".into(), row.subject.clone()));
+    }
+    if !row.message_id.is_empty() {
+        headers.push(("Message-ID".into(), row.message_id.clone()));
+    }
+    if !row.in_reply_to.is_empty() {
+        headers.push(("In-Reply-To".into(), row.in_reply_to.clone()));
+    }
+    if !row.references_hdr.is_empty() {
+        headers.push(("References".into(), row.references_hdr.clone()));
+    }
+    if !row.reply_to.is_empty() {
+        headers.push(("Reply-To".into(), row.reply_to.clone()));
+    }
+    headers.push(("MIME-Version".into(), "1.0".into()));
+    let body = if !row.body_text.is_empty() && !row.body_html.is_empty() {
+        let boundary = "setjoin-alt-boundary";
+        headers.push((
+            "Content-Type".into(),
+            format!("multipart/alternative; boundary=\"{boundary}\""),
+        ));
+        format!(
+            "--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n--{boundary}\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{}\r\n--{boundary}--\r\n",
+            normalize_crlf(&row.body_text),
+            normalize_crlf(&row.body_html)
+        )
+        .into_bytes()
+    } else if !row.body_html.is_empty() {
+        headers.push(("Content-Type".into(), "text/html; charset=utf-8".into()));
+        normalize_crlf(&row.body_html).into_bytes()
+    } else {
+        headers.push(("Content-Type".into(), "text/plain; charset=utf-8".into()));
+        normalize_crlf(&row.body_text).into_bytes()
+    };
+    (headers, body)
+}
+
+fn format_headers_block(headers: &[(String, String)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, val) in headers {
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(val.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn render_body_section_bytes(row: &FetchRow, spec: &BodySectionSpec) -> Vec<u8> {
+    let (headers, body) = synthesize_rfc822(row);
+    match spec {
+        BodySectionSpec::All => {
+            let mut full = format_headers_block(&headers);
+            full.extend_from_slice(&body);
+            full
+        }
+        BodySectionSpec::Header => format_headers_block(&headers),
+        BodySectionSpec::Text => body,
+        BodySectionSpec::HeaderFields(wanted) => {
+            let filtered: Vec<(String, String)> = headers
+                .into_iter()
+                .filter(|(k, _)| wanted.iter().any(|w| k.eq_ignore_ascii_case(w)))
+                .collect();
+            format_headers_block(&filtered)
+        }
+        BodySectionSpec::HeaderFieldsNot(excluded) => {
+            let filtered: Vec<(String, String)> = headers
+                .into_iter()
+                .filter(|(k, _)| !excluded.iter().any(|w| k.eq_ignore_ascii_case(w)))
+                .collect();
+            format_headers_block(&filtered)
+        }
+        BodySectionSpec::Part(1) => {
+            if !row.body_text.is_empty() || row.body_html.is_empty() {
+                normalize_crlf(&row.body_text).into_bytes()
+            } else {
+                normalize_crlf(&row.body_html).into_bytes()
+            }
+        }
+        BodySectionSpec::Part(2) => {
+            if !row.body_text.is_empty() && !row.body_html.is_empty() {
+                normalize_crlf(&row.body_html).into_bytes()
+            } else {
+                Vec::new()
+            }
+        }
+        BodySectionSpec::Part(_) => Vec::new(),
+        BodySectionSpec::PartMime(1) => {
+            let ct = if !row.body_text.is_empty() || row.body_html.is_empty() {
+                "Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            } else {
+                "Content-Type: text/html; charset=utf-8\r\n\r\n"
+            };
+            ct.as_bytes().to_vec()
+        }
+        BodySectionSpec::PartMime(2) if !row.body_text.is_empty() && !row.body_html.is_empty() => {
+            b"Content-Type: text/html; charset=utf-8\r\n\r\n".to_vec()
+        }
+        BodySectionSpec::PartMime(_) => b"\r\n".to_vec(),
+    }
+}
+
+fn render_bodystructure(row: &FetchRow) -> String {
+    let lines_of = |s: &str| s.bytes().filter(|&b| b == b'\n').count().max(1);
+    if !row.body_text.is_empty() && !row.body_html.is_empty() {
+        let t = normalize_crlf(&row.body_text);
+        let h = normalize_crlf(&row.body_html);
+        format!(
+            "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {}) \"ALTERNATIVE\")",
+            t.len(),
+            lines_of(&t),
+            h.len(),
+            lines_of(&h)
+        )
+    } else if !row.body_html.is_empty() {
+        let h = normalize_crlf(&row.body_html);
+        format!(
+            "(\"TEXT\" \"HTML\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})",
+            h.len(),
+            lines_of(&h)
+        )
+    } else {
+        let t = normalize_crlf(&row.body_text);
+        format!(
+            "(\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} {})",
+            t.len(),
+            lines_of(&t)
+        )
+    }
+}
+
+fn push_literal(out: &mut Vec<u8>, data: &[u8]) {
+    out.extend_from_slice(format!("{{{}}}\r\n", data.len()).as_bytes());
+    out.extend_from_slice(data);
+}
+
+fn render_fetch_item(out: &mut Vec<u8>, target: &Msg, row: &FetchRow, item: &FetchItem) {
+    match item {
+        FetchItem::Uid => {
+            out.extend_from_slice(format!("UID {}", target.uid).as_bytes());
+        }
+        FetchItem::Flags => {
+            out.extend_from_slice(format!("FLAGS ({})", flag_names(target).join(" ")).as_bytes());
+        }
+        FetchItem::InternalDate => {
+            let d = if row.internal_date.is_empty() {
+                "NIL".to_string()
+            } else {
+                quote(&row.internal_date)
+            };
+            out.extend_from_slice(format!("INTERNALDATE {d}").as_bytes());
+        }
+        FetchItem::Rfc822Size => {
+            out.extend_from_slice(format!("RFC822.SIZE {}", row.size).as_bytes());
+        }
+        FetchItem::Envelope => {
+            let from = address_tuple(&row.from);
+            let reply_to = if row.reply_to.is_empty() {
+                from.clone()
+            } else {
+                address_tuple(&row.reply_to)
+            };
+            let to = match address_tuples(&row.to) {
+                t if t == "NIL" => "NIL".to_string(),
+                t => t,
+            };
+            let date = if row.date.is_empty() {
+                "NIL".to_string()
+            } else {
+                quote(&row.date)
+            };
+            let in_reply_to = quote(&row.in_reply_to);
+            let message_id = quote(&row.message_id);
+            out.extend_from_slice(
+                format!(
+                    "ENVELOPE ({date} {} {from} {from} {reply_to} {to} {} NIL {in_reply_to} {message_id})",
+                    quote(&row.subject),
+                    address_tuples(&row.cc),
+                )
+                .as_bytes(),
+            );
+        }
+        FetchItem::BodyStructure => {
+            out.extend_from_slice(
+                format!("BODYSTRUCTURE {}", render_bodystructure(row)).as_bytes(),
+            );
+        }
+        FetchItem::BodySummary => {
+            out.extend_from_slice(format!("BODY {}", render_bodystructure(row)).as_bytes());
+        }
+        FetchItem::Rfc822 => {
+            let data = render_body_section_bytes(row, &BodySectionSpec::All);
+            out.extend_from_slice(b"RFC822 ");
+            push_literal(out, &data);
+        }
+        FetchItem::Rfc822Header => {
+            let data = render_body_section_bytes(row, &BodySectionSpec::Header);
+            out.extend_from_slice(b"RFC822.HEADER ");
+            push_literal(out, &data);
+        }
+        FetchItem::Rfc822Text => {
+            let data = render_body_section_bytes(row, &BodySectionSpec::Text);
+            out.extend_from_slice(b"RFC822.TEXT ");
+            push_literal(out, &data);
+        }
+        FetchItem::BodySection {
+            section,
+            label,
+            partial,
+            ..
+        } => {
+            let full = render_body_section_bytes(row, section);
+            if let Some((origin, count)) = *partial {
+                let start = origin.min(full.len());
+                let end = start.saturating_add(count).min(full.len());
+                out.extend_from_slice(format!("BODY[{label}]<{origin}> ").as_bytes());
+                push_literal(out, &full[start..end]);
+            } else {
+                out.extend_from_slice(format!("BODY[{label}] ").as_bytes());
+                push_literal(out, &full);
+            }
+        }
+        FetchItem::Modseq => {
+            out.extend_from_slice(format!("MODSEQ ({})", target.modseq).as_bytes());
+        }
+    }
+}
+
+fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str> {
+    let trimmed = raw_inside.trim();
+    if trimmed.is_empty() {
+        return Ok(BodySectionSpec::All);
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "HEADER" {
+        return Ok(BodySectionSpec::Header);
+    }
+    if upper == "TEXT" {
+        return Ok(BodySectionSpec::Text);
+    }
+    if upper.starts_with("HEADER.FIELDS.NOT") || upper.starts_with("HEADER.FIELDS") {
+        let is_not = upper.starts_with("HEADER.FIELDS.NOT");
+        let after = if is_not {
+            trimmed["HEADER.FIELDS.NOT".len()..].trim()
+        } else {
+            trimmed["HEADER.FIELDS".len()..].trim()
+        };
+        if !after.starts_with('(') || !after.ends_with(')') {
+            return Err("BAD Invalid HEADER.FIELDS syntax");
+        }
+        let fields: Vec<String> = after[1..after.len() - 1]
+            .split_whitespace()
+            .map(|f| f.trim_matches('"').to_string())
+            .filter(|f| !f.is_empty())
+            .collect();
+        if fields.is_empty() {
+            return Err("BAD Empty HEADER.FIELDS list");
+        }
+        return Ok(if is_not {
+            BodySectionSpec::HeaderFieldsNot(fields)
+        } else {
+            BodySectionSpec::HeaderFields(fields)
+        });
+    }
+    if let Some(num_s) = upper.strip_suffix(".MIME") {
+        if let Ok(n) = num_s.parse::<usize>() {
+            if n >= 1 {
+                return Ok(BodySectionSpec::PartMime(n));
+            }
+        }
+    }
+    if let Ok(n) = upper.parse::<usize>() {
+        if n >= 1 {
+            return Ok(BodySectionSpec::Part(n));
+        }
+    }
+    if let Some(prefix) = upper.strip_suffix(".TEXT") {
+        if let Ok(n) = prefix.parse::<usize>() {
+            if n >= 1 {
+                return Ok(BodySectionSpec::Part(n));
+            }
+        }
+    }
+    if let Some(prefix) = upper.strip_suffix(".HEADER") {
+        if prefix.parse::<usize>().is_ok() {
+            return Ok(BodySectionSpec::Header);
+        }
+    }
+    Err("BAD Unsupported BODY section")
+}
+
+fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
+    let mut s = items_part.trim();
+    if s.is_empty() {
+        return Err("BAD Missing FETCH items");
+    }
+    if s.starts_with('(') && s.ends_with(')') {
+        // Only strip outer parens if the opening '(' matches the final ')'.
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (idx, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx < s.len() - 1 {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            s = s[1..s.len() - 1].trim();
+        }
+    }
+    if s.is_empty() {
+        return Err("BAD Missing FETCH items");
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        // Scan atom up to whitespace or '['.
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'[' {
+            i += 1;
+        }
+        let head = &s[start..i];
+        let head_upper = head.to_ascii_uppercase();
+        if i < bytes.len() && bytes[i] == b'[' {
+            let peek = match head_upper.as_str() {
+                "BODY" => false,
+                "BODY.PEEK" => true,
+                _ => return Err("BAD Invalid FETCH data item"),
+            };
+            // Find matching ']' (brackets inside section don't nest, parens do).
+            let sec_start = i + 1;
+            let Some(rel_close) = s[sec_start..].find(']') else {
+                return Err("BAD Unterminated BODY section");
+            };
+            let sec_end = sec_start + rel_close;
+            let inside = &s[sec_start..sec_end];
+            let section = parse_body_section(inside)?;
+            i = sec_end + 1;
+            let partial = if i < bytes.len() && bytes[i] == b'<' {
+                let p_start = i + 1;
+                let Some(rel_gt) = s[p_start..].find('>') else {
+                    return Err("BAD Unterminated BODY partial range");
+                };
+                let p_end = p_start + rel_gt;
+                let range_str = &s[p_start..p_end];
+                let Some((orig_s, cnt_s)) = range_str.split_once('.') else {
+                    return Err("BAD Invalid BODY partial range");
+                };
+                let (Ok(origin), Ok(count)) = (orig_s.parse::<usize>(), cnt_s.parse::<usize>())
+                else {
+                    return Err("BAD Invalid BODY partial range");
+                };
+                i = p_end + 1;
+                Some((origin, count))
+            } else {
+                None
+            };
+            out.push(FetchItem::BodySection {
+                section,
+                label: inside.trim().to_string(),
+                peek,
+                partial,
+            });
+            continue;
+        }
+        match head_upper.as_str() {
+            "ALL" => out.extend([
+                FetchItem::Flags,
+                FetchItem::InternalDate,
+                FetchItem::Rfc822Size,
+                FetchItem::Envelope,
+            ]),
+            "FAST" => out.extend([
+                FetchItem::Flags,
+                FetchItem::InternalDate,
+                FetchItem::Rfc822Size,
+            ]),
+            "FULL" => out.extend([
+                FetchItem::Flags,
+                FetchItem::InternalDate,
+                FetchItem::Rfc822Size,
+                FetchItem::Envelope,
+                FetchItem::BodySummary,
+            ]),
+            "UID" => out.push(FetchItem::Uid),
+            "FLAGS" => out.push(FetchItem::Flags),
+            "INTERNALDATE" => out.push(FetchItem::InternalDate),
+            "RFC822.SIZE" => out.push(FetchItem::Rfc822Size),
+            "ENVELOPE" => out.push(FetchItem::Envelope),
+            "BODYSTRUCTURE" => out.push(FetchItem::BodyStructure),
+            "BODY" => out.push(FetchItem::BodySummary),
+            "RFC822" => out.push(FetchItem::Rfc822),
+            "RFC822.HEADER" => out.push(FetchItem::Rfc822Header),
+            "RFC822.TEXT" => out.push(FetchItem::Rfc822Text),
+            "MODSEQ" => out.push(FetchItem::Modseq),
+            _ => return Err("BAD Invalid FETCH data item"),
+        }
+    }
+    if out.is_empty() {
+        return Err("BAD Missing FETCH items");
+    }
+    Ok(out)
 }
 
 fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static str> {
     let Some(first) = args.split_whitespace().next() else {
         return Err("BAD Missing arguments");
     };
+    if parse_seq_set(first).is_empty() {
+        return Err("BAD Invalid sequence number");
+    }
     let rest = args.get(first.len()..).unwrap_or("").trim();
     // Look for a trailing parenthesized FETCH modifier list containing CHANGEDSINCE
     // and/or VANISHED in any order (RFC 7162 §3.1.4 & §3.2.6).
@@ -1213,11 +2301,11 @@ fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static s
             }
         }
     }
-    let wants_modseq = items_part
-        .split(|c: char| c.is_ascii_whitespace() || c == '(' || c == ')')
-        .any(|tok| tok.eq_ignore_ascii_case("MODSEQ"));
+    let items = parse_fetch_items(items_part)?;
+    let wants_modseq = items.iter().any(|i| matches!(i, FetchItem::Modseq));
     Ok(FetchRequest {
         seq_set: first.to_string(),
+        items,
         wants_modseq,
         changed_since,
         vanished,
@@ -1323,18 +2411,18 @@ async fn store_in_tx(
          FROM messages m \
          JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
          WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-         ORDER BY {uid_column}"
+         ORDER BY {uid_column} NULLS LAST, m.id"
     );
     let rows = tx
         .query(&sql, &[(&tag_id, Type::INT8), (&mailbox, Type::INT8)])
         .await?;
     let mut msgs = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
-        // A NULL UID cannot be scanned by pgx and fails the whole command.
+        // Tolerate NULL imap_uid (decodes as 0) so one bad row never bricks STORE (#227).
         let scan = || -> Option<Msg> {
             Some(Msg {
                 id: row.try_get(0).ok()?,
-                uid: row.try_get::<_, Option<i64>>(1).ok()??,
+                uid: row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0),
                 seq: i as i64 + 1,
                 read: row.try_get(2).ok()?,
                 flagged: row.try_get(3).ok()?,
@@ -1592,21 +2680,20 @@ mod tests {
     }
 
     #[test]
-    fn replace_clears_unmentioned_flags_and_relative_ops_touch_only_mentioned() {
+    fn replace_clears_unmentioned_flags_and_unknown_operator_is_rejected() {
         let m = Msg {
             read: true,
             flagged: true,
             ..Msg::default()
         };
-        let (d, silent) = parse_store_flags("flags.silent", "(\\Answered)");
+        let (d, silent) = parse_store_flags("flags.silent", "(\\Answered)").unwrap();
         assert!(silent && d.replace);
         let n = apply_delta(&m, &d);
         assert!(!n.read && !n.flagged && n.answered);
-        let (d, _) = parse_store_flags("-FLAGS", "(\\Seen)");
+        let (d, _) = parse_store_flags("-FLAGS", "(\\Seen)").unwrap();
         let n = apply_delta(&m, &d);
         assert!(!n.read && n.flagged);
-        let (d, _) = parse_store_flags("BOGUS", "(\\Seen)");
-        assert!(apply_delta(&m, &d).read);
+        assert!(parse_store_flags("BOGUS", "(\\Seen)").is_err());
     }
 
     #[test]
@@ -1618,33 +2705,81 @@ mod tests {
     }
 
     #[test]
-    fn search_clause_numbers_placeholders_and_ignores_unknown_keys() {
-        let (sql, params) = build_search_clause("UNSEEN FROM \"bob\" HEADER x y SINCE", 3);
+    fn search_parser_handles_boolean_dates_sizes_escaping_and_rejects_unknown() {
+        let p = parse_search_query("NOT SEEN", 3).unwrap();
+        assert_eq!(p.clause, "NOT (m.is_read = TRUE)");
+        assert!(p.params.is_empty());
+
+        let p = parse_search_query("OR SEEN (FLAGGED LARGER 1000)", 3).unwrap();
         assert_eq!(
-            sql,
-            " AND m.is_read = FALSE AND m.from_addr ILIKE $3 AND FALSE"
+            p.clause,
+            "((m.is_read = TRUE) OR ((m.is_flagged = TRUE AND COALESCE(m.size_bytes, 0) > $3::bigint)))"
         );
-        assert_eq!(params, ["%bob%"]);
-        assert_eq!(build_search_clause("", 3), (String::new(), vec![]));
-        assert_eq!(build_search_clause("SINCE x", 3).0, "");
-        let (sql, params) = build_search_clause("TEXT a KEYWORD k HEADER message-id <m>", 3);
-        assert!(sql.contains("ILIKE $3 OR m.body_text ILIKE $3"));
-        assert!(sql.contains("t.name = $4") && sql.contains("m.message_id = $5"));
-        assert_eq!(params, ["%a%", "k", "<m>"]);
+        assert_eq!(p.params, ["1000"]);
+
+        let p = parse_search_query("CHARSET UTF-8 SINCE 5-Mar-2025 FROM \"e%_\\\\x\"", 3).unwrap();
+        assert!(p.clause.contains("::date >= $3::date"));
+        assert!(p.clause.contains("ILIKE $4 ESCAPE '\\'"));
+        assert_eq!(p.params, ["2025-03-05", "%e\\%\\_\\\\x%"]);
+
+        let p = parse_search_query("KEYWORD Label UID 3:5 1:2", 3).unwrap();
+        assert!(p.clause.contains("t2.mailbox_id = $2 AND t2.name = $3"));
+        assert!(p.clause.contains("m.effective_uid BETWEEN LEAST(3, 5) AND GREATEST(3, 5)"));
+        assert!(p.clause.contains("m.seq_num BETWEEN LEAST(1, 2) AND GREATEST(1, 2)"));
+        assert_eq!(p.params, ["Label"]);
+
+        assert!(parse_search_query("", 3).is_err());
+        assert!(parse_search_query("FOOBAR", 3).is_err());
+        assert!(parse_search_query("SINCE not-a-date", 3).is_err());
+        assert!(parse_search_query("FROM", 3).is_err());
+        assert!(parse_search_query("CHARSET ISO-8859-1 ALL", 3).is_err());
     }
 
     #[test]
-    fn envelope_addresses_follow_go() {
+    fn fetch_parser_handles_body_sections_macros_and_partials() {
+        let req = parse_fetch_args(
+            "1:2 (UID FLAGS BODY.PEEK[HEADER.FIELDS (From Subject)] BODY[]<0.64> RFC822.TEXT)",
+            false,
+        )
+        .unwrap();
+        assert_eq!(req.items.len(), 5);
+        assert!(matches!(req.items[0], FetchItem::Uid));
+        assert!(matches!(req.items[1], FetchItem::Flags));
+        assert!(matches!(
+            &req.items[2],
+            FetchItem::BodySection {
+                section: BodySectionSpec::HeaderFields(f),
+                peek: true,
+                partial: None,
+                ..
+            } if f == &vec!["From".to_string(), "Subject".to_string()]
+        ));
+        assert!(matches!(
+            &req.items[3],
+            FetchItem::BodySection {
+                section: BodySectionSpec::All,
+                peek: false,
+                partial: Some((0, 64)),
+                ..
+            }
+        ));
+        assert!(matches!(req.items[4], FetchItem::Rfc822Text));
+        assert!(parse_fetch_args("1", false).is_err());
+        assert!(parse_fetch_args("1 (BOGUS)", false).is_err());
+    }
+
+    #[test]
+    fn envelope_addresses_tolerate_null_and_malformed_elements() {
         assert_eq!(address_tuple(""), "NIL");
         assert_eq!(address_tuple("nohost"), "((NIL NIL \"nohost\" NIL))");
         assert_eq!(address_tuple("a@b@c"), "((NIL NIL \"a@b\" \"c\"))");
         assert_eq!(address_tuples(&[]), "NIL");
         assert_eq!(
             decode_addresses("[\"a@x\",null]"),
-            Some(vec!["a@x".into(), String::new()])
+            vec!["a@x".to_string(), String::new()]
         );
-        assert_eq!(decode_addresses("[1]"), None);
-        assert_eq!(decode_addresses("null"), Some(vec![]));
+        assert_eq!(decode_addresses("[1,\"b@y\"]"), vec!["b@y".to_string()]);
+        assert_eq!(decode_addresses("null"), Vec::<String>::new());
     }
 
     #[test]
@@ -1671,24 +2806,14 @@ mod tests {
                     uid: 10,
                     ..Msg::default()
                 },
-                subject: String::new(),
-                from: String::new(),
-                to: Vec::new(),
-                cc: Vec::new(),
-                size: 0,
-                date: String::new(),
+                ..FetchRow::default()
             },
             FetchRow {
                 msg: Msg {
                     uid: 50_000,
                     ..Msg::default()
                 },
-                subject: String::new(),
-                from: String::new(),
-                to: Vec::new(),
-                cc: Vec::new(),
-                size: 0,
-                date: String::new(),
+                ..FetchRow::default()
             },
         ];
         assert_eq!(
@@ -1707,12 +2832,14 @@ mod tests {
         assert_eq!(s.flags, "(\\Seen)");
         assert!(parse_store_args("1 (UNCHANGEDSINCE nope) +FLAGS (\\Seen)").is_err());
 
-        let (sql, params) = build_search_clause("MODSEQ 12", 3);
-        assert_eq!(sql, " AND COALESCE(m.imap_modseq, 1) >= $3::bigint");
-        assert_eq!(params, ["12"]);
-        let (sql, params) = build_search_clause("MODSEQ \"/flags/\\seen\" all 15", 3);
-        assert_eq!(sql, " AND COALESCE(m.imap_modseq, 1) >= $3::bigint");
-        assert_eq!(params, ["15"]);
+        let p = parse_search_query("MODSEQ 12", 3).unwrap();
+        assert_eq!(p.clause, "COALESCE(m.imap_modseq, 1) >= $3::bigint");
+        assert_eq!(p.params, ["12"]);
+        assert!(p.has_modseq);
+        let p = parse_search_query("MODSEQ \"/flags/\\seen\" all 15", 3).unwrap();
+        assert_eq!(p.clause, "COALESCE(m.imap_modseq, 1) >= $3::bigint");
+        assert_eq!(p.params, ["15"]);
+        assert!(p.has_modseq);
 
         // RFC 7162 §3.2.5.2 strict ascending seq-match-data & lower-UID bounding
         assert_eq!(
@@ -1747,12 +2874,7 @@ mod tests {
                     seq: i as i64 + 1,
                     ..Msg::default()
                 },
-                subject: String::new(),
-                from: String::new(),
-                to: Vec::new(),
-                cc: Vec::new(),
-                size: 0,
-                date: String::new(),
+                ..FetchRow::default()
             })
             .collect();
         assert_eq!(

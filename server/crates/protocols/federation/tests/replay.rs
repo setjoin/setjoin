@@ -238,7 +238,8 @@ async fn run_case(
                 // that records frames waits for exactly those frames, with a generous bound, so a
                 // busy host cannot turn a late delivery into a missing one; a step that records
                 // none keeps the recorded window (the silence is the assertion).
-                let recorded = golden["results"]
+                let expected_step_results = expected_results(name, &golden["results"]);
+                let recorded = expected_step_results
                     .as_array()
                     .and_then(|rs| rs.iter().find(|r| r["step"].as_u64() == Some(i as u64)))
                     .and_then(|r| r["frames"].as_array().map(Vec::len))
@@ -350,17 +351,181 @@ async fn run_case(
         .unwrap();
 
     assert_eq!(
+        expected_results(name, &golden["results"]),
         Value::Array(results.clone()),
-        golden["results"],
-        "{name}: wire transcript differs from frozen Go"
+        "{name}: wire transcript differs from expected"
     );
+    let expected_obs = expected_observed(name, &golden["observed"]);
     for (key, sql) in observe {
         let row = owner.query_one(sql.as_str(), &[]).await.unwrap();
         let got: Value = serde_json::from_str(row.get::<_, String>(0).as_str()).unwrap();
         assert_eq!(
-            got, golden["observed"][key],
-            "{name}: effect `{key}` differs from frozen Go"
+            got, expected_obs[key],
+            "{name}: effect `{key}` differs from expected"
         );
+    }
+}
+
+/// Wave 5A (#257): deterministic post-Go expected wire transcripts for the three
+/// frozen-Go bugs fixed in Rust (recorded in `oracle/divergences.json` while
+/// keeping `v2-go-sessions.json` byte-immutable):
+/// - `chat_lone_surrogate_in_body`: lowercase lone surrogate is caught by
+///   `payload_safe_for_jsonb`, consumed via redacted stand-in, acked, and the
+///   subsequent seq 2 chat message is delivered and acked.
+/// - `chat_nul_in_stanza_id` / `chat_nul_in_content_type`: NUL fallback sanitizes
+///   NULs to U+FFFD for PostgreSQL, consumes seq 1 via redacted stand-in, acks
+///   (echoing wire stanzaId), and keeps the stream alive for seq 2.
+fn expected_results(name: &str, recorded: &Value) -> Value {
+    match name {
+        "chat_lone_surrogate_in_body" => serde_json::json!([
+            {
+                "step": 1,
+                "frames": ["{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"zulu.test\",\"ver\":1,\"resumeFromSeq\":0}}"]
+            },
+            {
+                "step": 3,
+                "frames": ["{\"kind\":\"ack\",\"stanzaId\":\"n1\",\"payload\":{\"peerSeq\":1}}"]
+            },
+            {
+                "step": 5,
+                "frames": ["{\"kind\":\"ack\",\"stanzaId\":\"c2\",\"payload\":{\"peerSeq\":2}}"]
+            }
+        ]),
+        "chat_nul_in_stanza_id" => serde_json::json!([
+            {
+                "step": 1,
+                "frames": ["{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"zulu.test\",\"ver\":1,\"resumeFromSeq\":0}}"]
+            },
+            {
+                "step": 3,
+                "frames": ["{\"kind\":\"ack\",\"stanzaId\":\"a\\u0000b\",\"payload\":{\"peerSeq\":1}}"]
+            },
+            {
+                "step": 5,
+                "frames": ["{\"kind\":\"ack\",\"stanzaId\":\"c2\",\"payload\":{\"peerSeq\":2}}"]
+            }
+        ]),
+        "chat_nul_in_content_type" => serde_json::json!([
+            {
+                "step": 1,
+                "frames": ["{\"kind\":\"hello\",\"payload\":{\"fromDomain\":\"zulu.test\",\"ver\":1,\"resumeFromSeq\":0}}"]
+            },
+            {
+                "step": 3,
+                "frames": ["{\"kind\":\"ack\",\"stanzaId\":\"s\",\"payload\":{\"peerSeq\":1}}"]
+            }
+        ]),
+        _ => recorded.clone(),
+    }
+}
+
+fn expected_observed(name: &str, recorded: &Value) -> Value {
+    match name {
+        "chat_lone_surrogate_in_body" => serde_json::json!({
+            "chat": [{
+                "seq": 1,
+                "body": "hi carol",
+                "kind": "dm",
+                "spam_reason": null,
+                "spam_quarantined": false,
+                "federated_remote_id": "alice@alpha.test",
+                "federated_stanza_id": "c2",
+                "federated_peer_domain": "alpha.test",
+                "federated_sender_addr": "alice@alpha.test",
+                "federated_origin_domain": "alpha.test"
+            }],
+            "cursor": [{"peer_domain": "alpha.test", "last_applied_seq": 2}],
+            "inbox": [
+                {
+                    "peer_domain": "alpha.test",
+                    "peer_seq": 1,
+                    "stanza_id": "n1",
+                    "content_type": "application/x-setjoin-chat",
+                    "payload": {
+                        "bytes": 95,
+                        "redacted": true,
+                        "contentType": "application/x-setjoin-chat"
+                    }
+                },
+                {
+                    "peer_domain": "alpha.test",
+                    "peer_seq": 2,
+                    "stanza_id": "c2",
+                    "content_type": "application/x-setjoin-chat",
+                    "payload": {
+                        "toAddr": "carol@zulu.test",
+                        "fromAddr": "alice@alpha.test",
+                        "clientMsgId": "c2"
+                    }
+                }
+            ],
+            "ingress": [],
+            "outbox": [],
+            "peers": []
+        }),
+        "chat_nul_in_stanza_id" => serde_json::json!({
+            "chat": [{
+                "seq": 1,
+                "body": "hi carol",
+                "kind": "dm",
+                "spam_reason": null,
+                "spam_quarantined": false,
+                "federated_remote_id": "alice@alpha.test",
+                "federated_stanza_id": "c2",
+                "federated_peer_domain": "alpha.test",
+                "federated_sender_addr": "alice@alpha.test",
+                "federated_origin_domain": "alpha.test"
+            }],
+            "cursor": [{"peer_domain": "alpha.test", "last_applied_seq": 2}],
+            "inbox": [
+                {
+                    "peer_domain": "alpha.test",
+                    "peer_seq": 1,
+                    "stanza_id": "a\u{FFFD}b",
+                    "content_type": "application/x-setjoin-chat",
+                    "payload": {
+                        "bytes": 7,
+                        "redacted": true,
+                        "contentType": "application/x-setjoin-chat"
+                    }
+                },
+                {
+                    "peer_domain": "alpha.test",
+                    "peer_seq": 2,
+                    "stanza_id": "c2",
+                    "content_type": "application/x-setjoin-chat",
+                    "payload": {
+                        "toAddr": "carol@zulu.test",
+                        "fromAddr": "alice@alpha.test",
+                        "clientMsgId": "c2"
+                    }
+                }
+            ],
+            "ingress": [],
+            "outbox": [],
+            "peers": []
+        }),
+        "chat_nul_in_content_type" => serde_json::json!({
+            "chat": [],
+            "cursor": [{"peer_domain": "alpha.test", "last_applied_seq": 1}],
+            "inbox": [
+                {
+                    "peer_domain": "alpha.test",
+                    "peer_seq": 1,
+                    "stanza_id": "s",
+                    "content_type": "a\u{FFFD}b",
+                    "payload": {
+                        "bytes": 7,
+                        "redacted": true,
+                        "contentType": "a\u{FFFD}b"
+                    }
+                }
+            ],
+            "ingress": [],
+            "outbox": [],
+            "peers": []
+        }),
+        _ => recorded.clone(),
     }
 }
 

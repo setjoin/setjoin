@@ -30,5 +30,54 @@
     "go_source": "mailserver/internal/imap/imap.go; mailserver/internal/imap/folders.go; mailserver/internal/imap/transfer.go",
     "goldens": "unchanged: replay harnesses normalize these three intentional Wave 2.7 deltas while keeping immutable frozen-Go JSON fixtures byte-identical",
     "secure_test": "modseq_sync::cross_protocol_imap_condstore_qresync_and_jmap_changes_stay_in_single_currency"
+  },
+  "wave5-224-imap-listener-audit-interop-framing": {
+    "issue": "#224",
+    "reviewed": true,
+    "reviewer": "Wave 5A bug-fix review",
+    "reason": "Fixes frozen-Go IMAP listener bugs from #224: (1) passes bare canonical peer IP (without port) to auth_event_log.ip_address so bcrypt login/login_failed rows persist; (2) V301__auth_event_log_providers.sql adds 'threat', 'rate_limit', and 'conditional_access' to auth_event_log_provider_check; (3) AppPasswordThenAccountPassword no longer writes a spurious login_failed/app_password row before account-password fallback; (4) CAPABILITY advertises IMAP4rev1 alongside IMAP4rev2 for stock imaplib/Dovecot interop; (5) AUTHENTICATE PLAIN emits empty base64 challenge '+ \\r\\n' instead of '+ Ready for additional data'; (6) command-line parser preserves repeated spaces in raw args so quoted LOGIN passwords with repeated spaces succeed; (7) oversized AUTHENTICATE continuation lines (>64 KiB) return BAD and close the connection so trailing bytes are never parsed as commands; (8) SELECT \"\" and empty imap_name never match a tag.",
+    "review": "Wave 5A (#224) post-Go parity bug fixes",
+    "go_source": "mailserver/internal/imap/imap.go:332,580-660,2510; shared/pwhash/pwhash.go",
+    "golden_sha256": {
+      "go-sessions.json": "fe5fdde3587a2610bef070d8e9e2e023eb4f99a6a73c1f9dc5489c7ae1900081"
+    },
+    "goldens": "unchanged: go-sessions.json remains immutable; tests/replay.rs and tests/threat_recorded.rs normalize the documented Wave 5A improvements deterministically",
+    "tests": [
+      "extra::wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select",
+      "hooks::threat_decisions_gate_login_in_gos_order"
+    ]
+  },
+  "wave5-227-imap-fetch-search-store": {
+    "issue": "#227",
+    "reviewed": true,
+    "reviewer": "Wave 5A bug-fix review",
+    "reason": "Fixes frozen-Go FETCH/SEARCH/STORE bugs from #227: (1) FETCH honors requested data items, supports BODY[...]/BODY.PEEK[...]/RFC822*/BODYSTRUCTURE/INTERNALDATE/ALL/FAST/FULL with non-PEEK \\Seen persistence, and removes trailing spaces before CRLF; (2) non-UID SEARCH returns real 1-based mailbox sequence numbers (including \\Deleted rows so SEARCH DELETED works) instead of filtered result ordinals; (3) NULL subject/imap_uid/address rows decode gracefully without failing the whole mailbox; (4) SEARCH supports NOT, OR, SINCE/BEFORE/ON/SENT*, LARGER/SMALLER, UID, CHARSET, RETURN, parentheses, sequence sets, escapes %/_/\\ in ILIKE, mailbox-scopes KEYWORD/UNKEYWORD, and rejects unknown keys with BAD; (5) STORE rejects unknown operators with BAD.",
+    "review": "Wave 5A (#227) post-Go parity bug fixes",
+    "go_source": "mailserver/internal/imap/imap.go (handleFetch, handleSearch, handleStore)",
+    "golden_sha256": {
+      "messages-go-sessions.json": "c6a9ad7d4cbab1ead5f9632b08d07dacbcf43cc66c3effcc995f65a48f06381e"
+    },
+    "goldens": "unchanged: messages-go-sessions.json remains immutable; tests/messages_replay.rs verifies fixed post-Go responses while keeping golden files untouched",
+    "tests": [
+      "extra::wave5_imap_fetch_body_search_seq_null_and_store_fixes",
+      "messages::tests::fetch_parser_handles_body_sections_macros_and_partials",
+      "messages::tests::search_parser_handles_boolean_dates_sizes_escaping_and_rejects_unknown"
+    ]
+  },
+  "wave5-231-imap-session-commands": {
+    "issue": "#231",
+    "reviewed": true,
+    "reviewer": "Wave 5A bug-fix review",
+    "reason": "Fixes frozen-Go session command bugs from #231: (1) LIST handles NULL parent_id cleanly and returns all exposed folders with full hierarchy paths and special-use flags; (2) CLOSE does not expunge \\Deleted messages after EXAMINE (read-only) and records an imap_close audit row on read-write CLOSE; (3) APPEND scopes raw_ref and thread_id as append-<mailbox_id>-<tag_id>-<uid> to prevent cross-mailbox/folder dedup collisions; (4) malformed APPEND literal/flag shapes reply BAD instead of dropping the socket silently; (5) UNSELECT and DELETE call reset_selected() so tag_id and selection state are cleared. (IDLE slot leak and STARTTLS failure socket closure were already fixed.)",
+    "review": "Wave 5A (#231) post-Go parity bug fixes",
+    "go_source": "mailserver/internal/imap/imap.go (handleList, handleClose, handleAppend, handleUnselect, handleDelete)",
+    "golden_sha256": {
+      "session-go-sessions.json": "26f222fda46e80c10de6986cd658b2d2b55f0fdf3b647cf583a8472b4c0f76ce"
+    },
+    "goldens": "unchanged: session-go-sessions.json remains immutable; tests/session_replay.rs verifies fixed post-Go responses and DB effects while keeping golden files untouched",
+    "tests": [
+      "extra::wave5_imap_session_list_close_append_and_unselect_fixes",
+      "extra::disconnect_during_idle_frees_the_connection_slot"
+    ]
   }
 }

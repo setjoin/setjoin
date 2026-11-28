@@ -311,20 +311,21 @@ pub async fn dial(
         .map_err(FedError::Other)?;
     let name = rustls_pki_types::ServerName::try_from(endpoint.target.clone())
         .map_err(|e| FedError::other(format!("federation: dial: server name: {e}")))?;
+    let deadline = Instant::now() + connect_timeout;
     let connect = async {
         let tcp = TcpStream::connect((endpoint.target.as_str(), endpoint.port)).await?;
         TlsConnector::from(cfg).connect(name, tcp).await
     };
     let mut conn = tokio::select! {
         _ = ctx.cancelled() => return Err(FedError::other("federation: dial: context canceled")),
-        r = timeout(connect_timeout, connect) => match r {
+        r = timeout_at(deadline, connect) => match r {
             Err(_) => return Err(FedError::other("federation: dial: i/o timeout")),
             Ok(Ok(c)) => c,
             Ok(Err(e)) => return Err(map_tls_error(e)),
         },
     };
-    // Go bounds only the TCP+TLS leg; the hello exchange waits for the peer
-    // (here it is at least cancellable).
+    // Bound both the hello write and the peer hello read by the same dial
+    // deadline so a peer that stalls after TLS cannot hang the dialer (#257).
     let exchange = async {
         wire::write_frame(&mut conn, &hello.frame())
             .await
@@ -335,7 +336,10 @@ pub async fn dial(
     };
     let peer_hello = tokio::select! {
         _ = ctx.cancelled() => return Err(FedError::other("federation: dial: context canceled")),
-        r = exchange => r?,
+        r = timeout_at(deadline, exchange) => match r {
+            Err(_) => return Err(FedError::other("federation: dial: read hello: i/o timeout")),
+            Ok(r) => r?,
+        },
     };
     if peer_hello.from_domain != endpoint.domain {
         return Err(FedError::DomainMismatch(format!(

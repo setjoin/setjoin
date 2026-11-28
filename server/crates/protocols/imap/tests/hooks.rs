@@ -169,7 +169,7 @@ async fn threat_decisions_gate_login_in_gos_order() {
     reset_fixture(&owner, &hashes).await;
     let login = "a1 LOGIN \"alice@imap1.test\" \"IMAP1-correct-password!\"\r\n";
 
-    // Reject: no credential check at all, so no app-password audit row either.
+    // Reject: no credential check at all, so only the threat audit row is written (#224).
     let mut r = rig(&db).await;
     *r.gate.pre.lock().unwrap() = Some((ThreatAction::Reject, Duration::ZERO));
     let reply = exchange(&mut r.socket, login, "a1").await;
@@ -178,7 +178,16 @@ async fn threat_decisions_gate_login_in_gos_order() {
         *r.gate.calls.lock().unwrap(),
         vec!["intercept ip=127.0.0.1 user=alice@imap1.test app=false"]
     );
-    assert!(events(&owner).await.is_empty());
+    assert_eq!(
+        events(&owner).await,
+        vec![serde_json::json!({
+            "user": null,
+            "event": "login_failed",
+            "provider": "threat",
+            "email": "alice@imap1.test",
+            "ip": "127.0.0.1"
+        })]
+    );
     assert!(r.hooks.0.lock().unwrap().is_empty());
     r.finish().await;
 
@@ -191,13 +200,21 @@ async fn threat_decisions_gate_login_in_gos_order() {
     assert_eq!(reply, "a1 NO Authentication temporarily unavailable\r\n");
     r.finish().await;
 
-    // Rate limit: its own text (with an em dash).
+    // Rate limit: its own text (with an em dash) + persisted `rate_limit` audit row (#224).
     let mut r = rig(&db).await;
     *r.gate.pre.lock().unwrap() = Some((ThreatAction::RateLimited, Duration::ZERO));
     let reply = exchange(&mut r.socket, login, "a1").await;
     assert_eq!(
         reply,
         "a1 NO Too many authentication attempts \u{2014} try again later\r\n"
+    );
+    assert!(
+        events(&owner).await.iter().any(|e| {
+            e["event"] == "login_failed"
+                && e["provider"] == "rate_limit"
+                && e["ip"] == "127.0.0.1"
+        }),
+        "expected rate_limit auth_event_log row"
     );
     r.finish().await;
 
@@ -239,6 +256,15 @@ async fn threat_decisions_gate_login_in_gos_order() {
     assert_eq!(
         exchange(&mut r.socket, "a2 SELECT Inbox\r\n", "a2").await,
         "a2 NO Authentication required\r\n"
+    );
+    assert!(
+        events(&owner).await.iter().any(|e| {
+            e["event"] == "login_failed"
+                && e["provider"] == "conditional_access"
+                && e["user"] == 9343011
+                && e["ip"] == "127.0.0.1"
+        }),
+        "expected conditional_access auth_event_log row"
     );
     r.finish().await;
 

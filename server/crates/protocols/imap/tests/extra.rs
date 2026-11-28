@@ -386,3 +386,394 @@ async fn list_and_select_secondary_owned_mailbox_under_force_rls() {
     cleanup(&owner).await;
     outcome.expect("secondary owned mailbox IMAP test");
 }
+
+/// Wave 5A (#224): verifies IMAP4rev1 capability advertisement, RFC-valid empty
+/// base64 AUTHENTICATE continuation (`+ \r\n`), LOGIN with repeated spaces in
+/// password, oversized AUTHENTICATE continuation line closing the socket without
+/// executing trailing bytes, `SELECT ""` never matching an empty `imap_name`,
+/// and `auth_event_log` recording bare IP `127.0.0.1` for bcrypt login/failure
+/// with zero spurious `login_failed/app_password` rows.
+#[tokio::test]
+async fn wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select() {
+    let Some((db, owner)) = fixture("imap-wave5-224").await else {
+        return;
+    };
+    // Give alice's Inbox an empty imap_name to verify SELECT "" cannot match it.
+    owner
+        .execute(
+            "UPDATE tags SET imap_name = '' WHERE mailbox_id = 9343021 AND name = 'Project'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let running = start(server(&db, "plain")).await;
+    let addr = running.addr;
+    let client = tokio::spawn(async move {
+        // 1. Greeting advertises IMAP4rev1 + IMAP4rev2.
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let greeting = say(&mut s, "", "* ").await;
+        assert!(
+            greeting.contains("IMAP4rev1 IMAP4rev2"),
+            "missing IMAP4rev1 in greeting: {greeting}"
+        );
+        // 2. Quoted LOGIN password with repeated spaces succeeds.
+        let login = say(
+            &mut s,
+            "a1 LOGIN \"jack@imap1.test\" \"IMAP1 spaced  password\"\r\n",
+            "a1 ",
+        )
+        .await;
+        assert!(
+            login.contains("a1 OK [CAPABILITY IMAP4rev1 IMAP4rev2"),
+            "repeated-space LOGIN must succeed: {login}"
+        );
+        // 3. SELECT "" must NOT match a tag with empty imap_name.
+        let sel_empty = say(&mut s, "a2 SELECT \"\"\r\n", "a2 ").await;
+        assert_eq!(sel_empty, "a2 NO No such mailbox\r\n");
+        let _ = say(&mut s, "a3 LOGOUT\r\n", "a3 ").await;
+        drop(s);
+
+        // 4. AUTHENTICATE PLAIN sends `+ \r\n` (valid empty base64).
+        let mut s2 = TcpStream::connect(addr).await.unwrap();
+        say(&mut s2, "", "* ").await;
+        s2.write_all(b"b1 AUTHENTICATE PLAIN\r\n").await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), s2.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"+ \r\n", "AUTHENTICATE continuation must be '+ \\r\\n'");
+        // Wrong password -> writes login_failed/bcrypt with bare IP.
+        let bad = say(&mut s2, "AGFsaWNlQGltYXAxLnRlc3QAd3Jvbmc=\r\n", "b1 ").await;
+        assert_eq!(bad, "b1 NO Authentication failed\r\n");
+        drop(s2);
+
+        // 5. Oversized (>64 KiB) AUTHENTICATE continuation line returns BAD and closes socket.
+        let mut s3 = TcpStream::connect(addr).await.unwrap();
+        say(&mut s3, "", "* ").await;
+        s3.write_all(b"c1 AUTHENTICATE PLAIN\r\n").await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(3), s3.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"+ \r\n");
+        let mut huge = vec![b'A'; 66_000];
+        huge.extend_from_slice(b"\r\nz1 NOOP\r\n");
+        let _ = s3.write_all(&huge).await;
+        let rest = read_for(&mut s3, Duration::from_millis(500)).await;
+        let rest_str = String::from_utf8_lossy(&rest);
+        assert_eq!(
+            rest_str, "c1 BAD Continuation line too long\r\n",
+            "oversized continuation must reply BAD and never execute trailing z1 NOOP: {rest_str:?}"
+        );
+        let mut one = [0u8; 1];
+        let eof = tokio::time::timeout(Duration::from_secs(2), s3.read(&mut one))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(eof, 0, "socket must be closed after oversized continuation");
+    });
+    let outcome = client.await;
+    running.finish().await;
+    let evs = events(&owner).await;
+    cleanup(&owner).await;
+    outcome.expect("wave5 #224 client");
+    assert_eq!(
+        evs,
+        vec![
+            serde_json::json!({
+                "user": 9343019,
+                "event": "login",
+                "provider": "bcrypt",
+                "email": "jack@imap1.test",
+                "ip": "127.0.0.1"
+            }),
+            serde_json::json!({
+                "user": null,
+                "event": "login_failed",
+                "provider": "bcrypt",
+                "email": "alice@imap1.test",
+                "ip": "127.0.0.1"
+            }),
+        ],
+        "expected bare-IP bcrypt audit rows and zero spurious app_password failures"
+    );
+}
+
+/// Wave 5A (#227): verifies FETCH item filtering + BODY.PEEK[] / BODY[TEXT] /
+/// RFC822 / non-PEEK \Seen marking + zero trailing space, real mailbox sequence
+/// numbers in non-UID SEARCH (including SEARCH DELETED), boolean/date/size/UID/
+/// CHARSET/paren SEARCH + ILIKE wildcard escaping + mailbox-scoped KEYWORD,
+/// unknown SEARCH key & STORE operator BAD rejection, and NULL subject/imap_uid
+/// resilience.
+#[tokio::test]
+async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-wave5-227") else {
+        return;
+    };
+    serial().await;
+    let owner = db.connect().await.unwrap();
+    for sql in [
+        include_str!("../oracle/messages-cleanup.sql"),
+        include_str!("../oracle/messages-seed.sql"),
+    ] {
+        owner.batch_execute(sql).await.unwrap();
+    }
+    // Insert a NULL subject row (UID 8) and a NULL imap_uid row into Alice's Inbox.
+    owner
+        .batch_execute(
+            "INSERT INTO messages(id,mailbox_id,folder_id,message_id,subject,from_addr,to_addrs,cc_addrs,
+              body_text,size_bytes,is_read,thread_id,imap_uid,raw_ref,received_at) VALUES
+             (9344103,9344021,0,'<mid-8@imap2.test>',NULL,'dave@example.com','[\"alice@imap2.test\"]','[]',
+              'null subject body',300,false,'t3',8,'blob/3','2025-03-06 12:22:32+00'),
+             (9344104,9344021,0,'<mid-nulluid@imap2.test>','null uid row','erin@example.com','[\"alice@imap2.test\"]','[]',
+              'null uid body',300,false,'t4',NULL,'blob/4','2025-03-07 13:23:33+00');
+             INSERT INTO message_tags(message_id,received_at,tag_id,is_primary,imap_uid)
+             SELECT m.id,m.received_at,t.id,TRUE,m.imap_uid FROM messages m
+               JOIN tags t ON t.mailbox_id=m.mailbox_id AND t.name='Inbox'
+              WHERE m.id IN (9344103,9344104);",
+        )
+        .await
+        .unwrap();
+    let running = start(server(&db, "plain")).await;
+    let addr = running.addr;
+    let client = tokio::spawn(async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        say(&mut s, "", "* ").await;
+        say(
+            &mut s,
+            "l1 LOGIN \"alice@imap2.test\" \"imap2-app-token-alice\"\r\n",
+            "l1 ",
+        )
+        .await;
+        say(&mut s, "s1 SELECT Inbox\r\n", "s1 ").await;
+        // Sequence order by UID NULLS LAST:
+        // 1: uid=3 (Seen, 1200B, Hello)
+        // 2: uid=5 (Unseen, Flagged, 2500B, needle in the body)
+        // 3: uid=8 (Unseen, NULL subject, 300B)
+        // 4: uid=11 (Seen, 77B)
+        // 5: uid=12 (Deleted, Answered, 900B)
+        // 6: uid=14 (Unseen, Draft, 4096B, 50% off_and)
+        // 7: uid=20 (Unseen, 10B)
+        // 8: uid=NULL (Unseen, 300B)
+
+        // 1. FETCH honors requested items only and has no trailing space before CRLF.
+        let f_flags = say(&mut s, "f1 FETCH 1 (FLAGS)\r\n", "f1 ").await;
+        assert_eq!(f_flags, "* 1 FETCH (FLAGS (\\Seen))\r\nf1 OK FETCH completed\r\n");
+        assert!(!f_flags.contains(" \r\n"));
+
+        // 2. FETCH BODY.PEEK[TEXT] downloads body WITHOUT marking \Seen.
+        let f_peek = say(&mut s, "f2 FETCH 2 (BODY.PEEK[TEXT])\r\n", "f2 ").await;
+        assert!(
+            f_peek.contains("* 2 FETCH (BODY[TEXT] {18}\r\nneedle in the body)\r\n"),
+            "BODY.PEEK[TEXT] mismatch: {f_peek:?}"
+        );
+        let f_still_unseen = say(&mut s, "f2b FETCH 2 (FLAGS)\r\n", "f2b ").await;
+        assert!(
+            !f_still_unseen.contains("\\Seen"),
+            "BODY.PEEK must not mark \\Seen: {f_still_unseen}"
+        );
+
+        // 3. FETCH BODY[] downloads full RFC 5322 message AND marks \Seen!
+        let f_body = say(&mut s, "f3 FETCH 2 (BODY[])\r\n", "f3 ").await;
+        assert!(
+            f_body.contains("Subject: Quote \"me\" \\ slash\r\n")
+                && f_body.contains("\r\n\r\nneedle in the body")
+                && f_body.contains("FLAGS (\\Seen \\Flagged)"),
+            "BODY[] must return full RFC 5322 message and mark \\Seen: {f_body:?}"
+        );
+
+        // 4. FETCH on NULL subject and NULL imap_uid rows succeeds cleanly.
+        let f_null = say(&mut s, "f4 FETCH 3,8 (UID ENVELOPE)\r\n", "f4 ").await;
+        assert!(
+            f_null.contains("* 3 FETCH (UID 8 ENVELOPE (")
+                && f_null.contains("* 8 FETCH (UID 0 ENVELOPE (")
+                && f_null.contains("f4 OK FETCH completed"),
+            "NULL subject/UID rows must not fail FETCH: {f_null}"
+        );
+
+        // 5. Non-UID SEARCH returns real mailbox sequence numbers (1,2,4 are Seen now; 5 is Deleted).
+        let srch_seen = say(&mut s, "q1 SEARCH SEEN\r\n", "q1 ").await;
+        assert_eq!(
+            srch_seen,
+            "* ESEARCH (TAG \"q1\") ALL 1,2,4\r\nq1 OK SEARCH completed\r\n"
+        );
+        let srch_del = say(&mut s, "q2 SEARCH DELETED\r\n", "q2 ").await;
+        assert_eq!(
+            srch_del,
+            "* ESEARCH (TAG \"q2\") ALL 5\r\nq2 OK SEARCH completed\r\n"
+        );
+
+        // 6. NOT, OR, LARGER, SINCE, CHARSET, parens, and escaped ILIKE wildcards work.
+        let srch_not = say(&mut s, "q3 SEARCH NOT SEEN\r\n", "q3 ").await;
+        assert_eq!(
+            srch_not,
+            "* ESEARCH (TAG \"q3\") ALL 3,5,6,7,8\r\nq3 OK SEARCH completed\r\n"
+        );
+        let srch_or = say(&mut s, "q4 SEARCH OR (LARGER 3000) (SINCE 11-Mar-2025)\r\n", "q4 ").await;
+        assert_eq!(
+            srch_or,
+            "* ESEARCH (TAG \"q4\") ALL 6,7\r\nq4 OK SEARCH completed\r\n"
+        );
+        let srch_esc1 = say(&mut s, "q5 SEARCH FROM e%\r\n", "q5 ").await;
+        assert_eq!(srch_esc1, "* ESEARCH (TAG \"q5\")\r\nq5 OK SEARCH completed\r\n");
+        let srch_esc2 = say(&mut s, "q6 SEARCH FROM _ob\r\n", "q6 ").await;
+        assert_eq!(srch_esc2, "* ESEARCH (TAG \"q6\")\r\nq6 OK SEARCH completed\r\n");
+        let srch_lit_pct = say(&mut s, "q7 SEARCH BODY 50%\r\n", "q7 ").await;
+        assert_eq!(
+            srch_lit_pct,
+            "* ESEARCH (TAG \"q7\") ALL 6\r\nq7 OK SEARCH completed\r\n"
+        );
+
+        // 7. Unknown SEARCH key and unknown STORE operator return BAD.
+        let bad_srch = say(&mut s, "q8 SEARCH UNKNOWNKEY\r\n", "q8 ").await;
+        assert!(bad_srch.starts_with("q8 BAD "), "{bad_srch}");
+        let bad_store = say(&mut s, "t1 STORE 1 BOGUSOP (\\Seen)\r\n", "t1 ").await;
+        assert!(bad_store.starts_with("t1 BAD "), "{bad_store}");
+
+        // 8. STORE still succeeds even with a NULL imap_uid row in the mailbox.
+        let ok_store = say(&mut s, "t2 STORE 1 +FLAGS (\\Flagged)\r\n", "t2 ").await;
+        assert!(
+            ok_store.contains("* 1 FETCH (UID 3 FLAGS (\\Seen \\Flagged))")
+                && ok_store.contains("t2 OK STORE completed"),
+            "{ok_store}"
+        );
+        let _ = say(&mut s, "z9 LOGOUT\r\n", "z9 ").await;
+    });
+    let outcome = client.await;
+    running.finish().await;
+    owner
+        .batch_execute(include_str!("../oracle/messages-cleanup.sql"))
+        .await
+        .unwrap();
+    outcome.expect("wave5 #227 client");
+}
+
+/// Wave 5A (#231): verifies LIST completes with all folders when parent_id is
+/// NULL (with hierarchy + special-use flags), CLOSE after EXAMINE does NOT
+/// expunge \Deleted rows while read-write CLOSE expunges and writes `imap_close`
+/// audit, APPEND scopes raw_ref/thread_id per mailbox+tag without cross-mailbox
+/// collisions, and malformed APPEND shapes reply BAD without dropping the socket.
+#[tokio::test]
+async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
+    let Some(db) = setjoin_conformance::harness::Db::for_case("imap-wave5-231") else {
+        return;
+    };
+    serial().await;
+    let owner = db.connect().await.unwrap();
+    for sql in [
+        include_str!("../oracle/session-cleanup.sql"),
+        include_str!("../oracle/session-seed.sql"),
+    ] {
+        owner.batch_execute(sql).await.unwrap();
+    }
+    let running = start(server(&db, "plain")).await;
+    let addr = running.addr;
+    let client = tokio::spawn(async move {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        say(&mut s, "", "* ").await;
+        say(
+            &mut s,
+            "l1 LOGIN \"alice@imap3.test\" \"imap3-app-token-alice\"\r\n",
+            "l1 ",
+        )
+        .await;
+
+        // 1. LIST succeeds with NULL parent_id and returns hierarchy + special-use flags.
+        let list = say(&mut s, "c1 LIST \"\" \"*\"\r\n", "c1 ").await;
+        assert!(
+            list.contains("c1 OK LIST completed")
+                && list.contains("* LIST (\\HasNoChildren \\Inbox) \"/\" \"Inbox\"\r\n")
+                && list.contains("* LIST (\\HasChildren) \"/\" \"Project\"\r\n")
+                && list.contains("* LIST (\\HasNoChildren) \"/\" \"Project/Sub\"\r\n")
+                && list.contains("* LIST (\\HasNoChildren) \"/\" \"Label/Orphan\"\r\n"),
+            "LIST output mismatch: {list}"
+        );
+
+        // 2. EXAMINE + CLOSE must NOT expunge \Deleted message (UID 12).
+        let ex = say(&mut s, "c2 EXAMINE Inbox\r\n", "c2 ").await;
+        assert!(ex.contains("* 6 EXISTS"), "{ex}");
+        let cl_ro = say(&mut s, "c3 CLOSE\r\n", "c3 ").await;
+        assert!(cl_ro.contains("c3 OK CLOSE completed"), "{cl_ro}");
+        let sel = say(&mut s, "c4 SELECT Inbox\r\n", "c4 ").await;
+        assert!(
+            sel.contains("* 6 EXISTS"),
+            "CLOSE after EXAMINE must not expunge \\Deleted messages: {sel}"
+        );
+
+        // 3. Read-write CLOSE expunges \Deleted message (UID 12) and writes imap_close audit.
+        let cl_rw = say(&mut s, "c5 CLOSE\r\n", "c5 ").await;
+        assert!(cl_rw.contains("c5 OK CLOSE completed"), "{cl_rw}");
+        let sel2 = say(&mut s, "c6 SELECT Inbox\r\n", "c6 ").await;
+        assert!(
+            sel2.contains("* 5 EXISTS"),
+            "read-write CLOSE must expunge \\Deleted message: {sel2}"
+        );
+
+        // 4. Malformed APPEND shapes reply BAD and keep connection open.
+        let bad1 = say(&mut s, "a1 APPEND 5}\r\n", "a1 ").await;
+        assert!(bad1.starts_with("a1 BAD "), "{bad1}");
+        let bad2 = say(&mut s, "a2 APPEND Inbox ) ( {3}\r\n", "a2 ").await;
+        assert!(bad2.starts_with("a2 BAD "), "{bad2}");
+        // Connection is still alive!
+        assert_eq!(say(&mut s, "a3 NOOP\r\n", "a3 ").await, "a3 OK NOOP completed\r\n");
+
+        // 5. APPEND into Alice's Dup folder (UID 1) gets mailbox+tag-scoped raw_ref/thread_id.
+        let cont = say(&mut s, "a4 APPEND Dup (\\Seen) {5}\r\n", "+ ").await;
+        assert!(cont.contains("+ Ready"), "{cont}");
+        let app_a = say(&mut s, "hello\r\n", "a4 ").await;
+        assert!(app_a.contains("a4 OK [APPENDUID 7777 1]"), "{app_a}");
+        let _ = say(&mut s, "a5 LOGOUT\r\n", "a5 ").await;
+        drop(s);
+
+        // Second mailbox (Bob) APPENDs to Inbox — must get distinct raw_ref/thread_id!
+        let mut sb = TcpStream::connect(addr).await.unwrap();
+        say(&mut sb, "", "* ").await;
+        say(
+            &mut sb,
+            "b1 LOGIN \"bob@imap3.test\" \"imap3-app-token-bob\"\r\n",
+            "b1 ",
+        )
+        .await;
+        let cont_b = say(&mut sb, "b2 APPEND Inbox {5}\r\n", "+ ").await;
+        assert!(cont_b.contains("+ Ready"), "{cont_b}");
+        let app_b = say(&mut sb, "world\r\n", "b2 ").await;
+        assert!(app_b.contains("b2 OK [APPENDUID"), "{app_b}");
+        let _ = say(&mut sb, "b3 LOGOUT\r\n", "b3 ").await;
+    });
+    let outcome = client.await;
+    running.finish().await;
+    let refs: Vec<(i64, String, String)> = owner
+        .query(
+            "SELECT mailbox_id, raw_ref, thread_id FROM messages \
+             WHERE raw_ref LIKE 'append-%' AND mailbox_id IN (9345021, 9345022) \
+             ORDER BY mailbox_id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let close_audits: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM mailbox_audit_log WHERE mailbox_id = 9345021 AND action = 'imap_close'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .batch_execute(include_str!("../oracle/session-cleanup.sql"))
+        .await
+        .unwrap();
+    outcome.expect("wave5 #231 client");
+    assert_eq!(refs.len(), 2, "expected 2 appended messages: {refs:?}");
+    assert_ne!(
+        refs[0].1, refs[1].1,
+        "APPEND raw_ref must not collide across mailboxes: {refs:?}"
+    );
+    assert!(refs[0].1.starts_with("append-9345021-"), "{refs:?}");
+    assert!(refs[1].1.starts_with("append-9345022-"), "{refs:?}");
+    assert_eq!(close_audits, 1, "read-write CLOSE must write imap_close audit row");
+}

@@ -91,8 +91,8 @@ async fn test_imap_container_client_session() {
         String::from_utf8_lossy(&output.stderr)
     );
     let got: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    // imaplib upper-cases capability atoms.
-    let caps = "IMAP4REV2 LOGIN-REFERRALS ID ENABLE";
+    // imaplib upper-cases capability atoms (#224: IMAP4REV1 now advertised alongside IMAP4REV2).
+    let caps = "IMAP4REV1 IMAP4REV2 LOGIN-REFERRALS ID ENABLE";
     let want = serde_json::json!({
         "plain_capabilities": caps.split(' ').collect::<Vec<_>>(),
         "plain_bad_login": "Authentication failed",

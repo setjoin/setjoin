@@ -136,8 +136,8 @@ async fn test_imap_container_session_commands() {
     assert_eq!(got["idle_continuation"], "zz1 + idling");
     assert_eq!(got["idle_done"], "zz1 OK IDLE completed");
     assert_eq!(got["close"], serde_json::json!(["OK"]));
-    // Go's LIST fails on the first NULL parent_id after one row.
-    assert_eq!(got["list"], serde_json::json!(["NO"]));
+    // Wave 5A (#231): LIST now handles NULL parent_id and completes with OK.
+    assert_eq!(got["list"], serde_json::json!(["OK"]));
     assert_eq!(got["logout"], "BYE");
     assert!(tags.is_empty(), "the selected folder was deleted: {tags:?}");
     assert_eq!(
@@ -179,6 +179,6 @@ async fn test_imap_container_session_commands() {
         .collect();
     assert_eq!(
         audited,
-        ["imap_copy", "imap_expunge", "imap_move", "imap_store"]
+        ["imap_close", "imap_copy", "imap_expunge", "imap_move", "imap_store"]
     );
 }

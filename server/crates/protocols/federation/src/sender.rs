@@ -240,22 +240,61 @@ impl Sender {
             if rows.is_empty() {
                 return Ok(());
             }
+            let mut expected_sent = low;
             for row in rows {
                 let seq: i64 = row.try_get(0).map_err(|e| FedError::other(e.to_string()))?;
                 let stanza: String = row.try_get(1).map_err(|e| FedError::other(e.to_string()))?;
                 let ct: String = row.try_get(2).map_err(|e| FedError::other(e.to_string()))?;
                 let payload: Option<JsonbText> =
                     row.try_get(3).map_err(|e| FedError::other(e.to_string()))?;
-                let env = MsgEnvelope {
-                    peer_seq: seq,
-                    content_type: ct,
-                    payload: payload.map(|p| p.0),
-                };
-                let f = Frame::new(KIND_MSG, &stanza, Some(env.encode()));
-                self.send(&f).await?; // sent cursor NOT advanced on failure
-                self.cursors.lock().unwrap().sent = seq;
+                if !self
+                    .send_outbox_row(seq, &stanza, &ct, payload.map(|p| p.0), &mut expected_sent)
+                    .await?
+                {
+                    break;
+                }
             }
         }
+    }
+
+    /// Write one outbox row, advancing `sent` BEFORE writing to the wire (#257)
+    /// so a prompt valid ack/receipt arriving immediately on `read_loop` is
+    /// never rejected as a forged future ack. Returns `Ok(false)` when a
+    /// concurrent `replay_req` rewound `sent` below `expected_sent`.
+    async fn send_outbox_row(
+        &self,
+        seq: i64,
+        stanza: &str,
+        ct: &str,
+        payload: Option<Vec<u8>>,
+        expected_sent: &mut i64,
+    ) -> Result<bool, FedError> {
+        let env = MsgEnvelope {
+            peer_seq: seq,
+            content_type: ct.to_string(),
+            payload,
+        };
+        let f = Frame::new(KIND_MSG, stanza, Some(env.encode()));
+        let prev_sent = {
+            let mut c = self.cursors.lock().unwrap();
+            if c.sent < *expected_sent {
+                return Ok(false);
+            }
+            let prev = c.sent;
+            if seq > c.sent {
+                c.sent = seq;
+            }
+            prev
+        };
+        if let Err(e) = self.send(&f).await {
+            let mut c = self.cursors.lock().unwrap();
+            if c.sent == seq {
+                c.sent = prev_sent;
+            }
+            return Err(e);
+        }
+        *expected_sent = seq;
+        Ok(true)
     }
 
     /// The single reader of the stream.
@@ -529,4 +568,125 @@ fn decode_verdict(raw: &[u8]) -> Option<(bool, bool)> {
         }
     }
     Some((ok, relay))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::BoxFut;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+    struct NoopDb;
+    impl FedDb for NoopDb {
+        fn query<'a>(
+            &'a self,
+            _sql: &'a str,
+            _params: &'a [setjoin_pg::Param<'a>],
+        ) -> BoxFut<'a, Result<Vec<setjoin_pg::Row>, String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// Writer that signals a barrier mid-write (after the frame is in flight)
+    /// and waits until a gate opens before completing `poll_flush`, deterministically
+    /// reproducing the prompt-receipt race where the peer's receipt arrives before
+    /// `Sender::send` returns (#257).
+    struct GatedWriter {
+        inner: Vec<u8>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+        flushing: bool,
+    }
+    impl AsyncWrite for GatedWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.inner.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.flushing {
+                self.flushing = true;
+                self.entered.notify_one();
+                let release = self.release.clone();
+                let waker = cx.waker().clone();
+                tokio::spawn(async move {
+                    release.notified().await;
+                    waker.wake();
+                });
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct PendingReader;
+    impl AsyncRead for PendingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn prompt_receipt_arriving_before_write_completes_is_accepted() {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let writer = GatedWriter {
+            inner: Vec::new(),
+            entered: entered.clone(),
+            release: release.clone(),
+            flushing: false,
+        };
+        let stream = Arc::new(PeerStream::new(
+            "peer.test",
+            wire::Hello::new("peer.test"),
+            PendingReader,
+            writer,
+        ));
+        let db: Arc<dyn FedDb> = Arc::new(NoopDb);
+        let flags: Arc<dyn Flags> = Arc::new(AtomicBool::new(true));
+        let receiver = Receiver::new(db.clone(), flags.clone(), "peer.test", Logger::discard());
+        let sender = Sender::new(db, flags, "peer.test", stream, receiver, Logger::discard());
+
+        // Exercise the exact production send_outbox_row() path used by drain().
+        let s2 = sender.clone();
+        let write_task = tokio::spawn(async move {
+            let mut expected_sent = 0;
+            s2.send_outbox_row(1, "s1", "application/x-setjoin-chat", Some(b"{}".to_vec()), &mut expected_sent)
+                .await
+        });
+
+        // Wait until write_frame is mid-flush (not yet returned!).
+        entered.notified().await;
+        // Prompt receipt for seq 1 arrives right now -> MUST be accepted.
+        sender
+            .apply_ack(1)
+            .await
+            .expect("prompt valid receipt must not be rejected as forged");
+        assert_eq!(sender.cursors.lock().unwrap().acked, 1);
+        // A forged future ack (seq 2 > sent 1) MUST still be rejected.
+        let forged = sender.apply_ack(2).await.unwrap_err();
+        assert!(forged.to_string().contains("forged ack 2"), "{forged}");
+
+        release.notify_one();
+        assert!(write_task.await.unwrap().unwrap());
+    }
 }

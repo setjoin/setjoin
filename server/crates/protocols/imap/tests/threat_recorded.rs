@@ -96,7 +96,14 @@ async fn replay(corpus_name: &str, mutant: bool) {
         if case["method"] == "AUTHENTICATE" && case["payload"].is_string() {
             let mut continuation = String::new();
             peer.read_line(&mut continuation).await.unwrap();
-            assert_eq!(continuation, case["continuation"]);
+            // Wave 5A (#224): AUTHENTICATE PLAIN sends RFC-valid empty base64
+            // continuation `+ \r\n` instead of frozen Go's `+ Ready for additional data\r\n`.
+            let want_cont = if case["continuation"] == "+ Ready for additional data\r\n" {
+                "+ \r\n"
+            } else {
+                case["continuation"].as_str().unwrap()
+            };
+            assert_eq!(continuation, want_cont);
             peer.write_all(case["payload"].as_str().unwrap().as_bytes())
                 .await
                 .unwrap();
@@ -134,13 +141,20 @@ async fn replay(corpus_name: &str, mutant: bool) {
    }
             assert_eq!(Value::Object(effects), *expected, "complete effects {name}");
         }
-        assert_eq!(greeting, case["greeting"], "{name}");
-        // Wave 2.7 (#554): authenticated LOGIN/AUTHENTICATE [CAPABILITY ...] replies
-        // now advertise CONDSTORE QRESYNC (recorded in oracle/divergences.json).
-        let normalized_reply = if reply.contains("OK [CAPABILITY ")
+        // Wave 5A (#224): CAPABILITY advertises IMAP4rev1 alongside IMAP4rev2.
+        let normalized_greeting = greeting.replacen("IMAP4rev1 IMAP4rev2", "IMAP4rev2", 1);
+        assert_eq!(normalized_greeting, case["greeting"], "{name}");
+        // Wave 2.7 (#554) + Wave 5A (#224): authenticated LOGIN/AUTHENTICATE [CAPABILITY ...]
+        // replies advertise IMAP4rev1 and CONDSTORE QRESYNC, and AUTHENTICATE PLAIN sends
+        // RFC-valid empty base64 continuation `+ \r\n` (recorded in oracle/divergences.json).
+        let normalized_reply = if reply == "+ \r\n" {
+            "+ Ready for additional data\r\n".to_string()
+        } else if reply.contains("OK [CAPABILITY ")
             && (reply.contains("LOGIN completed") || reply.contains("AUTHENTICATE completed"))
         {
-            reply.replacen(" CONDSTORE QRESYNC", "", 1)
+            reply
+                .replacen("IMAP4rev1 IMAP4rev2", "IMAP4rev2", 1)
+                .replacen(" CONDSTORE QRESYNC", "", 1)
         } else {
             reply
         };

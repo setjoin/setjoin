@@ -84,9 +84,9 @@ impl Session {
         let Ok(rows) = tx_factory
             .run_user_read_pipelined(
                 user_principal,
-                "SELECT t.id, COALESCE(t.imap_name, t.name), t.parent_id, \
+                "SELECT t.id, COALESCE(NULLIF(t.imap_name, ''), t.name), t.parent_id, \
                  COALESCE((SELECT COUNT(*) FROM tags child WHERE child.parent_id = t.id \
-                           AND child.imap_expose = TRUE), 0)::bigint, t.tag_type \
+                           AND child.imap_expose = TRUE), 0)::bigint, COALESCE(t.tag_type, '') \
                  FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
                  WHERE m.user_id = $1 AND t.imap_expose = TRUE \
                  ORDER BY t.sort_order, t.name",
@@ -97,54 +97,82 @@ impl Session {
             self.reply(tag, "NO Server error");
             return;
         };
-        let mut paths: HashMap<i64, String> = HashMap::new();
+        // First collect all exposed tags so parent paths resolve cleanly even
+        // for top-level tags with NULL parent_id (#231) or when a child sorts
+        // before its parent.
+        struct TagEntry {
+            id: i64,
+            name: String,
+            parent_id: Option<i64>,
+            children: i64,
+            tag_type: String,
+        }
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut by_id: HashMap<i64, (String, Option<i64>)> = HashMap::with_capacity(rows.len());
         for row in &rows {
             let (Ok(id), Ok(name)) = (row.try_get::<_, i64>(0), row.try_get::<_, String>(1)) else {
                 self.reply(tag, "NO Server error");
                 return;
             };
-            // pgx cannot scan a NULL parent_id into int64: the scan fails at that
-            // column (id and name are already set, the later columns stay zero),
-            // Go ignores the error, handles this one row, and the failed scan
-            // has closed the rows, so the command ends with `NO Server error`.
-            let parent: Option<i64> = row.try_get(2).ok().flatten();
-            let scan_failed = parent.is_none();
-            let (children, tag_type): (i64, String) = if scan_failed {
-                (0, String::new())
-            } else {
-                (
-                    row.try_get(3).unwrap_or(0),
-                    row.try_get(4).unwrap_or_default(),
-                )
-            };
-            let visible = !(sub_only && !expose_all) || exposed.contains(&id);
-            if visible {
-                let parent = parent.unwrap_or(0);
-                let path = if parent == 0 {
-                    name.clone()
-                } else if let Some(prefix) = paths.get(&parent) {
-                    format!("{prefix}{separator}{name}")
+            let parent_id: Option<i64> = row.try_get(2).ok().flatten();
+            let children: i64 = row.try_get(3).unwrap_or(0);
+            let tag_type: String = row.try_get(4).unwrap_or_default();
+            by_id.insert(id, (name.clone(), parent_id));
+            entries.push(TagEntry {
+                id,
+                name,
+                parent_id,
+                children,
+                tag_type,
+            });
+        }
+        let mut paths: HashMap<i64, String> = HashMap::with_capacity(entries.len());
+        for entry in &entries {
+            let visible = !(sub_only && !expose_all) || exposed.contains(&entry.id);
+            if !visible {
+                continue;
+            }
+            let path = if let Some(pid) = entry.parent_id.filter(|&p| p > 0) {
+                if let Some(prefix) = paths.get(&pid) {
+                    format!("{prefix}{separator}{}", entry.name)
                 } else {
-                    name.clone()
-                };
-                paths.insert(id, path.clone());
-                let mut flags = String::from(if children > 0 {
-                    "\\HasChildren"
-                } else {
-                    "\\HasNoChildren"
-                });
-                if tag_type == "system" {
-                    flags.push_str(special_use(&name));
+                    // Walk ancestors with cycle guard when parent sorted later
+                    // or wasn't emitted directly.
+                    let mut chain = vec![entry.name.as_str()];
+                    let mut cur = Some(pid);
+                    let mut depth = 0usize;
+                    while let Some(id) = cur.filter(|&p| p > 0) {
+                        if depth >= 32 || id == entry.id {
+                            break;
+                        }
+                        depth += 1;
+                        if let Some((pname, grand)) = by_id.get(&id) {
+                            if !(sub_only && !expose_all) || exposed.contains(&id) {
+                                chain.push(pname.as_str());
+                                cur = *grand;
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    chain.reverse();
+                    chain.join(&separator)
                 }
-                // Go sends this through reply(line, ""): trailing space.
-                self.out.extend_from_slice(
-                    format!("* LIST ({flags}) \"{separator}\" \"{path}\" \r\n").as_bytes(),
-                );
+            } else {
+                entry.name.clone()
+            };
+            paths.insert(entry.id, path.clone());
+            let mut flags = String::from(if entry.children > 0 {
+                "\\HasChildren"
+            } else {
+                "\\HasNoChildren"
+            });
+            if entry.tag_type == "system" {
+                flags.push_str(special_use(&entry.name));
             }
-            if scan_failed {
-                self.reply(tag, "NO Server error");
-                return;
-            }
+            self.reply("*", &format!("LIST ({flags}) \"{separator}\" \"{path}\""));
         }
         self.reply(tag, "OK LIST completed");
     }
@@ -319,8 +347,7 @@ impl Session {
         }
         if equal_fold(&name, &self.selected) {
             self.reply("*", "OK [CLOSED] Previous mailbox closed");
-            self.selected.clear();
-            self.mailbox_id = 0;
+            self.reset_selected();
         }
         self.reply(tag, "OK DELETE completed");
     }
@@ -547,15 +574,18 @@ impl Session {
         self.audit("imap_expunge").await;
     }
 
-    /// CLOSE always succeeds at the protocol level, even on a read-only
-    /// selection (Go does not check it) and whatever the purge did; it writes no
-    /// audit row.
+    /// RFC 3501 §6.4.2 / RFC 9051 §6.4.2: expunges `\Deleted` messages only
+    /// when selected read-write (never after EXAMINE), writes `imap_close` audit
+    /// row on read-write close, and clears all selection state (#231).
     pub(crate) async fn close(&mut self, tag: &str) {
         if !self.selected_mailbox() {
             self.reply(tag, "NO No mailbox selected");
             return;
         }
-        let _ = self.purge_deleted(false).await;
+        if !self.read_only {
+            let _ = self.purge_deleted(false).await;
+            self.audit("imap_close").await;
+        }
         self.reply("*", "OK [CLOSED] Previous mailbox closed");
         self.reset_selected();
         self.reply(tag, "OK CLOSE completed");

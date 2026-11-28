@@ -6,7 +6,6 @@ import imaplib
 import json
 import sys
 
-imaplib.AllowedVersions = ("IMAP4REV2", "IMAP4REV1", "IMAP4")
 c = imaplib.IMAP4("127.0.0.1", int(sys.argv[1]))
 out = {}
 
