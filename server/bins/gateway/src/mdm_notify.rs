@@ -48,7 +48,7 @@ pub async fn run_until(
             "{}",
             serde_json::json!({
                 "level": "INFO",
-                "msg": "mam: device_policy notification subscription active (logged, not WS-pushed)",
+                "msg": "mam: device_policy notification observer inactive (no DB_DIRECT_DSN configured)",
             })
         );
         stop.await;

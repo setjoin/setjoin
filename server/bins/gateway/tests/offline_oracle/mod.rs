@@ -312,7 +312,9 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
             inner: OfflineRoute {
-                worker: ScopedExecutor::from_dsn_with(&effective_worker_dsn, if cut.is_some() && device_admin_write {1} else {4}, timeouts).map_err(|e|e.0)?,
+                worker: ScopedExecutor::from_dsn_with(&effective_worker_dsn, if cut.is_some() && device_admin_write {1} else {4}, timeouts)
+                    .map_err(|e| e.0)?
+                    .with_audit_keys("22".repeat(32), String::new()),
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),

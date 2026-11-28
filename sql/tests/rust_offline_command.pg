@@ -1,6 +1,6 @@
 -- External SQL boundary: existing authority, atomic evidence and caller user GUC preservation (#222).
 BEGIN;
-SELECT plan(17);
+SELECT plan(20);
 CREATE TEMP TABLE offline_fixture AS SELECT mk_account('rust-offline') AS mailbox;
 SELECT set_config('app.current_user_id',(SELECT user_id::text FROM account_scope((SELECT mailbox FROM offline_fixture))),true);
 CREATE TEMP TABLE offline_created AS SELECT rust_offline_command(
@@ -32,5 +32,14 @@ SELECT ok((SELECT wipe_acked_at IS NOT NULL FROM user_devices WHERE id=987011),'
 -- #440: an out-of-reach device (p_reach false or unknown) answers like a missing one.
 SELECT throws_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'wipe','{"id":987011}',false)$$,'BZ100','device 987011 not found','a foreign device cannot be wiped');
 SELECT throws_ok($$SELECT rust_offline_command(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}',NULL)$$,'BZ100','device 987011 not found','an unknown reach fails closed');
+-- Admin-write wrapper rejects non-device actions and enforces mam.write reach.
+SELECT throws_ok($$SELECT rust_offline_command_admin(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'toggle','{"enabled":false}')$$,'22023','invalid admin offline command action','admin wrapper refuses non-device actions');
+SELECT throws_ok($$SELECT rust_offline_command_admin(-1,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}')$$,'BZ100','device 987011 not found','admin wrapper refuses actor without mam.write reach');
+UPDATE user_devices SET offline_approval='pending' WHERE id=987011;
+INSERT INTO admin_role_groups(name, permissions) VALUES ('rust-offline-admin', ARRAY['mam.write']);
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by)
+SELECT current_setting('app.current_user_id')::bigint, id, current_setting('app.current_user_id')::bigint
+FROM admin_role_groups WHERE name = 'rust-offline-admin';
+SELECT lives_ok($$SELECT rust_offline_command_admin(current_setting('app.current_user_id')::bigint,(SELECT mailbox FROM offline_fixture),'approve','{"id":987011}')$$,'admin wrapper approves device when actor has mam.write reach');
 SELECT * FROM finish();
 ROLLBACK;

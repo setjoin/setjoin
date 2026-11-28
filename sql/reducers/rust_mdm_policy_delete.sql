@@ -8,6 +8,7 @@ DECLARE
  v_scope text;
  v_enabled boolean;
 BEGIN
+ PERFORM pg_advisory_xact_lock(hashtext('mdm_global_policy_delete'));
  SELECT COUNT(*) INTO v_n FROM mdm_policies WHERE scope_type = 'global' AND enabled;
  SELECT scope_type, enabled INTO v_scope, v_enabled FROM mdm_policies WHERE id = p_id FOR UPDATE;
  IF NOT FOUND THEN

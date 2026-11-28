@@ -1,7 +1,7 @@
 -- Device enrollment transition adapter (#217 / #435): preserves caller user GUC
 -- under FORCE RLS and enforces permission-aware reach.
 BEGIN;
-SELECT plan(10);
+SELECT plan(12);
 CREATE TEMP TABLE rust_enroll_fixture AS SELECT mk_account('rust-enroll') AS mailbox;
 SELECT set_config('app.current_user_id',
     (SELECT user_id::text FROM account_scope((SELECT mailbox FROM rust_enroll_fixture))), true);
@@ -35,5 +35,10 @@ SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.cur
 SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'unknown', NULL)$$,
     'BZ095', 'Device 980001 not found', 'an unknown reach fails closed');
 SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'approved', 'the refused transitions leave the device unchanged');
+-- Admin-write wrapper computes permission-aware reach inside the reducer.
+SELECT throws_ok($$SELECT rust_device_enroll_transition_admin(-1, 980001, 'revoked', 'no grant')$$,
+    'BZ095', 'Device 980001 not found', 'admin wrapper refuses actor without mam.write reach');
+SELECT is(rust_device_enroll_transition_admin(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'admin wrapper')->>'to_state',
+    'revoked', 'admin wrapper transitions device when actor has mam.write reach');
 SELECT * FROM finish();
 ROLLBACK;

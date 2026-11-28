@@ -30,7 +30,8 @@ CREATE OR REPLACE FUNCTION rust_device_enroll_transition_admin(
     p_device_id bigint,
     p_to_state text,
     p_reason text
-) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
 DECLARE
     v_in_scope boolean;
 BEGIN

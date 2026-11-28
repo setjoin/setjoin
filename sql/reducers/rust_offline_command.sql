@@ -78,10 +78,14 @@ CREATE OR REPLACE FUNCTION rust_offline_command_admin(
     p_mailbox_id bigint,
     p_action text,
     p_payload jsonb
-) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+) RETURNS text LANGUAGE plpgsql VOLATILE SECURITY INVOKER
+SET search_path = pg_catalog, public AS $$
 DECLARE
     v_reach boolean;
 BEGIN
+    IF p_action NOT IN ('approve','deny','revoke','wipe') THEN
+        RAISE EXCEPTION 'invalid admin offline command action' USING ERRCODE = '22023';
+    END IF;
     v_reach := COALESCE(
         public.admin_can_reach_perm(
             p_actor_user_id,

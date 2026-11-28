@@ -7,7 +7,7 @@ RETURNS bigint LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_key text; v_value text; v_count bigint;
 BEGIN
  FOR v_key, v_value IN
-  SELECT key, value FROM jsonb_each_text(COALESCE(p_policies,'{}'::jsonb)) ORDER BY key
+  SELECT key, value FROM jsonb_each_text(COALESCE(p_policies,'{}'::jsonb)) ORDER BY hashtext(key), key
  LOOP
   PERFORM pg_advisory_xact_lock(hashtext('mam_global_policy'), hashtext(v_key));
   UPDATE device_policy
