@@ -16,36 +16,19 @@ use setjoin_mail_security::sql as mailsec_sql;
 use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
 use sha2::{Digest, Sha256};
 
-/// How Go's handler wrote the answer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// `httputil.WriteJSON`: `application/json`.
-    Json,
-    /// `WriteHeader` before `Encode`: nothing sets a type, so net/http sniffs it.
-    Plain,
-    /// A reducer's jsonb written verbatim: JSON type, no trailing newline.
-    Raw,
-}
-
 struct Out<'a> {
     c: &'a RequestContext,
     id: &'a str,
     head: bool,
 }
 impl Out<'_> {
-    fn send(&self, body: String, status: u16, kind: Kind, etag: Option<&str>) -> Response<Body> {
+    fn send(&self, body: String, status: u16, etag: Option<&str>) -> Response<Body> {
         // net/http buffers 2 KiB of a handler's output; a larger single write is
         // flushed before the handler returns and sent chunked.
         let chunked = body.len() > 2048 && !self.head;
         let mut response =
             crate::jmap::reply::response(body, self.c.identity.proto, self.id.to_owned());
         *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-        if kind == Kind::Plain {
-            response.headers_mut().insert(
-                "content-type",
-                hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-        }
         if let Some(tag) = etag {
             if let Ok(v) = format!("\"{tag}\"").parse() {
                 response.headers_mut().insert("etag", v);
@@ -60,10 +43,10 @@ impl Out<'_> {
         response
     }
     fn json(&self, body: String, status: u16) -> Response<Body> {
-        self.send(body, status, Kind::Json, None)
+        self.send(body, status, None)
     }
     fn no_content(&self) -> Response<Body> {
-        let mut response = self.send(String::new(), 204, Kind::Json, None);
+        let mut response = self.send(String::new(), 204, None);
         response.headers_mut().remove("content-type");
         response
     }
@@ -252,7 +235,7 @@ pub(crate) async fn handle(
             let on = db::sender_control_on(factory).await.unwrap_or(false);
             if on {
                 match db::sender_list_read(factory, user).await {
-                    Ok(raw) => out.send(raw.body, 200, Kind::Raw, Some(&raw.generation)),
+                    Ok(raw) => out.send(raw.body, 200, Some(&raw.generation)),
                     Err(e) => classified(
                         e.sqlstate.as_deref().unwrap_or(""),
                         "sender list read failed",
@@ -283,9 +266,7 @@ pub(crate) async fn handle(
                 )
                 .await
                 {
-                    CommandOutcome::Committed(_) => {
-                        out.send("{\"status\":\"ok\"}\n".into(), 200, Kind::Plain, None)
-                    }
+                    CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
                     CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                     CommandOutcome::Unknown { operation } => unknown(operation),
                 };
@@ -331,7 +312,7 @@ pub(crate) async fn handle(
             .await
             {
                 CommandOutcome::Committed(raw) => {
-                    out.send(raw.body, 200, Kind::Raw, Some(&raw.generation))
+                    out.send(raw.body, 200, Some(&raw.generation))
                 }
                 CommandOutcome::RolledBack(e) => classified(
                     state(&e),
@@ -355,14 +336,12 @@ pub(crate) async fn handle(
                 return out.bare(400, "sender is required");
             }
             match db::never_block(factory, user, &body.sender, operation).await {
-                CommandOutcome::Committed(_) => out.send(
+                CommandOutcome::Committed(_) => out.json(
                     format!(
                         "{{\"list\":\"safe\",\"sender\":{},\"status\":\"ok\"}}\n",
                         setjoin_mail_security::s(&body.sender)
                     ),
                     200,
-                    Kind::Plain,
-                    None,
                 ),
                 CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                 CommandOutcome::Unknown { operation } => unknown(operation),
@@ -493,9 +472,7 @@ pub(crate) async fn handle(
                 return out.bare(400, "enabled is required");
             };
             match db::external_put(factory, user, enabled, operation).await {
-                CommandOutcome::Committed(_) => {
-                    out.send("{\"status\":\"ok\"}\n".into(), 200, Kind::Plain, None)
-                }
+                CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
                 CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }
@@ -556,5 +533,5 @@ pub(crate) async fn handle(
 /// `senderControlWrite`: ETag only when the reducer gave a generation, always 200.
 fn control_write(out: &Out<'_>, raw: db::Raw) -> Response<Body> {
     let tag = (!raw.generation.is_empty()).then_some(raw.generation.as_str());
-    out.send(raw.body, 200, Kind::Raw, tag)
+    out.send(raw.body, 200, tag)
 }

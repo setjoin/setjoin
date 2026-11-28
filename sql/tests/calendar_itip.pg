@@ -1,6 +1,6 @@
 -- pgTAP: calendar_itip.sql — iTIP RSVP + invitation processing with ownership checks
 BEGIN;
-SELECT plan(30);
+SELECT plan(33);
 
 -- Test data: organizer (user 4001, MAILBOX 6001) owns the calendar/event.
 -- DIVERGENT IDS (regression guard): user_id != mailbox_id, so an ownership predicate that
@@ -355,6 +355,35 @@ SELECT is(
   (SELECT jmap_state FROM calendar_events WHERE id = 6008),
   7::BIGINT,
   'counter does NOT bump the event jmap_state (non-mutating)');
+
+-- ============================================================
+-- Tests 31-33: multi-mailbox UID copies (#325) — when another mailbox holds a
+-- lower-id copy of the same UID, NULL-mailbox iMIP REPLY deterministically
+-- resolves the attendee's own mailbox copy instead of randomly picking the
+-- other owner's row and returning forbidden.
+-- ============================================================
+INSERT INTO calendar_events (id, calendar_id, uid, title, start_at, end_at, organizer_email, is_meeting)
+VALUES
+  (6011, 6002, 'evt-multi-owner', 'Other lower-id copy', now(), now() + '1h'::INTERVAL, 'organizer@external.test', TRUE),
+  (6012, 6001, 'evt-multi-owner', 'Org higher-id copy',  now(), now() + '1h'::INTERVAL, 'organizer@external.test', TRUE);
+
+INSERT INTO event_attendees (event_id, email, name, role, status)
+VALUES (6012, 'org@cal.test', 'Org', 'required', 'needs-action');
+
+SELECT is(
+  (SELECT (calendar_process_itip_reply('evt-multi-owner', 'org@cal.test', 'Org', 'accepted', 0, NULL))->>'eventId'),
+  '6012',
+  'iMIP REPLY selects the attendee-owned copy even when another mailbox holds a lower-id copy of the same UID');
+
+SELECT is(
+  (SELECT status FROM event_attendees WHERE event_id = 6012 AND email = 'org@cal.test'),
+  'accepted',
+  'iMIP REPLY updates the attendee-owned copy status to accepted');
+
+SELECT is(
+  (SELECT (calendar_process_itip_reply('evt-multi-owner', 'peer@cal-elsewhere.test', 'Elsewhere', 'accepted', 0, NULL))->>'type'),
+  'forbidden',
+  'iMIP REPLY by a user who owns no copy of the UID still returns forbidden');
 
 SELECT * FROM finish();
 ROLLBACK;

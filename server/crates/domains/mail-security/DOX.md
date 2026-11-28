@@ -44,10 +44,9 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `quarantine`
 
-- Both list handlers scan `timestamptz` into Go strings, which pgx cannot do in binary
-  format, so every row fails its `Scan` and is skipped: Go always answers `{"items":null}`
-  when the query runs. Rust still runs the query (`read_iterated`, Go's `Rows.Err`
-  blindness) so a database error keeps its 500; the response is the constant document.
+- Both list handlers format timestamps and nullable columns in SQL and return populated
+  `{"items":[...]}` arrays ordered by `quarantined_at DESC, id DESC` (#230; frozen Go's
+  pgx scan failure returned `{"items":null}`; negative user `offset` is clamped to 0).
 - `GET /quarantine/count` and `/admin/quarantine/stats` ignore scan errors (a failed read
   counts 0); stats renders sorted keys. Preview renders `fromAddr,html,quarantinedAt,subject`
   (UTC, seconds) and answers 404 for no row or any read error.
@@ -55,10 +54,11 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   receipted, ownership in the reducer's UPDATE WHERE): one transaction where Go commits the
   UPDATE and its follow-up separately (reviewed divergence record, fault-only). User release
   and admin release are identical in effect (`release_quarantine_tags`, one `tag:{mailbox}`
-  push). User reject soft-deletes; admin reject hard-deletes with the error swallowed, and
-  the quarantine row stays. Reject of an already-rejected row succeeds again (Go's WHERE only
-  excludes released rows). Statuses: user 403 "not found or already released|processed",
-  admin 404 "not found or already processed", bad id 400 "invalid id".
+  push). User reject enforces `rejected_at IS NULL` (already-rejected rows answer 403, #230)
+  and soft-deletes; admin reject hard-deletes and propagates DB errors (#230; a missing
+  message is a 0-row no-op, and the quarantine row stays). Statuses: user 403 "not found or
+  already released|processed", admin 404 "not found or already processed", bad id 400
+  "invalid id".
 - The planted `no-tenant-filter` family mutant is observational, as Platform's: it seeds an
   extra foreign row that an unfiltered query would surface and requires the golden to fail.
 
@@ -102,10 +102,11 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   BZ006/300/301/302/303/304 through the reducer problem projection (`WriteProblem`
   instance, `Content-Language`); reducer jsonb is written verbatim (no newline) with
   `ETag: "<generation>"`.
-- Go quirks mirrored: `WriteHeader(200)` before `Encode` leaves the type sniffed
-  (`text/plain; charset=utf-8`) for senders PUT, never-block and external PUT; the dashboard
-  scans several aggregates with ignored errors; `warn_color` NULL fails the whole domain
-  scan; `user_spam_model` disable of a missing user is Go's 500 (FK).
+- Post-Go fixes (#234): `PUT /settings/senders` (flag OFF), `POST /settings/senders/never-block`,
+  and `PUT /settings/external-sender` now serve `application/json` instead of sniffed `text/plain`;
+  `POST /report` runs in a mailbox-scoped transaction so it succeeds under `setjoin_app` FORCE RLS.
+  Remaining mirrored dashboard quirks: aggregates ignore errors; `warn_color` NULL fails the domain
+  scan; `user_spam_model` disable of a missing user is 500 (FK).
 - Divergences (`divergences.json`): a spam report emits `spam_train` where Go
   enqueues in process (the oracle asserts the notification and removes it from the golden);
   never-block and the report audit+lookup are atomic.
