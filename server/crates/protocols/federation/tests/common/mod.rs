@@ -1,5 +1,4 @@
 //! Shared fixtures: fixture identities, a scripted TLS peer and database access.
-#![allow(dead_code)]
 use setjoin_federation::trust::{provider, Identity};
 use std::{path::PathBuf, sync::Arc};
 use tokio_rustls::rustls::{
