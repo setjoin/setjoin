@@ -522,22 +522,16 @@ impl Inner {
                             .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
                     })
             } else {
-                None
-            };
-            let resolved = match resolved {
-                Some(pair) => Some(pair),
-                None => {
-                    let query = format!(
-                        "SELECT t.id, t.mailbox_id FROM {table} t JOIN mailboxes m ON m.id=t.mailbox_id WHERE m.user_id=$1 AND t.is_default=true ORDER BY t.id LIMIT 1"
-                    );
-                    db.query(&query, &[(&job.user_id, Type::INT8)])
-                        .await
-                        .ok()
-                        .and_then(|r| {
-                            r.first()
-                                .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
-                        })
-                }
+                let query = format!(
+                    "SELECT t.id, t.mailbox_id FROM {table} t JOIN mailboxes m ON m.id=t.mailbox_id WHERE m.user_id=$1 AND t.is_default=true ORDER BY t.id LIMIT 1"
+                );
+                db.query(&query, &[(&job.user_id, Type::INT8)])
+                    .await
+                    .ok()
+                    .and_then(|r| {
+                        r.first()
+                            .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+                    })
             };
             let Some((target, owner_mailbox)) = resolved else {
                 let err = format!(

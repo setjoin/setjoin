@@ -629,7 +629,10 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         Action::Cancel => {
                             if o.cancel_job(job).is_ok() {
                                 status_only(204)
-                            } else if matches!(status.as_str(), "pending" | "paused") {
+                            } else if !matches!(
+                                status.as_str(),
+                                "completed" | "cancelled" | "failed"
+                            ) {
                                 match o.orchestrate(job, "cancel", None).await {
                                     Ok(_) => status_only(204),
                                     Err(_) => problem(409, "job is not running"),

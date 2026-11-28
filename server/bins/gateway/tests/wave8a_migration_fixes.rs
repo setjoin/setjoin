@@ -957,3 +957,200 @@ async fn legacy_ics_and_vcf_imports_bump_state_and_emit_notifications() -> Resul
     cleanup_accounts(&owner, &[&acc], None, None, &[]).await?;
     result
 }
+
+/// Regression test for advisory lock teardown race on pause -> immediate resume:
+/// `run_job` must synchronously execute `pg_advisory_unlock` before removing `id`
+/// from `active` so a back-to-back `/resume` (whether racing inside `finalize_pause`
+/// or spawning a fresh task immediately after `active.remove`) never collides with
+/// the prior backend's lock and strands the job in `paused`.
+#[tokio::test]
+async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
+) -> Result<(), BoxError> {
+    let _g = SERIAL.lock().await;
+    let Some(db) = Db::for_case("wave8a-immediate-pause-resume") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let admin = fixture::account(&owner, "w8a-adm-pr").await?;
+    let target = fixture::account(&owner, "w8a-tgt-pr").await?;
+    let target_email: String = owner
+        .query_one("SELECT email FROM users WHERE id=$1", &[&target.user])
+        .await?
+        .get(0);
+    let role: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,ARRAY['mail.pipeline','domains.read'],NULL) RETURNING id",
+            &[&format!("w8a-role-pr-{}", admin.user)],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
+            &[&admin.user, &role],
+        )
+        .await?;
+    let saved_imap = owner
+        .query_opt(
+            "SELECT value::text, encrypted FROM system_config WHERE key='imap.defaults'",
+            &[],
+        )
+        .await?
+        .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)));
+    let prior_receipts: Vec<String> = owner
+        .query(
+            "SELECT operation_id::text FROM rust_operation_receipts WHERE family='F05'",
+            &[],
+        )
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+
+    let result = async {
+        let imap = FakeImap::start(
+            "127.0.0.1:0",
+            "alice",
+            "pw",
+            vec![folder(
+                "INBOX",
+                &["\\HasNoChildren"],
+                101,
+                vec![message(1, "rapid-pause-resume-msg", "body")],
+            )],
+        )
+        .await?;
+        let port = imap.address.port();
+        let profile = json!({
+            "host": "gofree-w8a-imap.test",
+            "port": port,
+            "tls_mode": "none",
+            "private_hosts": ["gofree-w8a-imap.test"],
+            "private_cidrs": ["172.17.0.0/16"],
+        })
+        .to_string();
+        owner
+            .execute(
+                "INSERT INTO system_config(key,value,encrypted) VALUES('imap.defaults',$1::text::jsonb,false) \
+                 ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value, encrypted=false",
+                &[&profile],
+            )
+            .await?;
+
+        let root = "22".repeat(32);
+        let orchestrator = Orchestrator::new(RunnerConfig {
+            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+                .with_audit_keys(root.clone(), String::new()),
+            store: Arc::new(MemStore),
+            root: root.clone(),
+            dialer: make_dialer(imap.address),
+            dispatcher: None,
+        });
+        let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
+        let worker = make_exec(&db.dsn)?;
+        let route = MigrationRoute {
+            exec,
+            worker: worker.clone(),
+            keys: Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+            encryption_key: root,
+            runner: Some(Runner {
+                orchestrator: orchestrator.clone(),
+                worker,
+            }),
+            public_host: "mail.test".into(),
+        };
+        let gw = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(route),
+        )?
+        .with_inventory(include_str!("../route-inventory.json"))?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gw.serve(listener));
+        let tok = admin_token(admin.user);
+        let start_body = json!({
+            "source_type": "imap",
+            "imap_host": "gofree-w8a-imap.test",
+            "imap_port": port,
+            "imap_ssl": false,
+            "targets": [{"source_email": "alice", "target_email": target_email, "password": "pw"}]
+        })
+        .to_string();
+
+        // Exercise both windows across 6 rapid iterations:
+        // - even rounds: fire `/resume` the instant `is_running` flips false (zero sleep,
+        //   spawning a fresh `run_job` immediately after `active.remove` — tests synchronous
+        //   `pg_advisory_unlock` ordering).
+        // - odd rounds: fire `/resume` immediately after `/pause` returns 202 (racing with
+        //   `finalize_pause` — tests `resume_requested` handoff + lease re-acquisition).
+        for round in 0..6 {
+            imap.hold_fetches();
+            let (st, resp) =
+                send(address, "POST", "/api/admin/migration/start", &tok, &start_body).await?;
+            assert_eq!(st, 201, "round {round} start failed: {resp}");
+            let job_id = serde_json::from_str::<Value>(&resp)?["ids"][0]
+                .as_i64()
+                .ok_or("missing job id")?;
+            if round == 0 {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    imap.state.reached_fetch.notified(),
+                )
+                .await
+                .map_err(|_| "job never reached fetch")?;
+            }
+            let (st, resp) = send(
+                address,
+                "POST",
+                &format!("/api/admin/migration/jobs/{job_id}/pause"),
+                &tok,
+                "",
+            )
+            .await?;
+            assert_eq!(st, 202, "round {round} pause failed: {resp}");
+
+            if round % 2 == 0 {
+                // Spin-yield until `active.remove(&job_id)` happens, then immediately resume
+                // with zero sleep so any async-drop lock lag would collide and strand the job.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while orchestrator.is_running(job_id) {
+                    if std::time::Instant::now() > deadline {
+                        return Err(format!("round {round} paused job stayed in active").into());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            imap.release();
+            let (st, resp) = send(
+                address,
+                "POST",
+                &format!("/api/admin/migration/jobs/{job_id}/resume"),
+                &tok,
+                "",
+            )
+            .await?;
+            assert_eq!(st, 202, "round {round} resume failed: {resp}");
+            wait_for_status(&owner, job_id, "completed").await?;
+        }
+
+        server.abort();
+        Ok::<(), BoxError>(())
+    }
+    .await;
+
+    cleanup_accounts(
+        &owner,
+        &[&admin, &target],
+        Some(role),
+        saved_imap,
+        &prior_receipts,
+    )
+    .await?;
+    result
+}

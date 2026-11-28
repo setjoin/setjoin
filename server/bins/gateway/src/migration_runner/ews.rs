@@ -256,7 +256,11 @@ impl EwsConnector {
             .iter()
             .filter_map(|v| v.to_str().ok())
             .flat_map(|v| v.split(','))
-            .find_map(|v| v.trim().strip_prefix(&format!("{scheme} ")))
+            .find_map(|v| {
+                let (tok, rest) = v.trim().split_once(char::is_whitespace)?;
+                let rest = rest.trim();
+                (tok.eq_ignore_ascii_case(scheme) && !rest.is_empty()).then_some(rest)
+            })
             .ok_or("NTLM challenge missing")?
             .to_owned();
         let _ = bounded(challenge, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
