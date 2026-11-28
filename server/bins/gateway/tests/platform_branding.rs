@@ -62,3 +62,144 @@ case!(set_just_under, "branding-set", "just-under");
 
 case!(get_status_mutant, "branding-get", "success-status-mutant");
 case!(set_status_mutant, "branding-set", "success-status-mutant");
+
+/// #243: `POST /admin/branding` must persist bare display names (e.g. `Acme`) and
+/// `brand_logo_url` as valid JSONB strings that round-trip via `GET /admin/branding`,
+/// and propagate database errors (e.g. NUL byte in text) as 500 instead of silently ignoring them.
+#[tokio::test]
+async fn bare_name_and_logo_persist_and_errors_propagate() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{platform_terms::PlatformTermsRoute, RouteTable};
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("branding-roundtrip-243") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let admin = fixture::account(&owner, "brand243-admin").await?;
+    let role = format!("brand243-role-{}", admin.user);
+    let perms = vec!["domains.read", "mail.pipeline"];
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &perms],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&admin.user, &role],
+        )
+        .await?;
+    owner
+        .batch_execute("DELETE FROM system_config WHERE key LIKE 'brand%'")
+        .await?;
+
+    let s3 = common::fake_upstream(|request| async move {
+        if request.method() == hyper::Method::GET
+            && request.uri().query().is_some_and(|q| q.contains("location"))
+        {
+            return hyper::Response::new(common::full(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>",
+            ));
+        }
+        let mut resp = hyper::Response::new(common::full(""));
+        resp.headers_mut().insert(
+            "etag",
+            "\"d41d8cd98f00b204e9800998ecf8427e\"".parse().unwrap(),
+        );
+        resp
+    })
+    .await;
+
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+    let worker = common::patient_exec(&db.dsn, 4)?;
+    let route =
+        PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+            .with_worker(worker)
+            .with_store(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(
+                &format!("http://{s3}"),
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?));
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(502)
+            .body(common::full("unexpected proxy"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let token = platform_oracle::admin_token(admin.user);
+
+    let boundary = "b243";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAcme\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"logo\"; filename=\"logo.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n\
+         --{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/branding")
+        .header("host", "mail.test")
+        .header("origin", "http://mail.test")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full(multipart))?;
+    let resp = common::send(gw, req).await;
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // Read back via GET /api/admin/branding.
+    let req = Request::builder()
+        .method("GET")
+        .uri("/api/admin/branding")
+        .header("host", "mail.test")
+        .header("origin", "http://mail.test")
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full(""))?;
+    let resp = common::send(gw, req).await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
+    assert_eq!(body["name"], serde_json::json!("Acme"));
+    assert_eq!(body["logoUrl"], serde_json::json!("/blob/branding/logo"));
+
+    // A DB write failure (literal NUL byte rejected by PostgreSQL text) must return 500, not 200.
+    let bad_multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nAcme\0bad\r\n\
+         --{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/admin/branding")
+        .header("host", "mail.test")
+        .header("origin", "http://mail.test")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full(bad_multipart))?;
+    let resp = common::send(gw, req).await;
+    assert_eq!(resp.status().as_u16(), 500);
+
+    owner
+        .batch_execute("DELETE FROM system_config WHERE key LIKE 'brand%'")
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&admin.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await?;
+    common::remove_blob_account(&owner, &admin).await?;
+    Ok(())
+}

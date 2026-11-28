@@ -23,7 +23,7 @@ pub async fn get(factory: &TxFactory, admin: &AdminPermissionProof) -> String {
     ))
 }
 
-/// One of the two upserts. The failure is returned for the caller to ignore.
+/// One of the two upserts, encoding `value` as a valid JSON string for `system_config.value`.
 pub async fn set(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -37,6 +37,7 @@ pub async fn set(
     } else {
         ("Brand logo URL", "brand_logo_url")
     };
+    let json_value = serde_json::to_string(value).expect("string serializes to json");
     let env = envelope(
         user.user(),
         user.generation(),
@@ -49,7 +50,7 @@ pub async fn set(
             &env,
             deadline(),
             &sql::BRANDING_SET,
-            &[&name, &value, &description],
+            &[&name, &json_value, &description],
             Some(command("branding_set")),
             |_| Ok(()),
         )

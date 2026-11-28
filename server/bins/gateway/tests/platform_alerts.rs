@@ -235,3 +235,96 @@ case!(
     "alerts-config-set",
     "success-status-mutant"
 );
+
+/// #243: `POST /admin/alerts/ack`, `POST /admin/alerts/unsuppress` (64 KiB cap), and
+/// `PUT /admin/alerts/config` (1 MiB cap) must reject oversized request bodies with 400.
+#[tokio::test]
+async fn oversize_bodies_rejected_for_ack_unsuppress_and_set_config() -> Result<(), common::BoxError>
+{
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{platform_terms::PlatformTermsRoute, RouteTable};
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("alerts-body-caps-243") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let admin = fixture::account(&owner, "alert243-admin").await?;
+    let role = format!("alert243-role-{}", admin.user);
+    let perms = vec!["security.write"];
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &perms],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&admin.user, &role],
+        )
+        .await?;
+
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+    let worker = common::patient_exec(&db.dsn, 4)?;
+    let route =
+        PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
+            .with_worker(worker);
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(502)
+            .body(common::full("unexpected proxy"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
+    let token = platform_oracle::admin_token(admin.user);
+
+    let big_action = format!("{{\"checkName\":\"{}\"}}", "x".repeat((64 << 10) + 64));
+    for uri in ["/api/admin/alerts/ack", "/api/admin/alerts/unsuppress"] {
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(big_action.clone()))?;
+        let resp = common::send(gw, req).await;
+        assert_eq!(
+            resp.status().as_u16(),
+            400,
+            "{uri} must reject >64 KiB body"
+        );
+    }
+
+    let big_cfg = format!("{{\"hc_oversize\":\"{}\"}}", "x".repeat((1 << 20) + 64));
+    let req = Request::builder()
+        .method("PUT")
+        .uri("/api/admin/alerts/config")
+        .header("host", "mail.test")
+        .header("origin", "http://mail.test")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {token}"))
+        .body(common::full(big_cfg))?;
+    let resp = common::send(gw, req).await;
+    assert_eq!(
+        resp.status().as_u16(),
+        400,
+        "PUT /api/admin/alerts/config must reject >1 MiB body"
+    );
+
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&admin.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await?;
+    common::remove_blob_account(&owner, &admin).await?;
+    Ok(())
+}
