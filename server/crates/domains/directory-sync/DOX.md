@@ -35,31 +35,35 @@ Domain scope 0 is global. Sync log is global-only (scoped admins get `[]`).
 
 ## Writes
 
-Conflict resolution is Go's one `UPDATE ... sync_conflicts` (no audit, no state
-bump, no notify), so each is one Rust statement with the foundation receipt
-(`F02`); rows affected select 204 or 404. Field policy keeps Go's `admin_can_reach`
-pre-check and repeats it inside the write statement (R3); Go ignores the write's
-error and still answers 204, and so does Rust. `POST /admin/ad/principal` calls the
-existing `ad_principal_set` reducer unchanged after Go's reach and old-principal
-reads; its user-row lock, live permission recheck, audit and `admin:alert`
-notify commit in the reducer. No new reducer or SQL migration exists.
-Unknown commit outcomes answer 503 with `X-Operation-ID`.
+Conflict resolution updates `sync_conflicts` (setting `resolved_by` to the actor) and
+writes a core audit row (`ad_conflict_resolve` / `ad_conflict_resolve_all`) atomically in
+one CTE statement with the foundation receipt (`F02`); rows affected select 204 or 404
+(#157). Field policy keeps `admin_can_reach_perm` as a pre-check and repeats it inside
+the write statement (R3), records `set_by` on upsert, writes a core audit row
+(`ad_field_policy_set` / `ad_field_policy_clear`) atomically, and answers 500 on write
+failure (#157). `POST /admin/ad/principal` calls the existing `ad_principal_set` reducer
+unchanged after reach and old-principal reads; its user-row lock, live permission recheck,
+audit and `admin:alert` notify commit in the reducer. Unknown commit outcomes answer 503
+with `X-Operation-ID`.
 
-## Go behaviors preserved on purpose
+## Post-Go fixes & preserved contracts
 
-`GET /admin/ad/field-policy` has no reach or domain check in Go: any caller with
-an Auth-console permission reads any user's policy (recorded as `scoped-foreign`).
-Parity first; a fix needs its own ticket. Config values: encrypted rows or `*_enc`
-keys show `[ENCRYPTED]`, JSON strings are unwrapped, `null` becomes an empty
-string and other JSON keeps its jsonb text. `limit` and `user_id` parse as Go's
-`Atoi`/`ParseInt` with the error ignored (syntax error 0, range saturates).
+Config values: encrypted rows or `*_enc` keys show `[ENCRYPTED]`, JSON strings are
+unwrapped, `null` becomes an empty string and other JSON keeps its jsonb text. Config
+prefix reads escape SQL wildcards (`LIKE 'ad\_sync\_%' ESCAPE '\'`, `LIKE 'ldap\_sync\_%'
+ESCAPE '\'`), excluding unrelated keys such as `enable_%_reset` (#159). Conflict list
+orders by `detected_at DESC, id DESC` (#159). Sync-log `limit` requires `1..=200` when
+supplied and `field-policy` `user_id` requires a positive `i64`; invalid or overflowing
+values answer 400 (#159).
 
 ## Divergences
 
-No golden-visible divergence is accepted: `tests/conformance/directory-sync/divergences.json`
-is empty. Two limits are not oracle-visible: Go reads these three JSON bodies without a
-size cap (Rust bounds them at 8 MiB and answers `400 invalid JSON` beyond it), and a lost
-commit acknowledgement answers 503 with `X-Operation-ID` under the foundation receipt rule.
+Reviewed divergences live in `tests/conformance/directory-sync/divergences.json`
+(`#376` field-policy reach, `#157` error surfacing + `set_by`/`resolved_by`/audit, `#159`
+escaped config LIKE + conflict order + strict query parsing, `#186` catalog boot isolation
++ failure timestamps). Two additional limits are not oracle-visible: Rust bounds JSON
+bodies at 8 MiB (`400 invalid JSON` beyond it), and a lost commit acknowledgement answers
+503 with `X-Operation-ID` under the foundation receipt rule.
 
 ## Oracle
 
@@ -168,8 +172,7 @@ State: nothing cached. `AdRuntime::reload` is Go's `ReloadConfig` on demand: not
 no worker; no `ad_sync_%` rows means the worker `NewADHandler` builds from `AD_SYNC_*`
 (domain, bind DN, password, host, interval); a row set without `ad_sync_domain` means no
 worker; discovery failure means no worker plus an error (`PUT config` answers `500 saved AD
-config but could not activate it`). The key pattern is `LIKE 'ad_sync_%'`, underscores as
-wildcards, as Go (#377). Enabled is Go's resolved `feature.ad_sync`, which `main.go` pins to
+config but could not activate it`). The key pattern is `LIKE 'ad\_sync\_%' ESCAPE '\'` (#159; underscores escaped). Enabled is Go's resolved `feature.ad_sync`, which `main.go` pins to
 `ad.sync_enabled` (env `AD_SYNC_ENABLED`) so the database toggle never matters.
 The gateway resolves YAML/environment before wiring it (#414), and keeps disabled
 handlers native; their worker is absent, as in Go.
@@ -214,9 +217,7 @@ Owner-approved security fix 2026-11-05 (divergence record:
 `tests/conformance/directory-sync/divergences.json`). `GET /admin/ad/field-policy` answers
 403 `target user not within your administrative scope` unless `admin_can_reach(actor,
 user)`; the SELECT repeats the predicate. The AD conflict list, resolve-one and resolve-all use the permission-aware reach (`admin_can_reach_perm` over
-`identity.write`/Auth-console permissions) instead of the domain of the MIN grant. `SetFieldPolicy` already repeated it in its
-statement; its silent 204 on a failed write and the missing `set_by`/audit rows are
-functional findings left as in Go. Test: `bins/gateway/tests/secfix4.rs`; mutant
+`identity.write`/Auth-console permissions) instead of the domain of the MIN grant. `SetFieldPolicy` already repeated it in its statement; `#157` subsequently fixed its silent 204 on write error and added `set_by`/`resolved_by` and core audit rows. Test: `bins/gateway/tests/secfix4.rs`; mutant
 `fieldpolicy-get-foreign`.
 
 Security (#390, owner-approved 2026-11-05): SCIM group member writes (`scim_apply_group_members`, `scim_remove_group_members`) run on the worker credential (`ScimRoute::member_pool`); on the request pool they failed under the RLS-bound role. Goldens `groups-*-rls-members` re-baselined; mutant `scim-members-request-pool`.
