@@ -10,7 +10,7 @@ use super::ldap_engine::Res;
 use super::ldap_normalized::{sync_with, Connector, Object};
 use super::ldap_runtime::{load_env_codec, read_prefixed};
 use super::log_warn_ad as log_warn;
-use setjoin_config_secret::ConfigSecretCodec;
+use setjoin_config_secret::{is_config_secret_envelope, ConfigSecretCodec};
 use setjoin_directory_sync::ad::client::{AdClient, AdUser, SrvResolver, SystemResolver};
 use setjoin_directory_sync::ldap::{atoi_lenient, new_uuid, SyncResult};
 use setjoin_pg::workers::WorkerDatabase;
@@ -81,6 +81,30 @@ pub struct AdRuntime {
     pub cycles: std::sync::atomic::AtomicU64,
 }
 
+/// Decrypt an env `AD_SYNC_PASSWORD_ENC` value when it holds a sealed `EK01` config-secret
+/// envelope (#183). Fails closed if sealed and the codec is absent or decryption fails so
+/// ciphertext is never sent as an LDAP bind password; unsealed plaintext env values pass
+/// through for local/dev configs.
+pub(crate) fn decrypt_env_password(raw: &str, codec: Option<&ConfigSecretCodec>) -> Res<String> {
+    if raw.is_empty() || !is_config_secret_envelope(raw.as_bytes()) {
+        return Ok(raw.to_owned());
+    }
+    let codec = codec.ok_or_else(|| {
+        "decrypt env AD_SYNC_PASSWORD_ENC: config secret codec is not configured".to_owned()
+    })?;
+    let plain = String::from_utf8(
+        codec
+            .decrypt("ad_sync_password_enc", raw.as_bytes())
+            .map_err(|e| format!("decrypt env AD_SYNC_PASSWORD_ENC: {e}"))?,
+    )
+    .map_err(|e| format!("decrypt env AD_SYNC_PASSWORD_ENC: {e}"))?;
+    if let Ok(serde_json::Value::String(text)) = serde_json::from_str::<serde_json::Value>(&plain) {
+        Ok(text)
+    } else {
+        Ok(plain)
+    }
+}
+
 impl AdRuntime {
     /// Secrets keyed from the process environment, the system resolver, and the
     /// startup settings from `AD_SYNC_*`.
@@ -140,19 +164,20 @@ impl AdRuntime {
             return Ok(None);
         }
         let codec = self.codec().await;
-        // `LIKE 'ad_sync_%'`: the underscores are wildcards, as in Go (#377).
         let (domain, bind_dn, password, host, interval) =
-            match read_prefixed(&self.db, &codec, "ad_sync_%").await? {
+            match read_prefixed(&self.db, &codec, "ad_sync_").await? {
                 None => {
-                    // Go keeps the worker `NewADHandler` built from the environment.
+                    // Fall back to startup env AD_SYNC_* settings, decrypting AD_SYNC_PASSWORD_ENC
+                    // when sealed (#183).
                     let e = &self.env;
                     if e.domain.is_empty() {
                         return Ok(None);
                     }
+                    let password = decrypt_env_password(&e.password_enc, codec.as_deref())?;
                     (
                         e.domain.clone(),
                         e.bind_dn.clone(),
-                        e.password_enc.clone(),
+                        password,
                         e.ldap_host.clone(),
                         e.interval_min,
                     )
@@ -250,7 +275,7 @@ impl AdWorker {
     }
 }
 
-/// `ad.normalizedConnector`: usn cursor, no preflight, duplicates not rejected.
+/// `ad.normalizedConnector`: usn cursor, no preflight, duplicate GUIDs rejected before batch begin (#183).
 pub struct AdConnector<'a>(pub &'a AdWorker);
 
 impl Connector for AdConnector<'_> {
@@ -258,7 +283,7 @@ impl Connector for AdConnector<'_> {
         "AD"
     }
     fn forbid_duplicates(&self) -> bool {
-        false
+        true
     }
     fn decode_cursor(&self, committed: &str) -> Res<String> {
         if committed.is_empty() {
@@ -313,5 +338,73 @@ impl Connector for AdConnector<'_> {
             })
             .collect();
         Ok((objects, after.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_config_secret::{ConfigSecretCodec, ConfigSecretKeyring, CryptoProfile};
+    use std::collections::BTreeMap;
+
+    fn test_codec() -> ConfigSecretCodec {
+        ConfigSecretCodec::new(ConfigSecretKeyring {
+            deployment_id: "deployment-test".into(),
+            active_version: 1,
+            active_key: b"0123456789abcdef0123456789abcdef".to_vec(),
+            active_profile: CryptoProfile::Standard,
+            retiring_keys: BTreeMap::new(),
+        })
+        .expect("codec")
+    }
+
+    #[test]
+    fn decrypt_env_password_decrypts_ek01_and_fails_closed_without_codec_183() {
+        let codec = test_codec();
+        let sealed = String::from_utf8(
+            codec
+                .encrypt("ad_sync_password_enc", br#""s3cr3t-bind-pw""#)
+                .expect("seal"),
+        )
+        .expect("utf8");
+        assert!(is_config_secret_envelope(sealed.as_bytes()));
+
+        assert_eq!(
+            decrypt_env_password(&sealed, Some(&codec)).expect("decrypt"),
+            "s3cr3t-bind-pw"
+        );
+        // Missing codec fails closed instead of binding with ciphertext.
+        assert!(decrypt_env_password(&sealed, None).is_err());
+        // Tampered envelope fails closed.
+        let tampered = sealed.replacen("\"ciphertext\":\"", "\"ciphertext\":\"AA", 1);
+        assert!(decrypt_env_password(&tampered, Some(&codec)).is_err());
+        // Plaintext env value passes through for local dev.
+        assert_eq!(
+            decrypt_env_password("plain-dev-pw", None).expect("plain"),
+            "plain-dev-pw"
+        );
+    }
+
+    #[test]
+    fn ad_connector_forbids_duplicate_guids_183() {
+        let client = AdClient::configured(&setjoin_directory_sync::ad::client::ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 636,
+            transport: "ldaps".into(),
+            base_dn: "DC=ad,DC=test".into(),
+            bind_dn: String::new(),
+            password: String::new(),
+            subject_attribute: "objectGUID".into(),
+            user_filter: String::new(),
+        })
+        .expect("client");
+        let worker = AdWorker {
+            client,
+            db: WorkerDatabase::new("postgres://localhost/mailserver_test").expect("db"),
+            interval_min: 15,
+            instance: "00000000-0000-0000-0000-000000000001".into(),
+            source_key: SOURCE_KEY.into(),
+        };
+        assert!(AdConnector(&worker).forbid_duplicates());
     }
 }

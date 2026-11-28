@@ -824,5 +824,77 @@
     "issue": "#511",
     "reviewer": "owner 2026-11-05",
     "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-dup-on.json",
+    "sha256": "99551997282ff5baae2976e8d85df3e8df7c175c850bb3435246e03a5ca2faa9",
+    "expectation": "security/policies-create-dup-on.json",
+    "reason": "post-Go fix 2026-11-28 (#249: duplicate active policy priority SQLSTATE 23505 maps to 409 Conflict instead of 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-dup-on-row-effects.json",
+    "sha256": "562e85acb1e7cbe491a54fad4a2f4691e0353157f3acbeda04a20f567cdee489",
+    "expectation": "security/policies-create-dup-on-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: duplicate active policy priority SQLSTATE 23505 maps to 409 Conflict instead of 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-big-priority.json",
+    "sha256": "b244a6ca92d376b82b82bf33b3d9794e3c0045168ed3890834108a3b6719825b",
+    "expectation": "security/policies-create-big-priority.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-big-priority-row-effects.json",
+    "sha256": "5f24757fa47321a47cdfbf0dbdf44bbf1a412d91ff152fb4f32f561226dce76f",
+    "expectation": "security/policies-create-big-priority-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-null-docs.json",
+    "sha256": "42341499191babee8687151e0d95f6c3405bd42c9a118932da1a3d74b949b872",
+    "expectation": "security/policies-create-null-docs.json",
+    "reason": "post-Go fix 2026-11-28 (#249: explicit JSON null conditions/actions are rejected with 400 Bad Request instead of failing DB CHECK with 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-null-docs-row-effects.json",
+    "sha256": "bff5fcffc81e0331a3849b7b74e7f2400777fa2ae82586d1097dd65939876b10",
+    "expectation": "security/policies-create-null-docs-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: explicit JSON null conditions/actions are rejected with 400 Bad Request instead of failing DB CHECK with 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-update-big-priority.json",
+    "sha256": "6686a076bf7a2b8e2711938b12fa30ddce0b2be1248c979578fddec11648ce8d",
+    "expectation": "security/policies-update-big-priority.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority on update is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-update-big-priority-row-effects.json",
+    "sha256": "34b3b5ef606203d3d9684797f425c02dbf138e96af6966c188548f7fb6be7493",
+    "expectation": "security/policies-update-big-priority-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority on update is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
   }
 ]

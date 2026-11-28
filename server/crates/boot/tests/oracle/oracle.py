@@ -109,6 +109,8 @@ def observe(case, binary, go):
             elif state == "symlink":
                 (path / "victim").write_text("victim\n")
                 config.symlink_to(path / "victim")
+                if hasattr(os, "lchmod"):
+                    os.lchmod(config, 0o777)
             elif state == "directory":
                 config.mkdir()
             elif state in ("empty-wide", "content-wide", "empty-private"):
@@ -226,6 +228,8 @@ def observe(case, binary, go):
                         der = base64.urlsafe_b64decode(fields["VAPID_PRIVATE_KEY"] + "==")
                         assert len(der) == 121, "VAPID must retain Go's SEC1 format"
                         checked = subprocess.run(["openssl", "ec", "-inform", "DER", "-check", "-noout"], input=der, capture_output=True, timeout=5)
+                        if checked.returncode != 0 and (b"unknown option" in checked.stderr or b"usage: ec" in checked.stderr):
+                            checked = subprocess.run(["openssl", "ec", "-inform", "DER", "-noout"], input=der, capture_output=True, timeout=5)
                         assert checked.returncode == 0, "generated VAPID key is invalid"
                         params = subprocess.run(["openssl", "ec", "-inform", "DER", "-param_out", "-outform", "DER"], input=der, capture_output=True, timeout=5)
                         assert params.returncode == 0 and params.stdout.hex() == "06082a8648ce3d030107", "VAPID curve must be P-256"
@@ -309,6 +313,54 @@ def assert_partition_ddl_denied_divergence(actual):
     assert actual["storage"] == [], actual
 
 
+def normalize_post_go_297(case_id, observed, expected):
+    """Recorded #297 post-Go fixes (keep immutable frozen-Go goldens.json untouched):
+    1. Fatal startup refusals now exit 1 instead of frozen Go's exit 0.
+    2. Stale multipart cleanup aborts only stale upload IDs (never re-lists by key
+       or aborts fresh upload IDs sharing the same key).
+    3. Generated config.env preserves the active DB_ENCRYPTION_KEY so reloading it
+       on the next boot succeeds instead of refusing to start."""
+    out = normalize_wave19_divergence(observed, expected)
+    expected_events = expected.get("events", [])
+
+    # 1. Fatal boot refusal exit code: Go returned 0 after logging a non-geoip ERROR without
+    # completing boot; Rust exits 1. (GeoIP ERROR lines are non-fatal.)
+    has_fatal_error = any(
+        lvl == "ERROR" and not msg.startswith("geoip: ")
+        for lvl, msg in expected_events
+    )
+    if expected.get("exit") == 0 and has_fatal_error and ["INFO", "server boot checks completed"] not in expected_events:
+        assert out["exit"] == 1, f"{case_id}: expected fatal boot refusal exit 1, got {out}"
+        out["exit"] = 0
+
+    # 2. Stale upload abort: no redundant prefix re-list and never abort fresh upload IDs.
+    if case_id == "stale-and-fresh-same-key":
+        aborts = [c["upload_id"] for c in out["storage"] if c["operation"] == "abort"]
+        assert aborts == ["id-same-2000"], f"{case_id}: expected only stale upload aborted, got {aborts}"
+        assert not any("prefix" in c for c in out["storage"]), f"{case_id}: unexpected prefix re-list: {out['storage']}"
+        out["storage"] = expected["storage"]
+    elif case_id in ("stale-upload-abort", "stale-abort-denied"):
+        aborts = [c["upload_id"] for c in out["storage"] if c["operation"] == "abort"]
+        assert aborts == ["id-old-2000"], f"{case_id}: expected id-old-2000 abort, got {aborts}"
+        assert not any("prefix" in c for c in out["storage"]), f"{case_id}: unexpected prefix re-list: {out['storage']}"
+        out["storage"] = expected["storage"]
+
+    return out
+
+
+def assert_generated_key_reload_297(actual):
+    """Recorded #297 post-Go fix: `generated-file-key-reload-refuses-old-envelopes`
+    generates config.env on boot 1 and reloads it on boot 2. Because generated
+    config.env now preserves the active DB_ENCRYPTION_KEY, boot 2 succeeds (exit 0)
+    with both boots completing cleanly and the sealed envelope intact."""
+    assert actual["exit"] == 0, actual
+    assert actual["file"]["content"] == "generated", actual
+    assert actual["file"]["idempotent"] is True, actual
+    completed = [e for e in actual["events"] if e == ["INFO", "server boot checks completed"]]
+    assert len(completed) == 2, actual
+    assert actual["database"] == {"encrypted": True, "format": "setjoin-config-secret"}, actual
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["record", "replay"])
@@ -329,8 +381,10 @@ def main():
             goldens[case["id"]] = actual
         elif case["id"] == "partition-ddl-denied-go-warns":
             assert_partition_ddl_denied_divergence(actual)
+        elif case["id"] == "generated-file-key-reload-refuses-old-envelopes":
+            assert_generated_key_reload_297(actual)
         else:
-            comparable = normalize_wave19_divergence(actual, goldens[case["id"]])
+            comparable = normalize_post_go_297(case["id"], actual, goldens[case["id"]])
             assert comparable == goldens[case["id"]], (
                 f"{case['id']}\nexpected: {json.dumps(goldens[case['id']], indent=2)}\n"
                 f"actual: {json.dumps(comparable, indent=2)}"

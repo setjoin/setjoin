@@ -530,6 +530,19 @@ mod tests {
         assert_eq!(go_g(0.00001), "1e-05");
         assert_eq!(go_g(0.0001), "0.0001");
     }
+
+    #[test]
+    fn multi_fault_document_reports_deterministic_sorted_order_249() {
+        let doc = r#"{"z_unknown":1,"a_unknown":2,"client_type":"bogus"}"#;
+        let first = check(doc, "{}").unwrap_err();
+        assert!(
+            first.contains("key=a_unknown"),
+            "expected lexicographically first faulty key a_unknown, got {first}"
+        );
+        for _ in 0..16 {
+            assert_eq!(check(doc, "{}").unwrap_err(), first);
+        }
+    }
 }
 
 pub mod eval;

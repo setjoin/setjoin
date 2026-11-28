@@ -257,28 +257,12 @@ impl Store {
                 if initiated >= cutoff {
                     continue;
                 }
-                // Go RemoveIncompleteUpload finds ALL IDs for this exact key,
-                // including recent ones. Preserve that frozen behavior.
-                let removal = async {
-                    let matches = bucket
-                        .list_multiparts_uploads(Some(&upload.key), None)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    for page in matches {
-                        for item in page
-                            .uploads
-                            .into_iter()
-                            .filter(|item| item.key == upload.key)
-                        {
-                            bucket
-                                .abort_upload(&item.key, &item.id)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        }
-                    }
-                    Ok::<_, String>(())
-                }
-                .await;
+                // Issue #297: abort ONLY this stale upload ID; never re-list by
+                // key and abort concurrent fresh upload IDs sharing the same key.
+                let removal = bucket
+                    .abort_upload(&upload.key, &upload.id)
+                    .await
+                    .map_err(|e| e.to_string());
                 if removal.is_err() {
                     crate::log("WARN", "failed to abort stale multipart upload");
                     continue;

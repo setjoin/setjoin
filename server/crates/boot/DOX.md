@@ -27,18 +27,18 @@ existing reducers. Config upgrades lock Go's candidate rows, authenticate all
 existing envelopes before writes, seal through `setjoin-config-secret`, and
 apply the batch through a reducer. A failed batch rolls back.
 
-Parity: schema/RLS/config.env/EK01 errors exit 1. Partition/recovery/WORM and
-security-seed errors return from Go's runGateway with exit **0**, after logging;
-this defect is preserved. Stale-upload listing, individual abort, MinIO ping,
-health recording and recovery-report errors warn/log and continue. GeoIP
-failures leave country resolution unarmed, including with country blocking
-configured; they do not refuse boot. Cache input requires the pin even when
-already present; operator files require schema and any configured pin.
-S3 discovers and caches the bucket region before signing bucket operations,
-including Go's empty/`EU` location aliases. Partition DDL errors swallowed by
-the existing reducer remain warnings. Fresh `config.env` keys are generated
-independently of this process's configured keys, as in Go; the corpus preserves
-the resulting next-boot envelope refusal when that generated file is loaded.
+Post-Go fixes (#297): fatal boot refusals (DB pools, S3 init, partition ensure, startup
+recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)
+all exit **1** (never 0). Stale multipart cleanup aborts only each stale upload's specific
+`upload_id` without re-listing or aborting fresher concurrent uploads for the same key.
+`create_monthly_partitions` keeps per-table isolation for known benign conditions
+(`duplicate_table`, `lock_not_available`, `check_violation` on DEFAULT-backed parents) and
+raises on non-benign DDL errors (such as `42501` insufficient privilege). `secrets::bootstrap`
+preserves an active env `DB_ENCRYPTION_KEY` when generating `config.env`, and `upgrade::run`
+uses the freshly generated key when `DB_ENCRYPTION_KEY` is unset so next-boot reloads succeed.
+Non-fatal warnings (stale-upload listing/abort, MinIO ping, health recording, recovery-report
+mail, GeoIP failures) still log and continue. `tests/oracle/oracle.py` keeps immutable
+`goldens.json` intact while strictly asserting `#297` post-Go contracts.
 
 Verification: `cargo test --locked -p setjoin-boot --test recorded --
 --test-threads=1`, gateway `--test boot`, and pgTAP

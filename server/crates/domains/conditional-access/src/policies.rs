@@ -26,6 +26,13 @@ pub fn project(error: &StatementFailure) -> Projected {
             detail: text(&error.hint),
         };
     }
+    // #249: unique priority constraint on active policies (`23505`) is a 409 Conflict, not 500.
+    if code == "23505" {
+        return Projected {
+            status: 409,
+            detail: "another active policy already uses this priority".into(),
+        };
+    }
     let status = match code {
         "BZ080" | "BZ087" | "BZ093" | "BZ095" => 409,
         "BZ081" | "BZ086" | "BZ091" => 404,
@@ -634,12 +641,17 @@ mod tests {
             ("BZ087", 409),
             ("BZ098", 400),
             ("23514", 400),
+            ("23505", 409),
         ] {
             assert_eq!(
                 project(&failure(code, Some("do this"), "msg")).status,
                 status
             );
         }
+        assert_eq!(
+            project(&failure("23505", None, "duplicate key value")).detail,
+            "another active policy already uses this priority"
+        );
         assert_eq!(
             project(&failure("BZ087", Some("do this"), "msg")).detail,
             "do this"

@@ -92,7 +92,7 @@ pub async fn run_for_subsystems(
     }
     let db = connect(&dsn)
         .await
-        .map_err(|_| refuse(0, "database pool failed"))?;
+        .map_err(|_| refuse(1, "database pool failed"))?;
     let raw_worker_dsn = std::env::var("DB_WORKER_DSN")
         .ok()
         .filter(|s| !s.is_empty());
@@ -101,7 +101,7 @@ pub async fn run_for_subsystems(
         Some(
             connect(&worker_dsn)
                 .await
-                .map_err(|_| refuse(0, "worker database pool failed"))?,
+                .map_err(|_| refuse(1, "worker database pool failed"))?,
         )
     } else {
         None
@@ -112,7 +112,7 @@ pub async fn run_for_subsystems(
         Some(
             connect(&owner_dsn)
                 .await
-                .map_err(|_| refuse(0, "owner database pool failed"))?,
+                .map_err(|_| refuse(1, "owner database pool failed"))?,
         )
     } else {
         None
@@ -145,7 +145,7 @@ pub async fn run_for_subsystems(
     let store = if subsystems.workers || subsystems.http {
         Some(
             storage::Store::from_env()
-                .map_err(|_| refuse(0, "object storage client init failed"))?,
+                .map_err(|_| refuse(1, "object storage client init failed"))?,
         )
     } else {
         None
@@ -161,7 +161,7 @@ pub async fn run_for_subsystems(
         {
             log("ERROR", "startup: create_monthly_partitions failed — audit/auth inserts will hard-fail once a month boundary passes without its partition");
             return Err(refuse(
-                0,
+                1,
                 "monthly partition ensure failed — refusing to start",
             ));
         }
@@ -174,7 +174,7 @@ pub async fn run_for_subsystems(
         let recovered = worker
             .query("SELECT startup_recovery()::text", &[])
             .await
-            .map_err(|_| refuse(0, "database startup recovery failed — refusing to start"))?;
+            .map_err(|_| refuse(1, "database startup recovery failed — refusing to start"))?;
         log("INFO", "database startup recovery completed");
         report(worker, &recovered[0].get::<_, String>(0)).await;
     }
@@ -184,7 +184,7 @@ pub async fn run_for_subsystems(
             store
                 .ensure_worm_bucket()
                 .await
-                .map_err(|_| refuse(0, "WORM bucket bootstrap failed — refusing to start"))?;
+                .map_err(|_| refuse(1, "WORM bucket bootstrap failed — refusing to start"))?;
         }
         if store.abort_stale().await.is_err() {
             log("WARN", "startup: stale multipart abort encountered errors");
@@ -195,32 +195,34 @@ pub async fn run_for_subsystems(
         } else {
             let raw_days = env_last_ci("WORM_RETENTION_DAYS");
             parse_worm_retention_days(raw_days.as_deref())
-                .map_err(|_| refuse(0, "invalid WORM_RETENTION_DAYS — refusing to start"))?
+                .map_err(|_| refuse(1, "invalid WORM_RETENTION_DAYS — refusing to start"))?
         };
         store
             .init_worm(&mode, days)
             .await
             .map_err(|error| Refusal {
-                exit_code: 0,
+                exit_code: 1,
                 message: error,
             })?;
     }
-    if subsystems.auth {
+    let generated_db_key = if subsystems.auth {
         let path = std::env::var("CONFIG_PATH")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/etc/mail/config.env".into());
         secrets::bootstrap(std::path::Path::new(&path))
-            .map_err(|_| refuse(1, "secret bootstrap failed"))?;
-    }
+            .map_err(|_| refuse(1, "secret bootstrap failed"))?
+    } else {
+        None
+    };
     let flags = db.query("SELECT ft.key, ft.enabled, s.mode FROM feature_toggle_registry_state s LEFT JOIN feature_toggles ft ON true WHERE s.singleton ORDER BY ft.key", &[]).await
-        .map_err(|error| refuse_detail(0,"toggle init failed", &error))?;
+        .map_err(|error| refuse_detail(1,"toggle init failed", &error))?;
     if !flags
         .first()
         .is_some_and(|row| matches!(row.get::<_, String>(2).as_str(), "observe" | "enforce"))
     {
         return Err(refuse_detail(
-            0,
+            1,
             "toggle init failed",
             "toggle registry state missing or invalid",
         ));
@@ -239,11 +241,11 @@ pub async fn run_for_subsystems(
             .iter()
             .any(|row| row.get::<_, Option<String>>(0).as_deref() == Some(key))
         {
-            return Err(refuse(0, "security toggle seed check failed"));
+            return Err(refuse(1, "security toggle seed check failed"));
         }
     }
     if subsystems.auth || subsystems.workers {
-        let upgraded = upgrade::run(&db)
+        let upgraded = upgrade::run(&db, generated_db_key.as_deref().map(String::as_str))
             .await
             .map_err(|_| refuse(1, "identity connector secret startup validation failed"))?;
         if upgraded > 0 {

@@ -480,6 +480,10 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
     let uac = get("userAccountControl");
     if !uac.is_empty() {
         let value = sscanf_d(&uac).ok_or_else(|| {
+            eprintln!(
+                "setjoin-gateway: ad-sync: refusing AD entry with unparsable userAccountControl dn={:?} value={:?}",
+                entry.dn, uac
+            );
             ClientError::Search(format!("AD: invalid userAccountControl {uac:?}"))
         })?;
         user.disabled = value & 2 != 0;
@@ -488,7 +492,13 @@ fn user_from_entry(entry: &SearchEntry, attribute: &str) -> Result<(AdUser, bool
     if !usn.is_empty() {
         match sscanf_d(&usn) {
             Some(n) => user.usn_changed = n,
-            None => return Ok((AdUser::default(), false)),
+            None => {
+                eprintln!(
+                    "setjoin-gateway: ad-sync: skipping AD entry with unparsable uSNChanged dn={:?} value={:?}",
+                    entry.dn, usn
+                );
+                return Ok((AdUser::default(), false));
+            }
         }
     }
     Ok((user, true))

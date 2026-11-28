@@ -8,7 +8,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(crate) fn bootstrap(path: &Path) -> Result<(), String> {
+pub(crate) fn bootstrap(path: &Path) -> Result<Option<Zeroizing<String>>, String> {
     match fs::symlink_metadata(path) {
         Ok(info) => {
             safe(&info)?;
@@ -21,7 +21,7 @@ pub(crate) fn bootstrap(path: &Path) -> Result<(), String> {
                         .and_then(|file| file.set_permissions(Permissions::from_mode(0o600)))
                         .map_err(|e| e.to_string())?;
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -29,14 +29,24 @@ pub(crate) fn bootstrap(path: &Path) -> Result<(), String> {
     }
     let mut file = open(path)?;
     let jwt = Zeroizing::new(hex(32)?);
-    let db = Zeroizing::new(hex(32)?);
+    // Issue #297: preserve the active DB_ENCRYPTION_KEY (or generate one and
+    // return it to upgrade::run) so config.env and EK01 envelopes stay aligned
+    // across boots instead of refusing the next boot.
+    let active_db = std::env::var("DB_ENCRYPTION_KEY")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let db = Zeroizing::new(match active_db {
+        Some(existing) => existing,
+        None => hex(32)?,
+    });
     let api = Zeroizing::new(hex(32)?);
     let vapid = Zeroizing::new(vapid()?);
     let access = Zeroizing::new(hex(20)?);
     let secret = Zeroizing::new(hex(40)?);
     let contents = Zeroizing::new(format!("# Auto-generated on first boot.\n# Change these in the Admin Portal under Settings > System.\n\nJWT_SECRET={}\nDB_ENCRYPTION_KEY={}\nINTERNAL_API_KEY={}\nVAPID_PRIVATE_KEY={}\nMINIO_ACCESS_KEY={}\nMINIO_SECRET_KEY={}\n",*jwt,*db,*api,*vapid,*access,*secret));
     file.write_all(contents.as_bytes())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    Ok(Some(db))
 }
 
 fn safe(info: &fs::Metadata) -> Result<(), String> {

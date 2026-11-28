@@ -645,6 +645,7 @@ pub async fn sync_with<C: Connector>(
         .map_err(|e| format!("acquire {label} identity source lease: {e}"))?;
     if !acquired {
         result.skipped = 1;
+        result.duration = go_duration(started.elapsed());
         return Ok(result);
     }
     let outcome = run(connector, &c, &source, instance, started, &mut result).await;

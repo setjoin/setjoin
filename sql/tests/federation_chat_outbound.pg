@@ -5,7 +5,7 @@
 -- federation_enqueue.sql (both C0), V139 (chat_channels/chat_messages
 -- federation columns).
 BEGIN;
-SELECT plan(23);
+SELECT plan(26);
 
 -- ── fixture: a local org (alpha.test) with two real users — federation_dm_
 -- ensure/chat_message_send both resolve users.email for fromAddr, so (unlike
@@ -119,6 +119,22 @@ SELECT is((SELECT count(*)::int FROM chat_messages WHERE channel_id = :ch1), 1,
   'after rolling back an aborted send, only the ONE earlier COMMITTED message remains');
 SELECT is((SELECT count(*)::int FROM federation_outbox WHERE peer_domain = 'bravo.test'), 1,
   'after rolling back an aborted send, only the ONE earlier COMMITTED outbox row remains — rollback leaves neither write');
+
+-- ══════════════════════════════════════════════════════════════════════
+-- §4 #295: federation_dm_ensure succeeds under setjoin_app (FORCE RLS)
+-- ══════════════════════════════════════════════════════════════════════
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', '80001', true);
+SELECT lives_ok(
+  $$ SELECT federation_dm_ensure(80001, 'rls-fresh@bravo.test') $$,
+  'federation_dm_ensure creates a new federated DM under setjoin_app FORCE RLS (#295)'
+);
+SELECT federation_dm_ensure(80001, 'rls-fresh@bravo.test') AS rls_ch1 \gset
+SELECT federation_dm_ensure(80001, 'rls-fresh@bravo.test') AS rls_ch2 \gset
+SELECT ok(:rls_ch1::bigint > 0, 'federation_dm_ensure returns a positive channel id under setjoin_app (#295)');
+SELECT is(:rls_ch1::bigint, :rls_ch2::bigint,
+  'federation_dm_ensure repeat call is idempotent under setjoin_app FORCE RLS (#295)');
+RESET ROLE;
 
 SELECT * FROM finish();
 ROLLBACK;
