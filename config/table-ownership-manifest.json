@@ -132,7 +132,7 @@
     {
       "file": "server/crates/domains/rules/src/sql.rs",
       "table": "rule_template_visibility",
-      "reason": "Admin template visibility read/write gated by admin permission (AdminReadTx/AdminWriteTx on WorkerPool)."
+      "reason": "Admin template visibility read/write on SqlScope::UserScoped (setjoin_app) governed by V301 FORCE RLS policies (drive_has_admin_perm)."
     },
     {
       "file": "server/crates/domains/static/src/sql.rs",

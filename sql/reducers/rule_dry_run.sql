@@ -54,7 +54,9 @@ BEGIN
                 v_matched := FALSE;
             END IF;
         EXCEPTION
-            WHEN invalid_text_representation OR invalid_regular_expression THEN
+            WHEN invalid_text_representation
+              OR invalid_regular_expression
+              OR numeric_value_out_of_range THEN
                 v_matched := FALSE;
         END;
 

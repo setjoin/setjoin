@@ -282,6 +282,7 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
         let task = tokio::spawn(server.serve(listener, rx));
         let outcome = std::panic::AssertUnwindSafe(async {
             let mut sockets = std::collections::HashMap::<u64, BoxStream>::new();
+            let mut batch_stats_seen = 0usize;
             let steps = case["steps"].as_array().unwrap();
             assert!(
                 !steps.is_empty(),
@@ -378,14 +379,12 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
                     assert_eq!(got, want, "{}", case["name"]);
                 }
                 if let Some(expected) = step.get("batch_stats") {
+                    batch_stats_seen += 1;
                     let mut expected = expected.clone();
-                    if case["name"] == "ftrl-batch-reuse" && expected["Loads"] == 1 {
+                    if case["name"] == "ftrl-batch-reuse" && batch_stats_seen == 2 {
                         // #322 divergence: global batch_load_hits increments on cache hits
                         // (step 2 reuses the cached model; frozen Go always reported 0).
-                        let seen_hits = stats_server.spam_stats().hits;
-                        if seen_hits > 0 {
-                            expected["Hits"] = serde_json::json!(1);
-                        }
+                        expected["Hits"] = serde_json::json!(1);
                     }
                     assert_eq!(
                         batch_stats_json(stats_server.spam_stats()),
