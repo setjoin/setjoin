@@ -5,7 +5,7 @@
 -- still reported in `updated` (JMAP: the patch succeeded), but must not bump
 -- state, journal, or push. Covers every patch key the reducer handles.
 BEGIN;
-SELECT plan(46);
+SELECT plan(51);
 
 SET LOCAL app.capture_notify = 'on';
 
@@ -233,6 +233,23 @@ SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
 SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 1,
   'patch path mailboxIds/<id>=null: removes NoopLabel');
 
+-- 5c2. Exclusive location move via mailboxIds/<Trash>=true while carrying a user label:
+-- Trash (exclusive_group='location') must beat NoopLabel (exclusive_group IS NULL) as primary.
+SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('NoopLabel', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT pg_temp.upd(jsonb_build_object('21903', jsonb_build_object(
+  'mailboxIds/' || get_tag_id('Trash', (SELECT mb FROM _acct))::TEXT, true)));
+SELECT is(
+  (SELECT tag_id FROM message_tags WHERE message_id = 21903 AND is_primary = TRUE),
+  get_tag_id('Trash', (SELECT mb FROM _acct)),
+  'patch path mailboxIds/<Trash>=true: Trash becomes primary over user label');
+SELECT is(
+  (SELECT folder_id FROM messages WHERE id = 21903),
+  get_tag_id('Trash', (SELECT mb FROM _acct)),
+  'patch path mailboxIds/<Trash>=true: messages.folder_id updated to Trash');
+SELECT is((SELECT count(*)::INT FROM message_tags WHERE message_id = 21903), 2,
+  'patch path mailboxIds/<Trash>=true: replaces Inbox while retaining NoopLabel');
+
 -- 5d. mailboxIds/<foreign_id>=true enforces BZ002 ownership check.
 SELECT throws_ok(
   format($q$SELECT jmap_email_set_update(%s, '{"21903":{"mailboxIds/%s":true}}'::jsonb)$q$,
@@ -258,6 +275,10 @@ SELECT is(
   (pg_temp.upd('{"21901":{"subject/foo":"bar"}}')
     ->'notUpdated'->'21901'->>'type'),
   'invalidPatch', 'unsupported generic slash patch path returns invalidPatch');
+SELECT is(
+  (pg_temp.upd('{"21901":{"mailboxIds/999999999999999999999999":true}}')
+    ->'notUpdated'->'21901'->>'type'),
+  'invalidPatch', 'overflowing mailboxIds/<digits> returns invalidPatch');
 
 SELECT * FROM finish();
 ROLLBACK;

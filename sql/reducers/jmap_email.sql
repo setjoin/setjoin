@@ -562,7 +562,9 @@ BEGIN
               EXIT;
             END IF;
             v_subkey := replace(replace(substring(v_patch_key FROM 12), '~1', '/'), '~0', '~');
-            IF v_subkey !~ '^[1-9][0-9]*$' THEN
+            IF v_subkey !~ '^[1-9][0-9]{0,18}$'
+               OR (length(v_subkey) = 19 AND v_subkey > '9223372036854775807')
+            THEN
               v_patch_err := 'Invalid mailboxIds patch path: ' || v_patch_key;
               EXIT;
             END IF;
@@ -725,7 +727,7 @@ BEGIN
               SELECT u.t INTO v_new_primary
               FROM unnest(v_want_tags) WITH ORDINALITY AS u(t, ord)
               JOIN tags tg ON tg.id = u.t AND tg.mailbox_id = p_mailbox_id
-              ORDER BY (tg.exclusive_group = 'location') DESC, u.ord
+              ORDER BY (tg.exclusive_group IS NOT DISTINCT FROM 'location') DESC, u.ord
               LIMIT 1;
             END IF;
           END IF;
