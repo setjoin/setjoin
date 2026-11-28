@@ -1931,7 +1931,7 @@ inline SQL (follow-up: retire it). Server contract:
 [Mailboxes DOX](../../server/crates/domains/mailboxes/DOX.md).
 `tests/rust_admin_mailbox.pg` covers scope fences, the swallowed tag failure and cascade order.
 
-`rust_calendar_subscribe` / `rust_calendar_unsubscribe` (#296, #481) own Go's webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete for the Rust gateway; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
+`calendar_subscription_create` / `calendar_subscription_delete` (`reducers/calendar_subscriptions.sql`, folded from `rust_calendar_subscribe`/`rust_calendar_unsubscribe` in #205) own the webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
 
 `rust_contacts_import_write`/`_remove` (#297) are Go's per-row contacts import statements (owner-mailbox book check in the same WHERE; upsert regenerates the etag) called one autocommit statement per row, with no tenant GUC and no receipt, as Go's pool does; pgTAP: `tests/rust_contacts_import.pg`.
 
@@ -2583,3 +2583,7 @@ notes containing `"` or `\` (escaped by `audit_canon` as `\"` / `\\`) no longer 
 with `22P02` (`invalid input syntax for type bytea`), while plain ASCII without
 backslashes hashes byte-identically to the legacy formula so existing chains verify
 unchanged. Proof: `tests/audit_row_hash_escape.pg` and `tests/audit_chain_v2.pg`.
+
+## Exchange assessment runs generation uniqueness (`V301__exchange_runs_drop_project_generation_unique.sql`, #216)
+
+`V301__exchange_runs_drop_project_generation_unique.sql` drops `exchange_assessment_runs_project_id_generation_key` (`UNIQUE (project_id, generation)`). `generation` is a per-run optimistic-concurrency counter incremented on every `exchange_assessment_run_transition`, so a project-wide uniqueness constraint caused a `23505` collision whenever an earlier run transitioned past a newer run's initial generation. Proof: `tests/exchange_assessment_reducers.pg` and `exchange::transition_generation_clash`.

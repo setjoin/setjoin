@@ -964,6 +964,9 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(true) => status_only(204),
+                        CommandOutcome::Committed(false) if scope == 0 => {
+                            full(404, "mailbox not found")
+                        }
                         CommandOutcome::Committed(false) => {
                             full(403, "access denied: mailbox not in domain scope")
                         }
@@ -1326,18 +1329,7 @@ impl<K: KeySource + 'static> Intercept for MailboxesRoute<K> {
                             };
                             let body = match strict_body::<ApprovalBody>(&mut r).await {
                                 Ok(b) => b,
-                                // Go's `!decode(..) || ...` writes the decode problem and then, the
-                                // condition being true, the decision problem into the same response.
-                                Err(detail) => {
-                                    let mut response = bad(detail);
-                                    crate::problem::set_body(
-                                        &mut response,
-                                        Problem::new(400, detail).body()
-                                            + &Problem::new(400, "invalid purge approval decision")
-                                                .body(),
-                                    );
-                                    return response;
-                                }
+                                Err(detail) => return bad(detail),
                             };
                             if (body.decision != "approve" && body.decision != "deny")
                                 || body.comment.len() > 1024
