@@ -1,10 +1,12 @@
-//! Go's REPORT dispatch is substring-based, followed by strict root decoding.
+//! CalDAV REPORT handlers: sync-collection, free-busy-query, calendar-multiget,
+//! and calendar-query with recursive nested comp-filter time-range extraction (#302).
 use super::{body_error, path, read_body, reply, xml};
 use crate::{Body, RequestContext};
 use hyper::{Request, Response};
 use serde_json::Value;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_contracts::ids::MailboxId;
+use std::collections::HashSet;
 
 fn instant(value: &str) -> String {
     chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
@@ -14,6 +16,7 @@ fn instant(value: &str) -> String {
         })
         .unwrap_or_default()
 }
+
 fn valid_token(value: &str) -> Option<String> {
     let value = value.trim();
     if value.is_empty() {
@@ -23,6 +26,7 @@ fn valid_token(value: &str) -> Option<String> {
     let number = value.parse::<i64>().ok()?;
     (number >= 0).then(|| number.to_string())
 }
+
 fn invalid_token(c: &RequestContext, id: String) -> Response<Body> {
     reply(
         403,
@@ -35,6 +39,7 @@ fn invalid_token(c: &RequestContext, id: String) -> Response<Body> {
         id,
     )
 }
+
 fn failure(r: &Request<Body>, c: &RequestContext, id: String) -> Response<Body> {
     let body = crate::problem::Problem::new(500, "request failed")
         .instance(r.uri().path())
@@ -52,6 +57,54 @@ fn failure(r: &Request<Body>, c: &RequestContext, id: String) -> Response<Body> 
     );
     response
 }
+
+/// Recursively extract the first `<C:time-range>` inside nested `<C:comp-filter>`
+/// elements (e.g. `<filter><comp-filter name="VCALENDAR"><comp-filter name="VEVENT"><time-range .../>`)
+/// plus any non-VCALENDAR component filter names (#302).
+fn extract_query_filters<'a>(
+    node: &'a xml::Input,
+    time_range: &mut Option<&'a xml::Input>,
+    comp_types: &mut Vec<String>,
+) {
+    for child in &node.children {
+        if child.ns != xml::CAL {
+            continue;
+        }
+        if child.name == "time-range" && time_range.is_none() {
+            *time_range = Some(child);
+        } else if child.name == "comp-filter" {
+            let comp = child.attr("name").trim().to_ascii_uppercase();
+            if !comp.is_empty() && comp != "VCALENDAR" && !comp_types.contains(&comp) {
+                comp_types.push(comp);
+            }
+            extract_query_filters(child, time_range, comp_types);
+        }
+    }
+}
+
+/// Parse a CalDAV resource href (mounted `/caldav/{cal}/{uid}.ics` or unmounted
+/// `/{cal}/{uid}.ics`) into `(calendar_id, uid)`.
+fn parse_event_href(raw: &str) -> Option<(i64, String)> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("/caldav/")
+        .or_else(|| trimmed.strip_prefix("caldav/"))
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+    let mut parts = stripped.split('/');
+    let cal_str = parts.next()?;
+    let file_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let cal_id = cal_str.parse::<i64>().ok()?;
+    let uid = file_str.strip_suffix(".ics").unwrap_or(file_str);
+    if cal_id <= 0 || uid.is_empty() {
+        return None;
+    }
+    Some((cal_id, uid.to_owned()))
+}
+
 pub(super) async fn handle(
     tx: &TxFactory,
     auth: &setjoin_authz::Authorized,
@@ -69,14 +122,17 @@ pub(super) async fn handle(
     let body = String::from_utf8_lossy(&bytes);
     let sync = body.contains("sync-collection");
     let freebusy = !sync && body.contains("free-busy-query");
-    if !sync && !freebusy && !body.contains("calendar-query") && !body.contains("calendar-multiget")
-    {
+    let multiget = !sync && !freebusy && body.contains("calendar-multiget");
+    let query = !sync && !freebusy && !multiget && body.contains("calendar-query");
+    if !sync && !freebusy && !multiget && !query {
         return reply(501, String::new(), None, c.identity.proto, id);
     }
     let name = if sync {
         "sync-collection"
     } else if freebusy {
         "free-busy-query"
+    } else if multiget {
+        "calendar-multiget"
     } else {
         "calendar-query"
     };
@@ -179,6 +235,7 @@ pub(super) async fn handle(
         );
     }
     if freebusy {
+        let mut responses = vec![];
         let range = root
             .children
             .iter()
@@ -186,42 +243,139 @@ pub(super) async fn handle(
         if let Some(range) = range {
             let start = instant(range.attr("start"));
             let end = instant(range.attr("end"));
-            if !start.is_empty()
-                && !end.is_empty()
-                && setjoin_calendar::dav::calendar(tx, user, calendar)
+            if !start.is_empty() && !end.is_empty() {
+                if let Some(cal) = setjoin_calendar::dav::calendar(tx, user, calendar)
                     .await
                     .ok()
                     .flatten()
-                    .is_some()
-            {
-                let _ = setjoin_calendar::dav::free_busy(tx, user, mailbox, calendar, &start, &end)
-                    .await;
+                {
+                    let uid = user.user().get();
+                    let raw = if let Ok(mb_id) = MailboxId::new(mailbox) {
+                        if let Ok(mb_principal) = tx
+                            .mint_mailbox_from_authorized(auth, mb_id, &client_ip)
+                            .await
+                        {
+                            if let Ok(read_cap) = mb_principal.require_read() {
+                                tx.run_mailbox_read_pipelined(
+                                    &read_cap,
+                                    setjoin_calendar::sql::DAV_FREE_BUSY.sql,
+                                    &[
+                                        (&mailbox, setjoin_pg::Type::INT8),
+                                        (&calendar, setjoin_pg::Type::INT8),
+                                        (&uid, setjoin_pg::Type::INT8),
+                                        (&start, setjoin_pg::Type::TEXT),
+                                        (&end, setjoin_pg::Type::TEXT),
+                                    ],
+                                )
+                                .await
+                                .ok()
+                                .and_then(|rows| {
+                                    rows.first().and_then(|r| r.try_get::<_, String>(0).ok())
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(results) = raw
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok())
+                    {
+                        let want_owner = cal.mailbox.to_string();
+                        let owner_email = tx
+                            .run_user_read_pipelined(
+                                user,
+                                "SELECT u.email FROM users u JOIN mailboxes m ON m.user_id = u.id WHERE m.id = $1 AND m.user_id = $2",
+                                &[
+                                    (&cal.mailbox, setjoin_pg::Type::INT8),
+                                    (&uid, setjoin_pg::Type::INT8),
+                                ],
+                            )
+                            .await
+                            .ok()
+                            .and_then(|rows| {
+                                rows.first().and_then(|r| r.try_get::<_, String>(0).ok())
+                            })
+                            .unwrap_or_default();
+                        if !owner_email.is_empty() {
+                            for entry in results {
+                                // Fail-closed echo verification: only emit the requested owner mailbox.
+                                if entry["userId"].as_str() != Some(want_owner.as_str()) {
+                                    continue;
+                                }
+                                let intervals = entry["intervals"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                let ical = super::ical::vfreebusy(intervals);
+                                responses.push(xml::response(
+                                    &format!("mailto:{owner_email}"),
+                                    vec![xml::property("calendar-data", ical)],
+                                    vec![],
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
-        // Frozen Go's follow-up SELECT email FROM users JOIN mailboxes is
-        // ambiguous (both tables have email), so it never emits a principal.
-        // Preserve the reducer call and the empty multistatus (#426 parity).
         return reply(
             207,
-            xml::multistatus(vec![], None),
+            xml::multistatus(responses, None),
             Some("application/xml; charset=utf-8"),
             c.identity.proto,
             id,
         );
     }
     let req = xml::requested(Some(&root));
-    let range = root
-        .child("filter")
-        .and_then(|f| {
-            f.children
-                .iter()
-                .find(|n| n.name == "comp-filter" && n.ns == xml::CAL)
-        })
-        .and_then(|f| {
-            f.children
-                .iter()
-                .find(|n| n.name == "time-range" && n.ns == xml::CAL)
-        });
+    if multiget {
+        if calendar > 0
+            && setjoin_calendar::dav::calendar(tx, user, calendar)
+                .await
+                .ok()
+                .flatten()
+                .is_none()
+        {
+            return reply(404, String::new(), None, c.identity.proto, id);
+        }
+        let mut seen = HashSet::new();
+        let mut responses = vec![];
+        for href in root.children.iter().filter(|n| n.name == "href") {
+            let Some((href_cal, uid)) = parse_event_href(&href.text) else {
+                continue;
+            };
+            if calendar > 0 && href_cal != calendar {
+                continue;
+            }
+            if !seen.insert((href_cal, uid.clone())) {
+                continue;
+            }
+            if let Ok(Some(raw)) = setjoin_calendar::dav::event(tx, user, href_cal, &uid).await {
+                if let Ok(event) = serde_json::from_str::<Value>(&raw) {
+                    let item_href = format!("/{href_cal}/{uid}.ics");
+                    responses
+                        .push(super::event_props(tx, user, &item_href, req.as_deref(), &event).await);
+                }
+            }
+        }
+        return reply(
+            207,
+            xml::multistatus(responses, None),
+            Some("application/xml; charset=utf-8"),
+            c.identity.proto,
+            id,
+        );
+    }
+    let mut range = None;
+    let mut comp_types = Vec::new();
+    if let Some(filter) = root.child("filter") {
+        extract_query_filters(filter, &mut range, &mut comp_types);
+    }
     let after = range.map_or_else(String::new, |r| instant(r.attr("start")));
     let before = range.map_or_else(String::new, |r| instant(r.attr("end")));
     let calendars = if calendar > 0 {
@@ -245,6 +399,13 @@ pub(super) async fn handle(
             .unwrap_or_default()
         {
             if let Ok(event) = serde_json::from_str::<Value>(&event) {
+                if !comp_types.is_empty() {
+                    let kind = super::ical::text(&event, "component_type");
+                    let kind = if kind.is_empty() { "VEVENT" } else { kind };
+                    if !comp_types.iter().any(|wanted| wanted == kind) {
+                        continue;
+                    }
+                }
                 let href = format!("/{}/{}.ics", cal.id, super::ical::text(&event, "uid"));
                 responses.push(super::event_props(tx, user, &href, req.as_deref(), &event).await);
             }
@@ -257,4 +418,47 @@ pub(super) async fn handle(
         c.identity.proto,
         id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_mounted_and_unmounted_event_hrefs() {
+        assert_eq!(
+            parse_event_href("/caldav/42/ev-1.ics"),
+            Some((42, "ev-1".to_owned()))
+        );
+        assert_eq!(
+            parse_event_href("/42/ev-1.ics"),
+            Some((42, "ev-1".to_owned()))
+        );
+        assert_eq!(parse_event_href("/caldav/bad/ev-1.ics"), None);
+        assert_eq!(parse_event_href("/caldav/42/a/b.ics"), None);
+    }
+
+    #[test]
+    fn extracts_nested_comp_filter_time_range() {
+        let doc = xml::parse(
+            br#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
+                  <d:prop><d:getetag/></d:prop>
+                  <c:filter>
+                    <c:comp-filter name="VCALENDAR">
+                      <c:comp-filter name="VEVENT">
+                        <c:time-range start="20261201T000000Z" end="20261202T000000Z"/>
+                      </c:comp-filter>
+                    </c:comp-filter>
+                  </c:filter>
+                </c:calendar-query>"#,
+        )
+        .unwrap();
+        let mut range = None;
+        let mut comps = Vec::new();
+        extract_query_filters(doc.child("filter").unwrap(), &mut range, &mut comps);
+        let range = range.expect("nested time-range must be found");
+        assert_eq!(range.attr("start"), "20261201T000000Z");
+        assert_eq!(range.attr("end"), "20261202T000000Z");
+        assert_eq!(comps, vec!["VEVENT"]);
+    }
 }

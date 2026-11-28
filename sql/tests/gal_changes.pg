@@ -5,7 +5,7 @@
 -- runs inside one outer transaction — now() is frozen at transaction start, so
 -- a real clock read would collide across every statement in the file.
 BEGIN;
-SELECT plan(10);
+SELECT plan(11);
 
 INSERT INTO domains (name, is_local) VALUES ('galchg.test', TRUE);
 
@@ -69,6 +69,12 @@ DELETE FROM users WHERE id = 7832;
 SELECT is(
   gal_changes(9831, :micros2, :count2)->>'resync', 'true',
   'a hard-deleted visible user breaks the count invariant → forced resync'
+);
+
+-- ── 4b. Future sync token (p_since_micros > max updated_at) → resync=true (#304) ──
+SELECT is(
+  gal_changes(9831, 999999999999999999, :count2)->>'resync', 'true',
+  'a future sync token beyond the current change clock forces resync (#304)'
 );
 
 -- ── 5. Unknown caller mailbox → BZ001 ────────────────────────────────────────

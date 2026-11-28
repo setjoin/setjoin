@@ -922,7 +922,7 @@ secret loading uses the foundation codec; device-only authority comes from
 `setjoin-authz`, and telemetry's single INSERT uses the worker credential.
 An absent DAV redirect registration uses main's same startup catch-all snapshot.
 
-F17 CalDAV HTTP method transfer (#426): [Calendar contract](../../crates/domains/calendar/DOX.md#caldav-http-slice-426).
+F17 CalDAV HTTP method transfer (#426): [Calendar contract](../../crates/domains/calendar/DOX.md#caldav-http-slice-426). Post-Go Wave 5C (#302): `MKCALENDAR` via `caldav_create_calendar`, full organizer/attendee/VTODO/`SEQUENCE` projection, local TZ conversion + DST `VTIMEZONE`, non-empty PUT update `ETag`, `calendar-multiget`, nested `comp-filter` `time-range`, disambiguated `free-busy-query`, and RFC 4918/4791 `<resourcetype>` markers.
 
 ## Owner-approved security fixes (SECFIX3, #509, 2026-11-05)
 
@@ -937,7 +937,7 @@ are local terminal404s. Only the exact
 allowlisted OP endpoints proxy to Rust auth. The direct auth listener's `/oauth/`
 mount remains an OP namespace with its own CORS/threat tail; those are distinct
 recorded contracts. Unknown children never reach the SPA or an auth upstream.
-F17 CardDAV HTTP transfer and family closure (#427): [Calendar contract](../../crates/domains/calendar/DOX.md#carddav-http-slice-427).
+F17 CardDAV HTTP transfer and family closure (#427): [Calendar contract](../../crates/domains/calendar/DOX.md#carddav-http-slice-427). Post-Go Wave 5C (#210, #304): contacts CSV/vCard import runs under tenant mailbox context so `jmap_changes_journal` records imported contacts, partial CSV mapping defaults omitted fields to `-1`, vCard parses case-insensitively and renders canonical/legacy JSONB keys without duplicate `ROLE`/`NOTE`; CardDAV preserves supplied `FN`, uses mounted `/carddav/` hrefs, serves `/carddav/principals/{user}/`, emits `<resourcetype>` markers + well-formed `supported-report-set`, scopes `addressbook-multiget` by collection, enforces strict GAL `u<id>.vcf` member names, and rejects future GAL sync tokens with 403.
 
 SMTP listener swap (#501): `smtp_runtime.rs` serves inbound `smtp`/`smtps` and `submission`
 from named systemd FDs (`activation.rs`), refuses to start unless `GO_LISTENERS_OFF` lists

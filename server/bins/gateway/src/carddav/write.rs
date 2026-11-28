@@ -41,7 +41,7 @@ fn matches(value: &str, etag: &str) -> bool {
 }
 fn payload(vc: &crate::contacts_vcard::VCard, book: i64) -> Value {
     let parts = vc.n.split(';').collect::<Vec<_>>();
-    let mut value = json!({"addressbookId":book,"uid":vc.uid,"displayName":vc.fn_,"firstName":if vc.n.is_empty(){""}else{parts.get(1).copied().unwrap_or("")},"lastName":if vc.n.is_empty(){""}else{parts[0]},"company":vc.org,"jobTitle":vc.title,"department":vc.role,"notes":vc.note,"emails":vc.emails.iter().map(|e|json!({"type":e.kind,"address":e.value})).collect::<Vec<_>>(),"phones":vc.phones.iter().map(|e|json!({"type":e.kind,"number":e.value})).collect::<Vec<_>>(),"addresses":vc.addresses.iter().map(|a|json!({"type":a.kind,"street":a.street,"city":a.city,"region":a.region,"postcode":a.code,"country":a.country})).collect::<Vec<_>>(),"urls":vc.urls.iter().map(|e|json!({"type":e.kind,"url":e.value})).collect::<Vec<_>>(),"categories":vc.categories});
+    let mut value = json!({"addressbookId":book,"uid":vc.uid,"displayName":vc.fn_,"firstName":if vc.n.is_empty(){""}else{parts.get(1).copied().unwrap_or("")},"lastName":if vc.n.is_empty(){""}else{parts[0]},"company":vc.org,"jobTitle":vc.title,"department":vc.role,"notes":vc.note,"emails":vc.emails.iter().map(|e|json!({"type":e.kind,"address":e.value})).collect::<Vec<_>>(),"phones":vc.phones.iter().map(|e|json!({"type":e.kind,"number":e.value})).collect::<Vec<_>>(),"addresses":vc.addresses.iter().map(|a|json!({"type":a.kind,"street":a.street,"city":a.city,"region":a.region,"code":a.code,"country":a.country})).collect::<Vec<_>>(),"urls":vc.urls.iter().map(|e|json!({"type":e.kind,"url":e.value})).collect::<Vec<_>>(),"categories":vc.categories});
     if let Some(day) = &vc.birthday {
         value["birthday"] = json!(day);
     }
@@ -80,6 +80,9 @@ pub(super) async fn handle(
     let (_, parts) = path(&r);
     if parts.first().is_some_and(|p| p == "gal") {
         return super::gal::read_only(c, id);
+    }
+    if parts.first().is_some_and(|p| p == "principals") {
+        return reply(405, String::new(), None, c.identity.proto, id);
     }
     let put = r.method() == hyper::Method::PUT;
     let empty = |status, id| reply(status, String::new(), None, c.identity.proto, id);

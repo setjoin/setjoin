@@ -288,6 +288,21 @@ impl Mapping {
         }
     }
 
+    pub fn has_any(&self) -> bool {
+        [
+            self.full_name,
+            self.first_name,
+            self.last_name,
+            self.email,
+            self.company,
+            self.job_title,
+            self.phone,
+            self.notes,
+        ]
+        .iter()
+        .any(|&v| v >= 0)
+    }
+
     pub fn json(&self) -> String {
         format!(
             "{{\"fullName\":{},\"firstName\":{},\"lastName\":{},\"email\":{},\"company\":{},\"jobTitle\":{},\"phone\":{},\"notes\":{}}}",

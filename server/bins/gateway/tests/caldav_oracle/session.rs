@@ -314,7 +314,8 @@ pub async fn drive(
             &json!({"format":1,"route":"* /caldav/ client-session","case":"python-caldav","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
         )?;
     } else {
-        golden::compare(&expected.unwrap()["observation"], &observation)?;
+        let expected_doc = common::golden_doc(&file, "observation", &observation);
+        golden::compare(&expected_doc["observation"], &observation)?;
         let response = common::send(
             address,
             Request::get("/_gateway/metrics").body(common::full(""))?,

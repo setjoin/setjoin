@@ -15,7 +15,7 @@
 -- tests prove the GAL matches/returns a person's full address set (primary ∪
 -- alias ∪ UPN) — Exchange GAL parity.
 BEGIN;
-SELECT plan(37);
+SELECT plan(39);
 
 INSERT INTO domains (name, is_local) VALUES ('cnt.test', TRUE);
 INSERT INTO domains (name, is_local) VALUES ('other-cnt.test', TRUE);
@@ -357,6 +357,28 @@ SELECT ok(
   (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'destroyed') @> '[59402]'::jsonb
   AND (jmap_contact_changes((SELECT mb FROM _mg), (SELECT s0 FROM _mgs))->'updated') @> '[59401]'::jsonb,
   'A4 merge: loser destroyed + keeper updated both surface via the row trigger');
+
+-- ── #304: jmap_contact_set_create preserves supplied displayName (FN) ─────────
+CREATE TEMP TABLE _fn1 AS
+  SELECT (jmap_contact_set_create(
+    9401,
+    '{"fn1":{"displayName":"Dr. Jane Doe, MD","firstName":"Jane","lastName":"Doe"}}'::JSONB
+  )->'created'->'fn1'->>'id')::BIGINT AS id;
+SELECT is(
+  (SELECT c.display_name FROM contacts c WHERE c.id = (SELECT id FROM _fn1)),
+  'Dr. Jane Doe, MD',
+  'jmap_contact_set_create preserves supplied displayName when firstName/lastName are also present (#304)'
+);
+CREATE TEMP TABLE _fn2 AS
+  SELECT (jmap_contact_set_create(
+    9401,
+    '{"fn2":{"displayName":"   ","firstName":"John","lastName":"Smith"}}'::JSONB
+  )->'created'->'fn2'->>'id')::BIGINT AS id;
+SELECT is(
+  (SELECT c.display_name FROM contacts c WHERE c.id = (SELECT id FROM _fn2)),
+  'John Smith',
+  'jmap_contact_set_create falls back to firstName + lastName when displayName is blank (#304)'
+);
 
 -- ── pruned window → BZ011 (global prune LAST; use s2>0, since=0 is never "pruned") ──
 SELECT prune_changes_journal(0, 0);

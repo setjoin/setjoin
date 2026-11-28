@@ -280,12 +280,45 @@ fn written(outcome: Result<i64, StatementFailure>) -> Result<(), String> {
 struct Ctx<'a> {
     tx: &'a setjoin_authz::principals::TxFactory,
     user: &'a setjoin_authz::principals::UserPrincipal,
+    mutate: setjoin_authz::principals::MutateCapability,
     owner: i64,
     book: i64,
 }
 
+fn mailbox_envelope(
+    mutate: &setjoin_authz::principals::MutateCapability,
+    tag: &str,
+) -> setjoin_contracts::command::CommandEnvelope<()> {
+    use sha2::{Digest as _, Sha256};
+    let digest = Sha256::digest(tag.as_bytes());
+    let mut op_bytes = [0u8; 16];
+    op_bytes.copy_from_slice(&digest[..16]);
+    op_bytes[0] |= 1;
+    setjoin_contracts::command::CommandEnvelope {
+        operation: setjoin_contracts::ids::OperationId(op_bytes),
+        authority: setjoin_contracts::authority::AuthorityKey {
+            actor: mutate.actor(),
+            scope: setjoin_contracts::authority::ResourceScope::Mailbox(mutate.mailbox()),
+            generation: setjoin_contracts::ids::Generation(1),
+        },
+        binding: setjoin_db::lifecycle::accepted_contract(),
+        payload_digest: setjoin_contracts::ids::Digest(digest.into()),
+        command: (),
+    }
+}
+
+fn invalid_outcome() -> StatementFailure {
+    StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid contacts import result".into(),
+    }
+}
+
 impl Ctx<'_> {
     async fn write(&self, vc: &vcard::VCard, upsert: bool) -> Result<(), String> {
+        use setjoin_pg::{CommandOutcome, Rejection};
+        use setjoin_pg::Type;
         let emails = vcard::values_json(&vc.emails, "address");
         let phones = vcard::values_json(&vc.phones, "number");
         let urls = vcard::values_json(&vc.urls, "url");
@@ -293,29 +326,88 @@ impl Ctx<'_> {
         let addresses = vcard::addresses_json(&vc.addresses);
         let display = if vc.fn_.is_empty() { &vc.n } else { &vc.fn_ };
         let (first, last) = (vcard::first_name(&vc.n), vcard::last_name(&vc.n));
-        let contact = db::NewContact {
-            uid: &vc.uid,
-            display_name: display,
-            first_name: &first,
-            last_name: &last,
-            company: &vc.org,
-            job_title: &vc.title,
-            emails: &emails,
-            phones: &phones,
-            urls: &urls,
-            instant_msgs: &impps,
-            addresses: &addresses,
-            notes: &vc.note,
-            birthday: vc.birthday.as_deref(),
-            anniversary: vc.anniversary.as_deref(),
+        let tag = format!(
+            "write_contact:{}:{}:{}:{upsert}",
+            self.owner, self.book, vc.uid
+        );
+        let env = mailbox_envelope(&self.mutate, &tag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Run under mailbox scope (sets `app.current_mailbox_id`) so `trg_journal_contact`
+        // records imported contacts into `jmap_changes_journal` under FORCE RLS (#210).
+        let uid_str = vc.uid.as_str();
+        let org_str = vc.org.as_str();
+        let title_str = vc.title.as_str();
+        let note_str = vc.note.as_str();
+        let birthday = vc.birthday.as_deref();
+        let anniversary = vc.anniversary.as_deref();
+        let outcome = match self
+            .tx
+            .run_mailbox_write_pipelined(
+                &self.mutate,
+                &env,
+                deadline,
+                setjoin_calendar::sql::WRITE_CONTACT.sql,
+                &[
+                    (&self.owner, Type::INT8),
+                    (&self.book, Type::INT8),
+                    (&uid_str, Type::TEXT),
+                    (&display, Type::TEXT),
+                    (&first, Type::TEXT),
+                    (&last, Type::TEXT),
+                    (&org_str, Type::TEXT),
+                    (&title_str, Type::TEXT),
+                    (&emails, Type::TEXT),
+                    (&phones, Type::TEXT),
+                    (&urls, Type::TEXT),
+                    (&impps, Type::TEXT),
+                    (&addresses, Type::TEXT),
+                    (&note_str, Type::TEXT),
+                    (&birthday, Type::TEXT),
+                    (&anniversary, Type::TEXT),
+                    (&upsert, Type::BOOL),
+                ],
+                None,
+                |rows| {
+                    rows.first()
+                        .and_then(|r| r.try_get::<_, i64>(0).ok())
+                        .ok_or_else(invalid_outcome)
+                },
+            )
+            .await
+        {
+            CommandOutcome::Committed(n) => Ok(n),
+            CommandOutcome::RolledBack(Rejection::Statement(e))
+            | CommandOutcome::RolledBack(Rejection::Body(e)) => Err(e),
+            _ => Err(invalid_outcome()),
         };
-        written(
-            db::write_contact(self.tx, self.user, self.owner, self.book, &contact, upsert).await,
-        )
+        written(outcome)
     }
 
     async fn remove(&self, uid: &str) {
-        let _ = db::remove_contact(self.tx, self.user, self.owner, self.book, uid).await;
+        use setjoin_pg::Type;
+        let tag = format!("remove_contact:{}:{}:{uid}", self.owner, self.book);
+        let env = mailbox_envelope(&self.mutate, &tag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let _ = self
+            .tx
+            .run_mailbox_write_pipelined(
+                &self.mutate,
+                &env,
+                deadline,
+                setjoin_calendar::sql::REMOVE_CONTACT.sql,
+                &[
+                    (&self.owner, Type::INT8),
+                    (&self.book, Type::INT8),
+                    (&uid, Type::TEXT),
+                ],
+                None,
+                |rows| {
+                    rows.first()
+                        .and_then(|r| r.try_get::<_, i64>(0).ok())
+                        .ok_or_else(invalid_outcome)
+                },
+            )
+            .await;
     }
 
     async fn exists(&self, uid: &str) -> bool {
@@ -324,7 +416,22 @@ impl Ctx<'_> {
 
     /// Go's best-effort `notify_contact_state`.
     async fn notify(&self) {
-        let _ = db::notify_import(self.tx, self.user, self.owner).await;
+        use setjoin_pg::Type;
+        let tag = format!("notify_import:{}", self.owner);
+        let env = mailbox_envelope(&self.mutate, &tag);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let _ = self
+            .tx
+            .run_mailbox_write_pipelined(
+                &self.mutate,
+                &env,
+                deadline,
+                setjoin_calendar::sql::NOTIFY_IMPORT.sql,
+                &[(&self.owner, Type::INT8)],
+                None,
+                |_| Ok(()),
+            )
+            .await;
     }
 }
 
@@ -434,14 +541,38 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
+    async fn mint_mutate(
+        &self,
+        tx: &setjoin_authz::principals::TxFactory,
+        auth: &setjoin_authz::Authorized,
+        owner: i64,
+        client_ip: &str,
+        out: &Out<'_>,
+    ) -> Result<setjoin_authz::principals::MutateCapability, Response<Body>> {
+        let Ok(mb_id) = setjoin_contracts::ids::MailboxId::new(owner) else {
+            return Err(out.bare(403, "address book not found"));
+        };
+        let Ok(mb) = tx
+            .mint_mailbox_from_authorized(auth, mb_id, client_ip)
+            .await
+        else {
+            return Err(out.bare(500, "database error"));
+        };
+        mb.require_mutate()
+            .map_err(|_| out.bare(403, "address book not found"))
+    }
+
     async fn import_csv(
         &self,
         tx: &setjoin_authz::principals::TxFactory,
+        auth: &setjoin_authz::Authorized,
         user: &setjoin_authz::principals::UserPrincipal,
+        client_ip: &str,
         mut r: Request<Body>,
         out: &Out<'_>,
-        actor: &setjoin_authz::AuthContext,
     ) -> Response<Body> {
+        let actor = auth.context();
         let (form, all, book, strategy, _) = match self.begin(&mut r, out, actor, true).await {
             Ok(x) => x,
             Err(response) => return response,
@@ -451,14 +582,9 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
         if !dialect.is_empty() && dialect != "setjoin" {
             return out.bare(400, "invalid dialect");
         }
+        // Start with all columns unmapped (-1) so partial overrides never alias
+        // omitted fields to column 0 (#210).
         let mut mapping = Mapping::empty();
-        mapping.full_name = 0;
-        mapping.first_name = 0;
-        mapping.last_name = 0;
-        mapping.company = 0;
-        mapping.job_title = 0;
-        mapping.phone = 0;
-        mapping.notes = 0;
         let raw = value("mapping");
         if !raw.trim().is_empty() {
             match parse_mapping(&raw, mapping) {
@@ -470,10 +596,15 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
             Ok(owner) => owner,
             Err(response) => return response,
         };
+        let mutate = match self.mint_mutate(tx, auth, owner, client_ip, out).await {
+            Ok(m) => m,
+            Err(response) => return response,
+        };
         let data = form.file.unwrap_or_default();
         let ctx = Ctx {
             tx,
             user,
+            mutate,
             owner,
             book,
         };
@@ -503,7 +634,7 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
         }
         let headers: Vec<String> = records[0].iter().map(|f| csv::text(f)).collect();
         let detected = csv::detect_mapping(&headers);
-        if mapping.email < 0 {
+        if !mapping.has_any() {
             mapping = detected;
         }
         let canonical = |s: &str| setjoin_directory_sync::ldap::canonical_address(s);
@@ -554,11 +685,13 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
     async fn import_vcf(
         &self,
         tx: &setjoin_authz::principals::TxFactory,
+        auth: &setjoin_authz::Authorized,
         user: &setjoin_authz::principals::UserPrincipal,
+        client_ip: &str,
         mut r: Request<Body>,
         out: &Out<'_>,
-        actor: &setjoin_authz::AuthContext,
     ) -> Response<Body> {
+        let actor = auth.context();
         let (form, _, book, strategy, _) = match self.begin(&mut r, out, actor, false).await {
             Ok(x) => x,
             Err(response) => return response,
@@ -567,10 +700,15 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
             Ok(owner) => owner,
             Err(response) => return response,
         };
+        let mutate = match self.mint_mutate(tx, auth, owner, client_ip, out).await {
+            Ok(m) => m,
+            Err(response) => return response,
+        };
         let data = csv::text(&form.file.unwrap_or_default());
         let ctx = Ctx {
             tx,
             user,
+            mutate,
             owner,
             book,
         };
@@ -808,14 +946,13 @@ impl<K: KeySource + 'static> Intercept for ContactsRoute<K> {
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let out = Out { c: &c, id };
             let path = external(r.uri().path());
-            let actor = auth.context();
             let (get, post) = (*r.method() == Method::GET, *r.method() == Method::POST);
             if post && path.ends_with("/import/csv/preview") {
                 this.preview(r, &out).await
             } else if post && path.ends_with("/import/csv") {
-                this.import_csv(&tx, &user, r, &out, actor).await
+                this.import_csv(&tx, &auth, &user, &client_ip, r, &out).await
             } else if post && path.ends_with("/import/vcf") {
-                this.import_vcf(&tx, &user, r, &out, actor).await
+                this.import_vcf(&tx, &auth, &user, &client_ip, r, &out).await
             } else if get && path.ends_with("/export/csv") {
                 this.export_book(&tx, &user, &r, &out, false).await
             } else if get && path.ends_with("/export/vcf") {

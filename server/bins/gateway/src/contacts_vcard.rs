@@ -1,6 +1,7 @@
-//! Frozen Go's vCard 3.0 reader and writer (`internal/carddav/vcard*.go`) and the
-//! multi-card splitter of the importer (`internal/migration/vcf_import.go`).
-//! The prefix tests are case-insensitive but the trims are exact-case, as in Go.
+//! vCard 3.0 reader and writer and the multi-card splitter of the importer.
+//! Property prefixes and TYPE= parameters are matched and stripped
+//! case-insensitively (#210), and JSONB export accepts both canonical
+//! (`address`/`number`/`url`/`code`) and legacy (`value`/`postcode`) keys (#210/#304).
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Value {
@@ -86,7 +87,9 @@ fn unfold(data: &str) -> Vec<String> {
 fn param_type(prop: &str) -> String {
     for part in prop.split(';') {
         if upper(part).starts_with("TYPE=") {
-            return part.strip_prefix("TYPE=").unwrap_or(part).to_lowercase();
+            if let Some((_, val)) = part.split_once('=') {
+                return val.to_lowercase();
+            }
         }
     }
     String::new()
@@ -145,31 +148,31 @@ pub fn parse(data: &str) -> Result<VCard, String> {
     let mut vc = VCard::default();
     for line in unfold(data) {
         let line = line.trim();
-        if line == "BEGIN:VCARD" || line == "END:VCARD" {
+        let up = upper(line);
+        if up == "BEGIN:VCARD" || up == "END:VCARD" {
             continue;
         }
-        let up = upper(line);
-        let rest = |prefix: &str| line.strip_prefix(prefix).unwrap_or(line);
+        let after_colon = || line.split_once(':').map(|(_, v)| v).unwrap_or("");
         if up.starts_with("UID:") {
-            vc.uid = unescape(rest("UID:"));
+            vc.uid = unescape(after_colon());
         } else if up.starts_with("FN:") {
-            vc.fn_ = unescape(rest("FN:"));
+            vc.fn_ = unescape(after_colon());
         } else if up.starts_with("N:") {
-            vc.n = unescape(rest("N:"));
+            vc.n = unescape(after_colon());
         } else if up.starts_with("ORG:") {
-            vc.org = unescape(rest("ORG:"));
+            vc.org = unescape(after_colon());
         } else if up.starts_with("TITLE:") {
-            vc.title = unescape(rest("TITLE:"));
+            vc.title = unescape(after_colon());
         } else if up.starts_with("ROLE:") {
-            vc.role = unescape(rest("ROLE:"));
+            vc.role = unescape(after_colon());
         } else if up.starts_with("NOTE:") {
-            vc.note = unescape(rest("NOTE:"));
+            vc.note = unescape(after_colon());
         } else if up.starts_with("BDAY:") {
-            if let Some(d) = day(rest("BDAY:")) {
+            if let Some(d) = day(after_colon()) {
                 vc.birthday = Some(d);
             }
         } else if up.starts_with("ANNIVERSARY:") {
-            if let Some(d) = day(rest("ANNIVERSARY:")) {
+            if let Some(d) = day(after_colon()) {
                 vc.anniversary = Some(d);
             }
         } else if up.starts_with("NICKNAME:")
@@ -199,7 +202,7 @@ pub fn parse(data: &str) -> Result<VCard, String> {
             }
         }
         if up.starts_with("CATEGORIES:") {
-            vc.categories = unescape(rest("CATEGORIES:"))
+            vc.categories = unescape(after_colon())
                 .split(',')
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
@@ -376,19 +379,37 @@ pub fn decode_any_objects(text: &str) -> Option<Vec<serde_json::Map<String, serd
     }
 }
 
-/// Go's `contactToVCard`; `None` when a jsonb column does not decode as Go's scan.
+/// Decode a JSONB typed-value array (`emails`, `phones`, `urls`, `instant_msgs`),
+/// accepting both the canonical key (`primary_key`, e.g. `address`, `number`, `url`)
+/// and the legacy `value` key (#210/#304). Returns `None` on malformed JSON.
+fn decode_typed_values(text: &str, primary_key: &str) -> Option<Vec<(String, String)>> {
+    let rows = decode_objects(text, &["type", primary_key, "value"])?;
+    Some(
+        rows.into_iter()
+            .map(|r| {
+                let val = if !r[1].is_empty() {
+                    r[1].clone()
+                } else {
+                    r[2].clone()
+                };
+                (r[0].clone(), val)
+            })
+            .collect(),
+    )
+}
+
+/// Render a contact row to vCard 3.0; `None` when a jsonb column is malformed.
 pub fn render(c: &setjoin_calendar::contacts::ContactRow) -> Option<String> {
-    let value = |text: &str| decode_objects(text, &["type", "value"]);
-    let emails = value(&c.emails)?;
-    let phones = value(&c.phones)?;
-    let urls = value(&c.urls)?;
+    let emails = decode_typed_values(&c.emails, "address")?;
+    let phones = decode_typed_values(&c.phones, "number")?;
+    let urls = decode_typed_values(&c.urls, "url")?;
     let addresses = decode_objects(
         &c.addresses,
         &[
-            "type", "pobox", "extaddr", "street", "city", "region", "code", "country",
+            "type", "pobox", "extaddr", "street", "city", "region", "code", "postcode", "country",
         ],
     )?;
-    value(&c.instant_msgs)?;
+    decode_typed_values(&c.instant_msgs, "value")?;
     let categories: Vec<String> = serde_json::from_str(&c.categories).ok()?;
     let some = |s: &Option<String>| s.clone().unwrap_or_default();
     let mut b = String::new();
@@ -425,31 +446,26 @@ pub fn render(c: &setjoin_calendar::contacts::ContactRow) -> Option<String> {
     if let Some(d) = &c.anniversary {
         b.push_str(&format!("ANNIVERSARY:{d}\r\n"));
     }
-    if !some(&c.department).is_empty() {
-        line2(&mut b, format!("ROLE:{}", escape(&some(&c.department))));
-    }
     b.push_str("KIND:individual\r\nPRODID:-//Mailserver//CardDAV//EN\r\n");
-    if !some(&c.notes).is_empty() {
-        line2(&mut b, format!("NOTE:{}", escape(&some(&c.notes))));
-    }
     if let Some(sha) = c.avatar_sha256.as_ref().filter(|s| !s.is_empty()) {
         b.push_str(&format!("PHOTO;VALUE=URI:/blobs/{sha}\r\n"));
     }
-    for e in &emails {
-        line2(&mut b, format!("EMAIL;TYPE={}:{}", e[0], escape(&e[1])));
+    for (kind, val) in &emails {
+        line2(&mut b, format!("EMAIL;TYPE={kind}:{}", escape(val)));
     }
-    for p in &phones {
-        line2(&mut b, format!("TEL;TYPE={}:{}", p[0], escape(&p[1])));
+    for (kind, val) in &phones {
+        line2(&mut b, format!("TEL;TYPE={kind}:{}", escape(val)));
     }
     for a in &addresses {
+        let code = if !a[6].is_empty() { &a[6] } else { &a[7] };
         let adr = format!(
             "{};{};{};{};{};{};{}",
-            a[1], a[2], a[3], a[4], a[5], a[6], a[7]
+            a[1], a[2], a[3], a[4], a[5], code, a[8]
         );
         line2(&mut b, format!("ADR;TYPE={}:{}", a[0], escape(&adr)));
     }
-    for u in &urls {
-        line2(&mut b, format!("URL;TYPE={}:{}", u[0], escape(&u[1])));
+    for (kind, val) in &urls {
+        line2(&mut b, format!("URL;TYPE={kind}:{}", escape(val)));
     }
     if !categories.is_empty() {
         line2(
@@ -490,10 +506,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_like_go() {
-        let vc = parse("BEGIN:VCARD\r\nUID:u1\r\nN:Doe;Jane;;;\r\nEMAIL;TYPE=WORK:jane@x.test\r\nuid:ignored\r\nTEL:+1\\;2\r\nEND:VCARD\r\n").unwrap();
-        // the lower-case `uid:` line matches case-insensitively but trims nothing
-        assert_eq!(vc.uid, "uid:ignored");
+    fn parses_case_insensitively() {
+        let vc = parse("begin:vcard\r\nUID:u1\r\nN:Doe;Jane;;;\r\nEMAIL;type=WORK:jane@x.test\r\nuid:lower-uid\r\nTEL:+1\\;2\r\nend:vcard\r\n").unwrap();
+        // Case-insensitive prefixes and parameters strip cleanly (#210).
+        assert_eq!(vc.uid, "lower-uid");
         assert_eq!(vc.fn_, "Jane Doe");
         assert_eq!(vc.emails[0].kind, "work");
         assert_eq!(
@@ -504,6 +520,37 @@ mod tests {
             }
         );
         assert_eq!(parse("FN:x").unwrap_err(), "missing UID");
+    }
+
+    #[test]
+    fn render_preserves_canonical_keys_and_single_role_note() {
+        let row = setjoin_calendar::contacts::ContactRow {
+            uid: "u-canon".into(),
+            display_name: "Alice Seed".into(),
+            first_name: Some("Alice".into()),
+            last_name: Some("Seed".into()),
+            company: Some("Acme".into()),
+            job_title: Some("Engineer".into()),
+            department: Some("Platform".into()),
+            emails: r#"[{"type":"work","address":"alice@seed.test"}]"#.into(),
+            phones: r#"[{"type":"work","number":"+15550100"}]"#.into(),
+            addresses: r#"[{"type":"home","street":"1 Main","city":"Paris","region":"IDF","postcode":"75001","country":"FR"}]"#.into(),
+            urls: r#"[{"type":"work","url":"https://seed.test"}]"#.into(),
+            instant_msgs: "[]".into(),
+            notes: Some("hello".into()),
+            birthday: Some("19900203".into()),
+            anniversary: None,
+            avatar_sha256: None,
+            categories: "[]".into(),
+            updated_at: "20310102T030405Z".into(),
+        };
+        let out = render(&row).expect("valid vcard");
+        assert!(out.contains("EMAIL;TYPE=work:alice@seed.test\r\n"), "{out}");
+        assert!(out.contains("TEL;TYPE=work:+15550100\r\n"), "{out}");
+        assert!(out.contains("URL;TYPE=work:https://seed.test\r\n"), "{out}");
+        assert!(out.contains("ADR;TYPE=home:\\;\\;1 Main\\;Paris\\;IDF\\;75001\\;FR\r\n"), "{out}");
+        assert_eq!(out.matches("ROLE:").count(), 1, "ROLE duplicated: {out}");
+        assert_eq!(out.matches("NOTE:").count(), 1, "NOTE duplicated: {out}");
     }
 
     #[test]

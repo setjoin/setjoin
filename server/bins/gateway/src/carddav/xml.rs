@@ -104,7 +104,7 @@ pub fn reports() -> Element {
             report.raw = Some(if *name == "sync-collection" {
                 "<sync-collection xmlns=\"DAV:\"/>".into()
             } else {
-                format!("<ADDRESSBOOK:{name} xmlns=\"{CARD}\"/>")
+                format!("<{name} xmlns=\"{CARD}\"/>")
             });
             node("supported-report", vec![report])
         })

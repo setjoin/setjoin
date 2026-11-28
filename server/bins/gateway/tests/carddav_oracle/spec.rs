@@ -45,7 +45,7 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
             "current"|"removed"|"never-visible"|"count-mismatch"|"future" if kind=="sync"=>{
                 let token=match label {"removed"|"never-visible"=>"1925089445000000-2","count-mismatch"=>"1925089446000000-3","future"=>"999999999999999999-2",_=>"1925089446000000-2"};
                 s.body=s.body.replace("</r:sync-collection>",&format!("<d:sync-token>{token}</d:sync-token></r:sync-collection>"));
-                if matches!(label,"count-mismatch"|"never-visible"){s.wanted=403;}
+                if matches!(label,"count-mismatch"|"never-visible"|"future"){s.wanted=403;}
             }
             _=>{}
         }

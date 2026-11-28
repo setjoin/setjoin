@@ -21,6 +21,7 @@ pub struct Event {
     pub timezone: String,
     pub status: String,
     pub rrule: String,
+    pub sequence: i32,
     pub component: String,
     pub migration: serde_json::Map<String,serde_json::Value>,
     pub attendees: Vec<serde_json::Value>,
@@ -236,6 +237,12 @@ fn component_line(ev: &mut Event, line: &str) {
         ev.status = go_lower(strip(line, "STATUS:"));
     } else if is("RRULE:") {
         ev.rrule = strip(line, "RRULE:").to_owned();
+    } else if is("SEQUENCE:") {
+        if let Some((_, value)) = line.split_once(':') {
+            if let Ok(n) = value.trim().parse::<i32>() {
+                ev.sequence = n;
+            }
+        }
     } else if is("EXDATE") {
         ev.exdates.extend(recurrence_dates(line));
     } else if is("RECURRENCE-ID") {

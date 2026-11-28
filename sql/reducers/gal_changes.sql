@@ -45,9 +45,15 @@ BEGIN
 
   SELECT COUNT(*) INTO v_count FROM public.directory_visible_users(p_mailbox_id);
 
-  SELECT COALESCE(MAX((EXTRACT(EPOCH FROM u.updated_at) * 1e6)::BIGINT), p_since_micros)
+  SELECT COALESCE(MAX((EXTRACT(EPOCH FROM u.updated_at) * 1e6)::BIGINT), 0)
     INTO v_now_max
     FROM public.users u;
+
+  -- Reject future sync tokens (RFC 6578 §3.2): any token ahead of the server's
+  -- latest directory change timestamp is invalid and forces a full resync.
+  IF p_since_micros > 0 AND p_since_micros > v_now_max THEN
+    RETURN jsonb_build_object('resync', TRUE);
+  END IF;
 
   -- changed: visible users touched since the token (everything on initial sync)
   SELECT COALESCE(jsonb_agg(jsonb_build_object(

@@ -114,6 +114,7 @@ ca_signin_log_append.sql	ca_signin_log_append	EXEMPT	-	the row written IS the lo
 ca_signin_log_prune.sql	ca_signin_log_prune	EXEMPT	-	GC mechanics on the login-security log
 ca_template_instantiate.sql	ca_template_instantiate	MUST	core	lifecycle/authority transition (WP3 core class)
 caldav_changes.sql	caldav_changes	READ_ONLY	-	pure read path (guard re-derives no DML)
+jmap_calendar.sql	caldav_create_calendar	EXEMPT	-	calendar user-content flow; ownership-scoped (R1-R4), outside the frozen WP3 authority classes
 calendar_freebusy.sql	calendar_book_resource	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 calendar_freebusy.sql	calendar_busy_intervals	READ_ONLY	-	pure read path (guard re-derives no DML)
 calendar_freebusy.sql	calendar_check_conflict	READ_ONLY	-	pure read path (guard re-derives no DML)

@@ -5,7 +5,7 @@
 -- both bump calendar jmap_state scoped by the account; coincident ids would mask the bug where
 -- that bump (or the destroy itself) was scoped by user_id instead of mailbox_id.
 BEGIN;
-SELECT plan(64);
+SELECT plan(67);
 
 INSERT INTO domains (name, is_local) VALUES ('cal2.test', TRUE), ('cal2-sister.test', TRUE);
 -- ADR-004: the owner carries a sister-domain alias + a UPN; a delegate naming the
@@ -590,6 +590,24 @@ SELECT is(
   )->'notUpdated'),
   '{}'::JSONB,
   'set_update accepts valid RRULE without error'
+);
+
+-- ── #302: caldav_create_calendar reducer ──────────────────────────────────────
+CREATE TEMP TABLE _mkcal AS
+  SELECT caldav_create_calendar(5301, 'Work CalDAV', '#10b981', 'Created via MKCALENDAR', 'America/New_York') AS id;
+SELECT ok(
+  (SELECT id FROM _mkcal) > 0,
+  'caldav_create_calendar returns the created calendar id (#302)'
+);
+SELECT is(
+  (SELECT name || '|' || color || '|' || timezone FROM calendars WHERE id = (SELECT id FROM _mkcal) AND mailbox_id = 5301),
+  'Work CalDAV|#10b981|America/New_York',
+  'caldav_create_calendar persists calendar attributes scoped to the mailbox (#302)'
+);
+SELECT throws_ok(
+  $$ SELECT caldav_create_calendar(999999999, 'Missing Mailbox') $$,
+  'BZ001', NULL,
+  'caldav_create_calendar rejects unknown mailbox with BZ001 (#302)'
 );
 
 SELECT * FROM finish();

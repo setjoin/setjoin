@@ -392,7 +392,12 @@ BEGIN
         instant_msgs, notes, birthday, anniversary, avatar_sha256, categories, etag
       ) VALUES (
         v_ab_id, v_uid,
-        COALESCE(NULLIF(TRIM(COALESCE(v_obj->>'firstName', '') || ' ' || COALESCE(v_obj->>'lastName', '')), ''), COALESCE(v_obj->>'displayName', 'Unnamed Contact')),
+        COALESCE(
+          CASE WHEN NULLIF(TRIM(COALESCE(v_obj->>'displayName', '')), '') IS NOT NULL
+            THEN v_obj->>'displayName' END,
+          NULLIF(TRIM(COALESCE(v_obj->>'firstName', '') || ' ' || COALESCE(v_obj->>'lastName', '')), ''),
+          'Unnamed Contact'
+        ),
         v_obj->>'firstName', v_obj->>'lastName',
         v_obj->>'company', v_obj->>'jobTitle', v_obj->>'department',
         COALESCE(v_obj->'emails', '[]'::JSONB),
