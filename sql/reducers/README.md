@@ -866,17 +866,17 @@ Workers use the established worker credential; these wrappers add no grants.
 | `admin_org_wide_grant` / `admin_domain_restriction` / `admin_perm_unconfined` / `admin_can_reach_perm` | admin_org_wide_grant.sql | STABLE, permission-aware: live org-wide grant; the 0/domain/-1 restriction; any unconfined grant; `admin_can_reach` through grants carrying the permissions (#510). | actor, permissions (, target) | none |
 | `rust_ca_priority_floor` / `rust_ca_priority_ok` / `rust_ca_audit_priority_ok` / `rust_ca_policy_reorder` | rust_ca_policy_reach.sql | STABLE floor (highest priority outside the actor's reach, NULL for org-wide admins) and checks; reorder restacks a scoped admin's policies from the floor, org-wide admins get `ca_policy_reorder` unchanged (#467, owner decision 2026-11-06). | actor, priority/ids | audit, ca notify |
 | `rust_ca_policy_scope_reach` / `rust_ca_policy_row_reach` / `rust_ca_policy_audit_reach` | rust_ca_policy_reach.sql | STABLE: is a conditional-access policy (scope pair, stored row or audit snapshot) in a domain-scoped admin's reach: org-wide grant or a `user`-scoped policy of a reachable user (#467). | actor, scope or id, permissions | none |
-| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | Frozen-Go UpdateGroupMappings in Go's order: roles.manage, authority fence, per-label role lock, Rule A and scope arm, SAML update or OIDC merge, mint-authority refresh. Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
+| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | UpdateGroupMappings in one transaction: roles.manage, authority fence, per-label sorted role lock, Rule A and scope arm, SAML update (404 when unknown idp; #180) or OIDC jsonb merge (preserving >2^53 integers without float64 precision loss; #180), mint-authority refresh (replacing legacy `authorized_by: null` seed entries on save). Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
 
 ### Rust admin organization-policy transactions (#372)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_department_create` | rust_admin_department_create.sql | Frozen-Go department create: OU scope check, parent path lookup, INSERT (no audit, as in Go). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
-| `rust_admin_department_update` | rust_admin_department_update.sql | Frozen-Go department update: scope checks, subtree path rewrite, dynamic field UPDATE; the 500 verdict commits (Go keeps the rewrite). | actor, id, name, parent, ldap OU, sort, grant domain | none |
+| `rust_admin_department_create` | rust_admin_department_create.sql | Department create: OU scope check, SECFIX4 org-wide guard, up-front `parentId <= 0` → 400 validation (#184), parent path lookup, INSERT (no audit). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
+| `rust_admin_department_update` | rust_admin_department_update.sql | Department update: scope checks, SECFIX4 org-wide guard, up-front validation (`parentId <= 0`, self/descendant parent, out-of-range `sortOrder`, empty field set → 400 before mutation; #184), and atomic subtree path rewrite + dynamic field UPDATE (any error rolls back completely). | actor, id, name, parent, ldap OU, sort, grant domain | none |
 | `rust_admin_department_delete` | rust_admin_department_delete.sql | Frozen-Go department delete: scope check, child/user counts (409), DELETE. | actor, id, grant domain | none |
 | `rust_admin_department_assign_user` | rust_admin_department_assign_user.sql | Frozen-Go assign-user: reach check, department existence and OU scope, users UPDATE. | actor, user, department, grant domain | none |
-| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Frozen-Go policy reorder: one UPDATE per id in list order (priority (i+1)*10). | order | none |
+| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Policy reorder: two-phase priority swap inside one transaction so swapping two enabled policies never collides on `eap_priority_unique_idx` (#184). | order | none |
 
 ### Rust MDM policy transactions (#310)
 
@@ -890,9 +890,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_user_create` | rust_admin_user_create.sql | Frozen-Go admin create: local-domain resolution from the raw address, domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
+| `rust_admin_user_create` | rust_admin_user_create.sql | Admin create: local-domain resolution from the canonicalized address (#177), domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
 | `rust_admin_user_update` | rust_admin_user_update.sql | Frozen-Go admin update: suspend protection check, UPDATE naming only supplied columns with the scope in its WHERE, `user.updated` publication. | actor, user, domain scope, display name, enabled, admin flag | outbox |
-| `rust_admin_user_delete` | rust_admin_user_delete.sql | Frozen-Go admin delete: reach, protection check, `user.deleted` publication, cascade in Go's order. | actor, user, domain scope | outbox |
+| `rust_admin_user_delete` | rust_admin_user_delete.sql | Admin delete: existence/reach check (404 on missing user id even for global admins; #177), protection check, `user.deleted` publication, cascade. | actor, user, domain scope | outbox |
 | `rust_admin_user_secure` | rust_admin_user_secure.sql | Frozen-Go admin secure-account: revoke OAuth families, delete sessions, `secure_account`. | actor, target, IP, domain scope (repeats Go's gate; BZ084 outside it) | audit, `admin:alert` |
 | `rust_admin_app_password_revoke` | rust_admin_app_password_revoke.sql | Frozen-Go revocation UPDATE plus `app_password_revoke` audit; false when nothing matched. | actor, user, app password, domain scope, IP, actor email | audit |
 | `rust_admin_user_sign_ins` | rust_admin_user_sign_ins.sql | Sign-in history read with `app.current_user_id` set to the target (forced RLS on `login_events`), domain scope repeated. | target, domain scope | none |
