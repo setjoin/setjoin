@@ -120,6 +120,22 @@ impl<'de> serde::Deserialize<'de> for CreateBody {
     }
 }
 
+fn valid_webhook_url(raw: &str) -> bool {
+    if !crate::ssrf::valid_url(raw) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            lower != "localhost" && !lower.ends_with(".localhost")
+        }
+        _ => true,
+    }
+}
+
 impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
         true
@@ -220,9 +236,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                 }
                 response
             };
-            // Go's `strconv.ParseInt(r.PathValue("id"), 10, 64)` with the error ignored.
             let path = r.uri().path().to_owned();
-            let target = || segment(&path, 4).parse::<i64>().unwrap_or(0);
+            let target = || segment(&path, 4).parse::<i64>().ok();
+            let owner = user_principal.user().get();
             let failed = |failure: Failure| match failure {
                 Failure::Detail(text) | Failure::Stored(text) => bare(500, text, &c, &id),
                 Failure::NotFound => bare(404, "not found", &c, &id),
@@ -230,14 +246,19 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
             };
             match what {
                 Action::Events => reply(db::event_catalog(), 200),
-                Action::List => match db::list(&factory, &admin).await {
+                Action::List => match db::list(&factory, &admin, owner).await {
                     Ok(body) => reply(body, 200),
                     Err(_) => bare(500, "database error", &c, &id),
                 },
-                Action::Deliveries => match db::deliveries(&factory, &admin, target()).await {
-                    Ok(body) => reply(body, 200),
-                    Err(_) => bare(500, "query failed", &c, &id),
-                },
+                Action::Deliveries => {
+                    let Some(sub_id) = target() else {
+                        return bare(400, "invalid webhook id", &c, &id);
+                    };
+                    match db::deliveries(&factory, &admin, sub_id, owner).await {
+                        Ok(body) => reply(body, 200),
+                        Err(_) => bare(500, "query failed", &c, &id),
+                    }
+                }
                 Action::Create => {
                     let invalid = || bare(400, "url and eventTypes required", &c, &id);
                     let Ok(mut body) = json_body::<CreateBody>(&mut r, 16 << 20).await else {
@@ -254,11 +275,13 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     {
                         return bare(400, detail, &c, &id);
                     }
+                    if !valid_webhook_url(&body.url) {
+                        return bare(400, "invalid webhook url", &c, &id);
+                    }
                     let prepared = match db::prepare_create(&codec, &body.event_types) {
                         Ok(p) => p,
                         Err(other) => return failed(other),
                     };
-                    let owner = user_principal.user().get();
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin,
@@ -294,8 +317,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     }
                 }
                 Action::Delete => {
-                    let owner = user_principal.user().get();
-                    let sub_id = target();
+                    let Some(sub_id) = target() else {
+                        return bare(400, "invalid webhook id", &c, &id);
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin,
@@ -321,12 +345,13 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     }
                 }
                 Action::Rotate => {
+                    let Some(sub_id) = target() else {
+                        return bare(400, "invalid webhook id", &c, &id);
+                    };
                     let (secret, sealed_new) = match db::prepare_rotate_new(&codec) {
                         Ok(pair) => pair,
                         Err(failure) => return failed(failure),
                     };
-                    let owner = user_principal.user().get();
-                    let sub_id = target();
                     let key_id = codec.active_key_id().to_owned();
                     for attempt in 0u16..5 {
                         let current = match db::rotate_read(&factory, &admin, sub_id, owner).await {
@@ -375,5 +400,35 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_webhook_url;
+
+    #[test]
+    fn valid_webhook_url_blocks_ssrf_and_bad_schemes() {
+        for bad in [
+            "",
+            "ftp://example.com/hook",
+            "javascript:alert(1)",
+            "http://127.0.0.1/hook",
+            "http://localhost/hook",
+            "https://sub.localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/hook",
+            "http://192.168.1.1/hook",
+            "http://[::1]/hook",
+        ] {
+            assert!(!valid_webhook_url(bad), "should reject {bad:?}");
+        }
+        for ok in [
+            "https://plat4-new.example/hook",
+            "http://hooks.example.org:8443/events",
+            "https://plat4-new.example/h?a=<b>&c=\u{2028}",
+        ] {
+            assert!(valid_webhook_url(ok), "should accept {ok:?}");
+        }
     }
 }

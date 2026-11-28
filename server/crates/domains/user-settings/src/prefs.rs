@@ -229,12 +229,15 @@ pub async fn vacation_get(
     let Some(r) = rows.first() else {
         return Ok(done(VACATION_DEFAULT.into()));
     };
-    let text = |i| r.try_get::<_, Option<String>>(i).map_err(|_| invalid());
-    let plain = |i| -> Result<String, StatementFailure> {
-        r.try_get::<_, String>(i).map_err(|_| invalid())
+    let Some(enabled) = r.try_get::<_, Option<bool>>(0).map_err(|_| invalid())? else {
+        // `get_vacation()` returns a composite `vacation_settings` row; when no row exists,
+        // PostgreSQL yields a single all-NULL row, which resolves to the default response (#235).
+        return Ok(done(VACATION_DEFAULT.into()));
     };
-    let enabled: bool = r.try_get(0).map_err(|_| invalid())?;
-    let (subject, body, audience) = (plain(1)?, plain(2)?, plain(8)?);
+    let text = |i| r.try_get::<_, Option<String>>(i).map_err(|_| invalid());
+    let subject = text(1)?.unwrap_or_default();
+    let body = text(2)?.unwrap_or_default();
+    let audience = text(8)?.unwrap_or_else(|| "all".into());
     Ok(done(format!(
         "{{\"enabled\":{enabled},\"subject\":{},\"body_internal\":{},\"body_internal_html\":{},\"body_external\":{},\"body_external_html\":{},\"start_date\":{},\"end_date\":{},\"external_audience\":{}}}",
         s(&subject),

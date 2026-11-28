@@ -99,8 +99,8 @@ pub async fn domain_of(
     }
 }
 
-/// `GET /admin/mailboxes/{id}/folders`. Go skips a folder it cannot scan, and a
-/// folder without a role (NULL) is one of them.
+/// `GET /admin/mailboxes/{id}/folders`. Folders without a system role (`role IS NULL`,
+/// i.e. user-created folders) serialize with `"role":""`; scan errors propagate (#206).
 pub async fn folders(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
@@ -109,21 +109,23 @@ pub async fn folders(
     let rows = factory
         .run_admin_read_contract(proof, &sql::MAILBOX_FOLDERS, &[&mailbox])
         .await?;
-    let out: Vec<String> = rows
-        .iter()
-        .filter_map(|row| {
-            Some(format!(
-                "{{\"id\":{},\"mailboxId\":{},\"name\":{},\"role\":{},\"path\":{},\"totalCount\":{},\"unreadCount\":{}}}",
-                row.try_get::<_, i64>(0).ok()?,
-                row.try_get::<_, i64>(1).ok()?,
-                s(&row.try_get::<_, String>(2).ok()?),
-                s(&row.try_get::<_, String>(3).ok()?),
-                s(&row.try_get::<_, String>(4).ok()?),
-                row.try_get::<_, i64>(5).ok()?,
-                row.try_get::<_, i64>(6).ok()?,
-            ))
-        })
-        .collect();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let role = row
+            .try_get::<_, Option<String>>(3)
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
+        out.push(format!(
+            "{{\"id\":{},\"mailboxId\":{},\"name\":{},\"role\":{},\"path\":{},\"totalCount\":{},\"unreadCount\":{}}}",
+            row.try_get::<_, i64>(0).map_err(|_| invalid())?,
+            row.try_get::<_, i64>(1).map_err(|_| invalid())?,
+            s(&row.try_get::<_, String>(2).map_err(|_| invalid())?),
+            s(&role),
+            s(&row.try_get::<_, String>(4).map_err(|_| invalid())?),
+            row.try_get::<_, i64>(5).map_err(|_| invalid())?,
+            row.try_get::<_, i64>(6).map_err(|_| invalid())?,
+        ));
+    }
     Ok(done(format!("[{}]", out.join(","))))
 }
 

@@ -258,7 +258,17 @@ pub async fn seed(
             } else {
                 "execute"
             };
-            owner.execute("INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always',$2)", &[&a.user, &mode]).await?;
+            let policy_id: i64 = owner
+                .query_one(
+                    "INSERT INTO offline_policies(name,scope_type,scope_id,enabled,max_offline_days,require_approval,priority,background_sync_allowed,automatic_network_max,attachment_prefetch_max,connectivity_sync_mode) VALUES('settings2-user','user',$1,TRUE,14,FALSE,5,TRUE,'any','always',$2) RETURNING id",
+                    &[&a.user, &mode],
+                )
+                .await?
+                .get(0);
+            text_masks.push((
+                format!("\"policyId\":\"{policy_id}\""),
+                "\"policyId\":\"<policy>\"".into(),
+            ));
             undo.push(format!(
                 "DELETE FROM offline_policies WHERE name='settings2-user' AND scope_id={}",
                 a.user
