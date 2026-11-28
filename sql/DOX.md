@@ -2584,9 +2584,9 @@ with `22P02` (`invalid input syntax for type bytea`), while plain ASCII without
 backslashes hashes byte-identically to the legacy formula so existing chains verify
 unchanged. Proof: `tests/audit_row_hash_escape.pg` and `tests/audit_chain_v2.pg`.
 
-## Auth event log security providers (`V301__auth_event_log_providers.sql`, #224)
+## Auth event log security providers (`V303__auth_event_log_providers.sql`, #224)
 
-`V301__auth_event_log_providers.sql` expands `auth_event_log_provider_check` to include
+`V303__auth_event_log_providers.sql` expands `auth_event_log_provider_check` to include
 `'threat'`, `'rate_limit'`, and `'conditional_access'` so IMAP/protocol security denial
 audit rows persist instead of failing check-constraint validation. Proof:
 `setjoin-imap::hooks::threat_decisions_gate_login_in_gos_order`.
