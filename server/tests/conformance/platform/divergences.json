@@ -1589,5 +1589,23 @@
     "issue": "#323",
     "reviewer": "Wave 6C post-Go fix review 2026-11-28",
     "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-repeat.json",
+    "sha256": "231635e857a6910fc7549486b135233b93a0e61cab1f42b2fd00d2b8ac9546c5",
+    "expectation": "security/deploy-start-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard strips SSH port for PostgreSQL replication host and persists successful step status as 'done' (valid per deployment_steps_status_check)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-repeat-row-effects.json",
+    "sha256": "767176630e37267ae6cce8c53718e2f7b4bebeee9d26ddd29507631c41232807",
+    "expectation": "security/deploy-start-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists 'done' deployment_steps rows across repeat deploy (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
   }
 ]
