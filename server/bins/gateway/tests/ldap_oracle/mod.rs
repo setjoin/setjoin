@@ -544,11 +544,12 @@ async fn run_inner(
             record(&file, &json!({"format":1,"route":route_name,"case":case,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{case}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else if worker {
-            let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+            let expected = common::golden_doc(&row_file, "effects", &observation["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: ldap-sync worker :: {route}-{case}");
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let expected = common::golden_doc(&file, "observation", &observation);
+            let expected_rows = common::golden_doc(&row_file, "effects", &observation["effects"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if status_mutant {
                 let error = compared.expect_err("planted status mutant survived");
@@ -557,15 +558,13 @@ async fn run_inner(
                 return Ok(());
             }
             if let Some(name) = fault {
-                let stored: Value = serde_json::from_slice(&std::fs::read(&row_file)?)?;
-                let rows = compared.and_then(|_| golden::compare(&stored["effects"], &observation["effects"]));
+                let rows = compared.and_then(|_| golden::compare(&expected_rows["effects"], &observation["effects"]));
                 rows.expect_err("planted database fault survived");
                 eprintln!("MUTANT-REJECTED: {route_name} :: {name}");
                 return Ok(());
             }
             compared?;
-            let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
-            golden::compare(&expected["effects"], &observation["effects"])?;
+            golden::compare(&expected_rows["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {case}");
         }
         Ok::<_, BoxError>(())

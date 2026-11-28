@@ -55,6 +55,7 @@ pub struct LdapUser {
 pub enum ConnClass {
     Network,
     BindAuth,
+    Search,
 }
 
 #[derive(Debug)]
@@ -229,6 +230,51 @@ impl LdapClient {
             attrs.push(self.subject_attribute.clone());
         }
         attrs
+    }
+
+    /// Bounded single-page subtree search (used by `dry_run` so test-connection
+    /// stops once `max_entries` is reached instead of paging the entire directory, #179).
+    pub async fn search_users_limited(
+        &self,
+        ldap: &mut Ldap,
+        filter_text: &str,
+        max_entries: usize,
+    ) -> Result<Vec<LdapUser>, ClientError> {
+        let text = if filter_text.is_empty() {
+            "(objectClass=person)"
+        } else {
+            filter_text
+        };
+        let canonical = filter::compile(text).ok_or_else(|| {
+            ClientError::Search("LDAP search: LDAP Result Code 201 \"Filter Compile Error\"".into())
+        })?;
+        let bound = max_entries.clamp(1, i32::MAX as usize) as i32;
+        let ctrl = ldap3::controls::PagedResults {
+            size: bound,
+            cookie: vec![],
+        };
+        let result = ldap
+            .with_timeout(TIMEOUT)
+            .with_controls(ctrl)
+            .with_search_options(SearchOptions::new().sizelimit(bound))
+            .search(&self.base_dn, Scope::Subtree, &canonical, self.attrs())
+            .await
+            .map_err(|e| ClientError::Search(format!("LDAP search: {e}")))?;
+        let (entries, status) = (result.0, result.1);
+        // rc == 4 is sizeLimitExceeded, which is expected when a server honors sizeLimit
+        // and more entries exist beyond the requested sample.
+        if status.rc != 0 && !(status.rc == 4 && !entries.is_empty()) {
+            return Err(ClientError::Search(format!(
+                "LDAP search: LDAP Result Code {} {:?}",
+                status.rc, status.text
+            )));
+        }
+        let users = entries
+            .into_iter()
+            .take(max_entries)
+            .map(|e| self.user_from_entry(&SearchEntry::construct(e)))
+            .collect();
+        Ok(users)
     }
 
     /// Paged subtree search for user entries, then manager anchor resolution.

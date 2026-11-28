@@ -302,5 +302,27 @@
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
     "secure_test": "bins/gateway/tests/jmap_other.rs::jmap_session_native"
+  },
+  {
+    "baseline": "sse/streamed-notifications.json",
+    "sha256": "6ee7d2cddda4cba83542146b3a10104da7c0b45791638fb7a6f991266b99dd7c",
+    "expectation": "security/streamed-notifications.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#264: SSE delivers control notifications such as offline.wipe instead of discarding them)",
+    "issue": "#264",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_streamed_notifications"
+  },
+  {
+    "baseline": "sse/raw-json.json",
+    "sha256": "aa7375d6e9d017bebcf57578ac28ec7695f902ac6e58025b288133ed6a556deb",
+    "expectation": "security/raw-json.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#264: SSE prefixes every line of multiline JSON payloads with data:)",
+    "issue": "#264",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_raw_json"
   }
 ]

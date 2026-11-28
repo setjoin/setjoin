@@ -240,14 +240,16 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   composer is nil in Go, so claimed exports complete failed with Go's reason. The breakout
   absence grace map is process-local. Oracle: `tests/meet_worker_recorded.rs` (frozen Go with
   only this worker on, first tick 60 s after launch, so each recording takes ~75 s).
-- **`dmarc-report`** (`src/dmarc_report.rs`, #324): `RUST_WORKERS_ON=dmarc-report` with
+- **`dmarc-report`** (`src/dmarc_report.rs`, #324, #245): `RUST_WORKERS_ON=dmarc-report` with
   `GO_WORKERS_OFF=dmarc-report` (startup refuses otherwise) and only while
   `feature.dmarc_reporting` is on (read once at start, absent row = on). Worker credential;
-  first pass 5 min after start, then 24 h after each finished pass. Go's `sendReports`: per
-  `(report_uri, domain)` older than 1 h it queues an inline-raw report email in
-  `outbound_queue` and deletes that domain's `dmarc_reports`. Mirrors Go's raw-XML-labelled-gzip
-  attachment. Oracle: `tests/dmarc_report_recorded.rs` (Go's unexported `sendReports` via the
-  `dmarc_report_tick_test.go.txt` overlay) and `tests/dmarc_report_startup.rs`.
+  first pass 5 min after start, then 24 h after each finished pass. Per
+  `(report_uri, domain)` older than 1 h it resolves real `source_ip` from `message_trace` when
+  present, emits accurate per-row/per-outcome `dkim`/`spf` `<record>` blocks with deterministic
+  org-name ordering (`ORDER BY end_time DESC, id DESC LIMIT 1`), gzip-compresses and base64-encodes
+  the `dmarc.xml.gz` attachment, queues the inline email in `outbound_queue`, and deletes that
+  domain's `dmarc_reports` (#245). Oracle: `tests/dmarc_report_recorded.rs` (post-parity diffs
+  pinned in `tests/conformance/drain/divergences.json`) and `tests/dmarc_report_startup.rs`.
 
 Verification after integration changes: replay `rtc_recorded`, `rtc_dispatch`,
 `meet_worker_recorded`, `meet_worker_startup`, then `inventory_guard` serially
@@ -538,17 +540,21 @@ Federation whole-listener swap (#347): `main.rs` starts the native inherited
 and guarded independent residue reaper. Configuration, oracle and shutdown
 contracts: [Federation DOX](../../crates/protocols/federation/DOX.md#native-activation-and-delivery-347).
 
-F18 SSE (#319): `main.rs` constructs `EventSourceRoute::new(&push)` after WS
+F18 SSE (#319, #264): `main.rs` constructs `EventSourceRoute::new(&push)` after WS
 production-origin configuration, then installs it beside WS and Chat presence.
 All three use one registry; the two push transports also share the client
 counter and direct-DSN notification hub. Idle SSE streams emit server-side
 `: keepalive\n\n` comment frames every 30 s when the client sends no `ping`
 or a larger interval, apply the 120 s write deadline per write (so healthy idle
-streams survive past 120 s across keepalives), and jitter periodic 300 s session
-re-validation by ±20% (#390). The SSE inventory row is ON; the
+streams survive past 120 s across keepalives), jitter periodic 300 s session
+re-validation by ±20% (#390), deliver control notifications (`offline.wipe`,
+`capsChanged`, `MailWorkEvent`) instead of discarding them, prefix every line of
+multiline JSON payloads with `data: `, and cap/check `?ping=` intervals (`<= 86400 s`)
+without arithmetic overflow (#264). The SSE inventory row is ON; the
 [family contract](../../crates/domains/jmap/DOX.md) and
 [recorded oracle](../../tests/conformance/jmap/sse/README.md) define lifetime,
-query, wire and native HS256/SM2 (#356a) parity. No shared-effect worker or
+query, wire and native HS256/SM2 (#356a) parity (post-parity diffs pinned in
+`tests/conformance/jmap/divergences.json`). No shared-effect worker or
 Go-off setting changes. The executable test leaves the Go mail upstream unset;
 its required auth-upstream setting is an unreachable #331 endpoint and receives
 no request.

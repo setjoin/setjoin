@@ -885,7 +885,8 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
                     .await
                     {
                         Ok(body) => reply(body, 200),
-                        Err(_) => bare(500, "query failed", &c, &id),
+                        Err(dmarc_db::AuthLogError::BadRequest(msg)) => bare(400, msg, &c, &id),
+                        Err(dmarc_db::AuthLogError::Db(_)) => bare(500, "query failed", &c, &id),
                     }
                 }
                 _ => unreachable!("spam and tls actions return above"),

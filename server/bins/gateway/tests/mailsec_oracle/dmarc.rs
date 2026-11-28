@@ -31,6 +31,8 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
         (_, "denied") => Some(403),
         // A domain-scoped principal is refused the org-wide-only audit surface.
         ("auth-log", "scoped") => Some(403),
+        // #245: invalid `since` or `limit` parameters answer 400 instead of 200 [].
+        ("auth-log", "bad-since" | "bad-limit" | "negative-limit" | "zero-limit") => Some(400),
         _ => Some(200),
     }
 }
@@ -232,7 +234,10 @@ pub async fn seed(
         // The reads observe the global auth log's row count (recorded as 0); rows other suites
         // left behind are moved aside like the `auth-log` case does, and restored by `teardown`.
         for row in owner
-            .query("SELECT 'a:' || to_jsonb(e)::text FROM auth_event_log e", &[])
+            .query(
+                "SELECT 'a:' || to_jsonb(e)::text FROM auth_event_log e",
+                &[],
+            )
             .await?
         {
             stash.push(row.get::<_, String>(0));
