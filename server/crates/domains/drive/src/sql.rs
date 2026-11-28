@@ -1057,7 +1057,7 @@ pub const PUT_VERSION: SqlContract = SqlContract {
 pub const RESTORE_VERSION: SqlContract = SqlContract {
     id: "drive.restore_version",
     domain: "drive",
-    sql: "SELECT rust_drive_restore_version($1,$2,$3::text::jsonb)::text",
+    sql: "SELECT drive_file_restore_version_with_manifest($1,$2,$3::text::jsonb)::text",
     params: &[Type::INT8, Type::INT8, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -1134,7 +1134,7 @@ pub const EXPORT_NAME: SqlContract = SqlContract {
 pub const AUDIT_VIEW: SqlContract = SqlContract {
     id: "drive.audit_view",
     domain: "drive",
-    sql: "SELECT rust_drive_audit_view($1,$2,$3)",
+    sql: "SELECT drive_access_audit_view($1,$2,$3)",
     params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::VOID)],
     scope: SqlScope::UserScoped,

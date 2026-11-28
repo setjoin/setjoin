@@ -142,8 +142,9 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   The directory is `<tls.autocert_cache_dir or /var/cache/mailserver/autocert>/imported`, resolved
   from the gateway's startup `Settings` snapshot (`configuration::Settings`), including when
   `SETJOIN_CONFIG` is set; standalone callers fall back to `TLS_AUTOCERT_CACHE_DIR`.
-  Go never parses the uploaded certificate/key; arbitrary bytes succeed. #468 preserves
-  that storage contract and fixes strict parsing in the status reader instead.
+  Uploaded certificate and private key PEMs are validated (`tls::validate_cert_pem` +
+  `setjoin_tls::validate_pem_pair`) before creating files or auditing; empty, malformed, or
+  mismatched uploads return 400 with zero side effects (#322; divergence `D-322-1`).
 - `PUT /admin/outbound-tls-policy` decodes with `DecodeJSON` semantics (1 MiB, one value, nothing
   after it), validates in Go's order and calls `rust_mailsec_tls_policy_set` (three upserts and the
   `config_changed` notification in one transaction; Go commits them separately). `GET` degrades
@@ -218,9 +219,8 @@ They are not `user_spam_model` aggregates or the Rust trainer's counters.
 
 Rust inbound scoring (#526) now consumes the shared `setjoin-spam` model store.
 The gateway shares `process_stats` between its inbound listeners and the authenticated
-spam dashboard. `smtp_inbound_dashboard` compares live loads/residency, repeated
-cache-hit behavior and release on QUIT against the frozen-Go SMTP batch recording;
-Go's zero reported hits and one-decrement-per-batch gauge defect remain mirrored.
+spam dashboard. `smtp_inbound_dashboard` verifies live loads/hits/residency, repeated
+cache-hit increments and exact multi-model release on QUIT (#322; divergence `D-322-2`).
 The standalone F06 dashboard adapter defaults to idle counters for callers without
 a delivery store. [Scorer contract](../../spam/DOX.md).
 

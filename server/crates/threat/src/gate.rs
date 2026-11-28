@@ -9,9 +9,85 @@ use setjoin_pg::{ScopedExecutor, Type};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, RwLock,
+    },
+    time::{Duration, Instant},
 };
+
+/// Monotonic process start used to timestamp rate-limited Gate stderr logs (#388).
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let start = START.get_or_init(Instant::now);
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
+/// Lock-free rate-limited stderr logger (#388): allows at most one log line per
+/// `window_ms` per failure category and reports how many intermediate occurrences
+/// were suppressed, preventing attacker-controlled log floods.
+struct RateLimitedLog {
+    window_ms: u64,
+    /// `0` means never emitted; otherwise `monotonic_ms().saturating_add(1)`.
+    last_emit_ms: AtomicU64,
+    suppressed: AtomicU64,
+}
+
+impl RateLimitedLog {
+    const fn new(window_ms: u64) -> Self {
+        Self {
+            window_ms,
+            last_emit_ms: AtomicU64::new(0),
+            suppressed: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `Some(suppressed_count)` when the caller should emit a log line,
+    /// or `None` when throttled inside the current window.
+    fn try_emit_at(&self, now_ms: u64) -> Option<u64> {
+        let stamped = now_ms.saturating_add(1);
+        let prev = self.last_emit_ms.load(Ordering::Relaxed);
+        if prev != 0 && stamped.saturating_sub(prev) < self.window_ms {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if self
+            .last_emit_ms
+            .compare_exchange(prev, stamped, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(self.suppressed.swap(0, Ordering::AcqRel))
+        } else {
+            self.suppressed.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    fn emit(&self, msg: &str, sqlstate: &str) {
+        if let Some(suppressed) = self.try_emit_at(monotonic_ms()) {
+            if suppressed > 0 {
+                eprintln!("threat gate: {msg} (sqlstate={sqlstate}, suppressed={suppressed})");
+            } else {
+                eprintln!("threat gate: {msg} (sqlstate={sqlstate})");
+            }
+        }
+    }
+}
+
+const LOG_WINDOW_MS: u64 = 5_000;
+static LOG_IP_RULES: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_LOCKOUT: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_SPRAY: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_CAPTCHA: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_RATE_LIMIT: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_LOCKOUT_CLEAR: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_LOCKOUT_ESCALATE: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_ACCOUNT_LOCKOUT: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+static LOG_IP_ESCALATE: RateLimitedLog = RateLimitedLog::new(LOG_WINDOW_MS);
+
+fn sqlstate_of(err: &setjoin_pg::StatementFailure) -> &str {
+    err.sqlstate.as_deref().unwrap_or("none")
+}
 #[derive(Clone, Debug, Default)]
 pub struct ConnectionMeta {
     pub source_ip: String,
@@ -177,21 +253,22 @@ impl Gate {
         gate.reload_flags().await?;
         // Go's startup drift tripwire: an explicit environment override counts
         // as a value, but a missing seeded security control must refuse boot.
-        let flags = gate.flags.read().unwrap();
-        let missing: Vec<_> = [
-            "feature.conditional_access",
-            "feature.device_trust_enforcement",
-            "feature.device_lockdown",
-            "dengbao.sod_mode",
-            "feature.cae_runtime",
-            "feature.token_binding",
-            "feature.user_risk",
-            "feature.smime_verify",
-        ]
-        .into_iter()
-        .filter(|key| !gate.config.overrides.contains_key(*key) && !flags.contains_key(*key))
-        .collect();
-        drop(flags);
+        let missing: Vec<_> = {
+            let flags = gate.flags.read().unwrap();
+            [
+                "feature.conditional_access",
+                "feature.device_trust_enforcement",
+                "feature.device_lockdown",
+                "dengbao.sod_mode",
+                "feature.cae_runtime",
+                "feature.token_binding",
+                "feature.user_risk",
+                "feature.smime_verify",
+            ]
+            .into_iter()
+            .filter(|key| !gate.config.overrides.contains_key(*key) && !flags.contains_key(*key))
+            .collect()
+        };
         if !missing.is_empty() {
             return Err(format!("feature_toggles rows missing for security toggles {missing:?}; restore the seeded baseline").into());
         }
@@ -320,8 +397,8 @@ impl Gate {
         Ok(())
     }
 
-    /// `Ok(Some(seconds))` when locked; `Err` means no answer, so fail closed.
-    async fn lockout_state(&self, meta: &ConnectionMeta) -> Result<Option<f64>, ()> {
+    /// `Ok(Some(seconds))` when locked; `Err(sqlstate)` means no answer, so fail closed.
+    async fn lockout_state(&self, meta: &ConnectionMeta) -> Result<Option<f64>, String> {
         let rows = self
             .worker
             .check
@@ -330,15 +407,16 @@ impl Gate {
                 &[(&self.check_keys(meta), Type::TEXT_ARRAY)],
             )
             .await
-            .map_err(|_| ())?;
+            .map_err(|e| sqlstate_of(&e).to_owned())?;
         let row = match rows.first() {
             None => None,
             Some(row) => Some((
-                row.try_get::<_, Option<bool>>(0).map_err(|_| ())?,
+                row.try_get::<_, Option<bool>>(0)
+                    .map_err(|_| "decode".to_owned())?,
                 row.try_get::<_, Option<f64>>(1).ok().flatten(),
             )),
         };
-        lockout_from(row)
+        lockout_from(row).map_err(|()| "empty_row".to_owned())
     }
 
     pub async fn decide(&self, meta: &ConnectionMeta, skip_captcha: bool) -> Decision {
@@ -372,14 +450,19 @@ impl Gate {
                     Ok(_) => {}
                     Err(_) => {
                         // Divergence (#367): Go proceeds (interceptor.go:668).
-                        eprintln!("threat gate: ip rule check unavailable; failing closed");
+                        LOG_IP_RULES.emit("ip rule check unavailable; failing closed", "decode");
                         return Decision::reject("ip_rules_unavailable");
                     }
                 },
             },
-            _ => {
+            Ok(Err(e)) => {
                 // Divergence (#367): Go proceeds (interceptor.go:668).
-                eprintln!("threat gate: ip rule check unavailable; failing closed");
+                LOG_IP_RULES.emit("ip rule check unavailable; failing closed", sqlstate_of(&e));
+                return Decision::reject("ip_rules_unavailable");
+            }
+            Err(_) => {
+                // Divergence (#367): Go proceeds (interceptor.go:668).
+                LOG_IP_RULES.emit("ip rule check unavailable; failing closed", "timeout");
                 return Decision::reject("ip_rules_unavailable");
             }
         }
@@ -397,9 +480,9 @@ impl Gate {
                 Ok(Some(secs)) => {
                     return Decision::new(ThreatAction::Reject, "lockout", lockout_delay(secs));
                 }
-                Err(()) => {
+                Err(code) => {
                     // Divergence (#367): Go fails open (shared/threat/lockout.go:46-50).
-                    eprintln!("threat gate: lockout check unavailable; failing closed");
+                    LOG_LOCKOUT.emit("lockout check unavailable; failing closed", &code);
                     return Decision::reject("lockout_unavailable");
                 }
             }
@@ -417,11 +500,18 @@ impl Gate {
                     ],
                 )
                 .await
-                .ok()
-                .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()));
+                .map_err(|e| sqlstate_of(&e).to_owned())
+                .and_then(|rows| {
+                    rows.first()
+                        .ok_or_else(|| "empty_row".to_owned())
+                        .and_then(|row| {
+                            row.try_get::<_, bool>(0)
+                                .map_err(|_| "decode".to_owned())
+                        })
+                });
             match detected {
-                Some(false) => {}
-                Some(true) => {
+                Ok(false) => {}
+                Ok(true) => {
                     // Go's best-effort side effects, in order, one checkout each.
                     let _ = self
                         .worker
@@ -457,23 +547,30 @@ impl Gate {
                         .await;
                     return Decision::reject("spray_detected");
                 }
-                None => {
+                Err(code) => {
                     // Divergence (#367): Go fails open (shared/threat/spray.go:31-37).
-                    eprintln!("threat gate: spray check unavailable; failing closed");
+                    LOG_SPRAY.emit("spray check unavailable; failing closed", &code);
                     return Decision::reject("spray_unavailable");
                 }
             }
         }
         if step != CaptchaStep::Skip && (self.enabled("feature.captcha") || self.enabled("feature.tarpit")) {
-            let counts=self.exec.read("SELECT COUNT(*) FILTER (WHERE outcome='failure' AND occurred_at>now()-make_interval(mins=>$2)),COUNT(*) FILTER (WHERE outcome IN ('failure','captcha_needed') AND occurred_at>now()-make_interval(mins=>$3)) FROM auth_attempts WHERE source_ip=$1::inet",&[(&meta.source_ip,Type::TEXT),(&self.config.captcha_window_mins,Type::INT4),(&self.config.tarpit_window_mins,Type::INT4)]).await;
-            let counts = counts.ok().and_then(|rows| {
-                let row = rows.first()?;
-                Some((row.try_get::<_, i64>(0).ok()?, row.try_get::<_, i64>(1).ok()?))
-            });
-            let Some((fails, tarpit)) = counts else {
-                // Divergence (#367): Go scores 0 (interceptor.go:731-733).
-                eprintln!("threat gate: captcha/tarpit count unavailable; failing closed");
-                return Decision::reject("captcha_unavailable");
+            let counts = self.exec.read("SELECT COUNT(*) FILTER (WHERE outcome='failure' AND occurred_at>now()-make_interval(mins=>$2)),COUNT(*) FILTER (WHERE outcome IN ('failure','captcha_needed') AND occurred_at>now()-make_interval(mins=>$3)) FROM auth_attempts WHERE source_ip=$1::inet",&[(&meta.source_ip,Type::TEXT),(&self.config.captcha_window_mins,Type::INT4),(&self.config.tarpit_window_mins,Type::INT4)]).await
+                .map_err(|e| sqlstate_of(&e).to_owned())
+                .and_then(|rows| {
+                    let row = rows.first().ok_or_else(|| "empty_row".to_owned())?;
+                    Ok((
+                        row.try_get::<_, i64>(0).map_err(|_| "decode".to_owned())?,
+                        row.try_get::<_, i64>(1).map_err(|_| "decode".to_owned())?,
+                    ))
+                });
+            let (fails, tarpit) = match counts {
+                Ok(v) => v,
+                Err(code) => {
+                    // Divergence (#367): Go scores 0 (interceptor.go:731-733).
+                    LOG_CAPTCHA.emit("captcha/tarpit count unavailable; failing closed", &code);
+                    return Decision::reject("captcha_unavailable");
+                }
             };
             if step == CaptchaStep::Full
                 && self.enabled("feature.captcha")
@@ -494,18 +591,21 @@ impl Gate {
         }
         if self.enabled("feature.rate_limit") {
             let key = format!("auth:{}:{}", self.protocol(meta), meta.source_ip);
-            let rows=self.exec.protocol_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await;
-            match rows
-                .ok()
-                .and_then(|r| r.first().and_then(|row| row.try_get::<_, i32>(0).ok()))
-            {
-                Some(count) if count > self.config.rate_limit_per_min => {
+            let count = self.exec.protocol_query("INSERT INTO rate_limit_counters(key,count,window_start) VALUES($1,1,now()) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN 1 ELSE rate_limit_counters.count+1 END, window_start=CASE WHEN rate_limit_counters.window_start+INTERVAL '1 minute'<now() THEN now() ELSE rate_limit_counters.window_start END RETURNING count",&[(&key,Type::TEXT)]).await
+                .map_err(|e| sqlstate_of(&e).to_owned())
+                .and_then(|r| {
+                    r.first()
+                        .ok_or_else(|| "empty_row".to_owned())
+                        .and_then(|row| row.try_get::<_, i32>(0).map_err(|_| "decode".to_owned()))
+                });
+            match count {
+                Ok(count) if count > self.config.rate_limit_per_min => {
                     return Decision::new(ThreatAction::RateLimited, "rate_limited", Duration::ZERO);
                 }
-                Some(_) => {}
-                None => {
+                Ok(_) => {}
+                Err(code) => {
                     // Divergence (#367): Go fails open (shared/threat/ratelimit.go:25-29).
-                    eprintln!("threat gate: rate limit unavailable; failing closed");
+                    LOG_RATE_LIMIT.emit("rate limit unavailable; failing closed", &code);
                     return Decision::reject("rate_limit_unavailable");
                 }
             }
@@ -567,25 +667,23 @@ impl Gate {
             // entry) must not roll back the `ip:` key. Never fold into unnest.
             let keys = self.keys(meta);
             if success {
-                if self
+                if let Err(e) = self
                     .worker
                     .record
                     .protocol_statement("SELECT lockout_clear($1)", &[(&keys, Type::TEXT_ARRAY)])
                     .await
-                    .is_err()
                 {
-                    eprintln!("threat gate: lockout clear failed");
+                    LOG_LOCKOUT_CLEAR.emit("lockout clear failed", sqlstate_of(&e));
                 }
             } else {
                 for key in &keys {
-                    if self
+                    if let Err(e) = self
                         .worker
                         .record
                         .protocol_statement("SELECT lockout_escalate($1)", &[(key, Type::TEXT)])
                         .await
-                        .is_err()
                     {
-                        eprintln!("threat gate: lockout escalate failed");
+                        LOG_LOCKOUT_ESCALATE.emit("lockout escalate failed", sqlstate_of(&e));
                     }
                 }
             }
@@ -716,8 +814,8 @@ impl ThreatGate for Gate {
             match self.lockout_state(m).await {
                 Ok(None) => (ThreatAction::Allow, Duration::ZERO),
                 Ok(Some(secs)) => (ThreatAction::Reject, lockout_delay(secs)),
-                Err(()) => {
-                    eprintln!("threat gate: account lockout check unavailable; failing closed");
+                Err(code) => {
+                    LOG_ACCOUNT_LOCKOUT.emit("account lockout check unavailable; failing closed", &code);
                     (ThreatAction::Reject, Duration::ZERO)
                 }
             }
@@ -728,14 +826,13 @@ impl ThreatGate for Gate {
             self.attempt(m, "failure").await;
             if !m.source_ip.is_empty() {
                 let ip_key = format!("ip:{}", m.source_ip);
-                if self
+                if let Err(e) = self
                     .worker
                     .record
                     .protocol_statement("SELECT lockout_escalate($1)", &[(&ip_key, Type::TEXT)])
                     .await
-                    .is_err()
                 {
-                    eprintln!("threat gate: ip lockout escalate failed");
+                    LOG_IP_ESCALATE.emit("ip lockout escalate failed", sqlstate_of(&e));
                 }
             }
         })
@@ -744,6 +841,7 @@ impl ThreatGate for Gate {
 /// Go stepIPRules (shared/threat/interceptor.go:652): first rule by action, 3 s
 /// bound; `expires_at` is ignored exactly as Go does. Errors require rejection
 /// with `ip_rules_unavailable`, matching Gate::decide's approved divergence.
+#[allow(clippy::result_unit_err)]
 pub async fn ip_rule_blocked(exec: &ScopedExecutor, source_ip: &str) -> Result<bool, ()> {
     let rows = tokio::time::timeout(
         Duration::from_secs(3),
@@ -885,7 +983,7 @@ impl Config {
             ("CAPTCHA_ENABLED", "captcha.enabled", "captcha"),
             ("TARPIT_ENABLED", "tarpit.enabled", "tarpit"),
         ] {
-            let enabled = get(env, path).map_or(true, |v| {
+            let enabled = get(env, path).is_none_or(|v| {
                 matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
             });
             c.overrides.insert(format!("feature.{key}"), enabled);
@@ -1278,5 +1376,15 @@ mod tests {
             .expect("bounded");
         assert_eq!(decision.action, ThreatAction::Reject);
         assert_eq!(decision.reason, "lockout_unavailable");
+    }
+
+    #[test]
+    fn rate_limited_log_throttles_bursts_and_reports_suppressed_count() {
+        let log = RateLimitedLog::new(5_000);
+        assert_eq!(log.try_emit_at(0), Some(0));
+        assert_eq!(log.try_emit_at(100), None);
+        assert_eq!(log.try_emit_at(4_999), None);
+        assert_eq!(log.try_emit_at(5_000), Some(2));
+        assert_eq!(log.try_emit_at(10_000), Some(0));
     }
 }

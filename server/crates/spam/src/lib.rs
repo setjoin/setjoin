@@ -22,6 +22,7 @@ pub struct BatchStats {
 #[derive(Default)]
 pub struct Stats {
     loads: AtomicI64,
+    hits: AtomicI64,
     resident_models: AtomicI64,
     resident_bytes: AtomicI64,
 }
@@ -29,8 +30,7 @@ impl Stats {
     pub fn snapshot(&self) -> BatchStats {
         BatchStats {
             loads: self.loads.load(Ordering::Relaxed),
-            // Frozen PGModelStore never receives the BatchScorer's local hit count.
-            hits: 0,
+            hits: self.hits.load(Ordering::Relaxed),
             resident_models: self.resident_models.load(Ordering::Relaxed),
             resident_bytes: self.resident_bytes.load(Ordering::Relaxed),
         }
@@ -103,7 +103,9 @@ impl Batch {
         if self.calls >= 50 {
             self.reset();
         }
-        if !self.models.contains_key(&user) {
+        if self.models.contains_key(&user) {
+            self.store.stats.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
             let model = self.store.load(user).await?;
             self.models.insert(user, model);
             self.store.stats.loads.fetch_add(1, Ordering::Relaxed);
@@ -121,16 +123,15 @@ impl Batch {
     }
     fn reset(&mut self) {
         if !self.models.is_empty() {
-            // Parity: Go decrements the model gauge once for the whole batch,
-            // even when several models were released. Bytes still release fully.
+            let released = self.models.len() as i64;
             self.store
                 .stats
                 .resident_models
-                .fetch_sub(1, Ordering::Relaxed);
+                .fetch_sub(released, Ordering::Relaxed);
             self.store
                 .stats
                 .resident_bytes
-                .fetch_sub(self.models.len() as i64 * RESIDENT_BYTES, Ordering::Relaxed);
+                .fetch_sub(released * RESIDENT_BYTES, Ordering::Relaxed);
         }
         self.models.clear();
         self.calls = 0;
@@ -139,5 +140,58 @@ impl Batch {
 impl Drop for Batch {
     fn drop(&mut self) {
         self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_release_decrements_all_resident_models_and_tracks_hits() {
+        let stats = Arc::new(Stats::default());
+        let db = WorkerDatabase::new("postgres://127.0.0.1:1/unused").unwrap();
+        let store = Arc::new(Store::new(db).with_stats(stats.clone()));
+        let mut batch = store.batch();
+        // Seed two resident models directly to test hit + multi-release accounting without DB I/O.
+        for user in [101_i64, 102_i64] {
+            batch.models.insert(user, Model::new(user));
+            store.stats.loads.fetch_add(1, Ordering::Relaxed);
+            store.stats.resident_models.fetch_add(1, Ordering::Relaxed);
+            store
+                .stats
+                .resident_bytes
+                .fetch_add(RESIDENT_BYTES, Ordering::Relaxed);
+        }
+        fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+            let mut fut = std::pin::pin!(fut);
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("cached batch score must not suspend"),
+            }
+        }
+        let _ = block_ready(batch.score(101, b"Subject: hi\r\n\r\nhello", true)).unwrap();
+        let _ = block_ready(batch.score(102, b"Subject: hi\r\n\r\nhello", true)).unwrap();
+        assert_eq!(
+            stats.snapshot(),
+            BatchStats {
+                loads: 2,
+                hits: 2,
+                resident_models: 2,
+                resident_bytes: 2 * RESIDENT_BYTES,
+            }
+        );
+        drop(batch);
+        assert_eq!(
+            stats.snapshot(),
+            BatchStats {
+                loads: 2,
+                hits: 2,
+                resident_models: 0,
+                resident_bytes: 0,
+            }
+        );
     }
 }

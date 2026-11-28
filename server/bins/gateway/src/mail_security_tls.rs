@@ -164,6 +164,12 @@ pub(crate) async fn handle(
             let Some(key) = key else {
                 return bare(400, "key file required", c, id);
             };
+            if let Err(detail) = db::validate_cert_pem(&cert) {
+                return bare(400, detail, c, id);
+            }
+            if setjoin_tls::validate_pem_pair(&cert, &key).is_err() {
+                return bare(400, "invalid certificate or private key", c, id);
+            }
             let dir = std::path::PathBuf::from(import_dir);
             let made = {
                 use std::os::unix::fs::DirBuilderExt;

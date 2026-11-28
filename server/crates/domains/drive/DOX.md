@@ -189,8 +189,9 @@ Office launch/export credentials use fresh 32-byte randomness, pass only their
 hashes to reducers and expose plaintext only in the HTTP response. The oracle
 checks returned credentials against those stored hashes and validates S3 SigV4.
 
-Content view auditing calls `rust_drive_audit_view` after download admission,
-preserving Go's snapshot-visible 15-minute dedup transaction. The byte plane
+Content view auditing calls `drive_access_audit_view` (consolidated into
+`sql/reducers/drive_access_audit.sql`, #144) after download admission,
+preserving the snapshot-visible 15-minute dedup transaction. The byte plane
 keeps Go's range-error CSP/disposition, performs HEAD storage reads, and keeps
 uploaded JSON-looking bytes intact. CSV export streams 1,000-row pages through
 the same audit reducer, formula-escapes data cells, stops after 50,000 rows,
@@ -222,8 +223,9 @@ inside `rust_drive_content_meta` (VOLATILE), matching frozen Go. A concurrent
 membership revocation after metadata admission makes the content manifest
 empty, while the admitted view is still audited. `content_revoked` forces this
 with an owned advisory barrier; it compares the truncated response and zero
-storage calls. Restore uses `rust_drive_restore_version` to retain the same
-fresh source-manifest statement after its canonical save, atomically.
+storage calls. Restore uses `drive_file_restore_version_with_manifest`
+(consolidated into `sql/reducers/drive_file_restore_version.sql`, #144) to
+retain the same fresh source-manifest statement after its canonical save, atomically.
 
 ## Sharing, locks, watches and the drive-watch worker (#276)
 

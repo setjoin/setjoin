@@ -130,6 +130,11 @@
       "reason": "Admin transport rules listing/inspection/dry-run gated by admin permission."
     },
     {
+      "file": "server/crates/domains/rules/src/sql.rs",
+      "table": "rule_template_visibility",
+      "reason": "Admin template visibility read/write gated by admin permission (AdminReadTx/AdminWriteTx on WorkerPool)."
+    },
+    {
       "file": "server/crates/domains/static/src/sql.rs",
       "table": "approval_requests",
       "reason": "Prometheus metrics aggregate count of pending approval_requests."
@@ -3146,6 +3151,19 @@
     },
     "retention_policies": {
       "owner": "compliance",
+      "security_class": "org_global",
+      "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "rule_template_visibility": {
+      "owner": "rules",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "rule_templates": {
+      "owner": "rules",
       "security_class": "org_global",
       "rls_posture": "not_applicable",
       "read_contracts": []

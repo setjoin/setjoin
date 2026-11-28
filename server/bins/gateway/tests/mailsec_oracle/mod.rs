@@ -706,6 +706,9 @@ async fn run_inner(
             if slice == "quarantine" {
                 quarantine::normalize_wave27_expected(action, label, &mut expected);
             }
+            if slice == "tls" {
+                tls::normalize_issue322_expected(action, label, &mut expected);
+            }
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -723,6 +726,9 @@ async fn run_inner(
             let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
             if slice == "quarantine" {
                 quarantine::normalize_wave27_expected(action, label, &mut expected);
+            }
+            if slice == "tls" {
+                tls::normalize_issue322_expected(action, label, &mut expected);
             }
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");

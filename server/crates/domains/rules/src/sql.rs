@@ -294,16 +294,12 @@ pub const ADMIN_DELETE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-pub const ADMIN_TEST_LOOKUP: SqlContract = SqlContract {
-    id: "rules.admin_test_lookup",
+pub const ADMIN_TEST_DRY_RUN: SqlContract = SqlContract {
+    id: "rules.admin_test_dry_run",
     domain: "rules",
-    sql: "SELECT mailbox_id,conditions::text,actions::text FROM rules WHERE id=$1",
+    sql: "SELECT rule_dry_run($1)::text",
     params: &[Type::INT8],
-    columns: &[
-        ColumnSpec::named("mailbox_id", Type::INT8),
-        ColumnSpec::unnamed(Type::TEXT),
-        ColumnSpec::unnamed(Type::TEXT),
-    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -355,7 +351,7 @@ pub const TEMPLATE_LIST_USER: SqlContract = SqlContract {
     sql: concat!(
         "SELECT ",
         template_columns!(),
-        " FROM rule_templates t WHERE t.enabled=TRUE AND NOT EXISTS(SELECT 1 FROM rule_template_visibility v WHERE v.template_id=t.id AND v.user_id=$1 AND v.hidden=TRUE) ORDER BY t.category,t.sort_order"
+        " FROM rule_templates t WHERE t.enabled=TRUE AND COALESCE((SELECT v.hidden FROM rule_template_visibility v WHERE v.template_id=t.id AND v.user_id=$1 LIMIT 1),(SELECT v.hidden FROM rule_template_visibility v WHERE v.template_id=t.id AND v.user_id IS NULL LIMIT 1),FALSE)=FALSE ORDER BY t.category,t.sort_order"
     ),
     params: &[Type::INT8],
     columns: TEMPLATE_ROW_COLUMNS,
@@ -416,7 +412,7 @@ pub const TEMPLATE_LOAD_USER: SqlContract = SqlContract {
 pub const TEMPLATE_CREATE: SqlContract = SqlContract {
     id: "rules.template_create",
     domain: "rules",
-    sql: "INSERT INTO rule_templates(name,description,category,conditions,actions,parameters,sort_order) VALUES($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6::text::jsonb,$7::bigint::int) RETURNING id::text",
+    sql: "INSERT INTO rule_templates(name,description,category,conditions,actions,parameters,enabled,sort_order) VALUES($1,$2,$3,$4::text::jsonb,$5::text::jsonb,$6::text::jsonb,$7,$8::bigint::int) RETURNING id::text",
     params: &[
         Type::TEXT,
         Type::TEXT,
@@ -424,6 +420,7 @@ pub const TEMPLATE_CREATE: SqlContract = SqlContract {
         Type::TEXT,
         Type::TEXT,
         Type::TEXT,
+        Type::BOOL,
         Type::INT8,
     ],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
@@ -435,7 +432,7 @@ pub const TEMPLATE_CREATE: SqlContract = SqlContract {
 pub const TEMPLATE_UPDATE: SqlContract = SqlContract {
     id: "rules.template_update",
     domain: "rules",
-    sql: "WITH changed AS(UPDATE rule_templates SET name=COALESCE(NULLIF($2,''),name),description=COALESCE($3,description),category=COALESCE(NULLIF($4,''),category),conditions=COALESCE($5::text::jsonb,conditions),actions=COALESCE($6::text::jsonb,actions),parameters=COALESCE($7::text::jsonb,parameters),enabled=COALESCE($8,enabled),sort_order=COALESCE($9::bigint::int,sort_order),updated_at=now() WHERE id=$1 RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
+    sql: "WITH changed AS(UPDATE rule_templates SET name=CASE WHEN is_system THEN name ELSE COALESCE(NULLIF($2,''),name) END,description=CASE WHEN is_system THEN description ELSE COALESCE($3,description) END,category=CASE WHEN is_system THEN category ELSE COALESCE(NULLIF($4,''),category) END,conditions=CASE WHEN is_system THEN conditions ELSE COALESCE($5::text::jsonb,conditions) END,actions=CASE WHEN is_system THEN actions ELSE COALESCE($6::text::jsonb,actions) END,parameters=CASE WHEN is_system THEN parameters ELSE COALESCE($7::text::jsonb,parameters) END,enabled=COALESCE($8,enabled),sort_order=COALESCE($9::bigint::int,sort_order),updated_at=now() WHERE id=$1 RETURNING id) SELECT EXISTS(SELECT 1 FROM changed)::text",
     params: &[
         Type::INT8,
         Type::TEXT,
@@ -511,11 +508,7 @@ pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-// Note: `rule_templates` and `rule_template_visibility` are retired legacy-fixture-only
-// tables (`tests/conformance/rules/legacy-fixture.sql`), not present in the active schema.
-// Their static SQL constants remain in `sql.rs` (zero `format!` SQL) and are
-// excluded from active-schema `SQL_CONTRACTS`; `TEMPLATE_INSTANTIATE` calls the active
-// `rule_config_template_create` reducer and IS verified below.
+// All rules and template contracts are verified against the active schema (V301, #267).
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     LOCK_MAILBOX,
     PERSONAL_LIST,
@@ -533,8 +526,19 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     ADMIN_CREATE,
     ADMIN_UPDATE,
     ADMIN_DELETE,
-    ADMIN_TEST_LOOKUP,
+    ADMIN_TEST_DRY_RUN,
     AUTHORITY_RESOLVE,
     AUTHORITY_DENIED_AUDIT,
+    TEMPLATE_LIST_ADMIN,
+    TEMPLATE_LIST_USER,
+    TEMPLATE_GET,
+    TEMPLATE_LOAD,
+    TEMPLATE_LOAD_USER,
+    TEMPLATE_CREATE,
+    TEMPLATE_UPDATE,
+    TEMPLATE_DELETE,
+    TEMPLATE_VISIBILITY_LIST,
+    TEMPLATE_VISIBILITY_HIDE,
+    TEMPLATE_VISIBILITY_SHOW,
     TEMPLATE_INSTANTIATE,
 ];

@@ -691,7 +691,25 @@ async fn observe(
             &json!({"format":1,"route":route,"case":c.name,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
         )?;
     } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(path(&c))?)?;
+        let mut expected: Value = serde_json::from_slice(&std::fs::read(path(&c))?)?;
+        // #223 divergences (tests/conformance/catchall/divergences.json): keep the frozen-Go
+        // goldens immutable and assert the fixed redirect prefix and SPA fallback cache policy.
+        match c.name {
+            "mux_inner_slash" => {
+                expected["observation"]["response"]["headers"]["location"] = json!("/api/chat/?q=2");
+                expected["observation"]["response"]["body"] =
+                    json!("<a href=\"/api/chat/?q=2\">Temporary Redirect</a>.\n\n");
+            }
+            "mux_inner_encoded_slash" => {
+                expected["observation"]["response"]["headers"]["location"] = json!("/api/chat/");
+                expected["observation"]["response"]["body"] =
+                    json!("<a href=\"/api/chat/\">Temporary Redirect</a>.\n\n");
+            }
+            "spa_extra_legacy_cache" => {
+                expected["observation"]["response"]["headers"]["cache-control"] = json!("no-cache");
+            }
+            _ => {}
+        }
         let comparison = golden::compare(&expected["observation"], &observation);
         if mutant {
             assert!(comparison.is_err(), "oracle accepted changed HTTP status");

@@ -127,6 +127,26 @@ fn read_bounded_pem(path: &Path, label: &str) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+/// Validate a PEM certificate chain and private key pair in memory (#322):
+/// requires at least one parseable certificate, a parseable private key, and
+/// matching public/private keys under rustls's ring provider.
+pub fn validate_pem_pair(cert_pem: &[u8], key_pem: &[u8]) -> Result<Arc<CertifiedKey>, String> {
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid certificate PEM: {e}"))?;
+    if chain.is_empty() {
+        return Err("certificate PEM contains no certificate".into());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| format!("invalid private key PEM: {e}"))?;
+    let certified = CertifiedKey::from_der(chain, key, &rustls::crypto::ring::default_provider())
+        .map_err(|e| format!("invalid certificate/key pair: {e}"))?;
+    certified
+        .keys_match()
+        .map_err(|e| format!("certificate and private key do not match: {e}"))?;
+    Ok(Arc::new(certified))
+}
+
 fn load_pair(cert_path: &Path, key_path: &Path) -> Result<Arc<CertifiedKey>, String> {
     let cert_bytes = read_bounded_pem(cert_path, "TLS certificate")?;
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_bytes)
@@ -335,5 +355,29 @@ impl rustls::client::ResolvesClientCert for ReloadingPem {
 
     fn has_certs(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_pem_pair;
+
+    #[test]
+    fn validate_pem_pair_checks_cert_key_and_matching_pair() {
+        let cert_a = rcgen::generate_simple_self_signed(["a.example.test".to_owned()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(["b.example.test".to_owned()]).unwrap();
+        let pem_a = cert_a.cert.pem();
+        let key_a = cert_a.signing_key.serialize_pem();
+        let key_b = cert_b.signing_key.serialize_pem();
+
+        assert!(validate_pem_pair(pem_a.as_bytes(), key_a.as_bytes()).is_ok());
+        assert!(validate_pem_pair(b"", key_a.as_bytes()).is_err());
+        assert!(validate_pem_pair(pem_a.as_bytes(), b"").is_err());
+        assert!(validate_pem_pair(b"not a pem", key_a.as_bytes()).is_err());
+        assert!(validate_pem_pair(pem_a.as_bytes(), b"not a key").is_err());
+        assert!(
+            validate_pem_pair(pem_a.as_bytes(), key_b.as_bytes()).is_err(),
+            "mismatched cert/key pair must be rejected"
+        );
     }
 }

@@ -332,9 +332,12 @@ pub async fn needs_setup(factory: &setjoin_authz::principals::TxFactory) -> bool
         })
 }
 
-/// The listener's table precedes the representation fallback, even for SPA
-/// shells served under an old API path. Preserve those frozen Go cache quirks.
+/// Route-specific cache policy for static representations. When a request falls
+/// back to the SPA shell (`/index.html`), never inherit a long-lived `max-age=`
+/// policy from an unmatched API/asset prefix (#223).
 pub fn request_cache(original: &str, resolved: &str) -> &'static str {
+    let spa_fallback =
+        resolved == "/index.html" && original != "/index.html" && original != "/";
     let prefix = |p: &str| {
         original == p
             || original
@@ -402,8 +405,41 @@ pub fn request_cache(original: &str, resolved: &str) -> &'static str {
         ("/admin/identity/v2/", "private, no-cache", false, ""),
     ] {
         if (if exact { original == p } else { prefix(p) }) && original.ends_with(suffix) {
+            if spa_fallback && value.contains("max-age=") {
+                return cache(resolved);
+            }
             return value;
         }
     }
     cache(resolved)
+}
+
+#[cfg(test)]
+mod request_cache_tests {
+    use super::request_cache;
+
+    #[test]
+    fn spa_fallback_never_inherits_long_lived_cache_headers() {
+        assert_eq!(
+            request_cache("/chat/unfurl/image/phantom", "/index.html"),
+            "no-cache"
+        );
+        assert_eq!(
+            request_cache("/jmap/download/phantom", "/index.html"),
+            "no-cache"
+        );
+        assert_eq!(request_cache("/blobs/phantom", "/index.html"), "no-cache");
+        assert_eq!(
+            request_cache("/mail-attachment/phantom", "/index.html"),
+            "no-cache"
+        );
+        assert_eq!(
+            request_cache("/admin/identity/v2/people", "/index.html"),
+            "private, no-cache"
+        );
+        assert_eq!(
+            request_cache("/favicon.ico", "/favicon.ico"),
+            "public, max-age=604800, immutable"
+        );
+    }
 }

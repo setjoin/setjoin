@@ -1,0 +1,31 @@
+[
+  {
+    "id": "D-223-1",
+    "route": "* /",
+    "case": "mux_inner_slash and mux_inner_encoded_slash",
+    "field": "/response/headers/location and /response/body",
+    "from": "Frozen Go ServeMux behind StripPrefix(\"/api\") redirected GET /api/chat?q=2 to /chat/?q=2 (dropping the /api prefix)",
+    "to": "Rust retains the /api prefix on trailing-slash redirects (/api/chat/?q=2 and /api/chat/)",
+    "reason": "Issue #223: trailing-slash redirects under /api must preserve the /api prefix.",
+    "reviewer": "wave4c (#223)",
+    "reviewed": true,
+    "tests": [
+      "catchall_recorded::mux_inner_slash",
+      "catchall_recorded::mux_inner_encoded_slash"
+    ]
+  },
+  {
+    "id": "D-223-2",
+    "route": "* /",
+    "case": "spa_extra_legacy_cache",
+    "field": "/response/headers/cache-control",
+    "from": "Frozen Go matched /chat/unfurl/image/phantom against the 1-year private immutable image cache rule even when serving the SPA index.html fallback",
+    "to": "Rust serves SPA index.html fallbacks with Cache-Control: no-cache instead of inheriting long-lived max-age rules from unmatched prefixes",
+    "reason": "Issue #223: unknown paths falling through to the SPA fallback must not be cached in browsers for a year.",
+    "reviewer": "wave4c (#223)",
+    "reviewed": true,
+    "tests": [
+      "catchall_recorded::spa_extra_legacy_cache"
+    ]
+  }
+]

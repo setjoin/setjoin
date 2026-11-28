@@ -103,9 +103,15 @@ fn headers(raw: &[u8]) -> (HashMap<Vec<u8>, Vec<u8>>, &[u8]) {
             last.clear();
             continue;
         };
-        last = to_lower(trim_space(&line[..at]));
-        out.entry(last.clone())
-            .or_insert_with(|| trim_space(&line[at + 1..]).to_vec());
+        let name = to_lower(trim_space(&line[..at]));
+        if out.contains_key(&name) {
+            // Duplicate header is ignored; do not let its continuation lines mutate
+            // the first retained header (#320).
+            last.clear();
+        } else {
+            out.insert(name.clone(), trim_space(&line[at + 1..]).to_vec());
+            last = name;
+        }
     }
     (out, body)
 }
@@ -435,5 +441,32 @@ impl Model {
                 (sign * 0.01 - self.z[i]) / ((1. + self.n[i].sqrt()) / 0.1 + 0.01)
             };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_header_continuation_does_not_mutate_first_header() {
+        let with_dup = b"Subject: First\r\nSubject: SECOND\r\n\tfolded\r\n\r\nhello";
+        let without_dup = b"Subject: First\r\n\r\nhello";
+        let (h_dup, _) = headers(with_dup);
+        let (h_clean, _) = headers(without_dup);
+        assert_eq!(
+            h_dup.get(b"subject".as_slice()).map(Vec::as_slice),
+            Some(b"First".as_slice())
+        );
+        assert_eq!(h_dup, h_clean);
+        assert_eq!(features(with_dup, feature_key(8)), features(without_dup, feature_key(8)));
+
+        // Non-duplicate continuation still folds onto its own header.
+        let folded_first = b"Subject: First\r\n\tcontinued\r\nSubject: SECOND\r\n\tignored\r\n\r\n";
+        let (h_folded, _) = headers(folded_first);
+        assert_eq!(
+            h_folded.get(b"subject".as_slice()).map(Vec::as_slice),
+            Some(b"First continued".as_slice())
+        );
     }
 }
