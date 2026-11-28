@@ -40,8 +40,8 @@ pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec
 }
 
 /// Go `GetDecryptedByPrefix` as a string map: every JSON-string value of the
-/// keys matching `pattern` (a `LIKE` pattern, `_` is a wildcard exactly as in
-/// Go), secrets opened with `codec`. `None` means no rows at all.
+/// keys matching `pattern` (a `LIKE` pattern with `\` escape so literal `_`
+/// does not over-match, #159), secrets opened with `codec`. `None` means no rows at all.
 pub(crate) async fn read_prefixed(
     db: &WorkerDatabase,
     codec: &Option<Arc<ConfigSecretCodec>>,
@@ -50,7 +50,7 @@ pub(crate) async fn read_prefixed(
     let conn = db.connect().await.map_err(|e| e.to_string())?;
     let rows = conn
         .query(
-            "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE $1 ORDER BY key",
+            "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE $1 ESCAPE '\\' ORDER BY key",
             &[(&pattern, setjoin_pg::Type::TEXT)],
         )
         .await?;
@@ -140,7 +140,7 @@ impl LdapRuntime {
     /// Go `ReloadConfig`: `Ok(None)` is "no worker" (no rows or no host).
     pub async fn reload(&self) -> Res<Option<Loaded>> {
         let codec = self.codec().await;
-        let Some(cfg) = read_prefixed(&self.db, &codec, "ldap_sync_%").await? else {
+        let Some(cfg) = read_prefixed(&self.db, &codec, "ldap\\_sync\\_%").await? else {
             return Ok(None);
         };
         let get = |k: &str| cfg.get(k).cloned().unwrap_or_default();

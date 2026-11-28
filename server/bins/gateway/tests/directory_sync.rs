@@ -125,3 +125,312 @@ mutant!(
     "foreign",
     "no-tenant-filter"
 );
+
+/// Wave 3C (#157, #159): dedicated regression checks for SetFieldPolicy 500 on DB write
+/// error, `set_by`/`resolved_by` + audit attribution, escaped AD config `LIKE`, conflict
+/// `id DESC` tiebreaker, and strict 400 validation on `limit` / `user_id`.
+#[tokio::test]
+async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use serde_json::{json, Value};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        directory_sync::DirectorySyncRoute, Config, Gateway, RouteTable, TrustedProxies,
+    };
+    use setjoin_pg::ScopedExecutor;
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("dirsync-wave3c-regressions") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let admin = fixture::account(&owner, "dirsync-w3c-admin").await?;
+    let target = fixture::account(&owner, "dirsync-w3c-target").await?;
+    let role_name = format!("dirsync-w3c-role-{}", admin.user);
+    let role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name, permissions) VALUES($1, ARRAY['users.read','identity.write']) RETURNING id",
+            &[&role_name],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by) VALUES($1, $2, $1)",
+            &[&admin.user, &role_id],
+        )
+        .await?;
+
+    let token = common::recovery_token_with(admin.user, json!({"admin": true}));
+    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = ScopedExecutor::from_dsn(db.worker.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let adapter = DirectorySyncRoute {
+        exec,
+        worker: Some(worker),
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+        ldap: None,
+        ad: None,
+    };
+    let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
+    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
+        let ldap_read = r["method"] == "GET"
+            && matches!(
+                r["path"].as_str(),
+                Some("/admin/ldap/config" | "/admin/ldap/sync-log")
+            );
+        if r["family"] == "F02" && (r["slice"] == "ad-admin" || ldap_read) {
+            r["state"] = json!("ON");
+            r["upstream"] = json!("local-rust");
+            r["oracle_commands"] = json!([""]);
+        }
+    }
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(adapter),
+    )?
+    .with_inventory(&inventory.to_string())?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+
+    let send = |method: &'static str, uri: String, body: String| {
+        let token = token.clone();
+        async move {
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(body))?;
+            let resp = common::send(address, req).await;
+            let status = resp.status().as_u16();
+            let bytes = common::body_bytes(resp).await;
+            Ok::<_, common::BoxError>((status, String::from_utf8_lossy(&bytes).into_owned()))
+        }
+    };
+
+    let audit_start: i64 = owner
+        .query_one("SELECT COALESCE(max(id), 0) FROM admin_audit_log", &[])
+        .await?
+        .get(0);
+    let trig_fn = format!("dirsync_w3c_fail_fp_{}", target.user);
+    let trig_name = format!("trg_dirsync_w3c_fail_fp_{}", target.user);
+
+    let result = async {
+        // 1. (#159) AD config LIKE escaping: exclude enable_%_reset and wildcard-matched adXsyncX...
+        let config_keys = [
+            "ad_sync_w3c_ok",
+            "adXsyncXw3c_leak",
+            "enable_w3c_reset",
+        ];
+        for (k, v) in [
+            ("ad_sync_w3c_ok", "\"ok\""),
+            ("adXsyncXw3c_leak", "\"leak\""),
+            ("enable_w3c_reset", "\"true\""),
+        ] {
+            owner
+                .execute(
+                    "INSERT INTO system_config(key, value) VALUES($1, $2::text::jsonb) \
+                     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                    &[&k, &v],
+                )
+                .await?;
+        }
+        let (st, body) = send("GET", "/api/admin/ad/config".into(), String::new()).await?;
+        assert_eq!(st, 200, "ad config failed: {body}");
+        let cfg: Value = serde_json::from_str(&body)?;
+        assert_eq!(cfg["ad_sync_w3c_ok"], json!("ok"));
+        assert!(
+            cfg.get("adXsyncXw3c_leak").is_none(),
+            "unescaped LIKE matched adXsyncXw3c_leak: {cfg}"
+        );
+        assert!(
+            cfg.get("enable_w3c_reset").is_none(),
+            "AD config leaked enable_w3c_reset: {cfg}"
+        );
+        owner
+            .execute(
+                "DELETE FROM system_config WHERE key = ANY($1)",
+                &[&&config_keys[..]],
+            )
+            .await?;
+
+        // 2. (#159) Conflict ordering tiebreaker: equal detected_at orders by id DESC.
+        let c_lo: i64 = owner
+            .query_one(
+                "INSERT INTO sync_conflicts(user_id, field, local_value, remote_value, source, detected_at) \
+                 VALUES($1, 'title', 'l1', 'r1', 'ad', '2026-10-02T00:00:00Z') RETURNING id",
+                &[&target.user],
+            )
+            .await?
+            .get(0);
+        let c_hi: i64 = owner
+            .query_one(
+                "INSERT INTO sync_conflicts(user_id, field, local_value, remote_value, source, detected_at) \
+                 VALUES($1, 'department', 'l2', 'r2', 'ad', '2026-10-02T00:00:00Z') RETURNING id",
+                &[&target.user],
+            )
+            .await?
+            .get(0);
+        assert!(c_hi > c_lo);
+        let (st, body) = send("GET", "/api/admin/ad/conflicts".into(), String::new()).await?;
+        assert_eq!(st, 200, "conflicts list failed: {body}");
+        let list: Vec<Value> = serde_json::from_str(&body)?;
+        let pos_hi = list.iter().position(|v| v["id"] == json!(c_hi)).ok_or("missing c_hi")?;
+        let pos_lo = list.iter().position(|v| v["id"] == json!(c_lo)).ok_or("missing c_lo")?;
+        assert!(
+            pos_hi < pos_lo,
+            "conflicts with equal detected_at must order by id DESC: hi={pos_hi}, lo={pos_lo}"
+        );
+
+        // 3. (#159) Strict limit and user_id query validation (overflow, zero, negative, non-numeric -> 400).
+        for bad_uri in [
+            "/api/admin/ad/sync-log?limit=0",
+            "/api/admin/ad/sync-log?limit=-5",
+            "/api/admin/ad/sync-log?limit=201",
+            "/api/admin/ad/sync-log?limit=99999999999999999999999",
+            "/api/admin/ad/sync-log?limit=abc",
+            "/api/admin/ldap/sync-log?limit=0",
+            "/api/admin/ldap/sync-log?limit=99999999999999999999999",
+            "/api/admin/ad/field-policy?user_id=0",
+            "/api/admin/ad/field-policy?user_id=-1",
+            "/api/admin/ad/field-policy?user_id=99999999999999999999999",
+            "/api/admin/ad/field-policy?user_id=abc",
+        ] {
+            let (st, body) = send("GET", bad_uri.into(), String::new()).await?;
+            assert_eq!(st, 400, "expected 400 for {bad_uri}, got {st}: {body}");
+        }
+
+        // 4. (#157) SetFieldPolicy returns 500 (not silent 204) on DB write failure.
+        owner
+            .batch_execute(&format!(
+                "CREATE OR REPLACE FUNCTION {trig_fn}() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN IF NEW.user_id = {uid} THEN RAISE EXCEPTION 'simulated field_policy write fault'; END IF; \
+                 RETURN NEW; END $$; \
+                 CREATE TRIGGER {trig_name} BEFORE INSERT OR UPDATE ON field_policy \
+                 FOR EACH ROW EXECUTE FUNCTION {trig_fn}();",
+                uid = target.user,
+            ))
+            .await?;
+        let (st, body) = send(
+            "PUT",
+            "/api/admin/ad/field-policy".into(),
+            json!({"userId": target.user, "field": "title", "policy": "local_only"}).to_string(),
+        )
+        .await?;
+        assert_eq!(
+            st, 500,
+            "SetFieldPolicy write failure must return 500, not silent 204: {body}"
+        );
+        owner
+            .batch_execute(&format!(
+                "DROP TRIGGER IF EXISTS {trig_name} ON field_policy; \
+                 DROP FUNCTION IF EXISTS {trig_fn}();"
+            ))
+            .await?;
+
+        // 5. (#157) SetFieldPolicy success stamps set_by + writes core audit row; resolve stamps resolved_by + audit.
+        let audit_before: i64 = owner
+            .query_one("SELECT COALESCE(max(id), 0) FROM admin_audit_log", &[])
+            .await?
+            .get(0);
+        let (st, body) = send(
+            "PUT",
+            "/api/admin/ad/field-policy".into(),
+            json!({"userId": target.user, "field": "title", "policy": "local_only"}).to_string(),
+        )
+        .await?;
+        assert_eq!(st, 204, "SetFieldPolicy set failed: {body}");
+        let set_by: Option<i64> = owner
+            .query_one(
+                "SELECT set_by FROM field_policy WHERE user_id = $1 AND field = 'title'",
+                &[&target.user],
+            )
+            .await?
+            .get(0);
+        assert_eq!(set_by, Some(admin.user), "field_policy.set_by must record actor");
+
+        let (st, body) = send(
+            "POST",
+            format!("/api/admin/ad/conflicts/{c_lo}/resolve"),
+            r#"{"resolution":"keep_local"}"#.into(),
+        )
+        .await?;
+        assert_eq!(st, 204, "conflict resolve failed: {body}");
+        let resolved_by: Option<i64> = owner
+            .query_one(
+                "SELECT resolved_by FROM sync_conflicts WHERE id = $1",
+                &[&c_lo],
+            )
+            .await?
+            .get(0);
+        assert_eq!(
+            resolved_by,
+            Some(admin.user),
+            "sync_conflicts.resolved_by must record actor"
+        );
+        let actions: Vec<String> = owner
+            .query(
+                "SELECT action FROM admin_audit_log WHERE id > $1 AND user_id = $2 ORDER BY id",
+                &[&audit_before, &admin.user],
+            )
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(actions, vec!["ad_field_policy_set", "ad_conflict_resolve"]);
+
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    server.abort();
+    let _ = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM admin_audit_log WHERE id > {audit_start}; COMMIT;"
+        ))
+        .await;
+    let _ = owner
+        .batch_execute(&format!(
+            "DROP TRIGGER IF EXISTS {trig_name} ON field_policy; \
+             DROP FUNCTION IF EXISTS {trig_fn}();"
+        ))
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM sync_conflicts WHERE user_id = $1",
+            &[&target.user],
+        )
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM field_policy WHERE user_id = $1",
+            &[&target.user],
+        )
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE role_group_id = $1",
+            &[&role_id],
+        )
+        .await;
+    let _ = owner
+        .execute("DELETE FROM admin_role_groups WHERE id = $1", &[&role_id])
+        .await;
+    let _ = fixture::remove(&owner, &target).await;
+    let _ = fixture::remove(&owner, &admin).await;
+    result
+}
