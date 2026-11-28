@@ -1,12 +1,25 @@
 /// Both oracles dump and restore the one database: libtest's threads must take turns.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn ensure_exclusive_lock() {
+    if let Some(direct) = ["DB_DIRECT_DSN", "TEST_DB_DSN", "DB_DSN"]
+        .into_iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    {
+        setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+            .expect("acquire exclusive test DB lock");
+    }
 }
 
 #[test]
 fn recorded_go_backup_worker_through_gateway_process() {
     let _serial = serial();
+    ensure_exclusive_lock();
     let status = std::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -36,12 +49,15 @@ fn backup_effects_require_db_dsn_without_go_workers_off() {
         .unwrap();
     std::fs::remove_file(key).unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("DB_DSN is required for backup-engine"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("DB_DSN is required for backup-engine")
+    );
 }
 
 #[test]
 fn backup_keeps_go_parity_with_recovery_cleanup_enabled() {
     let _serial = serial();
+    ensure_exclusive_lock();
     let status = std::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),

@@ -112,6 +112,7 @@ fn spawn_lock_keeper(
                         "SELECT set_config('application_name', 'setjoin-test-db-lock', false), \
                                 set_config('statement_timeout', '0', false), \
                                 set_config('lock_timeout', '0', false), \
+                                set_config('idle_session_timeout', '0', false), \
                                 current_database()::text, \
                                 pg_postmaster_start_time()::text, \
                                 current_setting('port')::text",
@@ -138,9 +139,9 @@ fn spawn_lock_keeper(
                     return;
                 };
                 let identity = DbIdentity {
-                    database: meta.get(3),
-                    postmaster_start: meta.get(4),
-                    port: meta.get(5),
+                    database: meta.get(4),
+                    postmaster_start: meta.get(5),
+                    port: meta.get(6),
                 };
 
                 if already_held.contains(&identity) {
@@ -182,11 +183,19 @@ fn spawn_lock_keeper(
                 alive.store(false, Ordering::Release);
                 drop(client);
                 if let Some(res) = closed_unexpectedly {
-                    if let Ok(Err(err)) = res {
-                        eprintln!(
+                    match res {
+                        Ok(Err(err)) => eprintln!(
                             "WARN: setjoin exclusive test DB lock session on '{}' closed unexpectedly: {err}",
                             identity.database
-                        );
+                        ),
+                        Ok(Ok(())) => eprintln!(
+                            "WARN: setjoin exclusive test DB lock session on '{}' closed unexpectedly (clean EOF)",
+                            identity.database
+                        ),
+                        Err(err) => eprintln!(
+                            "WARN: setjoin exclusive test DB lock session on '{}' task failed: {err}",
+                            identity.database
+                        ),
                     }
                 } else {
                     let _ = conn_task.await;
@@ -245,29 +254,45 @@ pub fn ensure_exclusive_db_ownership(direct_dsn: &str) -> Result<(), BoxError> {
         }
     }
 
-    let live_identities: HashSet<DbIdentity> = registry
-        .sessions
-        .iter()
-        .filter(|(_, keeper)| keeper.alive.load(Ordering::Acquire))
-        .map(|(id, _)| id.clone())
-        .collect();
+    for _ in 0..2 {
+        let live_identities: HashSet<DbIdentity> = registry
+            .sessions
+            .iter()
+            .filter(|(_, keeper)| keeper.alive.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
 
-    match spawn_lock_keeper(direct_dsn, EXCLUSIVE_DB_LOCK_KEY, live_identities)? {
-        Ok(keeper) => {
-            let identity = keeper.identity.clone();
-            registry.sessions.insert(identity.clone(), keeper);
-            registry
-                .dsn_to_identity
-                .insert(direct_dsn.to_owned(), identity);
-            Ok(())
-        }
-        Err(existing_identity) => {
-            registry
-                .dsn_to_identity
-                .insert(direct_dsn.to_owned(), existing_identity);
-            Ok(())
+        match spawn_lock_keeper(direct_dsn, EXCLUSIVE_DB_LOCK_KEY, live_identities)? {
+            Ok(keeper) => {
+                let identity = keeper.identity.clone();
+                registry.sessions.insert(identity.clone(), keeper);
+                registry
+                    .dsn_to_identity
+                    .insert(direct_dsn.to_owned(), identity);
+                return Ok(());
+            }
+            Err(existing_identity) => {
+                if registry
+                    .sessions
+                    .get(&existing_identity)
+                    .is_some_and(|keeper| keeper.alive.load(Ordering::Acquire))
+                {
+                    registry
+                        .dsn_to_identity
+                        .insert(direct_dsn.to_owned(), existing_identity);
+                    return Ok(());
+                }
+                // Existing keeper died in the narrow window while we probed;
+                // evict it and retry lock acquisition once.
+                registry.sessions.remove(&existing_identity);
+            }
         }
     }
+
+    Err(format!(
+        "existing exclusive DB lock keeper died during variant DSN acquisition for {direct_dsn}"
+    )
+    .into())
 }
 
 /// The database a case runs against: the owner DSN (fixtures, observation),
