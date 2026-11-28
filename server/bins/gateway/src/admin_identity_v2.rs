@@ -1726,11 +1726,9 @@ fn finish_generation(
     )
 }
 
-/// The dry-run's `Location` header on its 202 / 304.
+/// The dry-run's `Location` header on its 202 response (writes never return 304, #180).
 fn with_location(mut response: Response<Body>, key: &str) -> Response<Body> {
-    if response.status() == hyper::StatusCode::ACCEPTED
-        || response.status() == hyper::StatusCode::NOT_MODIFIED
-    {
+    if response.status() == hyper::StatusCode::ACCEPTED {
         response.headers_mut().insert(
             "location",
             format!("/api/admin/identity/v2/sources/{key}")

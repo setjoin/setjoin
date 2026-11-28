@@ -3,7 +3,7 @@
 -- deterministic sorted label validation, Rule A & scope enforcement, and
 -- sso_admin_role_grant_authority refresh (replacing legacy authorized_by:null).
 BEGIN;
-SELECT plan(14);
+SELECT plan(16);
 
 CREATE TEMP TABLE gmp_acc(kind text, mailbox_id bigint, user_id bigint, domain_id bigint);
 INSERT INTO gmp_acc(kind, mailbox_id) VALUES
@@ -201,6 +201,27 @@ SELECT is(
   )->>'status',
   '400',
   'invalid provider type returns 400'
+);
+
+-- 11. Defensive non-object ('null'::jsonb) sso_admin_role_grant_authority recovers cleanly.
+UPDATE system_config SET value = 'null'::jsonb WHERE key = 'sso_admin_role_grant_authority';
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '204',
+  'authorized SAML role mapping recovers when sso_admin_role_grant_authority holds JSON null (#180)'
+);
+
+SELECT is(
+  (SELECT jsonb_typeof(value) || ':' || (value->'auditor'->>'authorized_by')
+     FROM system_config WHERE key = 'sso_admin_role_grant_authority'),
+  'object:' || (SELECT user_id::text FROM gmp_acc WHERE kind = 'global'),
+  'non-object sso_admin_role_grant_authority is coerced to an object with actor id (#180)'
 );
 
 SELECT * FROM finish();

@@ -3,7 +3,7 @@
 -- partial path rewrite is ever left behind, and reorder swaps enabled policies
 -- atomically without colliding on eap_priority_unique_idx.
 BEGIN;
-SELECT plan(24);
+SELECT plan(31);
 CREATE TEMP TABLE adm10_acc(kind text,mailbox_id bigint,user_id bigint);
 INSERT INTO adm10_acc(kind,mailbox_id) VALUES('admin',mk_account('adm10-admin')),('stranger',mk_account('adm10-stranger')),('target',mk_account('adm10-target'));
 UPDATE adm10_acc a SET user_id=m.user_id FROM mailboxes m WHERE m.id=a.mailbox_id;
@@ -22,6 +22,16 @@ SELECT is((SELECT path FROM departments WHERE id=(SELECT id FROM adm10_kid)),'ad
 SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_kid),'',0,'',NULL,NULL)->>'status','400','a non-positive parent is rejected with 400 (#184)');
 SELECT is((SELECT path FROM departments WHERE id=(SELECT id FROM adm10_kid)),'adm10-renamed/adm10-kid','failed update with non-positive parent leaves subtree paths untouched (#184)');
 SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_kid),'',NULL,'',NULL,NULL)->>'status','400','an empty field set returns 400 (#184)');
+SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_kid),NULL,NULL,NULL,NULL,NULL)->>'status','400','direct SQL NULL text args with empty field set returns 400 (#184)');
+SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_dept),'',(SELECT id FROM adm10_dept),'',NULL,NULL)->>'status','400','self-parent move is rejected with 400 (#184)');
+SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_dept),'',(SELECT id FROM adm10_kid),'',NULL,NULL)->>'status','400','moving department under its own descendant is rejected with 400 (#184)');
+CREATE TEMP TABLE adm10_wild AS
+ SELECT (rust_admin_department_create((SELECT user_id FROM adm10_acc WHERE kind='admin'),'R_D',NULL,'R_D',NULL)->>'id')::bigint AS rd_id,
+        (rust_admin_department_create((SELECT user_id FROM adm10_acc WHERE kind='admin'),'RXD',NULL,'RXD',NULL)->>'id')::bigint AS rxd_id;
+CREATE TEMP TABLE adm10_wild_sub AS
+ SELECT (rust_admin_department_create((SELECT user_id FROM adm10_acc WHERE kind='admin'),'Sub',(SELECT rxd_id FROM adm10_wild),'Sub',NULL)->>'id')::bigint AS sub_id;
+SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT rd_id FROM adm10_wild),'',(SELECT sub_id FROM adm10_wild_sub),'',NULL,NULL)->>'status','204','moving R_D under RXD/Sub succeeds without LIKE wildcard false positive (#184)');
+SELECT is((SELECT path FROM departments WHERE id=(SELECT rd_id FROM adm10_wild)),'RXD/Sub/R_D','R_D path updates cleanly under RXD/Sub (#184)');
 SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT id FROM adm10_kid),'',NULL,'',3000000000,NULL)->>'status','400','out-of-range sortOrder returns 400 (#184)');
 SELECT is(rust_admin_department_update((SELECT user_id FROM adm10_acc WHERE kind='admin'),99999999,'x',NULL,'',NULL,NULL)->>'status','404','a missing department is 404');
 SELECT is(rust_admin_department_assign_user((SELECT user_id FROM adm10_acc WHERE kind='admin'),(SELECT user_id FROM adm10_acc WHERE kind='target'),(SELECT id FROM adm10_dept),NULL)->>'status','204','assign sets the department');
@@ -33,6 +43,9 @@ SELECT rust_admin_eap_reorder(ARRAY[980001,980002]::bigint[]);
 SELECT is((SELECT array_agg(priority ORDER BY id) FROM email_address_policies WHERE id IN (980001,980002)),ARRAY[10,20],'reorder assigns stepped priorities in list order');
 SELECT lives_ok($$SELECT rust_admin_eap_reorder(ARRAY[980002,980001]::bigint[])$$,'swapping two enabled policies succeeds without unique-index collision (#184)');
 SELECT is((SELECT array_agg(priority ORDER BY id) FROM email_address_policies WHERE id IN (980001,980002)),ARRAY[20,10],'swapped enabled policies hold reversed priorities (#184)');
+INSERT INTO email_address_policies(id,priority,name,primary_template) VALUES(980003,-2147483648,'adm10-intmin','{surname}@{domain}'),(980004,-1,'adm10-neg1','{surname}@{domain}');
+SELECT lives_ok($$SELECT rust_admin_eap_reorder(ARRAY[980003,980001,980002]::bigint[])$$,'reordering when an enabled policy sits at INT_MIN (-2147483648) succeeds without int4 overflow (#184)');
+SELECT is((SELECT array_agg(priority ORDER BY id) FROM email_address_policies WHERE id IN (980001,980002,980003)),ARRAY[20,30,10],'INT_MIN reorder assigns expected stepped priorities (#184)');
 -- Owner-approved security fix 2026-11-05 (#402): departments are org-wide objects. A domain-scoped actor
 -- whose grant is not OU-confined is refused; an org-wide grant or an OU-confined actor is not.
 CREATE TEMP TABLE adm10_dom AS WITH d AS (INSERT INTO domains(name) VALUES('adm10-a.test') RETURNING id) SELECT id FROM d;

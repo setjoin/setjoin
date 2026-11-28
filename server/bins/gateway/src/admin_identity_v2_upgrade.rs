@@ -971,7 +971,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
     }
 }
 
-/// A 202 with the job's `Location` and `Retry-After: 2` (also on a 304).
+/// A 202 with the job's `Location` and `Retry-After: 2` (writes never return 304, #180).
 fn accepted(
     raw: String,
     location: &str,

@@ -715,9 +715,20 @@ mod tests {
             .collect();
         assert_eq!(grand_ids, vec![4, 5], "depth-3 grandchildren preserved");
 
-        // Cycle safety: self/mutual parent links under a root never recurse infinitely.
-        reversed.push(dept(7, "cyc-a", Some(8), 1));
-        reversed.push(dept(8, "cyc-b", Some(7), 1));
-        let _ = render_department_tree(&reversed);
+        // Cycle safety: a root pointing into a cycle (and a self-looping root) must
+        // execute the `ancestors` guard in `render()` and terminate cleanly.
+        reversed.push(dept(10, "self-root", None, 1));
+        reversed.push(dept(10, "self-loop", Some(10), 2));
+        reversed.push(dept(20, "cyc-root", None, 2));
+        reversed.push(dept(21, "cyc-mid", Some(20), 1));
+        reversed.push(dept(20, "cyc-back", Some(21), 1));
+        let cyclic: serde_json::Value =
+            serde_json::from_str(&render_department_tree(&reversed)).unwrap();
+        let roots = cyclic.as_array().unwrap();
+        let cyc_root = roots.iter().find(|n| n["id"] == 20).unwrap();
+        let cyc_kids = cyc_root["children"].as_array().unwrap();
+        assert_eq!(cyc_kids.len(), 1);
+        assert_eq!(cyc_kids[0]["id"], 21);
+        assert!(cyc_kids[0]["children"].is_null());
     }
 }
