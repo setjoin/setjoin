@@ -445,30 +445,37 @@ async fn apply_page(
     cursor: &str,
     page: &[Entry],
     instance: &str,
-) -> Result<Finish, String> {
+) -> Result<Finish, FetchError> {
     let batch = new_uuid();
     if cursor.is_empty() || cursor.len() > MAX_CURSOR_BYTES {
-        return Err(format!("cursor must contain 1..{MAX_CURSOR_BYTES} bytes"));
+        return Err(FetchError::other(format!(
+            "cursor must contain 1..{MAX_CURSOR_BYTES} bytes"
+        )));
     }
     match serde_json::from_str::<Value>(cursor) {
-        Ok(Value::Null) | Err(_) => return Err("cursor must be non-null JSON".into()),
+        Ok(Value::Null) | Err(_) => {
+            return Err(FetchError::other("cursor must be non-null JSON".into()))
+        }
         Ok(_) => {}
     }
     if page.len() > MAX_ENTRIES {
-        return Err(format!(
+        return Err(FetchError::other(format!(
             "page has {} entries; maximum is {MAX_ENTRIES}",
             page.len()
-        ));
+        )));
     }
     for (i, e) in page.iter().enumerate() {
-        e.validate().map_err(|e| format!("entry {i}: {e}"))?;
+        e.validate()
+            .map_err(|e| FetchError::other(format!("entry {i}: {e}")))?;
     }
     let start = Instant::now();
     if !lease_acquire(c, s, instance)
         .await
-        .map_err(|e| format!("renew identity source lease: {e}"))?
+        .map_err(|e| FetchError::other(format!("renew identity source lease: {e}")))?
     {
-        return Err("identity source lease was lost before staging".into());
+        return Err(FetchError::other(
+            "identity source lease was lost before staging".into(),
+        ));
     }
     let list: Vec<Value> = page
         .iter()
@@ -477,7 +484,7 @@ async fn apply_page(
                    "payload": serde_json::from_str::<Value>(&e.payload).unwrap_or(Value::Null)})
         })
         .collect();
-    let entries_json = serde_json::to_string(&list).map_err(|e| e.to_string())?;
+    let entries_json = serde_json::to_string(&list).map_err(|e| FetchError::other(e.to_string()))?;
     c.query(
         "SELECT identity_source_batch_begin($1,$2,$3::text::uuid,$4::text::jsonb,$5::text::jsonb,$6::text::uuid)",
         &[
@@ -489,11 +496,15 @@ async fn apply_page(
             (&instance, Type::TEXT),
         ],
     )
-    .await?;
+    .await
+    .map_err(FetchError::other)?;
     let keys: Vec<String> = page.iter().map(|e| e.object_key.clone()).collect();
     let (finish, error) = drain(c, s, &batch, &keys, page.len(), start, instance).await;
     match error {
-        Some(e) => Err(e),
+        Some(message) if finish.state == "blocked" => {
+            Err(FetchError::recorded_by_reducer(message))
+        }
+        Some(message) => Err(FetchError::other(message)),
         None => Ok(finish),
     }
 }
@@ -504,30 +515,40 @@ fn stamp_cursor(stamp: &str) -> String {
 
 /// Classified failure from a directory connector fetch so `identity_sources`
 /// records a canonical `last_error_code` alongside `last_failure_at` (#186).
+/// `code == None` means the reducer (`identity_source_batch_finish`) already
+/// persisted the authoritative `last_failure_at`/`last_error_code` on
+/// `identity_sources` and `sync_with` must not overwrite it.
 #[derive(Debug, Clone)]
 pub struct FetchError {
-    pub code: &'static str,
+    pub code: Option<&'static str>,
     pub message: String,
 }
 
 impl FetchError {
     pub fn unreachable(message: String) -> Self {
         Self {
-            code: "DIRECTORY_UNREACHABLE",
+            code: Some("DIRECTORY_UNREACHABLE"),
             message,
         }
     }
 
     pub fn search(message: String) -> Self {
         Self {
-            code: "DIRECTORY_SEARCH_FAILED",
+            code: Some("DIRECTORY_SEARCH_FAILED"),
             message,
         }
     }
 
     pub fn other(message: String) -> Self {
         Self {
-            code: "SYNC_FAILED",
+            code: Some("SYNC_FAILED"),
+            message,
+        }
+    }
+
+    pub fn recorded_by_reducer(message: String) -> Self {
+        Self {
+            code: None,
             message,
         }
     }
@@ -538,15 +559,15 @@ impl FetchError {
                 invalid_credentials: true,
                 message,
             } => Self {
-                code: "BIND_AUTH_FAILED",
+                code: Some("BIND_AUTH_FAILED"),
                 message,
             },
             ClientError::Connect(message) | ClientError::Bind { message, .. } => Self {
-                code: "DIRECTORY_UNREACHABLE",
+                code: Some("DIRECTORY_UNREACHABLE"),
                 message,
             },
             ClientError::Search(message) => Self {
-                code: "DIRECTORY_SEARCH_FAILED",
+                code: Some("DIRECTORY_SEARCH_FAILED"),
                 message,
             },
         }
@@ -738,12 +759,14 @@ pub async fn sync_with<C: Connector>(
     }
     let outcome = run(connector, &c, &source, instance, started, &mut result).await;
     if let Err(ref failure) = outcome {
-        if let Err(rec_err) =
-            record_source_failure(&c, source.id, source.generation, failure.code).await
-        {
-            log_warn(&format!(
-                "{label} sync: record identity source failure: {rec_err}"
-            ));
+        if let Some(code) = failure.code {
+            if let Err(rec_err) =
+                record_source_failure(&c, source.id, source.generation, code).await
+            {
+                log_warn(&format!(
+                    "{label} sync: record identity source failure: {rec_err}"
+                ));
+            }
         }
     }
     if let Err(e) = lease_release(&c, &source, instance).await {
@@ -806,9 +829,11 @@ async fn run<C: Connector>(
             drain(c, source, &batch, &keys, count, Instant::now(), instance).await;
         if let Some(e) = error {
             result.errors = 1;
-            return Err(FetchError {
-                code: "BATCH_BLOCKED",
-                message: format!("resume {label} identity source batch: {e}"),
+            let message = format!("resume {label} identity source batch: {e}");
+            return Err(if finish.state == "blocked" {
+                FetchError::recorded_by_reducer(message)
+            } else {
+                FetchError::other(message)
             });
         }
         result.checked = count as i64;
@@ -848,15 +873,7 @@ async fn run<C: Connector>(
             let page = &staged[start.min(staged.len())..end];
             let finish = apply_page(c, source, cursor, page, instance)
                 .await
-                .inspect_err(|_| result.errors = 1)
-                .map_err(|message| FetchError {
-                    code: if message.contains("blocked") {
-                        "BATCH_BLOCKED"
-                    } else {
-                        "SYNC_FAILED"
-                    },
-                    message,
-                })?;
+                .inspect_err(|_| result.errors = 1)?;
             if pass == passes - 1 {
                 let disables = page
                     .iter()

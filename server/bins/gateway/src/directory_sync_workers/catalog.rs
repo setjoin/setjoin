@@ -70,12 +70,20 @@ pub struct Entry {
     pub config: SourceConfig,
 }
 
+#[derive(Clone, Debug)]
+pub struct InvalidEntry {
+    pub source_id: i64,
+    pub generation: i64,
+    pub key: String,
+    pub error: String,
+}
+
 /// Go `identitySourceRuntimeSnapshot`.
 #[derive(Debug, Default)]
 pub struct Snapshot {
     pub entries: Vec<Entry>,
-    /// Active sources whose configuration cannot run (isolated and logged).
-    pub invalid: Vec<String>,
+    /// Active sources whose configuration cannot run (isolated, logged, and recorded).
+    pub invalid: Vec<InvalidEntry>,
     pub authoritative: bool,
     pub master_enabled: bool,
 }
@@ -317,9 +325,12 @@ impl IdentitySourceRuntime {
                     key,
                     config,
                 }),
-                Err(error) => snapshot.invalid.push(format!(
-                    "active identity source {key:?} is not runnable: {error}"
-                )),
+                Err(error) => snapshot.invalid.push(InvalidEntry {
+                    source_id: id,
+                    generation,
+                    error: format!("active identity source {key:?} is not runnable: {error}"),
+                    key,
+                }),
             }
         }
         (snapshot, None)
@@ -372,26 +383,33 @@ impl IdentitySourceRuntime {
             self.supervise(Vec::new()).await;
             return join(errors);
         }
+        let mut to_record: Vec<(i64, i64, String)> = Vec::new();
         for invalid in &snapshot.invalid {
-            log(&format!("source isolated: {invalid}"));
+            log(&format!("source isolated: {}", invalid.error));
+            to_record.push((invalid.source_id, invalid.generation, invalid.key.clone()));
         }
         let build_failures = self.supervise(snapshot.entries).await;
         for (source_id, generation, key, error) in build_failures {
             log(&format!(
                 "source isolated: build source worker {source_id} ({key:?}): {error}"
             ));
+            to_record.push((source_id, generation, key));
+        }
+        if !to_record.is_empty() {
             if let Ok(conn) = self.db.connect().await {
-                if let Err(rec_err) = super::ldap_normalized::record_source_failure(
-                    &conn,
-                    source_id,
-                    generation,
-                    "SOURCE_BUILD_FAILED",
-                )
-                .await
-                {
-                    log(&format!(
-                        "record build failure for source {source_id} ({key:?}): {rec_err}"
-                    ));
+                for (source_id, generation, key) in to_record {
+                    if let Err(rec_err) = super::ldap_normalized::record_source_failure(
+                        &conn,
+                        source_id,
+                        generation,
+                        "SOURCE_BUILD_FAILED",
+                    )
+                    .await
+                    {
+                        log(&format!(
+                            "record build failure for source {source_id} ({key:?}): {rec_err}"
+                        ));
+                    }
                 }
             }
         }

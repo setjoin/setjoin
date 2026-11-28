@@ -232,12 +232,12 @@
   },
   {
     "id": "D-230-1",
-    "route": "GET /quarantine, GET /admin/quarantine",
-    "case": "wave3c-quarantine-list-items",
-    "field": "/response/body (items array)",
-    "from": "Frozen Go scanned timestamptz into Go strings and dropped every row, always returning {\"items\":null}",
-    "to": "Rust formats timestamps and nullable columns safely in SQL and returns the populated {\"items\":[...]} array (and clamps negative user offset to 0)",
-    "reason": "Post-Go functional bugfix (#230): quarantine list endpoints must return actual quarantined rows instead of always returning empty {\"items\":null}.",
+    "route": "GET /quarantine, GET /admin/quarantine, POST /quarantine/{id}/reject, POST /admin/quarantine/{id}/reject",
+    "case": "wave3c-quarantine-list-items-and-reject-guards",
+    "field": "/response/body (items array), user reject idempotency, admin reject error propagation",
+    "from": "Frozen Go scanned timestamptz into Go strings and always returned {\"items\":null}, allowed user reject on already-rejected rows, and swallowed DELETE errors in admin reject",
+    "to": "Rust formats timestamps and nullable columns safely in SQL returning populated {\"items\":[...]} (clamping negative user offset to 0), enforces rejected_at IS NULL on user reject (403 on already-rejected rows), and propagates real DB errors on admin reject",
+    "reason": "Post-Go functional bugfix (#230): quarantine list endpoints return actual quarantined rows, user reject rejects double-processing, and admin reject does not swallow database errors.",
     "reviewer": "wave3c-fix (#230)",
     "reviewed": true,
     "review": "post-Go functional fix (#230)"

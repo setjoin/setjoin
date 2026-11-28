@@ -613,7 +613,7 @@ async fn cleanup(st: &Setup, keys: &[String]) -> Opt {
     .await?;
     for (key, state) in &st.saved {
         o.execute(
-            "UPDATE identity_sources SET state=$1 WHERE source_key=$2",
+            "UPDATE identity_sources SET state=$1, last_failure_at=NULL, last_error_code=NULL WHERE source_key=$2",
             &[state, key],
         )
         .await?;
@@ -729,15 +729,20 @@ async fn run(case: &str, gate: bool, mutant: Mutant) -> Opt {
         } else {
             let mut expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             if matches!(case, "failures" | "tick" | "incremental") {
-                // Wave 3C (#186) deterministic expectation normalization: failing directories
-                // and blocked batches now record non-NULL last_failure_at and canonical
-                // last_error_code on identity_sources instead of leaving source health NULL.
+                // Wave 3C (#186) deterministic expectation normalization: failing directories,
+                // invalid/undecodable catalog envelopes, and blocked batches now record
+                // non-NULL last_failure_at and their authoritative last_error_code on
+                // identity_sources instead of leaving source health NULL.
                 if let Some(sources) = expected
                     .pointer_mut("/observation/after/sources")
                     .and_then(Value::as_array_mut)
                 {
                     for s in sources {
                         match (case, s["key"].as_str()) {
+                            (_, Some("ad:noenvelope" | "ldap:nosecret" | "legacy:ad")) => {
+                                s["failure"] = json!(true);
+                                s["error"] = json!("SOURCE_BUILD_FAILED");
+                            }
                             ("failures", Some("ad:beta")) => {
                                 s["failure"] = json!(true);
                                 s["error"] = json!("BIND_AUTH_FAILED");
@@ -746,9 +751,13 @@ async fn run(case: &str, gate: bool, mutant: Mutant) -> Opt {
                                 s["failure"] = json!(true);
                                 s["error"] = json!("DIRECTORY_UNREACHABLE");
                             }
-                            ("tick" | "incremental", Some("ad:beta" | "ldap:alpha")) => {
+                            ("tick" | "incremental", Some("ad:beta")) => {
                                 s["failure"] = json!(true);
-                                s["error"] = json!("BATCH_BLOCKED");
+                                s["error"] = json!("IDENTITY_PENDING");
+                            }
+                            ("tick" | "incremental", Some("ldap:alpha")) => {
+                                s["failure"] = json!(true);
+                                s["error"] = json!("BZ230");
                             }
                             _ => {}
                         }
@@ -1143,6 +1152,10 @@ async fn bad_catalog_source_does_not_block_boot_and_records_failure() -> Opt {
             ..src("ldap:badbuild", "ldap", "active", 3)
         },
         Src {
+            secret: Secret::Missing,
+            ..src("ldap:badenv", "ldap", "active", 1)
+        },
+        Src {
             subject: "msDS-ConsistencyGuid",
             filter: "(&(objectClass=user)(objectCategory=person)(department=Eng*))",
             ..src("ad:healthy", "ad", "active", 4)
@@ -1163,30 +1176,32 @@ async fn bad_catalog_source_does_not_block_boot_and_records_failure() -> Opt {
             15,
             15,
         );
-        // Must NOT fail boot even though `ldap:badbuild` fails `build()`.
+        // Must NOT fail boot even though `ldap:badbuild` fails `build()` and `ldap:badenv` fails decode.
         runtime.start().await?;
         assert_eq!(
             runtime.running().await.len(),
             1,
             "only the healthy sibling source should be running"
         );
-        let row = st
-            .owner
-            .query_one(
-                "SELECT last_failure_at IS NOT NULL, last_error_code \
-                 FROM identity_sources WHERE source_key = 'ldap:badbuild'",
-                &[],
-            )
-            .await?;
-        assert!(
-            row.get::<_, bool>(0),
-            "bad catalog source must stamp last_failure_at"
-        );
-        assert_eq!(
-            row.get::<_, Option<String>>(1).as_deref(),
-            Some("SOURCE_BUILD_FAILED"),
-            "bad catalog source must stamp last_error_code"
-        );
+        for key in ["ldap:badbuild", "ldap:badenv"] {
+            let row = st
+                .owner
+                .query_one(
+                    "SELECT last_failure_at IS NOT NULL, last_error_code \
+                     FROM identity_sources WHERE source_key = $1",
+                    &[&key],
+                )
+                .await?;
+            assert!(
+                row.get::<_, bool>(0),
+                "bad catalog source {key} must stamp last_failure_at"
+            );
+            assert_eq!(
+                row.get::<_, Option<String>>(1).as_deref(),
+                Some("SOURCE_BUILD_FAILED"),
+                "bad catalog source {key} must stamp last_error_code"
+            );
+        }
         // Wait for the healthy sibling source to finish its initial sync cycle.
         until("healthy sibling source to record last_success_at", || async {
             st.owner

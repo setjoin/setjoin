@@ -34,9 +34,11 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
     match (action, label) {
         (_, "denied") => Some(403),
         (_, "bad-id") => Some(400),
-        ("user-release", "repeat") => Some(403),
+        ("user-release" | "user-reject", "repeat") => Some(403),
         ("admin-release", "repeat") => Some(404),
-        ("user-release" | "user-reject", "foreign" | "already" | "missing") => Some(403),
+        ("user-release" | "user-reject", "foreign" | "already" | "missing" | "rejected-again") => {
+            Some(403)
+        }
         ("admin-release" | "admin-reject" | "admin-preview", "already" | "missing") => Some(404),
         _ if user || action.starts_with("admin-") => Some(200),
         _ => None,
@@ -503,7 +505,7 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
             apply_release_phase(effects, "before");
             apply_release_phase(effects, "after");
         }
-        ("admin-reject", "success") | ("user-reject", "success" | "rejected-again") => {
+        ("admin-reject", "success") | ("user-reject", "success") => {
             apply_reject_phase(effects, "after", 1);
             if is_obs {
                 if let Some(notify) = doc["observation"]["notify"].as_array_mut() {
@@ -514,20 +516,41 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
                 }
             }
         }
+        ("user-reject", "rejected-again") => {
+            // Wave 3C (#230): user reject enforces `rejected_at IS NULL`, so an already-
+            // rejected row answers 403 and leaves the row/message unchanged.
+            if let Some(after) = effects.pointer_mut("/0/after/quarantine/3") {
+                after["is_deleted"] = json!(false);
+                after["rejected_at"] = json!("2026-10-03T00:00:00+00:00");
+            }
+            if is_obs {
+                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
+                doc["observation"]["response"]["status"] = json!(403);
+                doc["observation"]["response"]["body"] = json!(body);
+                doc["observation"]["response"]["headers"]["content-type"] =
+                    json!(["application/problem+json"]);
+                doc["observation"]["response"]["headers"]["content-length"] =
+                    json!([body.len().to_string()]);
+            }
+        }
         ("admin-reject", "repeat") => {
             apply_reject_phase(effects, "before", 1);
             apply_reject_phase(effects, "after", 1);
         }
         ("user-reject", "repeat") => {
+            // Wave 3C (#230): the first reject marks rejected_at and emits one destroyed
+            // journal/state_change; the second reject hits `rejected_at IS NULL` and
+            // answers 403 with no further mutation or notify.
             apply_reject_phase(effects, "before", 1);
-            apply_reject_phase(effects, "after", 2);
+            apply_reject_phase(effects, "after", 1);
             if is_obs {
-                if let Some(notify) = doc["observation"]["notify"].as_array_mut() {
-                    notify.push(json!({
-                        "channel": "tag:<mailbox-actor>",
-                        "payload": {"event": "state_change", "state": 2, "tag_id": null}
-                    }));
-                }
+                let body = "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"not found or already processed\",\"instance\":\"\"}\n";
+                doc["observation"]["response"]["status"] = json!(403);
+                doc["observation"]["response"]["body"] = json!(body);
+                doc["observation"]["response"]["headers"]["content-type"] =
+                    json!(["application/problem+json"]);
+                doc["observation"]["response"]["headers"]["content-length"] =
+                    json!([body.len().to_string()]);
             }
         }
         _ => {}

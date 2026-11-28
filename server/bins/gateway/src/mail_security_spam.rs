@@ -16,22 +16,13 @@ use setjoin_mail_security::sql as mailsec_sql;
 use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
 use sha2::{Digest, Sha256};
 
-/// How the handler writes the answer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    /// `application/json`.
-    Json,
-    /// A reducer's jsonb written verbatim: JSON type, no trailing newline.
-    Raw,
-}
-
 struct Out<'a> {
     c: &'a RequestContext,
     id: &'a str,
     head: bool,
 }
 impl Out<'_> {
-    fn send(&self, body: String, status: u16, _kind: Kind, etag: Option<&str>) -> Response<Body> {
+    fn send(&self, body: String, status: u16, etag: Option<&str>) -> Response<Body> {
         // net/http buffers 2 KiB of a handler's output; a larger single write is
         // flushed before the handler returns and sent chunked.
         let chunked = body.len() > 2048 && !self.head;
@@ -52,10 +43,10 @@ impl Out<'_> {
         response
     }
     fn json(&self, body: String, status: u16) -> Response<Body> {
-        self.send(body, status, Kind::Json, None)
+        self.send(body, status, None)
     }
     fn no_content(&self) -> Response<Body> {
-        let mut response = self.send(String::new(), 204, Kind::Json, None);
+        let mut response = self.send(String::new(), 204, None);
         response.headers_mut().remove("content-type");
         response
     }
@@ -244,7 +235,7 @@ pub(crate) async fn handle(
             let on = db::sender_control_on(factory).await.unwrap_or(false);
             if on {
                 match db::sender_list_read(factory, user).await {
-                    Ok(raw) => out.send(raw.body, 200, Kind::Raw, Some(&raw.generation)),
+                    Ok(raw) => out.send(raw.body, 200, Some(&raw.generation)),
                     Err(e) => classified(
                         e.sqlstate.as_deref().unwrap_or(""),
                         "sender list read failed",
@@ -321,7 +312,7 @@ pub(crate) async fn handle(
             .await
             {
                 CommandOutcome::Committed(raw) => {
-                    out.send(raw.body, 200, Kind::Raw, Some(&raw.generation))
+                    out.send(raw.body, 200, Some(&raw.generation))
                 }
                 CommandOutcome::RolledBack(e) => classified(
                     state(&e),
@@ -542,5 +533,5 @@ pub(crate) async fn handle(
 /// `senderControlWrite`: ETag only when the reducer gave a generation, always 200.
 fn control_write(out: &Out<'_>, raw: db::Raw) -> Response<Body> {
     let tag = (!raw.generation.is_empty()).then_some(raw.generation.as_str());
-    out.send(raw.body, 200, Kind::Raw, tag)
+    out.send(raw.body, 200, tag)
 }
