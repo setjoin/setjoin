@@ -3,8 +3,8 @@
 //! APPEND, COPY, MOVE, EXPUNGE, CLOSE, IDLE and LIST (#345), on the corpus-3
 //! fixture, and the database effects are checked afterwards. The client image is the pinned
 //! `setjoin-interop-imap:local` (never built or removed here, #141) and the
-//! client container is `--rm`; Docker is required, never skipped. The
-//! client carries the same two Go-parity patches as `interop_client.py`.
+//! client container is `--rm`; Docker is required, never skipped. Stock CPython
+//! `imaplib` runs unpatched (only registering the `MOVE` verb).
 use crate::common;
 use common::server;
 use std::{process::Command, sync::Arc};
@@ -179,6 +179,12 @@ async fn test_imap_container_session_commands() {
         .collect();
     assert_eq!(
         audited,
-        ["imap_close", "imap_copy", "imap_expunge", "imap_move", "imap_store"]
+        [
+            "imap_close",
+            "imap_copy",
+            "imap_expunge",
+            "imap_move",
+            "imap_store"
+        ]
     );
 }

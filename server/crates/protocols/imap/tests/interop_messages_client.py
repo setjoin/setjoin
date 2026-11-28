@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Third-party IMAP client (CPython imaplib) for the message commands (#344),
 run inside the owned interop image against the plaintext Rust socket. Prints one
-JSON object. argv: plain_port. Same Go-parity client patches as interop_client.py."""
+JSON object. argv: plain_port."""
 import imaplib
 import json
 import sys

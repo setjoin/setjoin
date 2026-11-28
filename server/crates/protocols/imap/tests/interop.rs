@@ -4,9 +4,7 @@
 //! `setjoin-interop-imap:local` (`.github/ci/images.lock`, `scripts/build-interop-images.sh`), never
 //! built, tagged or removed here (#141); the client container is named
 //! `gofree-imap1-interop-client-*`, bounded and `--rm`. Docker is required,
-//! never skipped. Dovecot's own `imapc` client is not usable here: it insists on
-//! IMAP4rev1 in CAPABILITY, which frozen Go (and so Rust) deliberately does not
-//! advertise. Staged scope: login, capability, namespace, SELECT/EXAMINE;
+//! never skipped. Staged scope: login, capability, namespace, SELECT/EXAMINE;
 //! message-level commands are exercised by #344/#345.
 use crate::common;
 use common::*;

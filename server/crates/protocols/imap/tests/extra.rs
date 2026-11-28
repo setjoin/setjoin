@@ -442,7 +442,11 @@ async fn wave5_imap_listener_fixes_audit_caps_auth_spaces_and_empty_select() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(&buf[..n], b"+ \r\n", "AUTHENTICATE continuation must be '+ \\r\\n'");
+        assert_eq!(
+            &buf[..n],
+            b"+ \r\n",
+            "AUTHENTICATE continuation must be '+ \\r\\n'"
+        );
         // Wrong password -> writes login_failed/bcrypt with bare IP.
         let bad = say(&mut s2, "AGFsaWNlQGltYXAxLnRlc3QAd3Jvbmc=\r\n", "b1 ").await;
         assert_eq!(bad, "b1 NO Authentication failed\r\n");
@@ -559,7 +563,10 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
 
         // 1. FETCH honors requested items only and has no trailing space before CRLF.
         let f_flags = say(&mut s, "f1 FETCH 1 (FLAGS)\r\n", "f1 ").await;
-        assert_eq!(f_flags, "* 1 FETCH (FLAGS (\\Seen))\r\nf1 OK FETCH completed\r\n");
+        assert_eq!(
+            f_flags,
+            "* 1 FETCH (FLAGS (\\Seen))\r\nf1 OK FETCH completed\r\n"
+        );
         assert!(!f_flags.contains(" \r\n"));
 
         // 2. FETCH BODY.PEEK[TEXT] downloads body WITHOUT marking \Seen.
@@ -583,7 +590,8 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             "BODY[] must return full RFC 5322 message and mark \\Seen: {f_body:?}"
         );
 
-        // 4. FETCH on NULL subject and NULL imap_uid rows succeeds cleanly.
+        // 4. FETCH on NULL subject and NULL imap_uid rows succeeds cleanly, and
+        //    UID FETCH 1:* / UID FETCH * still match all valid UIDs (skipping NULL UID).
         let f_null = say(&mut s, "f4 FETCH 3,8 (UID ENVELOPE)\r\n", "f4 ").await;
         assert!(
             f_null.contains("* 3 FETCH (UID 8 ENVELOPE (")
@@ -591,12 +599,46 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
                 && f_null.contains("f4 OK FETCH completed"),
             "NULL subject/UID rows must not fail FETCH: {f_null}"
         );
+        let f_uid_all = say(&mut s, "f4b UID FETCH 1:* (UID)\r\n", "f4b ").await;
+        assert!(
+            f_uid_all.contains("* 1 FETCH (UID 3)\r\n")
+                && f_uid_all.contains("* 7 FETCH (UID 20)\r\n")
+                && !f_uid_all.contains("UID 0")
+                && f_uid_all.ends_with("f4b OK FETCH completed\r\n"),
+            "UID FETCH 1:* must include all non-NULL UIDs and skip NULL UID: {f_uid_all:?}"
+        );
+        let f_uid_star = say(&mut s, "f4c UID FETCH * (UID)\r\n", "f4c ").await;
+        assert_eq!(
+            f_uid_star, "* 7 FETCH (UID 20)\r\nf4c OK FETCH completed\r\n",
+            "UID FETCH * must match highest non-NULL UID (20)"
+        );
 
-        // 5. Non-UID SEARCH returns real mailbox sequence numbers (1,2,4 are Seen now; 5 is Deleted).
+        // 5. Non-UID SEARCH returns real mailbox sequence numbers (1,2,4 are Seen now; 5 is Deleted),
+        //    and RETURN (COUNT) / RETURN (MIN MAX) honor RFC 4731 options.
         let srch_seen = say(&mut s, "q1 SEARCH SEEN\r\n", "q1 ").await;
         assert_eq!(
             srch_seen,
             "* ESEARCH (TAG \"q1\") ALL 1,2,4\r\nq1 OK SEARCH completed\r\n"
+        );
+        let srch_cnt = say(&mut s, "q1b SEARCH RETURN (COUNT) SEEN\r\n", "q1b ").await;
+        assert_eq!(
+            srch_cnt,
+            "* ESEARCH (TAG \"q1b\") COUNT 3\r\nq1b OK SEARCH completed\r\n"
+        );
+        let srch_mm = say(&mut s, "q1c SEARCH RETURN (MIN MAX) SEEN\r\n", "q1c ").await;
+        assert_eq!(
+            srch_mm,
+            "* ESEARCH (TAG \"q1c\") MIN 1 MAX 4\r\nq1c OK SEARCH completed\r\n"
+        );
+        let srch_zero = say(
+            &mut s,
+            "q1d SEARCH RETURN (COUNT) FROM nobody-matches-xyz\r\n",
+            "q1d ",
+        )
+        .await;
+        assert_eq!(
+            srch_zero,
+            "* ESEARCH (TAG \"q1d\") COUNT 0\r\nq1d OK SEARCH completed\r\n"
         );
         let srch_del = say(&mut s, "q2 SEARCH DELETED\r\n", "q2 ").await;
         assert_eq!(
@@ -610,15 +652,26 @@ async fn wave5_imap_fetch_body_search_seq_null_and_store_fixes() {
             srch_not,
             "* ESEARCH (TAG \"q3\") ALL 3,5,6,7,8\r\nq3 OK SEARCH completed\r\n"
         );
-        let srch_or = say(&mut s, "q4 SEARCH OR (LARGER 3000) (SINCE 11-Mar-2025)\r\n", "q4 ").await;
+        let srch_or = say(
+            &mut s,
+            "q4 SEARCH OR (LARGER 3000) (SINCE 11-Mar-2025)\r\n",
+            "q4 ",
+        )
+        .await;
         assert_eq!(
             srch_or,
             "* ESEARCH (TAG \"q4\") ALL 6,7\r\nq4 OK SEARCH completed\r\n"
         );
         let srch_esc1 = say(&mut s, "q5 SEARCH FROM e%\r\n", "q5 ").await;
-        assert_eq!(srch_esc1, "* ESEARCH (TAG \"q5\")\r\nq5 OK SEARCH completed\r\n");
+        assert_eq!(
+            srch_esc1,
+            "* ESEARCH (TAG \"q5\")\r\nq5 OK SEARCH completed\r\n"
+        );
         let srch_esc2 = say(&mut s, "q6 SEARCH FROM _ob\r\n", "q6 ").await;
-        assert_eq!(srch_esc2, "* ESEARCH (TAG \"q6\")\r\nq6 OK SEARCH completed\r\n");
+        assert_eq!(
+            srch_esc2,
+            "* ESEARCH (TAG \"q6\")\r\nq6 OK SEARCH completed\r\n"
+        );
         let srch_lit_pct = say(&mut s, "q7 SEARCH BODY 50%\r\n", "q7 ").await;
         assert_eq!(
             srch_lit_pct,
@@ -716,7 +769,10 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
         let bad2 = say(&mut s, "a2 APPEND Inbox ) ( {3}\r\n", "a2 ").await;
         assert!(bad2.starts_with("a2 BAD "), "{bad2}");
         // Connection is still alive!
-        assert_eq!(say(&mut s, "a3 NOOP\r\n", "a3 ").await, "a3 OK NOOP completed\r\n");
+        assert_eq!(
+            say(&mut s, "a3 NOOP\r\n", "a3 ").await,
+            "a3 OK NOOP completed\r\n"
+        );
 
         // 5. APPEND into Alice's Dup folder (UID 1) gets mailbox+tag-scoped raw_ref/thread_id.
         let cont = say(&mut s, "a4 APPEND Dup (\\Seen) {5}\r\n", "+ ").await;
@@ -775,5 +831,8 @@ async fn wave5_imap_session_list_close_append_and_unselect_fixes() {
     );
     assert!(refs[0].1.starts_with("append-9345021-"), "{refs:?}");
     assert!(refs[1].1.starts_with("append-9345022-"), "{refs:?}");
-    assert_eq!(close_audits, 1, "read-write CLOSE must write imap_close audit row");
+    assert_eq!(
+        close_audits, 1,
+        "read-write CLOSE must write imap_close audit row"
+    );
 }

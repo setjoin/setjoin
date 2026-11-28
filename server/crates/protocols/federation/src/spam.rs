@@ -290,7 +290,9 @@ mod tests {
         assert!(payload_safe_for_jsonb(br#"{"a":"\uD83D\uDE00"}"#));
         assert!(payload_safe_for_jsonb(br#"{"a":"\uD83d\udE00"}"#));
         // Escaped backslashes are literal text, not escapes.
-        assert!(payload_safe_for_jsonb(br#"{"a":"\\u0000 \\uD800 \\ud800"}"#));
+        assert!(payload_safe_for_jsonb(
+            br#"{"a":"\\u0000 \\uD800 \\ud800"}"#
+        ));
         // NUL escapes and raw NUL bytes are rejected.
         assert!(!payload_safe_for_jsonb(br#"{"a":"\u0000"}"#));
         assert!(!payload_safe_for_jsonb(b"{\"a\":\"\x00\"}"));

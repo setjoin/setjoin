@@ -2,8 +2,8 @@
 //! `imaplib` against the Rust plaintext socket for FETCH, SEARCH, STORE and UID
 //! (#344), on the recorder's message fixture, and the database effects are
 //! checked afterwards. The client image is the pinned `setjoin-interop-imap:local` (never built
-//! or removed here, #141) and the client container is `--rm`; Docker is required, never skipped. The
-//! client carries the same two Go-parity patches as `interop_client.py`.
+//! or removed here, #141) and the client container is `--rm`; Docker is required, never skipped.
+//! Stock CPython `imaplib` runs unpatched now that the server advertises `IMAP4rev1` (#224).
 use crate::common;
 use common::server;
 use std::{process::Command, sync::Arc};

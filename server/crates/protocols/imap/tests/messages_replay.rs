@@ -62,7 +62,11 @@ fn read_request_tag_cmd(request: &str) -> (&str, String, &str) {
     let tag = &line[..sp1];
     let rest = line[sp1..].trim_start();
     match rest.find(char::is_whitespace) {
-        Some(sp2) => (tag, rest[..sp2].to_ascii_uppercase(), rest[sp2..].trim_start()),
+        Some(sp2) => (
+            tag,
+            rest[..sp2].to_ascii_uppercase(),
+            rest[sp2..].trim_start(),
+        ),
         None => (tag, rest.to_ascii_uppercase(), ""),
     }
 }
@@ -106,7 +110,10 @@ fn verify_message_step(name: &str, step_idx: usize, request: &str, actual: &str,
         }
         for line in actual.split_inclusive("\r\n") {
             if line.contains(" FETCH (") {
-                assert!(!line.ends_with(" \r\n"), "{at}: trailing space on FETCH: {line:?}");
+                assert!(
+                    !line.ends_with(" \r\n"),
+                    "{at}: trailing space on FETCH: {line:?}"
+                );
             }
         }
         return;
@@ -441,15 +448,21 @@ async fn run(
                         .filter(|r| r["action"] != "imap_fetch")
                         .collect();
                     if act_non_fetch == want_non_fetch
-                        && act_arr.iter().filter(|r| r["action"] == "imap_fetch").count()
-                            <= want_arr.iter().filter(|r| r["action"] == "imap_fetch").count()
+                        && act_arr
+                            .iter()
+                            .filter(|r| r["action"] == "imap_fetch")
+                            .count()
+                            <= want_arr
+                                .iter()
+                                .filter(|r| r["action"] == "imap_fetch")
+                                .count()
                     {
                         continue;
                     }
                     if name == "store-replace-and-silent" {
-                        let all_expected = act_arr
-                            .iter()
-                            .all(|r| matches!(r["action"].as_str(), Some("imap_store" | "imap_fetch")));
+                        let all_expected = act_arr.iter().all(|r| {
+                            matches!(r["action"].as_str(), Some("imap_store" | "imap_fetch"))
+                        });
                         assert!(all_expected, "{name}: unexpected audit actions: {actual}");
                         continue;
                     }

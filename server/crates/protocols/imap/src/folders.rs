@@ -136,16 +136,15 @@ impl Session {
                 if let Some(prefix) = paths.get(&pid) {
                     format!("{prefix}{separator}{}", entry.name)
                 } else {
-                    // Walk ancestors with cycle guard when parent sorted later
+                    // Walk ancestors with visited-set cycle guard when parent sorted later
                     // or wasn't emitted directly.
                     let mut chain = vec![entry.name.as_str()];
+                    let mut visited = std::collections::HashSet::from([entry.id]);
                     let mut cur = Some(pid);
-                    let mut depth = 0usize;
                     while let Some(id) = cur.filter(|&p| p > 0) {
-                        if depth >= 32 || id == entry.id {
+                        if visited.len() >= 33 || !visited.insert(id) {
                             break;
                         }
-                        depth += 1;
                         if let Some((pname, grand)) = by_id.get(&id) {
                             if !(sub_only && !expose_all) || exposed.contains(&id) {
                                 chain.push(pname.as_str());

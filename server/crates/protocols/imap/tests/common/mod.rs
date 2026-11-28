@@ -181,7 +181,10 @@ pub async fn assert_effects(
         .iter()
         .filter(|ev| ev["provider"] == "app_password" && ev["event"] == "login")
         .collect();
-    assert_eq!(actual_app, recorded_app, "{name}: app_password auth_event_log");
+    assert_eq!(
+        actual_app, recorded_app,
+        "{name}: app_password auth_event_log"
+    );
     // 3. Every bcrypt row carries bare canonical IP 127.0.0.1 and valid user/event pairing.
     let actual_bcrypt: Vec<&serde_json::Value> = actual_events
         .iter()
@@ -195,7 +198,10 @@ pub async fn assert_effects(
         if ev["event"] == "login" {
             assert!(ev["user"].is_i64(), "{name}: login row needs user_id: {ev}");
         } else {
-            assert_eq!(ev["event"], "login_failed", "{name}: unexpected event: {ev}");
+            assert_eq!(
+                ev["event"], "login_failed",
+                "{name}: unexpected event: {ev}"
+            );
             assert!(
                 ev["user"].is_null(),
                 "{name}: login_failed row must have null user_id: {ev}"

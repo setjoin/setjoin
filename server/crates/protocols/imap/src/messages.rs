@@ -330,16 +330,27 @@ pub(crate) fn flag_names_joined(m: &Msg) -> String {
     flag_names(m).join(" ")
 }
 
-/// `resolveSeqSet`: `msgs` ascend by UID and carry their 1-based position.
+/// `resolveSeqSet`: `msgs` ascend by UID (NULLS LAST) and carry their 1-based position.
 pub(crate) fn resolve_seq_set(ranges: &[Range], msgs: &[Msg], is_uid: bool) -> Vec<Msg> {
-    let Some(last) = msgs.last() else {
+    if msgs.is_empty() {
         return Vec::new();
+    }
+    let star = if is_uid {
+        let max_uid = msgs.iter().map(|m| m.uid).max().unwrap_or(0);
+        if max_uid <= 0 {
+            return Vec::new();
+        }
+        max_uid
+    } else {
+        msgs.len() as i64
     };
-    let star = if is_uid { last.uid } else { msgs.len() as i64 };
     let resolve = |v: i64| if v == STAR { star } else { v };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for m in msgs {
+        if is_uid && m.uid <= 0 {
+            continue;
+        }
         let key = if is_uid { m.uid } else { m.seq };
         for r in ranges {
             let (mut lo, mut hi) = (resolve(r.lo), resolve(r.hi));
@@ -648,9 +659,13 @@ fn parse_imap_date(raw: &str) -> Option<String> {
     };
     let max_day = match month {
         2 => {
-            let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100))
-                || year.is_multiple_of(400);
-            if leap { 29 } else { 28 }
+            let leap =
+                (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+            if leap {
+                29
+            } else {
+                28
+            }
         }
         4 | 6 | 9 | 11 => 30,
         _ => 31,
@@ -725,11 +740,33 @@ fn seq_ranges_sql(col: &str, star_col: &str, ranges: &[Range]) -> String {
     format!("({})", parts.join(" OR "))
 }
 
+const MAX_SEARCH_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SearchReturnOpts {
+    all: bool,
+    min: bool,
+    max: bool,
+    count: bool,
+}
+
+impl Default for SearchReturnOpts {
+    fn default() -> Self {
+        Self {
+            all: true,
+            min: false,
+            max: false,
+            count: false,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct ParsedSearch {
     clause: String,
     params: Vec<String>,
     has_modseq: bool,
+    return_opts: SearchReturnOpts,
 }
 
 struct SearchParser {
@@ -738,6 +775,7 @@ struct SearchParser {
     next_param: usize,
     params: Vec<String>,
     has_modseq: bool,
+    depth: usize,
 }
 
 impl SearchParser {
@@ -781,6 +819,16 @@ impl SearchParser {
     }
 
     fn parse_key(&mut self) -> Result<String, &'static str> {
+        if self.depth >= MAX_SEARCH_DEPTH {
+            return Err("BAD SEARCH expression too deeply nested");
+        }
+        self.depth += 1;
+        let result = self.parse_key_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn parse_key_inner(&mut self) -> Result<String, &'static str> {
         let Some(tok) = self.tokens.get(self.pos).cloned() else {
             return Err("BAD Missing SEARCH key");
         };
@@ -1009,7 +1057,9 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
         next_param: first,
         params: Vec::new(),
         has_modseq: false,
+        depth: 0,
     };
+    let mut return_opts = SearchReturnOpts::default();
     // Optional RFC 4731 / RFC 9051 `RETURN (...)` clause.
     if matches!(
         parser.tokens.get(parser.pos),
@@ -1020,22 +1070,38 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
             return Err("BAD Invalid RETURN option in SEARCH");
         }
         parser.pos += 1;
+        let mut opts = SearchReturnOpts {
+            all: false,
+            min: false,
+            max: false,
+            count: false,
+        };
+        let mut closed = false;
         while let Some(tok) = parser.tokens.get(parser.pos) {
             if matches!(tok, SearchTok::RParen) {
                 parser.pos += 1;
+                closed = true;
                 break;
             }
             let Some(opt) = tok.as_str() else {
                 return Err("BAD Invalid RETURN option in SEARCH");
             };
-            if !matches!(
-                opt.to_ascii_uppercase().as_str(),
-                "ALL" | "MIN" | "MAX" | "COUNT"
-            ) {
-                return Err("BAD Unsupported RETURN option in SEARCH");
+            match opt.to_ascii_uppercase().as_str() {
+                "ALL" => opts.all = true,
+                "MIN" => opts.min = true,
+                "MAX" => opts.max = true,
+                "COUNT" => opts.count = true,
+                _ => return Err("BAD Unsupported RETURN option in SEARCH"),
             }
             parser.pos += 1;
         }
+        if !closed {
+            return Err("BAD Unterminated RETURN option in SEARCH");
+        }
+        if !opts.all && !opts.min && !opts.max && !opts.count {
+            opts.all = true;
+        }
+        return_opts = opts;
     }
     // Optional `CHARSET <charset>` prefix.
     if matches!(
@@ -1053,7 +1119,50 @@ fn parse_search_query(args: &str, first: usize) -> Result<ParsedSearch, &'static
         clause,
         params: parser.params,
         has_modseq: parser.has_modseq,
+        return_opts,
     })
+}
+
+fn format_esearch_response(
+    tag: &str,
+    is_uid: bool,
+    opts: SearchReturnOpts,
+    nums: &[i64],
+    has_modseq: bool,
+    max_modseq: Option<i64>,
+) -> String {
+    let mut response = format!("ESEARCH (TAG {})", go_quote(tag));
+    if is_uid {
+        response.push_str(" UID");
+    }
+    if opts.min {
+        if let Some(&first) = nums.first() {
+            response.push_str(&format!(" MIN {first}"));
+        }
+    }
+    if opts.max {
+        if let Some(&last) = nums.last() {
+            response.push_str(&format!(" MAX {last}"));
+        }
+    }
+    if opts.all && !nums.is_empty() {
+        response.push_str(" ALL ");
+        for (i, n) in nums.iter().enumerate() {
+            if i > 0 {
+                response.push(',');
+            }
+            response.push_str(&n.to_string());
+        }
+    }
+    if opts.count {
+        response.push_str(&format!(" COUNT {}", nums.len()));
+    }
+    if has_modseq && !nums.is_empty() {
+        if let Some(m) = max_modseq {
+            response.push_str(&format!(" MODSEQ {m}"));
+        }
+    }
+    response
 }
 
 pub(crate) fn failure(message: &str) -> StatementFailure {
@@ -1171,7 +1280,9 @@ impl Session {
         if req.wants_modseq || req.changed_since.is_some() {
             self.activate_condstore().await;
         }
-        let (rows, vanished_str) = if let (true, Some(since)) = (req.vanished, req.changed_since) {
+        let (mut rows, vanished_str) = if let (true, Some(since)) =
+            (req.vanished, req.changed_since)
+        {
             let (Some(tx_factory), Some(read_cap)) = (self.tx_factory(), self.read_cap()) else {
                 self.reply(tag, "NO Server error");
                 return;
@@ -1260,9 +1371,19 @@ impl Session {
                     continue;
                 }
             }
-            if let Some(idx) = rows.iter().position(|r| r.msg.id == target.id) {
+            let idx = usize::try_from(target.seq - 1)
+                .ok()
+                .filter(|&i| rows.get(i).is_some_and(|r| r.msg.id == target.id));
+            if let Some(idx) = idx {
                 matched.push((target, idx));
             }
+        }
+        if req.items.iter().any(FetchItem::needs_body)
+            && !matched.is_empty()
+            && !self.load_fetch_bodies(&mut rows, &matched).await
+        {
+            self.reply(tag, "NO Server error");
+            return;
         }
         // RFC 3501 §6.4.5: non-PEEK BODY[...]/RFC822/RFC822.TEXT implicitly set
         // \Seen on fetched unread messages (when selected read-write) through the
@@ -1301,9 +1422,7 @@ impl Session {
             {
                 render_items.push(FetchItem::Flags);
             }
-            if include_modseq
-                && !render_items.iter().any(|i| matches!(i, FetchItem::Modseq))
-            {
+            if include_modseq && !render_items.iter().any(|i| matches!(i, FetchItem::Modseq)) {
                 render_items.push(FetchItem::Modseq);
             }
             self.out
@@ -1380,6 +1499,55 @@ impl Session {
         }
     }
 
+    async fn load_fetch_bodies(&self, rows: &mut [FetchRow], matched: &[(Msg, usize)]) -> bool {
+        let (Some(tx_factory), Some(read_cap)) = (self.tx_factory(), self.read_cap()) else {
+            return false;
+        };
+        let mailbox = read_cap.mailbox().get();
+        let ids: Vec<i64> = matched.iter().map(|(m, _)| m.id).collect();
+        let Ok(body_rows) = tx_factory
+            .run_mailbox_read_pipelined(
+                &read_cap,
+                "SELECT id, body_text, body_html, raw_ref FROM messages \
+                 WHERE id = ANY($1) AND mailbox_id = $2",
+                &[(&ids, Type::INT8_ARRAY), (&mailbox, Type::INT8)],
+            )
+            .await
+        else {
+            return false;
+        };
+        let mut by_id = std::collections::HashMap::with_capacity(body_rows.len());
+        for row in &body_rows {
+            if let Ok(id) = row.try_get::<_, i64>(0) {
+                by_id.insert(
+                    id,
+                    (
+                        row.try_get::<_, Option<String>>(1)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        row.try_get::<_, Option<String>>(2)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                        row.try_get::<_, Option<String>>(3)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        for &(ref target, idx) in matched {
+            if let Some((body_text, body_html, raw_ref)) = by_id.remove(&target.id) {
+                rows[idx].body_text = body_text;
+                rows[idx].body_html = body_html;
+                rows[idx].raw_ref = raw_ref;
+            }
+        }
+        true
+    }
+
     pub(crate) async fn read_fetch_rows(&self) -> Option<Vec<FetchRow>> {
         let tx_factory = self.tx_factory()?;
         let read_cap = self.read_cap()?;
@@ -1415,29 +1583,24 @@ impl Session {
             self.reply(tag, "NO Server error");
             return;
         };
-        let nums: Vec<String> = matches
+        let nums: Vec<i64> = matches
             .iter()
             .filter_map(|&(uid, seq)| {
                 if is_uid {
-                    (uid > 0).then(|| uid.to_string())
+                    (uid > 0).then_some(uid)
                 } else {
-                    Some(seq.to_string())
+                    Some(seq)
                 }
             })
             .collect();
-        let mut response = format!("ESEARCH (TAG {})", go_quote(tag));
-        if is_uid {
-            response.push_str(" UID");
-        }
-        if !nums.is_empty() {
-            response.push_str(" ALL ");
-            response.push_str(&nums.join(","));
-            if parsed.has_modseq {
-                if let Some(m) = max_modseq {
-                    response.push_str(&format!(" MODSEQ {m}"));
-                }
-            }
-        }
+        let response = format_esearch_response(
+            tag,
+            is_uid,
+            parsed.return_opts,
+            &nums,
+            parsed.has_modseq,
+            max_modseq,
+        );
         self.reply("*", &response);
         self.reply(tag, "OK SEARCH completed");
     }
@@ -1609,6 +1772,9 @@ impl Session {
     }
 }
 
+/// Metadata-only folder snapshot for FETCH / QRESYNC; bodies (`body_text`,
+/// `body_html`, `raw_ref`) are fetched lazily only for matched rows when
+/// `FetchItem::needs_body` is true.
 fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
     if use_membership_uid {
         "SELECT m.id, mt.imap_uid, m.subject, m.from_addr, m.to_addrs::text, m.cc_addrs::text, \
@@ -1617,8 +1783,7 @@ fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
                 to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
                 COALESCE(m.imap_modseq, 1)::bigint, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
-                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to, \
-                m.body_text, m.body_html, m.raw_ref \
+                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to \
          FROM messages m \
          JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
          WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
@@ -1630,8 +1795,7 @@ fn fetch_rows_sql(use_membership_uid: bool) -> &'static str {
                 to_char(m.received_at AT TIME ZONE 'UTC', 'Dy, DD Mon YYYY HH24:MI:SS') || ' +0000', \
                 COALESCE(m.imap_modseq, 1)::bigint, \
                 to_char(m.received_at AT TIME ZONE 'UTC', 'DD-Mon-YYYY HH24:MI:SS') || ' +0000', \
-                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to, \
-                m.body_text, m.body_html, m.raw_ref \
+                m.message_id, m.in_reply_to, m.references_hdr, m.reply_to \
          FROM messages m \
          JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
          WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
@@ -1647,34 +1811,98 @@ pub(crate) fn decode_fetch_rows(rows: &[setjoin_pg::Row]) -> Vec<FetchRow> {
         let Ok(id) = row.try_get::<_, i64>(0) else {
             continue;
         };
-        let to_raw = row.try_get::<_, Option<String>>(4).ok().flatten().unwrap_or_default();
-        let cc_raw = row.try_get::<_, Option<String>>(5).ok().flatten().unwrap_or_default();
+        let to_raw = row
+            .try_get::<_, Option<String>>(4)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let cc_raw = row
+            .try_get::<_, Option<String>>(5)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         out.push(FetchRow {
             msg: Msg {
                 id,
                 uid: row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0),
                 seq: i as i64 + 1,
-                read: row.try_get::<_, Option<bool>>(6).ok().flatten().unwrap_or(false),
-                flagged: row.try_get::<_, Option<bool>>(7).ok().flatten().unwrap_or(false),
-                answered: row.try_get::<_, Option<bool>>(8).ok().flatten().unwrap_or(false),
-                draft: row.try_get::<_, Option<bool>>(9).ok().flatten().unwrap_or(false),
-                deleted: row.try_get::<_, Option<bool>>(10).ok().flatten().unwrap_or(false),
+                read: row
+                    .try_get::<_, Option<bool>>(6)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
+                flagged: row
+                    .try_get::<_, Option<bool>>(7)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
+                answered: row
+                    .try_get::<_, Option<bool>>(8)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
+                draft: row
+                    .try_get::<_, Option<bool>>(9)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
+                deleted: row
+                    .try_get::<_, Option<bool>>(10)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false),
                 modseq: row.try_get::<_, i64>(13).unwrap_or(1).max(1),
             },
-            subject: row.try_get::<_, Option<String>>(2).ok().flatten().unwrap_or_default(),
-            from: row.try_get::<_, Option<String>>(3).ok().flatten().unwrap_or_default(),
+            subject: row
+                .try_get::<_, Option<String>>(2)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            from: row
+                .try_get::<_, Option<String>>(3)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
             to: decode_addresses(&to_raw),
             cc: decode_addresses(&cc_raw),
-            size: row.try_get::<_, Option<i64>>(11).ok().flatten().unwrap_or(0),
-            date: row.try_get::<_, Option<String>>(12).ok().flatten().unwrap_or_default(),
-            internal_date: row.try_get::<_, Option<String>>(14).ok().flatten().unwrap_or_default(),
-            message_id: row.try_get::<_, Option<String>>(15).ok().flatten().unwrap_or_default(),
-            in_reply_to: row.try_get::<_, Option<String>>(16).ok().flatten().unwrap_or_default(),
-            references_hdr: row.try_get::<_, Option<String>>(17).ok().flatten().unwrap_or_default(),
-            reply_to: row.try_get::<_, Option<String>>(18).ok().flatten().unwrap_or_default(),
-            body_text: row.try_get::<_, Option<String>>(19).ok().flatten().unwrap_or_default(),
-            body_html: row.try_get::<_, Option<String>>(20).ok().flatten().unwrap_or_default(),
-            raw_ref: row.try_get::<_, Option<String>>(21).ok().flatten().unwrap_or_default(),
+            size: row
+                .try_get::<_, Option<i64>>(11)
+                .ok()
+                .flatten()
+                .unwrap_or(0),
+            date: row
+                .try_get::<_, Option<String>>(12)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            internal_date: row
+                .try_get::<_, Option<String>>(14)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            message_id: row
+                .try_get::<_, Option<String>>(15)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            in_reply_to: row
+                .try_get::<_, Option<String>>(16)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            references_hdr: row
+                .try_get::<_, Option<String>>(17)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            reply_to: row
+                .try_get::<_, Option<String>>(18)
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            body_text: String::new(),
+            body_html: String::new(),
+            raw_ref: String::new(),
         });
     }
     out
@@ -1748,9 +1976,19 @@ impl FetchItem {
     fn sets_seen(&self) -> bool {
         matches!(
             self,
-            FetchItem::Rfc822
+            FetchItem::Rfc822 | FetchItem::Rfc822Text | FetchItem::BodySection { peek: false, .. }
+        )
+    }
+
+    fn needs_body(&self) -> bool {
+        matches!(
+            self,
+            FetchItem::BodyStructure
+                | FetchItem::BodySummary
+                | FetchItem::Rfc822
+                | FetchItem::Rfc822Header
                 | FetchItem::Rfc822Text
-                | FetchItem::BodySection { peek: false, .. }
+                | FetchItem::BodySection { .. }
         )
     }
 }
@@ -2105,8 +2343,10 @@ fn parse_body_section(raw_inside: &str) -> Result<BodySectionSpec, &'static str>
         }
     }
     if let Some(prefix) = upper.strip_suffix(".HEADER") {
-        if prefix.parse::<usize>().is_ok() {
-            return Ok(BodySectionSpec::Header);
+        if let Ok(n) = prefix.parse::<usize>() {
+            if n >= 1 {
+                return Ok(BodySectionSpec::Header);
+            }
         }
     }
     Err("BAD Unsupported BODY section")
@@ -2240,6 +2480,7 @@ fn parse_fetch_items(items_part: &str) -> Result<Vec<FetchItem>, &'static str> {
 }
 
 fn parse_fetch_args(args: &str, is_uid: bool) -> Result<FetchRequest, &'static str> {
+    let args = args.trim_start();
     let Some(first) = args.split_whitespace().next() else {
         return Err("BAD Missing arguments");
     };
@@ -2724,8 +2965,12 @@ mod tests {
 
         let p = parse_search_query("KEYWORD Label UID 3:5 1:2", 3).unwrap();
         assert!(p.clause.contains("t2.mailbox_id = $2 AND t2.name = $3"));
-        assert!(p.clause.contains("m.effective_uid BETWEEN LEAST(3, 5) AND GREATEST(3, 5)"));
-        assert!(p.clause.contains("m.seq_num BETWEEN LEAST(1, 2) AND GREATEST(1, 2)"));
+        assert!(p
+            .clause
+            .contains("m.effective_uid BETWEEN LEAST(3, 5) AND GREATEST(3, 5)"));
+        assert!(p
+            .clause
+            .contains("m.seq_num BETWEEN LEAST(1, 2) AND GREATEST(1, 2)"));
         assert_eq!(p.params, ["Label"]);
 
         assert!(parse_search_query("", 3).is_err());
@@ -2733,6 +2978,105 @@ mod tests {
         assert!(parse_search_query("SINCE not-a-date", 3).is_err());
         assert!(parse_search_query("FROM", 3).is_err());
         assert!(parse_search_query("CHARSET ISO-8859-1 ALL", 3).is_err());
+
+        // Recursion-depth DoS cap (Blocker #2): deep '(' and 'NOT' nesting rejected cleanly.
+        let deep_parens = format!("{}ALL{}", "(".repeat(80), ")".repeat(80));
+        assert_eq!(
+            parse_search_query(&deep_parens, 3).unwrap_err(),
+            "BAD SEARCH expression too deeply nested"
+        );
+        let deep_not = format!("{}ALL", "NOT ".repeat(80));
+        assert_eq!(
+            parse_search_query(&deep_not, 3).unwrap_err(),
+            "BAD SEARCH expression too deeply nested"
+        );
+
+        // RFC 4731 RETURN (...) options parsing & ESEARCH formatting (Blocker #4).
+        let p_cnt = parse_search_query("RETURN (COUNT) ALL", 3).unwrap();
+        assert_eq!(
+            p_cnt.return_opts,
+            SearchReturnOpts {
+                all: false,
+                min: false,
+                max: false,
+                count: true,
+            }
+        );
+        assert_eq!(
+            format_esearch_response("t1", false, p_cnt.return_opts, &[2, 5, 9], false, None),
+            "ESEARCH (TAG \"t1\") COUNT 3"
+        );
+        assert_eq!(
+            format_esearch_response("t2", false, p_cnt.return_opts, &[], false, None),
+            "ESEARCH (TAG \"t2\") COUNT 0"
+        );
+        let p_mm = parse_search_query("RETURN (MIN MAX) SEEN", 3).unwrap();
+        assert_eq!(
+            format_esearch_response("t3", true, p_mm.return_opts, &[10, 20, 30], true, Some(7)),
+            "ESEARCH (TAG \"t3\") UID MIN 10 MAX 30 MODSEQ 7"
+        );
+        assert_eq!(
+            format_esearch_response("t4", true, p_mm.return_opts, &[], true, Some(7)),
+            "ESEARCH (TAG \"t4\") UID"
+        );
+        let p_empty = parse_search_query("RETURN () ALL", 3).unwrap();
+        assert_eq!(p_empty.return_opts, SearchReturnOpts::default());
+        assert_eq!(
+            format_esearch_response("t5", false, p_empty.return_opts, &[1, 3], false, None),
+            "ESEARCH (TAG \"t5\") ALL 1,3"
+        );
+        assert!(parse_search_query("RETURN (COUNT ALL", 3).is_err());
+    }
+
+    #[test]
+    fn resolve_seq_set_handles_null_uid_rows_without_breaking_star_ranges() {
+        let msgs = vec![
+            Msg {
+                id: 1,
+                uid: 3,
+                seq: 1,
+                ..Msg::default()
+            },
+            Msg {
+                id: 2,
+                uid: 10,
+                seq: 2,
+                ..Msg::default()
+            },
+            Msg {
+                id: 3,
+                uid: 0, // NULL imap_uid sorted NULLS LAST
+                seq: 3,
+                ..Msg::default()
+            },
+        ];
+        // UID 1:* must match UIDs 3 and 10 and skip uid==0.
+        let got: Vec<i64> = resolve_seq_set(&parse_seq_set("1:*"), &msgs, true)
+            .into_iter()
+            .map(|m| m.uid)
+            .collect();
+        assert_eq!(got, vec![3, 10]);
+        // UID * must match max non-zero UID (10), not uid==0.
+        let got_star: Vec<i64> = resolve_seq_set(&parse_seq_set("*"), &msgs, true)
+            .into_iter()
+            .map(|m| m.uid)
+            .collect();
+        assert_eq!(got_star, vec![10]);
+        // Sequence 1:* still returns all 3 rows by sequence number.
+        let got_seq: Vec<i64> = resolve_seq_set(&parse_seq_set("1:*"), &msgs, false)
+            .into_iter()
+            .map(|m| m.seq)
+            .collect();
+        assert_eq!(got_seq, vec![1, 2, 3]);
+        // Mailbox with ONLY NULL-UID rows matches nothing in UID mode.
+        let only_null = vec![Msg {
+            id: 9,
+            uid: 0,
+            seq: 1,
+            ..Msg::default()
+        }];
+        assert!(resolve_seq_set(&parse_seq_set("1:*"), &only_null, true).is_empty());
+        assert!(resolve_seq_set(&parse_seq_set("*"), &only_null, true).is_empty());
     }
 
     #[test]
@@ -2766,6 +3110,11 @@ mod tests {
         assert!(matches!(req.items[4], FetchItem::Rfc822Text));
         assert!(parse_fetch_args("1", false).is_err());
         assert!(parse_fetch_args("1 (BOGUS)", false).is_err());
+        assert!(parse_fetch_args("1 (BODY[0.HEADER])", false).is_err());
+        let leading = parse_fetch_args("  1:2 (FLAGS)", false).unwrap();
+        assert_eq!(leading.seq_set, "1:2");
+        assert_eq!(leading.items, vec![FetchItem::Flags]);
+        assert!(!leading.items.iter().any(FetchItem::needs_body));
     }
 
     #[test]

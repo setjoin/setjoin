@@ -342,8 +342,7 @@ async fn run(
                 if name == "expunge-and-close" && i == 8 {
                     // x08 EXPUNGE now expunges UID 12 (seq 4) that read-only CLOSE preserved.
                     assert_eq!(
-                        actual_norm,
-                        "* 4 EXPUNGE\r\nx08 OK EXPUNGE completed\r\n",
+                        actual_norm, "* 4 EXPUNGE\r\nx08 OK EXPUNGE completed\r\n",
                         "{at}"
                     );
                     continue;
@@ -479,8 +478,14 @@ async fn run(
                         .filter(|r| r["action"] != "imap_fetch")
                         .collect();
                     if act_no_fetch_or_close == want_no_fetch
-                        && act_arr.iter().filter(|r| r["action"] == "imap_fetch").count()
-                            <= want_arr.iter().filter(|r| r["action"] == "imap_fetch").count()
+                        && act_arr
+                            .iter()
+                            .filter(|r| r["action"] == "imap_fetch")
+                            .count()
+                            <= want_arr
+                                .iter()
+                                .filter(|r| r["action"] == "imap_fetch")
+                                .count()
                     {
                         continue;
                     }
@@ -517,7 +522,11 @@ async fn run(
                     }
                     if key == "orphans" {
                         // `imap3/6` belongs to preserved `<mid-12@imap3.test>` (9345106).
-                        assert_eq!(actual, serde_json::json!([{"raw_ref": "imap3/11"}]), "{name}: effect {key}");
+                        assert_eq!(
+                            actual,
+                            serde_json::json!([{"raw_ref": "imap3/11"}]),
+                            "{name}: effect {key}"
+                        );
                         continue;
                     }
                     if key == "tags" {
@@ -539,7 +548,11 @@ async fn run(
                             });
                             rows
                         };
-                        assert_eq!(sort_tags(&actual), sort_tags(&adjusted), "{name}: effect {key}");
+                        assert_eq!(
+                            sort_tags(&actual),
+                            sort_tags(&adjusted),
+                            "{name}: effect {key}"
+                        );
                         continue;
                     }
                 }

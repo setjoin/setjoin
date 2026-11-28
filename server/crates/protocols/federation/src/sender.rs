@@ -289,7 +289,7 @@ impl Sender {
         if let Err(e) = self.send(&f).await {
             let mut c = self.cursors.lock().unwrap();
             if c.sent == seq {
-                c.sent = prev_sent;
+                c.sent = prev_sent.max(c.acked);
             }
             return Err(e);
         }
@@ -609,10 +609,7 @@ mod tests {
             self.inner.extend_from_slice(buf);
             Poll::Ready(Ok(buf.len()))
         }
-        fn poll_flush(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             if !self.flushing {
                 self.flushing = true;
                 self.entered.notify_one();
@@ -626,10 +623,7 @@ mod tests {
             }
             Poll::Ready(Ok(()))
         }
-        fn poll_shutdown(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
-        ) -> Poll<std::io::Result<()>> {
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
             Poll::Ready(Ok(()))
         }
     }
@@ -670,8 +664,14 @@ mod tests {
         let s2 = sender.clone();
         let write_task = tokio::spawn(async move {
             let mut expected_sent = 0;
-            s2.send_outbox_row(1, "s1", "application/x-setjoin-chat", Some(b"{}".to_vec()), &mut expected_sent)
-                .await
+            s2.send_outbox_row(
+                1,
+                "s1",
+                "application/x-setjoin-chat",
+                Some(b"{}".to_vec()),
+                &mut expected_sent,
+            )
+            .await
         });
 
         // Wait until write_frame is mid-flush (not yet returned!).

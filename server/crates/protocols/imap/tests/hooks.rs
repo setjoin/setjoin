@@ -210,9 +210,7 @@ async fn threat_decisions_gate_login_in_gos_order() {
     );
     assert!(
         events(&owner).await.iter().any(|e| {
-            e["event"] == "login_failed"
-                && e["provider"] == "rate_limit"
-                && e["ip"] == "127.0.0.1"
+            e["event"] == "login_failed" && e["provider"] == "rate_limit" && e["ip"] == "127.0.0.1"
         }),
         "expected rate_limit auth_event_log row"
     );
