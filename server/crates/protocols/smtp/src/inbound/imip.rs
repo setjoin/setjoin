@@ -278,54 +278,57 @@ fn timestamp(value: Option<i64>) -> String {
 }
 /// #325: extract the raw `text/calendar` MIME part bytes before lossy UTF-8
 /// conversion, decode Content-Transfer-Encoding and `charset=` (e.g. ISO-8859-1),
-/// and return UTF-8 text for `parse_itip`.
+/// and return UTF-8 text for `parse_itip`. Uses `setjoin_mime::walk_parts` for
+/// `multipart/*` so header ordering (e.g. CTE before Content-Type), base64 parts,
+/// and trailing attachments/boundaries are handled strictly.
 fn extract_calendar_utf8(raw: &[u8]) -> Option<String> {
-    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-        if needle.is_empty() || needle.len() > haystack.len() {
-            return None;
+    let crlf = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| (i, 4));
+    let lf = raw.windows(2).position(|w| w == b"\n\n").map(|i| (i, 2));
+    let (hdr_end, sep_len) = match (crlf, lf) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
         }
-        haystack.windows(needle.len()).position(|w| w == needle)
+        (a, b) => a.or(b)?,
+    };
+    let top_headers = &raw[..hdr_end];
+    let top_body = &raw[hdr_end + sep_len..];
+    let top_ct = setjoin_mime::extract_header(top_headers, "Content-Type");
+    let top_media = setjoin_mime::parse_media_type(&top_ct)
+        .map(|(mt, _)| setjoin_mime::to_lower(&mt))
+        .unwrap_or_default();
+
+    if top_media == b"text/calendar" {
+        let top_cte = setjoin_mime::extract_header(top_headers, "Content-Transfer-Encoding");
+        let decoded = setjoin_mime::decode_transfer_encoding(top_body, &top_cte);
+        let utf8 = setjoin_mime::decode_charset(&decoded, &top_ct);
+        return Some(setjoin_mime::go_lossy(&utf8));
     }
-    let lower: Vec<u8> = raw.iter().map(u8::to_ascii_lowercase).collect();
-    let idx = find_bytes(&lower, b"content-type: text/calendar")?;
-    let start = raw[..idx]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(0, |n| n + 1);
-    let part = if let Some(boundary_pos) = find_bytes(&lower[..idx], b"boundary=") {
-        let after = &raw[boundary_pos + 9..];
-        let trimmed = after
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t' | b'"' | b';'))
-            .map_or(&[][..], |s| &after[s..]);
-        let b_end = trimmed
-            .iter()
-            .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'"'))
-            .unwrap_or(trimmed.len());
-        let b = &trimmed[..b_end];
-        let mut marker = Vec::with_capacity(b.len() + 4);
-        marker.extend_from_slice(b"--");
-        marker.extend_from_slice(b);
-        marker.extend_from_slice(b"--");
-        let end =
-            find_bytes(&raw[start..], &marker).map_or(raw.len(), |n| start + n + marker.len());
-        &raw[start..end]
-    } else {
-        let end = find_bytes(&raw[idx..], b"\r\n--").map_or(raw.len(), |n| idx + n);
-        &raw[start..end]
-    };
-    let (headers, body) = if let Some(n) = find_bytes(part, b"\r\n\r\n") {
-        (&part[..n], &part[n + 4..])
-    } else if let Some(n) = find_bytes(part, b"\n\n") {
-        (&part[..n], &part[n + 2..])
-    } else {
-        (&[][..], part)
-    };
-    let ct = setjoin_mime::extract_header(headers, "Content-Type");
-    let cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
-    let body = setjoin_mime::decode_transfer_encoding(body, &cte);
-    let decoded = setjoin_mime::decode_charset(&body, &ct);
-    Some(setjoin_mime::go_lossy(&decoded))
+    if top_media.starts_with(b"multipart/") {
+        let mut found: Option<String> = None;
+        let _ = setjoin_mime::walk_parts(&top_ct, top_body, &mut |headers, body| {
+            if found.is_some() {
+                return;
+            }
+            let part_ct = setjoin_mime::extract_header(headers, "Content-Type");
+            let is_cal = setjoin_mime::parse_media_type(&part_ct)
+                .is_ok_and(|(mt, _)| setjoin_mime::to_lower(&mt) == b"text/calendar");
+            if is_cal {
+                let part_cte = setjoin_mime::extract_header(headers, "Content-Transfer-Encoding");
+                let decoded = setjoin_mime::decode_transfer_encoding(body, &part_cte);
+                let utf8 = setjoin_mime::decode_charset(&decoded, &part_ct);
+                found = Some(setjoin_mime::go_lossy(&utf8));
+            }
+        });
+        return found;
+    }
+    None
 }
 
 // Retained for extract_tests covering ASCII-lowercase byte offset safety.

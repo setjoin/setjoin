@@ -119,12 +119,16 @@ impl Pipeline {
             && !name.is_empty()
             && !from.is_empty()
         {
-            let cache_key = (mailbox_id, from.to_owned());
+            const CONTACT_NEG_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+            const CONTACT_NEG_MAX: usize = 4096;
+            // Key includes normalized display name so probing with a benign name
+            // cannot poison the negative cache for a subsequent impersonation.
+            let cache_key = (mailbox_id, lower(from), lower(&name));
             let now = std::time::Instant::now();
             let cached = {
                 let mut cache = self.contact_negative.lock().await;
                 if let Some(&checked_at) = cache.get(&cache_key) {
-                    if now.duration_since(checked_at) < std::time::Duration::from_secs(600) {
+                    if now.duration_since(checked_at) < CONTACT_NEG_TTL {
                         true
                     } else {
                         cache.remove(&cache_key);
@@ -135,6 +139,24 @@ impl Pipeline {
                 }
             };
             if !cached {
+                let record_negative =
+                    |cache: &mut std::collections::HashMap<
+                        (i64, String, String),
+                        std::time::Instant,
+                    >,
+                     key: (i64, String, String)| {
+                        cache.retain(|_, ts| now.duration_since(*ts) < CONTACT_NEG_TTL);
+                        if cache.len() >= CONTACT_NEG_MAX && !cache.contains_key(&key) {
+                            if let Some(oldest) = cache
+                                .iter()
+                                .min_by_key(|(_, ts)| **ts)
+                                .map(|(k, _)| k.clone())
+                            {
+                                cache.remove(&oldest);
+                            }
+                        }
+                        cache.insert(key, now);
+                    };
                 let known = db
                     .query(
                         "SELECT EXISTS(SELECT 1 FROM antiphish_contact_graph WHERE mailbox_id=$1 AND sender_email=$2)",
@@ -145,7 +167,8 @@ impl Pipeline {
                     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()));
                 match known {
                     Some(true) => {
-                        self.contact_negative.lock().await.insert(cache_key, now);
+                        let mut cache = self.contact_negative.lock().await;
+                        record_negative(&mut cache, cache_key);
                     }
                     Some(false) => {
                         if let Ok(rows) = db
@@ -164,7 +187,8 @@ impl Pipeline {
                                 ));
                                 verdict = Verdict::Warn;
                             } else {
-                                self.contact_negative.lock().await.insert(cache_key, now);
+                                let mut cache = self.contact_negative.lock().await;
+                                record_negative(&mut cache, cache_key);
                             }
                         }
                     }

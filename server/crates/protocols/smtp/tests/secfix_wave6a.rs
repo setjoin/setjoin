@@ -1296,3 +1296,252 @@ async fn smime_x_pkcs7_trailing_cms_and_second_san_imip() {
 
     cleanup(&owner).await;
 }
+
+/// Blocker 1 regression: probing the contact-graph negative cache with a benign display name
+/// from an attacker address must NOT suppress detection when the same sender immediately
+/// impersonates a known contact's display name.
+#[tokio::test]
+async fn contact_graph_negative_cache_cannot_be_poisoned_by_benign_probe() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("wave6a-phish-cache-poison") else {
+        return;
+    };
+    let owner = fresh(&db).await;
+    owner
+        .batch_execute(
+            "SELECT deliver('inbound/wave6a-hist2','<wave6a-hist2>','cfo@trusted-partner.test','Chief Financial Officer','alice@smtp1.test','[]'::jsonb,'[]'::jsonb,'[]'::jsonb,'History','','','hello','',0,false,'2026-01-01T00:00:00Z'::timestamptz,'none','none','none',0,NULL); \
+             REFRESH MATERIALIZED VIEW antiphish_contact_graph;",
+        )
+        .await
+        .unwrap();
+    let peers = Peers::start(&json!({
+        "pipeline": {
+            "anti_phish": true,
+            "internal_domains": ["smtp1.test"],
+            "name_threshold": 0.85
+        }
+    }))
+    .await;
+    let flags = json!({
+        "feature.antiphish_contact_graph": true
+    });
+    let blobs = Arc::new(auth_blobs::Blobs::default());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = setjoin_smtp::Server::new()
+        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_flags(Arc::new(MapFlags(flags)))
+        .with_inbound_config(peers.config.clone())
+        .with_blob_store(blobs.clone());
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+
+    // Message 1: benign display name from attacker@evil.test (misses contact graph, populates negative cache).
+    let probe = b"From: Benign Probe <attacker@evil.test>\r\nTo: alice@smtp1.test\r\nSubject: Probe\r\nMessage-ID: <probe@wave6a.test>\r\n\r\nhello\r\n.\r\n";
+    // Message 2: same sender address immediately impersonating the known contact's display name.
+    let attack = b"From: Chief Financial Officer <attacker@evil.test>\r\nTo: alice@smtp1.test\r\nSubject: Wire\r\nMessage-ID: <attack@wave6a.test>\r\n\r\nwire now\r\n.\r\n";
+    let replies = talk(
+        addr,
+        &[
+            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"MAIL FROM:<attacker@evil.test>\r\n".to_vec(), 1),
+            (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
+            (b"DATA\r\n".to_vec(), 1),
+            (probe.to_vec(), 1),
+            (b"MAIL FROM:<attacker@evil.test>\r\n".to_vec(), 1),
+            (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
+            (b"DATA\r\n".to_vec(), 1),
+            (attack.to_vec(), 1),
+            (b"QUIT\r\n".to_vec(), 1),
+        ],
+    )
+    .await;
+    assert!(replies[5].starts_with("250 "));
+    assert!(replies[9].starts_with("250 "));
+
+    let raw_ref: String = owner
+        .query_one(
+            "SELECT raw_ref FROM messages WHERE mailbox_id = 9348021 AND message_id = '<attack@wave6a.test>'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let raw_b64 = blobs.0.lock().unwrap().get(&raw_ref).unwrap().clone();
+    let stored = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stored.contains("X-AntiPhish: warn;") && stored.contains("[WARNING]"),
+        "benign probe must not poison contact-graph negative cache for impersonation: {stored:?}"
+    );
+
+    let _ = stop.send(true);
+    let _ = task.await;
+    peers.finish().await;
+    cleanup(&owner).await;
+}
+
+/// Blocker 2 regression: `multipart/mixed` containing a base64 `text/calendar` part where
+/// `Content-Transfer-Encoding: base64` appears BEFORE `Content-Type: text/calendar`, followed
+/// by a trailing attachment part, must decode cleanly without leaking boundary or trailing bytes.
+#[tokio::test]
+async fn imip_multipart_base64_cte_before_ct_with_trailing_part() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("wave6a-imip-mp-b64") else {
+        return;
+    };
+    let owner = fresh(&db).await;
+    owner
+        .execute(
+            "INSERT INTO calendars(mailbox_id, name, is_default) VALUES(9348021, 'Alice cal', true)",
+            &[],
+        )
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = setjoin_smtp::Server::new()
+        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_flags(Arc::new(MapFlags(json!({ "feature.calendar_itip": true }))))
+        .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+
+    let ics = concat!(
+        "BEGIN:VCALENDAR\r\n",
+        "VERSION:2.0\r\n",
+        "METHOD:REQUEST\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:wave6a-mp-b64-uid\r\n",
+        "DTSTART:20300203T100000Z\r\n",
+        "DTEND:20300203T110000Z\r\n",
+        "ORGANIZER;CN=Org Lead:mailto:org@external.test\r\n",
+        "ATTENDEE;CN=Alice;ROLE=OPT-PARTICIPANT;PARTSTAT=TENTATIVE;RSVP=FALSE:mailto:alice@smtp1.test\r\n",
+        "SUMMARY:Base64 Multipart Sync\r\n",
+        "END:VEVENT\r\n",
+        "END:VCALENDAR\r\n"
+    );
+    let ics_b64 = base64::engine::general_purpose::STANDARD.encode(ics.as_bytes());
+    let msg = format!(
+        concat!(
+            "From: org@external.test\r\n",
+            "To: alice@smtp1.test\r\n",
+            "Subject: Multipart Base64 Invite\r\n",
+            "Message-ID: <imip-mp-b64@wave6a.test>\r\n",
+            "Content-Type: multipart/mixed; boundary=\"mix-b64\"\r\n\r\n",
+            "--mix-b64\r\n",
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n",
+            "See invite.\r\n",
+            "--mix-b64\r\n",
+            "Content-Transfer-Encoding: base64\r\n",
+            "Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\r\n",
+            "{}\r\n",
+            "--mix-b64\r\n",
+            "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"notes.txt\"\r\n\r\n",
+            "Trailing attachment that must not leak into iMIP parsing\r\n",
+            "--mix-b64--\r\n.\r\n"
+        ),
+        ics_b64
+    );
+
+    let replies = talk(
+        addr,
+        &[
+            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"MAIL FROM:<org@external.test>\r\n".to_vec(), 1),
+            (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
+            (b"DATA\r\n".to_vec(), 1),
+            (msg.into_bytes(), 1),
+            (b"QUIT\r\n".to_vec(), 1),
+        ],
+    )
+    .await;
+    assert!(replies[5].starts_with("250 "));
+    let row = owner
+        .query_one(
+            "SELECT e.title, e.organizer_email, e.is_meeting \
+             FROM calendar_events e JOIN calendars c ON c.id = e.calendar_id \
+             WHERE c.mailbox_id = 9348021 AND e.uid = 'wave6a-mp-b64-uid'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "Base64 Multipart Sync");
+    assert_eq!(
+        row.get::<_, Option<String>>(1).as_deref(),
+        Some("org@external.test")
+    );
+    assert!(row.get::<_, bool>(2));
+
+    let _ = stop.send(true);
+    let _ = task.await;
+    cleanup(&owner).await;
+}
+
+/// Blocker 3 regression: `<CRLF><LF>.<CRLF>` and `<LF>.<CRLF>` must NEVER terminate DATA
+/// early or allow smuggled SMTP commands (e.g. a second `MAIL FROM:`), and must reject
+/// with `500 5.5.2 Bare LF not allowed`.
+#[tokio::test]
+async fn bare_lf_dot_crlf_smtp_smuggling_is_rejected() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("wave6a-smtp-smuggling") else {
+        return;
+    };
+    let owner = fresh(&db).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = setjoin_smtp::Server::new()
+        .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        .with_blob_store(Arc::new(auth_blobs::Blobs::default()));
+    let task = tokio::spawn(Arc::new(server).serve(listener, rx));
+
+    // Attempt 1: <CRLF><LF>.<CRLF> followed by smuggled MAIL FROM / RCPT TO / DATA.
+    let smuggle = concat!(
+        "From: s@remote.test\r\n",
+        "To: alice@smtp1.test\r\n",
+        "Subject: outer\r\n",
+        "Message-ID: <outer@wave6a.test>\r\n\r\n",
+        "body\r\n\n.\r\n",
+        "MAIL FROM:<smuggled@evil.test>\r\n",
+        "RCPT TO:<alice@smtp1.test>\r\n",
+        "DATA\r\n",
+        "From: smuggled@evil.test\r\nTo: alice@smtp1.test\r\nSubject: pwned\r\nMessage-ID: <pwn@wave6a.test>\r\n\r\npwned\r\n.\r\n"
+    );
+    let replies = talk(
+        addr,
+        &[
+            (b"EHLO peer.test\r\n".to_vec(), 5),
+            (b"MAIL FROM:<s@remote.test>\r\n".to_vec(), 1),
+            (b"RCPT TO:<alice@smtp1.test>\r\n".to_vec(), 1),
+            (b"DATA\r\n".to_vec(), 1),
+            (smuggle.as_bytes().to_vec(), 1),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[5], "500 5.5.2 Bare LF not allowed\r\n",
+        "<CRLF><LF>.<CRLF> smuggling must be rejected immediately with 500 Bare LF"
+    );
+    let delivered: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM messages WHERE mailbox_id = 9348021",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        delivered, 0,
+        "neither outer nor smuggled message may be delivered after <CRLF><LF>.<CRLF>"
+    );
+
+    let _ = stop.send(true);
+    let _ = task.await;
+    cleanup(&owner).await;
+}

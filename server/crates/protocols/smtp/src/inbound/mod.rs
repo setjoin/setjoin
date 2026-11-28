@@ -44,7 +44,7 @@ pub(crate) struct Pipeline {
     detectors: std::sync::OnceLock<[bool; 3]>,
     names: tokio::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
     contact_negative:
-        tokio::sync::Mutex<std::collections::HashMap<(i64, String), std::time::Instant>>,
+        tokio::sync::Mutex<std::collections::HashMap<(i64, String, String), std::time::Instant>>,
 }
 impl Pipeline {
     pub async fn initialize(&self, flags: Option<&dyn crate::submission::Flags>) {

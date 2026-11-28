@@ -499,12 +499,15 @@ fn is_single_asn1_element(data: &[u8]) -> bool {
             }
         }
         let octets = (len_byte & 0x7f) as usize;
-        if octets == 0 || octets > 8 || pos + octets > data.len() {
+        if octets == 0
+            || octets > std::mem::size_of::<usize>()
+            || data.len().saturating_sub(pos) < octets
+        {
             return None;
         }
         let mut len = 0usize;
         for &b in &data[pos..pos + octets] {
-            len = len.checked_shl(8)?.checked_add(b as usize)?;
+            len = len.checked_mul(256)?.checked_add(usize::from(b))?;
         }
         pos += octets;
         let end = pos.checked_add(len)?;

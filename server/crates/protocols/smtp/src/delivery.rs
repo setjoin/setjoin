@@ -20,13 +20,13 @@ pub(crate) async fn resolve_recipient_mailbox(
 ) -> Option<(i64, Option<i64>)> {
     for sql in [
         "SELECT m.id, m.user_id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id \
-         WHERE lower(a.email)=lower($1) AND m.enabled=TRUE \
+         WHERE lower(a.email)=lower($1) \
          AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
         "SELECT m.id, m.user_id FROM mailboxes m \
-         WHERE lower(m.email)=lower($1) AND m.enabled=TRUE \
+         WHERE lower(m.email)=lower($1) \
          AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
         "SELECT m.id, m.user_id FROM mailboxes m JOIN domains d ON d.catch_all_mailbox_id=m.id \
-         WHERE lower(d.name)=lower(split_part($1,'@',2)) AND m.enabled=TRUE \
+         WHERE lower(d.name)=lower(split_part($1,'@',2)) \
          AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
     ] {
         if let Ok(rows) = conn.query(sql, &[(&to, Type::TEXT)]).await {

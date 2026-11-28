@@ -29,7 +29,7 @@ CREATE TEMP TABLE smtp6_imip_obj AS SELECT jsonb_build_object(
   'organizerName','Org Lead',
   'exdates',jsonb_build_array('2030-01-09T10:00:00Z'),
   'attendees',jsonb_build_array(
-    jsonb_build_object('email',(SELECT email FROM mailboxes WHERE id=:mb),'name','Owner','role','REQ-PARTICIPANT','status','NEEDS-ACTION','rsvp',true)
+    jsonb_build_object('email',(SELECT email FROM mailboxes WHERE id=:mb),'name','Owner','role','OPT-PARTICIPANT','status','TENTATIVE','rsvp',false)
   )
 ) AS obj;
 SELECT is(rust_smtp_imip_request_apply(jsonb_set((SELECT ctx FROM smtp6_imip_ctx),'{mailbox}',to_jsonb(:other::bigint)),(SELECT obj FROM smtp6_imip_obj),NULL),NULL::jsonb,'forged foreign mailbox fails same-call owner check');
@@ -40,7 +40,7 @@ SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=
 SELECT is((SELECT e.organizer_email FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),'org@smtp6.invalid','organizer_email preserved on REQUEST');
 SELECT is((SELECT e.is_meeting FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),true,'is_meeting set true on REQUEST');
 SELECT is((SELECT array_length(e.exdate,1) FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),1,'exdate preserved on REQUEST');
-SELECT is((SELECT count(*)::int FROM event_attendees a JOIN calendar_events e ON e.id=a.event_id JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb AND a.role='required' AND a.status='needs-action'),1,'attendees preserved on REQUEST');
+SELECT is((SELECT count(*)::int FROM event_attendees a JOIN calendar_events e ON e.id=a.event_id JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb AND a.name='Owner' AND a.role='optional' AND a.status='tentative' AND a.rsvp=false),1,'non-default attendee fields preserved on REQUEST');
 SELECT rust_smtp_imip_request_apply((SELECT ctx FROM smtp6_imip_ctx),(SELECT obj FROM smtp6_imip_obj),NULL);
 SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),1,'UID deduplicates in owning mailbox');
 SELECT is((SELECT status FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE e.uid='smtp6-itip-unit' AND c.mailbox_id=:mb),'tentative','import remains tentative');

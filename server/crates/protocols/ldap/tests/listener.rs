@@ -1391,7 +1391,8 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     let task = tokio::spawn(server.clone().serve(l, rx));
 
     let outcome = std::panic::AssertUnwindSafe(async {
-        let mut framed = tokio_util::codec::Framed::new(tls_client(addr).await, LdapCodec::default());
+        let mut framed =
+            tokio_util::codec::Framed::new(tls_client(addr).await, LdapCodec::default());
         // 1. TOTP user presenting their real account password -> InvalidCredentials + dummy hash spent.
         let before_dummy = server.dummy_verifications();
         framed
