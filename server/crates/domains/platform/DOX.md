@@ -49,7 +49,8 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
   as net/http does.
 - Backup enqueue is Go's whole transaction (one `INSERT` whose trigger notifies the worker),
   so it is one receipted statement. The list renders Go's nullable counts and `time.Time`
-  strings; download and delete answer Go's bare 501.
+  strings; download and delete remain intentional 501 stubs (`backup_runs` has no local archive
+  path column; backup artifacts live in external storage managed by `mailctl backup`, #226).
 
 ### Group `config`
 
@@ -64,10 +65,11 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
   is Go's 500.
 - Import streams like Go's `json.Decoder` over a 4 MiB `MaxBytesReader` and applies items one
   transaction each, so earlier items persist when a later one fails. A disallowed key is a 403
-  with Go's `%q` quoting; a description pgx cannot encode (anything but string or null) skips
-  the item, probed against Go's pgx. An unknown commit outcome answers 503 (Go has none).
-- Go quirk kept: a `value` beyond float64 range inside a stored document decodes to `null`
-  (Go ignores the decode error); nested overflow is not mirrored.
+  with Go's `%q` quoting; skipped items (redacted placeholder, non-string value/description, or
+  DB rejection) log structured warnings without secret values (#226). An unknown commit outcome
+  answers 503 (Go has none).
+- Post-Go fix (#226): a stored `jsonb` value beyond `f64` range (e.g. `1e400`) logs a warning
+  and returns its compacted raw JSON text instead of silently decoding to `null`.
 
 ## Slice `terms-remaining` groups
 
@@ -123,12 +125,14 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   database rows plus the four configuration pins (`KERBEROS_ENABLED`, `AD_SYNC_ENABLED`,
   `DNSSEC_ENABLED` default true, `TLS_AUTOCERT_ROLLOUT`), read from the environment only (not
   from Go's YAML file). Writes call the V183 reducers; BZ261/262/263 map to Go's problems.
-- Health: verdict cache (5 s), token bucket and one-evaluation lock are process local. The
-  ok-to-error `system.health_alert` goes through the optional `health::Alerts` observer that the
-  gateway wires to the shared dispatcher (#457; one transition tracker shared with the public
-  `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`, `egress`, `asr`) run when the LiveKit environment
-  configures them; their error text is Rust's own. A `health_history` row with NULL `details`
-  renders `""` instead of failing with 500 (#236).
+- Health: verdict cache (5 s), token bucket and one-evaluation lock are process local and
+  shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
+  (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`
+  observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
+  with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
+  `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
+  own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
+  (#236).
 - SoD (`admin_sod_precheck` ordered deterministically) and welcome test-send are handled by
   reducers (`sql/DOX.md`); welcome test-send runs on the worker credential, delivers into the
   actor's primary mailbox, and answers 202 (#236).

@@ -22,15 +22,17 @@ DROP FUNCTION IF EXISTS create_monthly_partitions();  -- pre-c11 zero-arg overlo
 CREATE OR REPLACE FUNCTION create_monthly_partitions(p_months_ahead INT DEFAULT 1) RETURNS void AS $$
 DECLARE
   v_tbl               TEXT;
+  v_has_default       BOOLEAN;
   v_offset            INT;
   v_start             DATE;
   v_end               DATE;
   v_name              TEXT;
   v_prev_lock_timeout TEXT;
   v_lock_timeout_ms   BIGINT;
+  v_failures          TEXT[] := '{}'::TEXT[];
 BEGIN
-  FOR v_tbl IN
-    SELECT c.relname
+  FOR v_tbl, v_has_default IN
+    SELECT c.relname, (p.partdefid <> 0)
     FROM pg_partitioned_table p
     JOIN pg_class     c ON c.oid = p.partrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -59,17 +61,25 @@ BEGIN
       v_start := date_trunc('month', now() + make_interval(months => v_offset))::DATE;
       v_end   := (v_start + INTERVAL '1 month')::DATE;
       v_name  := v_tbl || '_' || to_char(v_start, 'YYYY_MM');
-      IF NOT EXISTS (SELECT 1 FROM pg_class WHERE relname = v_name) THEN
-        -- Per-table isolation: one table's failure must NOT abort the rest —
-        -- the audit trio (no DEFAULT partition) is the safety-critical set.
-        -- Known conflicts:
-        --   * 23514: a DEFAULT-backed parent already holds future-dated rows
-        --     for the target month (e.g. future-dated scheduled/snoozed
-        --     message_tags) — Postgres validates without moving rows; inserts
-        --     keep working via the default.
+      IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class pc
+        JOIN pg_namespace pn ON pn.oid = pc.relnamespace
+        WHERE pn.nspname = 'public' AND pc.relname = v_name
+      ) THEN
+        -- Per-table isolation: one table's failure must NOT abort creating the
+        -- remaining tables' partitions, especially the no-DEFAULT audit trio.
+        -- Only known benign skip conditions are downgraded to WARNING:
+        --   * 42P07: concurrent caller created the partition first.
+        --   * 23514 on a DEFAULT-backed parent: future-dated rows already sit
+        --     in the DEFAULT partition — inserts keep working via the default.
         --   * 55P03: lock_timeout expired because a concurrent transaction
-        --     holds an incompatible lock — skip cleanly instead of blocking or
-        --     deadlocking live traffic (boot and monthly cron retry).
+        --     holds an incompatible lock — skip cleanly instead of deadlocking
+        --     live traffic (boot and monthly cron retry).
+        -- All other DDL errors (e.g. 42501 insufficient_privilege, 53100
+        -- disk_full, or 23514 on a no-DEFAULT parent) are collected and raised
+        -- after the loop so missing partitions are never silently swallowed
+        -- (#297).
         v_prev_lock_timeout := current_setting('lock_timeout');
         SELECT setting::bigint INTO v_lock_timeout_ms
         FROM pg_settings
@@ -89,11 +99,28 @@ BEGIN
           IF v_lock_timeout_ms = 0 OR v_lock_timeout_ms > 2000 THEN
             PERFORM set_config('lock_timeout', v_prev_lock_timeout, TRUE);
           END IF;
-        EXCEPTION WHEN OTHERS THEN
-          RAISE WARNING 'create_monthly_partitions: % skipped (%: %)', v_name, SQLSTATE, SQLERRM;
+        EXCEPTION
+          WHEN duplicate_table THEN
+            NULL;
+          WHEN check_violation THEN
+            IF v_has_default THEN
+              RAISE WARNING 'create_monthly_partitions: % skipped (%: %)', v_name, SQLSTATE, SQLERRM;
+            ELSE
+              v_failures := array_append(v_failures, format('%s (%s: %s)', v_name, SQLSTATE, SQLERRM));
+              RAISE WARNING 'create_monthly_partitions: % failed (%: %)', v_name, SQLSTATE, SQLERRM;
+            END IF;
+          WHEN lock_not_available THEN
+            RAISE WARNING 'create_monthly_partitions: % skipped (%: %)', v_name, SQLSTATE, SQLERRM;
+          WHEN OTHERS THEN
+            v_failures := array_append(v_failures, format('%s (%s: %s)', v_name, SQLSTATE, SQLERRM));
+            RAISE WARNING 'create_monthly_partitions: % failed (%: %)', v_name, SQLSTATE, SQLERRM;
         END;
       END IF;
     END LOOP;
   END LOOP;
+  IF array_length(v_failures, 1) > 0 THEN
+    RAISE EXCEPTION 'create_monthly_partitions: failed partitions: %',
+      array_to_string(v_failures, '; ');
+  END IF;
 END;
 $$ LANGUAGE plpgsql;

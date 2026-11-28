@@ -56,12 +56,15 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
   (409 blast-radius body when `would_block>0`, else 200 zeroed body), and with `confirm:true`
   calls `ca_policy_promote`.
 
-## Recorded Go facts (mirrored)
+## Post-Go fixes (#249) & recorded behavior
 
-- A domain-scoped admin is served everywhere (Go has no tenant filter; the `foreign` cases pin it).
-- A `priority` above int32 and `"conditions": null` / `"actions": null` reach SQL and are Go's 500
-  `request failed`; a priority clash with an `on` policy is the unique-index 500 too.
-- Condition keys are not case-folded (`Client_Type` is an unknown key) although body field names are.
+- Domain-scoped admins are confined by `#467`/`#510`/`#529` (see security sections below).
+- Explicit `"conditions": null` / `"actions": null` and `priority` outside `i32` are rejected
+  with 400 (`conditions|actions: invalid JSON object`, `priority must be a 32-bit integer`);
+  duplicate active policy priority (`23505`) maps to 409 `another active policy already uses this priority`
+  (pinned in `divergences.json` under `post-Go fix 2026-11-28`).
+- Condition keys remain exact snake_case (enforced by SQL `ca_validate_policy_document()` CHECK);
+  `serde_json::Map` (`BTreeMap`) guarantees deterministic multi-fault reporting order.
 - `ca_policy_impact` is read before `confirm` is looked at, so promote with `confirm:true` on a
   missing id is the reducer's BZ081 404, while a preview of a missing id is the zeroed 200.
 - Oracle: `tests/ca_policies_oracle/mod.rs`, target `ca_policies` (105 cases incl. status mutants
