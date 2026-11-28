@@ -70,7 +70,7 @@
             "started": true,
             "status": "completed",
             "strategy": "skip",
-            "user_id": "<admin>"
+            "user_id": "<target>"
           }
         ],
         "messages": [
@@ -188,10 +188,10 @@
             },
             {
               "calendar": [
-                0
+                1
               ],
               "contact": [
-                0
+                1
               ],
               "email": 0,
               "mailbox": "<mailbox-b>",
@@ -218,19 +218,19 @@
             "type": "user"
           },
           {
-            "color": "#caadbc",
-            "mailbox": "<mailbox-b>",
-            "name": "inbox",
-            "parent": null,
-            "sort": 10,
-            "type": "user"
-          },
-          {
             "color": null,
             "mailbox": "<mailbox-b>",
             "name": "Oracle Label",
             "parent": null,
             "sort": 0,
+            "type": "user"
+          },
+          {
+            "color": "#caadbc",
+            "mailbox": "<mailbox-b>",
+            "name": "inbox",
+            "parent": null,
+            "sort": 10,
             "type": "user"
           }
         ]

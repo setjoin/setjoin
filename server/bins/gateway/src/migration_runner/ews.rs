@@ -172,79 +172,57 @@ impl EwsConnector {
     async fn soap(&self, body: &str) -> Result<String, String> {
         let mut response = self.send(body, "").await?;
         if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            let has_scheme = |scheme: &str| {
-                response
-                    .headers()
-                    .get_all("www-authenticate")
-                    .iter()
-                    .any(|v| {
-                        v.to_str()
-                            .unwrap_or("")
-                            .split(',')
-                            .any(|s| s.trim().starts_with(scheme))
+            let has_scheme = |resp: &reqwest::Response, scheme: &str| {
+                resp.headers().get_all("www-authenticate").iter().any(|v| {
+                    v.to_str().unwrap_or("").split(',').any(|s| {
+                        s.split_whitespace()
+                            .next()
+                            .is_some_and(|tok| tok.eq_ignore_ascii_case(scheme))
                     })
+                })
             };
-            let scheme = if has_scheme("Negotiate") {
+            let offers_basic = has_scheme(&response, "Basic");
+            let scheme = if has_scheme(&response, "Negotiate") {
                 Some("Negotiate")
-            } else if has_scheme("NTLM") {
+            } else if has_scheme(&response, "NTLM") {
                 Some("NTLM")
             } else {
                 None
             };
-            if let Some(scheme) = scheme {
+            let basic_header = || {
+                format!(
+                    "Basic {}",
+                    STANDARD.encode(format!("{}:{}", self.cfg.username, self.cfg.password))
+                )
+            };
+            // #317 item 5: Basic authentication fallback over HTTPS when offered by
+            // WWW-Authenticate (either directly or after Negotiate/NTLM fails or returns 401).
+            response = if let Some(scheme) = scheme {
                 let _ = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
-                use negotiate_auth::{Entropy, Handshake, Identity, Scheme};
-                let mut nonce = [0u8; 8];
-                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
-                    .map_err(|_| "random")?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|e| e.to_string())?;
-                let entropy = Entropy::from_unix_time(nonce, now);
-                let mut handshake = Handshake::new(
-                    Scheme::Ntlm,
-                    Identity::new(&self.cfg.username, self.cfg.password.clone()),
-                    entropy.clone(),
-                );
-                let initial = handshake.initial().map_err(|e| e.to_string())?;
-                let token = initial
-                    .strip_prefix("NTLM ")
-                    .ok_or("NTLM negotiate token missing")?;
-                let challenge = self.send(body, &format!("{scheme} {token}")).await?;
-                let header = challenge
-                    .headers()
-                    .get_all("www-authenticate")
-                    .iter()
-                    .filter_map(|v| v.to_str().ok())
-                    .flat_map(|v| v.split(','))
-                    .find_map(|v| v.trim().strip_prefix(&format!("{scheme} ")))
-                    .ok_or("NTLM challenge missing")?
-                    .to_owned();
-                let _ = bounded(challenge, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
-                let bytes = STANDARD.decode(&header).map_err(|e| e.to_string())?;
-                // Go infers the challenge target for an unqualified account name.
-                if !self.cfg.username.contains(['\\', '@']) {
-                    if let Some(domain) = challenge_target(&bytes) {
-                        handshake = Handshake::new(
-                            Scheme::Ntlm,
-                            Identity::with_domain(
-                                domain,
-                                &self.cfg.username,
-                                self.cfg.password.clone(),
-                            ),
-                            entropy,
-                        );
-                        handshake.initial().map_err(|e| e.to_string())?;
+                match self.ntlm_handshake(body, scheme).await {
+                    Ok(resp) => {
+                        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+                            && (offers_basic || has_scheme(&resp, "Basic"))
+                            && !self.cfg.username.is_empty()
+                        {
+                            let _ = bounded(resp, 16 << 20, "EWS response exceeds 16 MiB limit")
+                                .await?;
+                            self.send(body, &basic_header()).await?
+                        } else {
+                            resp
+                        }
                     }
+                    Err(_) if offers_basic && !self.cfg.username.is_empty() => {
+                        self.send(body, &basic_header()).await?
+                    }
+                    Err(e) => return Err(e),
                 }
-                let reply = handshake
-                    .advance(&format!("NTLM {header}"))
-                    .map_err(|e| e.to_string())?;
-                let reply = reply
-                    .strip_prefix("NTLM ")
-                    .ok_or("NTLM authentication token missing")?;
-                response = self.send(body, &format!("{scheme} {reply}")).await?;
-            }
+            } else if offers_basic && !self.cfg.username.is_empty() {
+                let _ = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
+                self.send(body, &basic_header()).await?
+            } else {
+                response
+            };
         }
         let status = response.status().as_u16();
         let bytes = bounded(response, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
@@ -253,9 +231,59 @@ impl EwsConnector {
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
+    async fn ntlm_handshake(&self, body: &str, scheme: &str) -> Result<reqwest::Response, String> {
+        use negotiate_auth::{Entropy, Handshake, Identity, Scheme};
+        let mut nonce = [0u8; 8];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .map_err(|_| "random")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| e.to_string())?;
+        let entropy = Entropy::from_unix_time(nonce, now);
+        let mut handshake = Handshake::new(
+            Scheme::Ntlm,
+            Identity::new(&self.cfg.username, self.cfg.password.clone()),
+            entropy,
+        );
+        let initial = handshake.initial().map_err(|e| e.to_string())?;
+        let token = initial
+            .strip_prefix("NTLM ")
+            .ok_or("NTLM negotiate token missing")?;
+        let challenge = self.send(body, &format!("{scheme} {token}")).await?;
+        let header = challenge
+            .headers()
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .find_map(|v| v.trim().strip_prefix(&format!("{scheme} ")))
+            .ok_or("NTLM challenge missing")?
+            .to_owned();
+        let _ = bounded(challenge, 16 << 20, "EWS response exceeds 16 MiB limit").await?;
+        let bytes = STANDARD.decode(&header).map_err(|e| e.to_string())?;
+        // Go infers the challenge target for an unqualified account name.
+        if !self.cfg.username.contains(['\\', '@']) {
+            if let Some(domain) = challenge_target(&bytes) {
+                handshake = Handshake::new(
+                    Scheme::Ntlm,
+                    Identity::with_domain(domain, &self.cfg.username, self.cfg.password.clone()),
+                    entropy,
+                );
+                handshake.initial().map_err(|e| e.to_string())?;
+            }
+        }
+        let reply = handshake
+            .advance(&format!("NTLM {header}"))
+            .map_err(|e| e.to_string())?;
+        let reply = reply
+            .strip_prefix("NTLM ")
+            .ok_or("NTLM authentication token missing")?;
+        self.send(body, &format!("{scheme} {reply}")).await
+    }
     pub async fn next_batch(&mut self) -> Result<Option<Batch>, String> {
         if self.folders.is_none() {
             let mut folders = vec![];
+            let mut first_not_found: Option<String> = None;
             for (name, kind) in [
                 ("inbox", ItemKind::Mail),
                 ("sentitems", ItemKind::Mail),
@@ -265,17 +293,43 @@ impl EwsConnector {
                 ("calendar", ItemKind::Calendar),
                 ("contacts", ItemKind::Contact),
             ] {
-                if let Ok(body) = self.soap(&Self::folder_body(name)).await {
-                    if let Some(at) = body.find("<t:FolderId") {
-                        let id = raw_attr(&body[at..], "Id"); // Go's folder parser does not unescape.
-                        if !id.is_empty() {
-                            folders.push(Folder {
-                                id,
-                                name: name.into(),
-                                kind,
-                            });
+                // #317 item 6: surface provider errors during discovery instead of silently
+                // skipping them. Only genuine missing-folder responses (HTTP 404 or SOAP
+                // ErrorFolderNotFound/ErrorItemNotFound) are treated as optional absences.
+                match self.soap(&Self::folder_body(name)).await {
+                    Ok(body) => {
+                        if body.contains("ResponseClass=\"Error\"") {
+                            if body.contains("ErrorFolderNotFound")
+                                || body.contains("ErrorItemNotFound")
+                            {
+                                continue;
+                            }
+                            return Err(format!(
+                                "discover EWS folder {name}: EWS GetFolder returned an error response"
+                            ));
+                        }
+                        if let Some(at) = body.find("<t:FolderId") {
+                            let id = raw_attr(&body[at..], "Id"); // Go's folder parser does not unescape.
+                            if !id.is_empty() {
+                                folders.push(Folder {
+                                    id,
+                                    name: name.into(),
+                                    kind,
+                                });
+                            }
                         }
                     }
+                    Err(e) if e == "EWS HTTP 404" => {
+                        if first_not_found.is_none() {
+                            first_not_found = Some(format!("discover EWS folder {name}: {e}"));
+                        }
+                    }
+                    Err(e) => return Err(format!("discover EWS folder {name}: {e}")),
+                }
+            }
+            if folders.is_empty() {
+                if let Some(err) = first_not_found {
+                    return Err(err);
                 }
             }
             for f in &folders {

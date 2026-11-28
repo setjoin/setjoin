@@ -607,18 +607,25 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                         return problem(400, "invalid job id");
                     };
                     let o = &runner.orchestrator;
-                    if what == Action::Retry {
-                        return match o.start_job(job) {
-                            Ok(()) => status_only(202),
-                            Err(_) => problem(500, "failed to retry job"),
-                        };
-                    }
                     let status = match db::job_status(&factory, &proof, job).await {
                         Ok(Some(s)) => s,
                         Ok(None) => return problem(404, "job not found"),
                         Err(_) => return problem(500, "query failed"),
                     };
                     match what {
+                        Action::Retry => {
+                            if matches!(status.as_str(), "completed" | "cancelled" | "failed") {
+                                problem(409, "job is in terminal state and cannot be retried")
+                            } else {
+                                match o.start_job(job) {
+                                    Ok(()) => status_only(202),
+                                    Err(e) if e.contains("already running") => {
+                                        problem(409, "job is already running")
+                                    }
+                                    Err(_) => problem(500, "failed to retry job"),
+                                }
+                            }
+                        }
                         Action::Cancel => {
                             if o.cancel_job(job).is_ok() {
                                 status_only(204)
@@ -762,10 +769,7 @@ impl<K: KeySource + 'static> Intercept for MigrationRoute<K> {
                     let Ok(body) = buffered::<StartBody>(&mut r).await else {
                         return problem(400, "invalid JSON body");
                     };
-                    start(
-                        &factory, &proof, &user, runner, body, operation, &problem, &c, &id,
-                    )
-                    .await
+                    start(&factory, &proof, runner, body, operation, &problem, &c, &id).await
                 }
                 Action::Callback => {
                     callback(
@@ -941,12 +945,13 @@ fn default_port(p: i64) -> i64 {
     }
 }
 
-/// Go's `AdminAPI.Start`: one job per target, then each is started.
+/// Go's `AdminAPI.Start`: one job per target, keyed on the target user so
+/// multi-target bulk starts succeed concurrently under `migration_one_active_per_user`
+/// while preserving org-wide admin authorization and receipted actor provenance (#229, #317).
 #[allow(clippy::too_many_arguments)]
 async fn start(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
-    user: &UserPrincipal,
     runner: &Runner,
     body: StartBody,
     operation: [u8; 16],
@@ -1045,7 +1050,8 @@ async fn start(
         let Some(sealed) = db::seal(config.to_string().as_bytes(), &key) else {
             continue;
         };
-        let Some(mailbox) = db::mailbox_for_email(factory, proof, &target.target_email).await
+        let Some((mailbox, target_user)) =
+            db::mailbox_for_email(factory, proof, &target.target_email).await
         else {
             if first_error.is_empty() {
                 first_error = format!("no mailbox found for {}", target.target_email);
@@ -1055,7 +1061,18 @@ async fn start(
         // One receipt per job: the request's operation id, varied by target.
         let mut op = operation;
         op[15] = op[15].wrapping_add(index as u8);
-        match db::insert_job(factory, user, &body.source_type, &sealed, mailbox, op).await {
+        let sealed_slice: &[u8] = &sealed;
+        match worker_write_contract(
+            &runner.worker,
+            proof,
+            "migration.job.start",
+            &setjoin_mailboxes::sql::MIGRATION_INSERT_JOB,
+            &[&target_user, &body.source_type, &sealed_slice, &mailbox],
+            op,
+            db::inserted_job_id,
+        )
+        .await
+        {
             CommandOutcome::Committed(job) => ids.push(job),
             CommandOutcome::RolledBack(_) => {
                 if first_error.is_empty() {

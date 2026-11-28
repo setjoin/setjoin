@@ -333,7 +333,9 @@ impl Inner {
                 obj["organizer_email"] = json!(email);
             }
             let text = obj.to_string();
-            let query="WITH m AS MATERIALIZED (SELECT id FROM mailboxes WHERE id IN (SELECT mailbox_id FROM calendars WHERE id=$1 AND ($4<=0 OR mailbox_id=$4)) FOR KEY SHARE), p AS MATERIALIZED (SELECT c.id FROM calendars c WHERE c.id=$1 AND c.mailbox_id IN (SELECT id FROM m) FOR SHARE) INSERT INTO calendar_events(calendar_id,uid,component_type,title,description,location,start_at,end_at,all_day,timezone,rrule,rdate,exdate,status,priority,percent_complete,completed_at,due_at,organizer_email,organizer_name,recurrence_id) SELECT p.id,x->>'uid',x->>'component',x->>'title',x->>'description',x->>'location',(x->>'start')::timestamptz,(x->>'end')::timestamptz,(x->>'isAllDay')::boolean,x->>'timeZone',x->>'recurrenceRule',NULLIF(ARRAY(SELECT v::timestamptz FROM jsonb_array_elements_text(COALESCE(x->'rdate','[]')) v),ARRAY[]::timestamptz[]),NULLIF(ARRAY(SELECT v::timestamptz FROM jsonb_array_elements_text(COALESCE(x->'exdate','[]')) v),ARRAY[]::timestamptz[]),$3,NULLIF((x->>'priority')::int,0),COALESCE((x->>'percent_complete')::int,0),(x->>'completed_at')::timestamptz,(x->>'due_at')::timestamptz,NULLIF(x->>'organizer_email',''),NULLIF(x->>'organizer_name',''),(x->>'recurrence_id')::timestamptz FROM p CROSS JOIN (SELECT $2::text::jsonb x) q RETURNING id";
+            // #317 item 11: bump parent calendar jmap_state and emit calendar:{mailbox_id}
+            // pg_notify atomically with the event insert via notify_calendar_state.
+            let query="WITH m AS MATERIALIZED (SELECT id FROM mailboxes WHERE id IN (SELECT mailbox_id FROM calendars WHERE id=$1 AND ($4<=0 OR mailbox_id=$4)) FOR KEY SHARE), p AS MATERIALIZED (SELECT c.id, c.mailbox_id FROM calendars c WHERE c.id=$1 AND c.mailbox_id IN (SELECT id FROM m) FOR NO KEY UPDATE), ins AS (INSERT INTO calendar_events(calendar_id,uid,component_type,title,description,location,start_at,end_at,all_day,timezone,rrule,rdate,exdate,status,priority,percent_complete,completed_at,due_at,organizer_email,organizer_name,recurrence_id) SELECT p.id,x->>'uid',x->>'component',x->>'title',x->>'description',x->>'location',(x->>'start')::timestamptz,(x->>'end')::timestamptz,(x->>'isAllDay')::boolean,x->>'timeZone',x->>'recurrenceRule',NULLIF(ARRAY(SELECT v::timestamptz FROM jsonb_array_elements_text(COALESCE(x->'rdate','[]')) v),ARRAY[]::timestamptz[]),NULLIF(ARRAY(SELECT v::timestamptz FROM jsonb_array_elements_text(COALESCE(x->'exdate','[]')) v),ARRAY[]::timestamptz[]),$3,NULLIF((x->>'priority')::int,0),COALESCE((x->>'percent_complete')::int,0),(x->>'completed_at')::timestamptz,(x->>'due_at')::timestamptz,NULLIF(x->>'organizer_email',''),NULLIF(x->>'organizer_name',''),(x->>'recurrence_id')::timestamptz FROM p CROSS JOIN (SELECT $2::text::jsonb x) q RETURNING id, calendar_id), n AS (SELECT ins.id, CASE WHEN $4 > 0 THEN notify_calendar_state($4, ins.id, ins.calendar_id, 'event_created') ELSE NULL END FROM ins) SELECT id FROM n";
             match db
                 .query(
                     query,
@@ -466,7 +468,9 @@ impl Inner {
                 obj["displayName"] = json!(card.n);
             }
             let text = obj.to_string();
-            let query="WITH m AS MATERIALIZED (SELECT id FROM mailboxes WHERE id IN (SELECT mailbox_id FROM addressbooks WHERE id=$1 AND ($3<=0 OR mailbox_id=$3)) FOR KEY SHARE), p AS MATERIALIZED (SELECT a.id FROM addressbooks a WHERE a.id=$1 AND a.mailbox_id IN (SELECT id FROM m) FOR SHARE) INSERT INTO contacts(addressbook_id,vcard_uid,display_name,first_name,last_name,company,job_title,emails,phones,urls,instant_msgs,addresses,notes,birthday,anniversary) SELECT p.id,x->>'uid',x->>'displayName',x->>'firstName',x->>'lastName',x->>'company',x->>'jobTitle',x->'emails',x->'phones',x->'urls',x->'instantMessengers',x->'addresses',x->>'notes',(x->>'birthday')::date,(x->>'anniversary')::date FROM p CROSS JOIN (SELECT $2::text::jsonb x) q RETURNING id";
+            // #317 item 11: bump parent addressbook jmap_state and emit contact:{mailbox_id}
+            // pg_notify atomically with the contact insert via notify_contact_state.
+            let query="WITH m AS MATERIALIZED (SELECT id FROM mailboxes WHERE id IN (SELECT mailbox_id FROM addressbooks WHERE id=$1 AND ($3<=0 OR mailbox_id=$3)) FOR KEY SHARE), locks AS MATERIALIZED (SELECT a.id FROM addressbooks a WHERE a.mailbox_id IN (SELECT id FROM m) ORDER BY a.id FOR NO KEY UPDATE), p AS MATERIALIZED (SELECT a.id FROM addressbooks a WHERE a.id=$1 AND a.id IN (SELECT id FROM locks)), ins AS (INSERT INTO contacts(addressbook_id,vcard_uid,display_name,first_name,last_name,company,job_title,emails,phones,urls,instant_msgs,addresses,notes,birthday,anniversary) SELECT p.id,x->>'uid',x->>'displayName',x->>'firstName',x->>'lastName',x->>'company',x->>'jobTitle',x->'emails',x->'phones',x->'urls',x->'instantMessengers',x->'addresses',x->>'notes',(x->>'birthday')::date,(x->>'anniversary')::date FROM p CROSS JOIN (SELECT $2::text::jsonb x) q RETURNING id), n AS (SELECT ins.id, CASE WHEN $3 > 0 THEN notify_contact_state($3, 'contact_created', ins.id) ELSE NULL END FROM ins) SELECT id FROM n";
             match db
                 .query(
                     query,
@@ -506,27 +510,50 @@ impl Inner {
             } else {
                 "addressbooks"
             };
-            let query=format!("SELECT t.id FROM {table} t JOIN mailboxes m ON m.id=t.mailbox_id WHERE m.user_id=$1 AND t.is_default=true LIMIT 1");
-            let target = db
-                .query(&query, &[(&job.user_id, Type::INT8)])
-                .await
-                .ok()
-                .and_then(|r| r.first().map(|r| r.get::<_, i64>(0)))
-                .unwrap_or(0);
-            if target == 0 {
-                (
-                    0,
-                    0,
-                    vec![format!(
-                        "{phase}: no {} found for user",
-                        if phase == "ics" {
-                            "calendar"
-                        } else {
-                            "address book"
-                        }
-                    )],
-                )
-            } else if phase == "ics" {
+            let resolved = if let Some(mb) = job.target_mailbox_id {
+                let query = format!(
+                    "SELECT id, mailbox_id FROM {table} WHERE mailbox_id=$1 AND is_default=true ORDER BY id LIMIT 1"
+                );
+                db.query(&query, &[(&mb, Type::INT8)])
+                    .await
+                    .ok()
+                    .and_then(|r| {
+                        r.first()
+                            .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+                    })
+            } else {
+                None
+            };
+            let resolved = match resolved {
+                Some(pair) => Some(pair),
+                None => {
+                    let query = format!(
+                        "SELECT t.id, t.mailbox_id FROM {table} t JOIN mailboxes m ON m.id=t.mailbox_id WHERE m.user_id=$1 AND t.is_default=true ORDER BY t.id LIMIT 1"
+                    );
+                    db.query(&query, &[(&job.user_id, Type::INT8)])
+                        .await
+                        .ok()
+                        .and_then(|r| {
+                            r.first()
+                                .map(|row| (row.get::<_, i64>(0), row.get::<_, i64>(1)))
+                        })
+                }
+            };
+            let Some((target, owner_mailbox)) = resolved else {
+                let err = format!(
+                    "{phase}: no {} found for user",
+                    if phase == "ics" {
+                        "calendar"
+                    } else {
+                        "address book"
+                    }
+                );
+                let _ = self
+                    .orchestrate(db, id, "progress", Some(json!({"errors":[err]})))
+                    .await;
+                return;
+            };
+            if phase == "ics" {
                 let email = db
                     .query(
                         "SELECT email FROM users WHERE id=$1",
@@ -540,7 +567,7 @@ impl Inner {
                     db,
                     &String::from_utf8_lossy(&data),
                     target,
-                    0,
+                    owner_mailbox,
                     &email,
                     &job.conflict_strategy,
                 )
@@ -550,7 +577,7 @@ impl Inner {
                     db,
                     &String::from_utf8_lossy(&data),
                     target,
-                    0,
+                    owner_mailbox,
                     &job.conflict_strategy,
                 )
                 .await

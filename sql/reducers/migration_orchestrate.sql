@@ -155,10 +155,11 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Bulk recovery: mark non-terminal jobs failed on gateway restart; return their
--- ids so the Go layer can dispatch migration.failed webhooks AFTER commit.
--- The CTE captures the affected ids in one statement (UPDATE ... RETURNING into a
--- scalar array is impossible across multiple rows).
+-- Bulk recovery: mark orphaned non-terminal jobs failed on gateway restart; return
+-- their ids so the runtime can dispatch migration.failed webhooks AFTER commit.
+-- Fenced (#317 item 8): skips any job whose per-job session advisory lock
+-- ('migration-job:<id>') is currently held by a live worker process, so starting
+-- a peer process never fails another live process's active migration jobs.
 CREATE OR REPLACE FUNCTION migration_recover_stuck() RETURNS JSONB AS $$
 DECLARE
     v_ids BIGINT[] := '{}'::bigint[];
@@ -167,13 +168,24 @@ DECLARE
     v_enrolled BOOLEAN;
 BEGIN
     FOR v_row IN
+        SELECT id, user_id, target_mailbox_id
+          FROM migration_jobs
+         WHERE status IN ('fetching','importing','paused')
+         ORDER BY id
+         FOR UPDATE SKIP LOCKED
+    LOOP
+        IF NOT pg_try_advisory_xact_lock(hashtextextended('migration-job:' || v_row.id::TEXT, 0)) THEN
+            CONTINUE;
+        END IF;
         UPDATE migration_jobs
            SET status='failed',
                error_log = COALESCE(error_log,'[]'::jsonb)
                            || '["startup_recovery: gateway restart during migration"]'::jsonb
-         WHERE status IN ('fetching','importing','paused')
-         RETURNING id,user_id,target_mailbox_id
-    LOOP
+         WHERE id = v_row.id
+           AND status IN ('fetching','importing','paused');
+        IF NOT FOUND THEN
+            CONTINUE;
+        END IF;
         v_enrolled := webhook_migration_terminal_publish(v_row.id,'migration.failed');
         v_ids := array_append(v_ids,v_row.id);
         v_events := v_events || jsonb_build_array(jsonb_build_object(

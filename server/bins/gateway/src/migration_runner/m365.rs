@@ -619,6 +619,10 @@ fn event_ics(v: &Value) -> String {
 }
 fn contact_vcf(v: &Value) -> String {
     let mut lines = vec!["BEGIN:VCARD".into(), "VERSION:3.0".into()];
+    let uid = s(v, "id");
+    if !uid.is_empty() {
+        lines.push(format!("UID:{}", escape(uid)));
+    }
     if !s(v, "displayName").is_empty() {
         lines.push(format!("FN:{}", escape(s(v, "displayName"))));
     }

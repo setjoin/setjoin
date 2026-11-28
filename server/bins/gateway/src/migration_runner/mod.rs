@@ -12,8 +12,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 mod auxiliary;
 pub mod ews;
@@ -269,23 +270,40 @@ impl Dialer {
     }
 }
 
-/// The per-job control block (`jobState`): cancel, a one-slot pause token and a
-/// one-slot resume token.
-#[allow(dead_code)] // `resume_rx`: Go's resume token is only read inside the pause branch it never leaves
+/// The per-job control block (`jobState`): cooperative cancel, cooperative pause,
+/// and a race-free resume handoff flag (#229, #317).
 struct JobState {
     cancel: watch::Sender<bool>,
-    pause_tx: mpsc::Sender<()>,
-    pause_rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
-    resume_tx: mpsc::Sender<()>,
-    resume_rx: tokio::sync::Mutex<mpsc::Receiver<()>>,
+    pause: watch::Sender<bool>,
+    resume_requested: AtomicBool,
 }
 
 impl JobState {
     fn cancelled(&self) -> bool {
         *self.cancel.borrow()
     }
+    fn paused(&self) -> bool {
+        *self.pause.borrow()
+    }
+    fn request_cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+    fn request_pause(&self) {
+        self.pause.send_replace(true);
+    }
+    fn clear_pause(&self) {
+        self.pause.send_replace(false);
+    }
     async fn wait_cancel(&self) {
         let mut rx = self.cancel.subscribe();
+        while !*rx.borrow() {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    }
+    async fn wait_pause(&self) {
+        let mut rx = self.pause.subscribe();
         while !*rx.borrow() {
             if rx.changed().await.is_err() {
                 std::future::pending::<()>().await;
@@ -353,6 +371,7 @@ impl Db {
 
 struct JobRow {
     user_id: i64,
+    target_mailbox_id: Option<i64>,
     source_type: String,
     config_enc: Option<Vec<u8>>,
     status: String,
@@ -468,8 +487,8 @@ impl Source {
 
 /// Why a connector phase ended without finishing.
 enum Stop {
-    /// Go's `ctx.Err() != nil`: the job context was cancelled.
-    Context,
+    Cancelled,
+    Paused,
     Failed(String),
 }
 
@@ -496,25 +515,32 @@ impl Orchestrator {
     /// `StartJob`: begin a job on a background task.
     pub fn start_job(&self, id: i64) -> Result<(), String> {
         let mut active = self.0.active.lock().expect("active jobs");
+        self.start_job_locked(&mut active, id)
+    }
+
+    fn start_job_locked(
+        &self,
+        active: &mut HashMap<i64, Arc<JobState>>,
+        id: i64,
+    ) -> Result<(), String> {
         if active.contains_key(&id) {
             return Err(format!("job {id} is already running"));
         }
         let (cancel, _) = watch::channel(false);
-        let (pause_tx, pause_rx) = mpsc::channel(1);
-        let (resume_tx, resume_rx) = mpsc::channel(1);
+        let (pause, _) = watch::channel(false);
         let js = Arc::new(JobState {
             cancel,
-            pause_tx,
-            pause_rx: tokio::sync::Mutex::new(pause_rx),
-            resume_tx,
-            resume_rx: tokio::sync::Mutex::new(resume_rx),
+            pause,
+            resume_requested: AtomicBool::new(false),
         });
         active.insert(id, js.clone());
-        drop(active);
         let inner = self.0.clone();
         tokio::spawn(async move {
-            inner.clone().run_job(id, js).await;
-            inner.active.lock().expect("active jobs").remove(&id);
+            inner.clone().run_job(id, js.clone()).await;
+            let mut active = inner.active.lock().expect("active jobs");
+            if active.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, &js)) {
+                active.remove(&id);
+            }
         });
         Ok(())
     }
@@ -527,7 +553,7 @@ impl Orchestrator {
         let js = self
             .state(id)
             .ok_or_else(|| format!("job {id} is not running"))?;
-        let _ = js.cancel.send(true);
+        js.request_cancel();
         Ok(())
     }
 
@@ -535,19 +561,23 @@ impl Orchestrator {
         let js = self
             .state(id)
             .ok_or_else(|| format!("job {id} is not running"))?;
-        let _ = js.pause_tx.try_send(());
+        js.request_pause();
         Ok(())
     }
 
-    /// `ResumeJob`: a running (or parked) job gets a resume token; a job whose
-    /// goroutine already returned is started again.
+    /// `ResumeJob`: if the job is currently pausing/tearing down, request a race-free
+    /// resume before it leaves `active`; if it is already running normally, acknowledge;
+    /// if its task already exited (e.g. paused), start it again (#229, #317).
     pub fn resume_job(&self, id: i64) -> Result<(), String> {
-        match self.state(id) {
+        let mut active = self.0.active.lock().expect("active jobs");
+        match active.get(&id).cloned() {
             Some(js) => {
-                let _ = js.resume_tx.try_send(());
+                if js.paused() {
+                    js.resume_requested.store(true, Ordering::SeqCst);
+                }
                 Ok(())
             }
-            None => self.start_job(id),
+            None => self.start_job_locked(&mut active, id),
         }
     }
 
@@ -555,11 +585,9 @@ impl Orchestrator {
         self.state(id).is_some()
     }
 
-    /// `Shutdown`: ask every running job to pause (it parks at its next item).
+    /// `Shutdown`: ask every running job to pause cleanly and exit (#229, #317).
     pub fn shutdown(&self) {
-        self.0
-            .stopping
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.stopping.store(true, Ordering::SeqCst);
         let jobs: Vec<_> = self
             .0
             .active
@@ -569,7 +597,7 @@ impl Orchestrator {
             .cloned()
             .collect();
         for js in jobs {
-            let _ = js.pause_tx.try_send(());
+            js.request_pause();
         }
     }
 
@@ -740,7 +768,7 @@ impl Inner {
     async fn load_job(&self, db: &Db, id: i64) -> Option<JobRow> {
         let rows = db
             .query(
-                "SELECT user_id, source_type, source_config_enc, status, conflict_strategy \
+                "SELECT user_id, target_mailbox_id, source_type, source_config_enc, status, conflict_strategy \
                  FROM migration_jobs WHERE id = $1",
                 &[(&id, Type::INT8)],
             )
@@ -749,10 +777,11 @@ impl Inner {
         let r = rows.first()?;
         Some(JobRow {
             user_id: r.get(0),
-            source_type: r.get(1),
-            config_enc: r.get(2),
-            status: r.get(3),
-            conflict_strategy: r.get(4),
+            target_mailbox_id: r.try_get::<_, Option<i64>>(1).ok().flatten(),
+            source_type: r.get(2),
+            config_enc: r.get(3),
+            status: r.get(4),
+            conflict_strategy: r.get(5),
         })
     }
 
@@ -793,104 +822,231 @@ impl Inner {
     }
 
     async fn run_job(self: Arc<Self>, id: i64, js: Arc<JobState>) {
-        let db = self.db();
-        let Some(job) = self.load_job(&db, id).await else {
-            eprintln!("migration: load job failed job_id={id}");
-            return;
+        // #317 item 8: hold a dedicated session-level advisory lock for the entire
+        // execution of this job so `migration_recover_stuck()` on a starting peer
+        // process never fails an active job owned by another live process, and two
+        // processes can never execute the same job concurrently.
+        let lease_conn = match self.db.connect_session().await {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("migration: failed to open job lease connection job_id={id} error={e}");
+                return;
+            }
         };
-        let resume = self.load_resume(&db, id).await;
-        if job.status == "paused" {
-            let _ = self.orchestrate(&db, id, "resume", None).await;
-        } else {
-            let _ = self.orchestrate(&db, id, "start", None).await;
+        let acquired = match lease_conn
+            .query(
+                "SELECT pg_try_advisory_lock(hashtextextended('migration-job:' || $1::bigint::text, 0))",
+                &[(&id, Type::INT8)],
+            )
+            .await
+        {
+            Ok(rows) => rows.first().is_some_and(|r| r.get::<_, bool>(0)),
+            Err(e) => {
+                eprintln!("migration: failed to acquire job lease lock job_id={id} error={e}");
+                return;
+            }
+        };
+        if !acquired {
+            eprintln!("migration: job lease already held by another process job_id={id}");
+            return;
         }
-        let single = matches!(job.source_type.as_str(), "imap" | "ews" | "m365")
-            || job
-                .source_type
-                .split('|')
-                .map(str::trim)
-                .any(|s| s == "imap");
-        if single {
-            let source = self
-                .create_source(
-                    &db,
-                    if job.source_type.contains('|') {
-                        "imap"
-                    } else {
-                        &job.source_type
-                    },
-                    job.config_enc.as_deref(),
-                )
-                .await;
-            let mut source = match source {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("migration: create connector failed job_id={id} error={e}");
+        let db = self.db();
+        loop {
+            let Some(job) = self.load_job(&db, id).await else {
+                eprintln!("migration: load job failed job_id={id}");
+                return;
+            };
+            let resume = self.load_resume(&db, id).await;
+            // #229 item 2 & #317 item 9: honor start/resume transition errors (e.g. BZ048
+            // on terminal jobs or domain concurrency limit) instead of continuing into the
+            // connector and importing duplicate data while status remains terminal.
+            let phase = if job.status == "paused" {
+                "resume"
+            } else {
+                "start"
+            };
+            if let Err(e) = self.orchestrate(&db, id, phase, None).await {
+                eprintln!("migration: aborting job_id={id} phase={phase} rejected: {e}");
+                return;
+            }
+            if js.cancelled() {
+                self.finalize_cancel(&db, id).await;
+                return;
+            }
+            if js.paused() {
+                if self.finalize_pause(&db, id, &js).await {
+                    continue;
+                }
+                return;
+            }
+            let single = matches!(job.source_type.as_str(), "imap" | "ews" | "m365")
+                || job
+                    .source_type
+                    .split('|')
+                    .map(str::trim)
+                    .any(|s| s == "imap");
+            if single {
+                let source = self
+                    .create_source(
+                        &db,
+                        if job.source_type.contains('|') {
+                            "imap"
+                        } else {
+                            &job.source_type
+                        },
+                        job.config_enc.as_deref(),
+                    )
+                    .await;
+                let mut source = match source {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("migration: create connector failed job_id={id} error={e}");
+                        let _ = self
+                            .orchestrate(
+                                &db,
+                                id,
+                                "fail",
+                                Some(json!({"errors": [format!("connector: {e}")]})),
+                            )
+                            .await;
+                        return;
+                    }
+                };
+                match self
+                    .connector_phase(&db, id, &mut source, resume.clone(), &js)
+                    .await
+                {
+                    Err(Stop::Cancelled) => {
+                        self.finalize_cancel(&db, id).await;
+                        return;
+                    }
+                    Err(Stop::Paused) => {
+                        if self.finalize_pause(&db, id, &js).await {
+                            continue;
+                        }
+                        return;
+                    }
+                    Err(Stop::Failed(e)) => {
+                        if js.cancelled() {
+                            self.finalize_cancel(&db, id).await;
+                            return;
+                        }
+                        if js.paused() {
+                            if self.finalize_pause(&db, id, &js).await {
+                                continue;
+                            }
+                            return;
+                        }
+                        let _ = self
+                            .orchestrate(&db, id, "fail", Some(json!({"errors": [e]})))
+                            .await;
+                        return;
+                    }
+                    Ok(()) => {}
+                }
+                if js.cancelled() {
+                    self.finalize_cancel(&db, id).await;
+                    return;
+                }
+                if js.paused() {
+                    if self.finalize_pause(&db, id, &js).await {
+                        continue;
+                    }
+                    return;
+                }
+            }
+            let mut resumed_during_upload = false;
+            for phase in ["ics", "vcf"] {
+                if job
+                    .source_type
+                    .split('|')
+                    .map(str::trim)
+                    .any(|s| s == phase)
+                {
+                    // Keep cancellation and pause subscribed while upload I/O is pending.
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = js.wait_cancel() => Err(Stop::Cancelled),
+                        _ = js.wait_pause() => Err(Stop::Paused),
+                        _ = self.upload_phase(&db, id, &job, phase) => Ok(()),
+                    };
+                    match outcome {
+                        Err(Stop::Cancelled) => {
+                            self.finalize_cancel(&db, id).await;
+                            return;
+                        }
+                        Err(Stop::Paused) => {
+                            if self.finalize_pause(&db, id, &js).await {
+                                resumed_during_upload = true;
+                                break;
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if js.cancelled() {
+                        self.finalize_cancel(&db, id).await;
+                        return;
+                    }
+                    if js.paused() {
+                        if self.finalize_pause(&db, id, &js).await {
+                            resumed_during_upload = true;
+                            break;
+                        }
+                        return;
+                    }
+                }
+            }
+            if resumed_during_upload {
+                continue;
+            }
+            // #229 item 2: check final complete transition error so an unexpected
+            // failure is surfaced instead of leaving the job stranded in fetching.
+            if let Err(e) = self.orchestrate(&db, id, "complete", None).await {
+                eprintln!("migration: complete transition failed job_id={id} error={e}");
+                if !e.contains("BZ048") && !e.contains("BZ049") {
                     let _ = self
                         .orchestrate(
                             &db,
                             id,
                             "fail",
-                            Some(json!({"errors": [format!("connector: {e}")]})),
+                            Some(json!({"errors": [format!("complete: {e}")]})),
                         )
                         .await;
-                    return;
                 }
-            };
-            match self
-                .connector_phase(&db, id, &mut source, resume.clone(), &js)
-                .await
-            {
-                Err(Stop::Context) => {
-                    self.finalize(&db, id).await;
-                    return;
-                }
-                Err(Stop::Failed(e)) => {
-                    if js.cancelled() {
-                        self.finalize(&db, id).await;
-                        return;
-                    }
-                    let _ = self
-                        .orchestrate(&db, id, "fail", Some(json!({"errors": [e]})))
-                        .await;
-                    return;
-                }
-                Ok(()) => {}
             }
-            if js.cancelled() {
-                self.finalize(&db, id).await;
-                return;
-            }
+            break;
         }
-        for phase in ["ics", "vcf"] {
-            if job
-                .source_type
-                .split('|')
-                .map(str::trim)
-                .any(|s| s == phase)
-            {
-                // Go's upload phase carries the job context into object/DB I/O.
-                // Keep cancellation subscribed while that I/O is pending too.
-                tokio::select! {
-                    biased;
-                    _ = js.wait_cancel() => {
-                        self.finalize(&db, id).await;
-                        return;
-                    }
-                    _ = self.upload_phase(&db, id, &job, phase) => {}
-                }
-                if js.cancelled() {
-                    self.finalize(&db, id).await;
-                    return;
-                }
-            }
-        }
-        let _ = self.orchestrate(&db, id, "complete", None).await;
+        drop(lease_conn);
     }
 
-    /// `finalizePauseOrCancel` (`shouldPause` is never set, so this is always a cancel).
-    async fn finalize(&self, db: &Db, id: i64) {
+    async fn finalize_cancel(&self, db: &Db, id: i64) {
         let _ = self.orchestrate(db, id, "cancel", None).await;
+    }
+
+    /// Persist `paused` status and either hand off immediately to a racing resume
+    /// request (returning `true`) or remove the job from `active` under lock and exit
+    /// cleanly (returning `false`) so cancel/resume/retry never hang (#229, #317).
+    async fn finalize_pause(&self, db: &Db, id: i64, js: &Arc<JobState>) -> bool {
+        if js.cancelled() {
+            self.finalize_cancel(db, id).await;
+            return false;
+        }
+        let _ = self.orchestrate(db, id, "pause", None).await;
+        let mut active = self.active.lock().expect("active jobs");
+        if js.cancelled() {
+            drop(active);
+            self.finalize_cancel(db, id).await;
+            return false;
+        }
+        if js.resume_requested.swap(false, Ordering::SeqCst) {
+            js.clear_pause();
+            return true;
+        }
+        if active.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, js)) {
+            active.remove(&id);
+        }
+        false
     }
 
     async fn create_source(
@@ -934,8 +1090,12 @@ impl Inner {
 
     /// `DecryptConfigAny` into the job wrapper.
     fn decrypt_job_config(&self, enc: Option<&[u8]>) -> Result<Value, String> {
-        let data = enc.unwrap_or_default();
         let err = |e: &str| format!("decrypt job config: {e}");
+        let Some(data) = enc.filter(|d| !d.is_empty()) else {
+            return Err(err(
+                "job configuration is unavailable (terminal or cleared)",
+            ));
+        };
         let key = self.key.ok_or_else(|| err("cipher: invalid key size"))?;
         if data.len() < 12 {
             return Err(err("migration: ciphertext too short"));
@@ -1117,9 +1277,20 @@ impl Inner {
         let mut progress = Progress::default();
         let mut last_save = std::time::Instant::now();
         loop {
+            if js.cancelled() {
+                self.update_progress(db, id, "connector", progress.json())
+                    .await;
+                return Err(Stop::Cancelled);
+            }
+            if js.paused() {
+                self.update_progress(db, id, "connector", progress.json())
+                    .await;
+                return Err(Stop::Paused);
+            }
             let batch = tokio::select! {
                 biased;
-                _ = js.wait_cancel() => Err(Stop::Context),
+                _ = js.wait_cancel() => Err(Stop::Cancelled),
+                _ = js.wait_pause() => Err(Stop::Paused),
                 b = source.next_batch() => b.map_err(Stop::Failed),
             };
             let batch = match batch {
@@ -1177,12 +1348,10 @@ impl Inner {
     ) -> Result<(), Stop> {
         for mut item in dedupe(batch.items) {
             if js.cancelled() {
-                return Err(Stop::Context);
+                return Err(Stop::Cancelled);
             }
-            if js.pause_rx.lock().await.try_recv().is_ok() {
-                // Go sends on `pauseAck`, which nothing ever receives: the job
-                // goroutine blocks here for good (see the crate DOX, BUGS).
-                std::future::pending::<()>().await;
+            if js.paused() {
+                return Err(Stop::Paused);
             }
             if item.object_id.is_empty() {
                 return Err(Stop::Failed(format!(

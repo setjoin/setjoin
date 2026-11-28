@@ -99,14 +99,19 @@ async fn cleanup(owner: &Client) -> Result<(), BoxError> {
 /// A target mailbox without a default calendar, and a victim whose calendar carries the
 /// target's mailbox id as its own id (frozen Go used the mailbox id as the calendar id).
 async fn world(case: &str) -> Result<Option<World>, BoxError> {
-    let Some(db) = Db::for_case(case) else { return Ok(None) };
+    let Some(db) = Db::for_case(case) else {
+        return Ok(None);
+    };
     let owner = db.connect().await?;
     cleanup(&owner).await?;
     let mut spare = vec![];
     let target = loop {
         let candidate = fixture::account(&owner, "secfix9-target").await?;
         let taken: bool = owner
-            .query_one("SELECT EXISTS(SELECT 1 FROM calendars WHERE id=$1)", &[&candidate.mailbox])
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM calendars WHERE id=$1)",
+                &[&candidate.mailbox],
+            )
             .await?
             .get(0);
         if !taken {
@@ -139,7 +144,13 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
         dispatcher: None,
     });
     let victim_calendar = target.mailbox;
-    Ok(Some(World { owner, runner, target, victim, victim_calendar }))
+    Ok(Some(World {
+        owner,
+        runner,
+        target,
+        victim,
+        victim_calendar,
+    }))
 }
 
 impl World {
@@ -167,9 +178,12 @@ impl World {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar() -> Result<(), BoxError> {
+async fn legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar(
+) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix9-calendar-own").await? else { return Ok(()) };
+    let Some(w) = world("secfix9-calendar-own").await? else {
+        return Ok(());
+    };
     let result = async {
         w.owner
             .execute(
@@ -193,7 +207,10 @@ async fn legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar
         );
         let title: String = w
             .owner
-            .query_one("SELECT title FROM calendar_events WHERE calendar_id=$1", &[&w.victim_calendar])
+            .query_one(
+                "SELECT title FROM calendar_events WHERE calendar_id=$1",
+                &[&w.victim_calendar],
+            )
             .await?
             .get(0);
         assert_eq!(title, "Victim event", "the foreign event was altered");
@@ -216,7 +233,9 @@ async fn legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar
 #[tokio::test]
 async fn a_failed_conflict_probe_fails_the_row_and_inserts_nothing() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix9-probe-fails").await? else { return Ok(()) };
+    let Some(w) = world("secfix9-probe-fails").await? else {
+        return Ok(());
+    };
     let result = async {
         w.owner
             .execute(
@@ -224,14 +243,21 @@ async fn a_failed_conflict_probe_fails_the_row_and_inserts_nothing() -> Result<(
                 &[&w.target.mailbox],
             )
             .await?;
-        w.owner.batch_execute("ALTER TABLE calendar_events RENAME COLUMN uid TO uid_probe_broken").await?;
+        w.owner
+            .batch_execute("ALTER TABLE calendar_events RENAME COLUMN uid TO uid_probe_broken")
+            .await?;
         let outcome = w
             .runner
             .project_legacy_aux(1, w.target.mailbox, &item(ics("fresh-uid", "Migrated")))
             .await;
-        w.owner.batch_execute("ALTER TABLE calendar_events RENAME COLUMN uid_probe_broken TO uid").await?;
+        w.owner
+            .batch_execute("ALTER TABLE calendar_events RENAME COLUMN uid_probe_broken TO uid")
+            .await?;
         let error = outcome.expect_err("a failed conflict probe must fail the row");
-        assert!(error.contains("conflict probe"), "unexpected error: {error}");
+        assert!(
+            error.contains("conflict probe"),
+            "unexpected error: {error}"
+        );
         assert!(
             w.uids(w.target.mailbox).await?.is_empty(),
             "an event was inserted although its conflict probe failed"
@@ -246,16 +272,22 @@ async fn a_failed_conflict_probe_fails_the_row_and_inserts_nothing() -> Result<(
 /// #536 item 1: with no default calendar for the target mailbox the projection fails closed
 /// instead of writing into whichever calendar carries the mailbox's numeric id.
 #[tokio::test]
-async fn legacy_calendar_projection_fails_closed_without_a_default_calendar() -> Result<(), BoxError> {
+async fn legacy_calendar_projection_fails_closed_without_a_default_calendar() -> Result<(), BoxError>
+{
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix9-calendar-none").await? else { return Ok(()) };
+    let Some(w) = world("secfix9-calendar-none").await? else {
+        return Ok(());
+    };
     let result = async {
         let outcome = w
             .runner
             .project_legacy_aux(1, w.target.mailbox, &item(ics("fresh-uid", "Migrated")))
             .await;
         let error = outcome.expect_err("no default calendar must fail the object");
-        assert!(error.contains("no default calendar"), "unexpected error: {error}");
+        assert!(
+            error.contains("no default calendar"),
+            "unexpected error: {error}"
+        );
         assert_eq!(
             w.uids(w.victim.mailbox).await?,
             ["shared-uid"],
@@ -318,13 +350,16 @@ fn stolen(peer: &fake_microsoft::Peer) -> Vec<String> {
 #[tokio::test]
 async fn restored_delta_links_must_stay_on_the_graph_origin() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let peer = fake_microsoft::Peer::start("127.0.0.97:443", "success").await?;
+    let peer = fake_microsoft::Peer::start("127.0.0.1:0", "success").await?;
     let good = "https://graph.microsoft.com/v1.0/users/source-user/events?$select=id".to_owned();
     let mut ok = M365Connector::with_client(graph_config(), lenient_client(&peer)?);
     ok.restore(&BTreeMap::from([("events".to_owned(), good.clone())]), &[])
         .expect("a Graph link is accepted");
-    ok.restore(&BTreeMap::new(), &[("events".into(), "m365_delta_link".into(), json!(good))])
-        .expect("a durable Graph link is accepted");
+    ok.restore(
+        &BTreeMap::new(),
+        &[("events".into(), "m365_delta_link".into(), json!(good))],
+    )
+    .expect("a durable Graph link is accepted");
     for bad in [
         "https://evil.example.test/v1.0/steal-restore",
         "http://graph.microsoft.com/v1.0/steal-http",
@@ -334,15 +369,24 @@ async fn restored_delta_links_must_stay_on_the_graph_origin() -> Result<(), BoxE
         "/v1.0/steal-relative",
     ] {
         let mut c = M365Connector::with_client(graph_config(), lenient_client(&peer)?);
-        let legacy = c.restore(&BTreeMap::from([("events".to_owned(), bad.to_owned())]), &[]);
+        let legacy = c.restore(
+            &BTreeMap::from([("events".to_owned(), bad.to_owned())]),
+            &[],
+        );
         assert!(legacy.is_err(), "legacy checkpoint {bad} was restored");
-        let durable =
-            c.restore(&BTreeMap::new(), &[("events".into(), "m365_delta_link".into(), json!(bad))]);
+        let durable = c.restore(
+            &BTreeMap::new(),
+            &[("events".into(), "m365_delta_link".into(), json!(bad))],
+        );
         assert!(durable.is_err(), "durable checkpoint {bad} was restored");
         // Whatever restore did, driving the connector must not send the token there.
         let _ = c.next_batch().await;
     }
-    assert!(stolen(&peer).is_empty(), "requests reached a forbidden origin: {:?}", stolen(&peer));
+    assert!(
+        stolen(&peer).is_empty(),
+        "requests reached a forbidden origin: {:?}",
+        stolen(&peer)
+    );
     Ok(())
 }
 
@@ -351,14 +395,21 @@ async fn restored_delta_links_must_stay_on_the_graph_origin() -> Result<(), BoxE
 #[tokio::test]
 async fn a_next_link_to_another_origin_never_receives_the_bearer_token() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let peer = fake_microsoft::Peer::start("127.0.0.97:443", "next-link").await?;
+    let peer = fake_microsoft::Peer::start("127.0.0.1:0", "next-link").await?;
     let mut c = M365Connector::with_client(graph_config(), lenient_client(&peer)?);
     let error = match c.next_batch().await {
         Ok(_) => return Err("a foreign nextLink was followed".into()),
         Err(e) => e,
     };
-    assert!(error.contains("refusing Graph link"), "unexpected error: {error}");
-    assert!(stolen(&peer).is_empty(), "the bearer token reached the foreign origin: {:?}", stolen(&peer));
+    assert!(
+        error.contains("refusing Graph link"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        stolen(&peer).is_empty(),
+        "the bearer token reached the foreign origin: {:?}",
+        stolen(&peer)
+    );
     Ok(())
 }
 
@@ -370,28 +421,42 @@ async fn the_two_graph_clouds_refuse_each_others_links() -> Result<(), BoxError>
     let _serial = SERIAL.lock().await;
     let global = "https://graph.microsoft.com/v1.0/users/source-user/events?$select=id";
     let china = "https://microsoftgraph.chinacloudapi.cn/v1.0/users/source-user/events?$select=id";
-    let peer = fake_microsoft::Peer::start("127.0.0.97:443", "success").await?;
+    let peer = fake_microsoft::Peer::start("127.0.0.1:0", "success").await?;
     for (cloud, own, foreign) in [("china", china, global), ("global", global, china)] {
         let mut c = M365Connector::with_client(cloud_config(cloud), lenient_client(&peer)?);
-        c.restore(&BTreeMap::from([("events".to_owned(), own.to_owned())]), &[])
-            .unwrap_or_else(|e| panic!("{cloud} refused its own host: {e}"));
+        c.restore(
+            &BTreeMap::from([("events".to_owned(), own.to_owned())]),
+            &[],
+        )
+        .unwrap_or_else(|e| panic!("{cloud} refused its own host: {e}"));
         let mut c = M365Connector::with_client(cloud_config(cloud), lenient_client(&peer)?);
         assert!(
-            c.restore(&BTreeMap::from([("events".to_owned(), foreign.to_owned())]), &[]).is_err(),
+            c.restore(
+                &BTreeMap::from([("events".to_owned(), foreign.to_owned())]),
+                &[]
+            )
+            .is_err(),
             "{cloud} restored the other cloud's link"
         );
         assert!(
-            c.restore(&BTreeMap::new(), &[("events".into(), "m365_delta_link".into(), json!(foreign))]).is_err(),
+            c.restore(
+                &BTreeMap::new(),
+                &[("events".into(), "m365_delta_link".into(), json!(foreign))]
+            )
+            .is_err(),
             "{cloud} restored the other cloud's durable link"
         );
     }
-    let wrong = fake_microsoft::Peer::start("127.0.0.98:443", "wrong-cloud-link").await?;
+    let wrong = fake_microsoft::Peer::start("127.0.0.1:0", "wrong-cloud-link").await?;
     let mut c = M365Connector::with_client(cloud_config("china"), lenient_client(&wrong)?);
     let error = match c.next_batch().await {
         Ok(_) => return Err("a global link was followed by a china connector".into()),
         Err(e) => e,
     };
-    assert!(error.contains("refusing Graph link"), "unexpected error: {error}");
+    assert!(
+        error.contains("refusing Graph link"),
+        "unexpected error: {error}"
+    );
     Ok(())
 }
 
@@ -401,9 +466,14 @@ async fn the_two_graph_clouds_refuse_each_others_links() -> Result<(), BoxError>
 #[tokio::test]
 async fn auxiliary_object_reducers_are_worker_only() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("secfix9-acl") else { return Ok(()) };
+    let Some(db) = Db::for_case("secfix9-acl") else {
+        return Ok(());
+    };
     let owner = db.connect().await?;
-    let app = db.app.as_deref().ok_or("DB_APP_DSN (setjoin_app) is required for the ACL test")?;
+    let app = db
+        .app
+        .as_deref()
+        .ok_or("DB_APP_DSN (setjoin_app) is required for the ACL test")?;
     let (client, connection) = tokio_postgres::connect(app, tokio_postgres::NoTls).await?;
     tokio::spawn(connection);
     let functions = [
