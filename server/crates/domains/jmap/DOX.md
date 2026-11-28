@@ -38,9 +38,10 @@ plus one `email_set` audit row (`details.operation`), `owned_blob_set` gates att
 on `BYPASSRLS` worker (`blob_user_charges` OR owned `message_attachments`), and `snooze_message`
 calls `message_snooze` per snooze entry; `failure::classify` is Go's `mapReducerErr` for deterministic database answers.
 
-`email_batch` (#315): `Email/recover`/`Email/purge` as one reducer call each in
-`run_receipted_command` (`jmap`/`email.recover`, `jmap`/`email.purge`; no mailbox audit
-row, as Go) and `read_paged` for `Email/deletedQuery`/`Email/bundles`.
+`email_batch` (#315, #252): `Email/recover`/`Email/purge` as one reducer call each in
+`run_receipted_command` (`jmap`/`email.recover`, `jmap`/`email.purge`) writing an atomic
+`mailbox_audit_log` row (`email_recover`/`email_purge`, `details.operation`) in the same
+CTE, and `read_paged` for `Email/deletedQuery`/`Email/bundles`.
 
 Connection state (#318/#418): `connections::ConnectionRegistry` is the shared
 process-local WS/SSE registry. Register only verified user and resolved mailbox
@@ -100,11 +101,12 @@ receipt and audit contracts; the transport adds no business-data writer.
 
 ## Mailbox methods (#316, JMAP2)
 
-`mailbox::read` calls frozen Go's Mailbox/get, query, changes and queryChanges
+`mailbox::read` calls `jmap_mailbox_get`, query, changes and queryChanges
 reducers in authenticated read-only scope. Malformed IDs remain notFound;
-get-all, ignored properties, the unused changes maxChanges and queryChanges'
-empty-state default are Go parity. Responses larger than 2 KiB use Go's
-chunked HTTP/1.1 framing via `jmap::reply::response`.
+empty `ids: []` returns an empty list (`None` means get-all), `properties`
+projects fields while retaining `id`, and owner `myRights.maySubmit` is `true`
+(#252, #261). Responses larger than 2 KiB use chunked HTTP/1.1 framing via
+`jmap::reply::response`.
 
 `mailbox_set::set` calls `jmap_mailbox_set_batch` once through the foundation
 receipted executor (`jmap` / `mailbox.set`). The wrapper preserves Go's atomic
@@ -115,10 +117,11 @@ compared; database scope and actor always come from verified auth.
 Oracle: gateway `tests/jmap_other.rs`, shared case/record runner in
 `tests/jmap_email_oracle/`, frozen-Go goldens in `tests/conformance/jmap/`.
 
-Thread/get, Thread/changes and SearchSnippet/get (#316) use the same scoped
-read adapter and Go reducers. Thread/get's absent-id serverFail is preserved;
-state tokens validate before calls, and BZ040 exposes only Go's allowlisted
-public validation message. Foreign thread/message IDs remain notFound.
+Thread/get, Thread/changes and SearchSnippet/get (#316, #261) use the same scoped
+read adapter and reducers. Thread/get handles omitted/`null` `ids` by returning
+all non-deleted threads (empty `ids: []` returns an empty list); state tokens
+validate before calls, and BZ040 exposes only the allowlisted public validation
+message. Foreign thread/message IDs remain notFound.
 
 ## Core and Blob metadata (#316)
 
@@ -196,6 +199,20 @@ filters `before`/`after`/`undoStatus`/`emailIds`/`identityIds`/`threadIds` and
 computes `total` over all matching rows before pagination). `cancel` calls
 `message_cancel` with the authenticated mailbox; `set` merges top-level
 `onSuccessUpdateEmail` patches onto matching creation entries and calls
+
+Identity/get and Identity/changes are JMAP2 (#316, #261) submission-capability reads,
+not EmailSubmission (#317). Both validate `accountId` (personal gate) and argument
+types (`invalidArguments`), and `Identity/get` honors `ids` (`notFound`) and
+`properties` (retaining `id`). Get lists primary, owned aliases and send-as/full-access
+delegates; changes and get share `users.updated_at` microsecond-resolution state tokens.
+Identity/set uses the shared SetRequest adapter and `jmap_identity_set_batch` receipt
+(`jmap` / `identity.set`) for atomic create/update/destroy order. Existing reducers own
+alias ownership, user state and per-item failures. No new mailbox audit. SQL
+cancellation/fault answers are native serverFail for these JMAP2 methods, never a Go retry.
+EmailSubmission (#317, #252): `src/submission.rs` calls the submission reducers.
+`get`/`query` use authenticated `read_scoped` reads (`None` means all, `ids: []`
+returns empty; malformed IDs go to `notFound`; query filters remain unused).
+`cancel` calls `message_cancel` with the authenticated mailbox; `set` calls
 `jmap_email_submission_set` with authenticated mailbox and actor on the worker
 credential for local recipient fan-out. Each mutation uses
 `run_receipted_command` (`jmap` / `submission.cancel|submission.set`), preserves
@@ -322,3 +339,10 @@ Security (#476/#470/#478/#469, owner-approved 2026-11-05): `undo_send` and `jmap
 ## Wave 1.8c cutover (#546c)
 
 All database statements live as typed `SqlContract` entries in `src/sql.rs` (enforced by `check-rust-sql-contracts.sh`). Handlers execute through `TxFactory` and `MailboxPrincipal` (`ReadCapability` / `MutateCapability` / `SubmitCapability` / `OwnerCapability`): `EMAIL_GET` and recovery receipt-context reads use `SqlScope::MailboxAuditedRead` via `run_mailbox_audited_read_contract(&ReadCapability, ...)` (statically preventing general mutations under read capability), `record_unsubscribe` calls the owning `rust_jmap_unsubscribe_record` reducer (with fail-closed `app.current_user_id` GUC binding), and draft-size preprocessing in `worker_submission_create` acquires `#481` `users -> mailboxes` prelocks before locking draft `messages` rows.
+
+## Wave 3A JMAP SQL & Seam fixes (#22, #255, #263, #252, #261)
+
+- `jmap_email_set_update` supports RFC 8620 §5.3 patch paths (`keywords/$seen|$flagged|$answered|$draft`, `mailboxIds/<id>`), rejects conflicting/unsupported slash paths with `invalidPatch`, and returns `updated` as an RFC 8620 ID-keyed object (`{"<id>": null}` / `{}`).
+- `Email/get`, `Mailbox/get`, `EmailSubmission/get`, and JMAP family `parse_id_list` distinguish omitted/`null` `ids` (`None` = all) from `ids: []` (`Some([])` = empty).
+- WebSocket `/jmap/ws` checks primary mailbox lifecycle pre-upgrade (403 for mailbox-less guests or suspended mailboxes), uses an atomic `try_update` connection-cap reservation, honors configured `allowed_host` without a conflicting second Host check, and preserves exact 64-bit integers in result-reference resolution.
+- Reviewed divergences from immutable frozen-Go goldens are recorded in `server/tests/conformance/jmap/divergences.json`.

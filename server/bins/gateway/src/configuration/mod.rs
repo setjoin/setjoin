@@ -191,10 +191,7 @@ impl Settings {
             "auth.login_domain_hint",
             "crypto.algorithm_profile",
         ] {
-            let value = if key.starts_with("auth.login_") {
-                // Go declares these fields but never decodes them from koanf.
-                String::new()
-            } else if key.ends_with("enabled") {
+            let value = if key.ends_with("enabled") {
                 self.boolean(key).to_string()
             } else {
                 self.string(key)
@@ -208,9 +205,6 @@ impl Settings {
     /// once, BEFORE constructing the async runtime or starting any tasks.
     pub fn install_startup_environment(&self) {
         for key in &self.file_keys {
-            if key.starts_with("auth.login_") {
-                continue;
-            }
             let name = key.replace('.', "_").to_ascii_uppercase();
             let env_value = if key == "s3.secure"
                 && matches!(

@@ -93,19 +93,18 @@ pub(crate) fn classify_call(
     let raw_account_id = input.account;
     let args = match method {
         "EmailSubmission/get" => {
-            let raw = input.ids.unwrap_or_default();
-            let mut ids = Vec::new();
             let mut bad = Vec::new();
-            for id in &raw {
-                match parse_id(id) {
-                    Some(id) => ids.push(id),
-                    None => bad.push(id.clone()),
+            let ids = input.ids.map(|raw| {
+                let mut valid = Vec::with_capacity(raw.len());
+                for id in raw {
+                    match parse_id(&id) {
+                        Some(id) => valid.push(id),
+                        None => bad.push(id),
+                    }
                 }
-            }
-            Arguments::Get {
-                ids: (!raw.is_empty()).then_some(ids),
-                bad,
-            }
+                valid
+            });
+            Arguments::Get { ids, bad }
         }
         "EmailSubmission/query" => match i32::try_from(input.position) {
             Ok(position) => Arguments::Query {

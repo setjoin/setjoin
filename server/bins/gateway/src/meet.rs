@@ -1217,7 +1217,7 @@ async fn webhook(
         return invalid();
     }
     let Ok(event) = parse_webhook(&body) else {
-        return invalid();
+        return plain(400, "invalid webhook payload", c, id);
     };
     if matches!(
         event.event.as_str(),

@@ -701,8 +701,22 @@ impl<K: KeySource> JmapCommands<K> {
 
         let seen = match claimed {
             Claimed::Identity(request) => {
-                if self.services.is_none() {
-                    return ("error".into(), ws_request::server_fail());
+                if let identity::Args::Invalid(msg) = &request.args {
+                    return (
+                        "error".into(),
+                        reply::jmap_error_json("invalidArguments", 400, msg),
+                    );
+                }
+                if let Err(e) = account::resolve_principal(
+                    &tx,
+                    authorized,
+                    &request.raw_account_id,
+                    family::Gate::Personal,
+                    client_ip,
+                )
+                .await
+                {
+                    return ("error".into(), e.json());
                 }
                 let Ok(user) = tx.mint_user_from_authorized(authorized, client_ip).await else {
                     return ("error".into(), ws_request::server_fail());
@@ -1441,13 +1455,12 @@ impl<K: KeySource> JmapCommands<K> {
                     payload_digest: digest,
                     command: EmailGet,
                 };
-                let id_slice = (!ids.is_empty() || !bad.is_empty()).then_some(ids.as_slice());
                 let outcome = email_get(
                     &tx,
                     &envelope,
                     &read_cap,
                     Instant::now() + COMMAND_DEADLINE,
-                    id_slice,
+                    ids.as_deref(),
                     properties.as_deref(),
                 )
                 .await;
