@@ -57,7 +57,7 @@ pub const IMAP_PUT: SqlContract = SqlContract {
     id: "user_settings.imap_put",
     domain: "user-settings",
     sql: "INSERT INTO user_imap_settings (user_id, expose_all, show_subscribed_only, exposed_tag_ids, folder_separator) \
-          VALUES ($1::bigint, $2::boolean, $3::boolean, $4::bigint[], $5::text) \
+          VALUES ($1::bigint, COALESCE($2::boolean, FALSE), COALESCE($3::boolean, TRUE), COALESCE($4::bigint[], '{}'::bigint[]), COALESCE($5::text, '/')) \
           ON CONFLICT (user_id) DO UPDATE SET \
             expose_all = COALESCE($2::boolean, user_imap_settings.expose_all), \
             show_subscribed_only = COALESCE($3::boolean, user_imap_settings.show_subscribed_only), \
@@ -258,7 +258,7 @@ pub const NOTIFICATION_PUT: SqlContract = SqlContract {
 pub const VIP_GET: SqlContract = SqlContract {
     id: "user_settings.vip_get",
     domain: "user-settings",
-    sql: "SELECT rust_vip_senders_list($1)::text",
+    sql: "SELECT vip_senders_list($1)::text",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -269,7 +269,7 @@ pub const VIP_GET: SqlContract = SqlContract {
 pub const VIP_PUT: SqlContract = SqlContract {
     id: "user_settings.vip_put",
     domain: "user-settings",
-    sql: "SELECT rust_vip_sender_set($1::bigint, $2::text, $3::boolean)::text",
+    sql: "SELECT vip_sender_set($1::bigint, $2::text, $3::boolean)::text",
     params: &[Type::INT8, Type::TEXT, Type::BOOL],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
@@ -598,7 +598,7 @@ pub const SYNC_CAPABILITIES: SqlContract = SqlContract {
 pub const SYNC_PUT: SqlContract = SqlContract {
     id: "user_settings.sync_put",
     domain: "user-settings",
-    sql: "SELECT rust_offline_device_set_preferences($1::bigint, \
+    sql: "SELECT offline_device_set_preferences($1::bigint, \
           $2::bigint, $3::boolean, $4::int, $5::boolean, $6::text, $7::text)::text",
     params: &[
         Type::INT8,

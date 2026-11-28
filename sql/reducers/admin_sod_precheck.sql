@@ -362,9 +362,10 @@ BEGIN
       )
   )
 
-  -- ── 9. Union all violation streams ───────────────────────────────────────
+  -- ── 9. Union all violation streams in deterministic order (Issue #236) ───
   SELECT rv.v_type, rv.v_subject, rv.v_detail FROM ranked_violations rv
   UNION ALL
-  SELECT rov.v_type, rov.v_subject, rov.v_detail FROM role_only_violations rov;
+  SELECT rov.v_type, rov.v_subject, rov.v_detail FROM role_only_violations rov
+  ORDER BY 2, 1, 3;
 END;
 $$;

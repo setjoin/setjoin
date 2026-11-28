@@ -1130,6 +1130,7 @@ fn updates(c: &mut Case, action: &str, label: &str, user: i64) {
     }
     if action == "updates-push" {
         c.channels = vec!["admin:alert", "update_available"];
+        c.cleanup.push("DELETE FROM work_items WHERE kind='updates.push_notify'; DELETE FROM notify_intents WHERE channel='work' AND payload='updates.push_notify'".into());
         let same = |t: &str| t.to_string();
         c.body = match label {
             "bad-json" => same("{\"device_ids\":"),
