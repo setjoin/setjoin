@@ -733,6 +733,11 @@ impl AuthServer {
             return boxed(|| self.rp_link_complete(req)).await;
         }
         if matches!(req.method(), &Method::GET | &Method::HEAD)
+            && req.uri().path() == "/auth/oidc/providers"
+        {
+            return self.rp_providers(req);
+        }
+        if matches!(req.method(), &Method::GET | &Method::HEAD)
             && req.uri().path() == "/auth/oidc/login"
         {
             return boxed(|| self.rp_login(req)).await;
@@ -793,11 +798,9 @@ impl AuthServer {
         }
         if req.uri().path() == "/.well-known/openid-configuration" {
             return if self.config.oidc_enabled {
-                let text = if req.method() == Method::GET {
-                    setjoin_identity::oidc::discovery(&self.config.oidc_hostname)
-                } else {
-                    setjoin_identity::oidc::discovery_unwrapped(&self.config.oidc_hostname)
-                };
+                // #306: serve the canonical discovery document for GET, HEAD, and POST
+                // instead of advertising unsupported implicit/jwt-bearer/device capabilities.
+                let text = setjoin_identity::oidc::discovery(&self.config.oidc_hostname);
                 let mut reply = Response::builder()
                     .header("content-type", "application/json")
                     .header("vary", "Origin");
@@ -1073,15 +1076,16 @@ impl AuthServer {
                         .and_then(|v| v.to_str().ok())
                         .filter(|s| !s.is_empty())
                         .unwrap_or("localhost");
-                    Self::wire_json(
-                        200,
-                        setjoin_identity::issuance::version(
-                            &self.auth_db,
-                            req.uri().query().unwrap_or(""),
-                            host,
-                        )
-                        .await,
+                    match setjoin_identity::issuance::version(
+                        &self.auth_db,
+                        req.uri().query().unwrap_or(""),
+                        host,
                     )
+                    .await
+                    {
+                        Ok(body) => Self::wire_json(200, body),
+                        Err(_) => Self::failure(500, "version check failed", &path),
+                    }
                 }
                 "/.well-known/setjoin" => {
                     let host = req

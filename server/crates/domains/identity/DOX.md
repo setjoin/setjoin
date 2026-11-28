@@ -42,12 +42,10 @@ invalid, never as zero failures. Tests: `bins/auth/tests/fail_closed.rs`, the `f
 cases in `guest_scope.rs` and `rp_faults.rs`, the `identity_model_*` cases in `rp_faults.rs`,
 `oidc_faults.rs`, and the `fail_closed*` unit modules. Exceptions, all deliberate:
 - Login failure audit: a found row whose user id cannot be decoded is recorded as unresolved (`user_not_found`, NULL user); the reply is the same 401 as any failed login.
-- Issuance: an unreadable client-version row answers `up_to_date` and an unreadable introspection row
-  answers `{"active":false}`; neither grants access.
+- Issuance: an unreadable introspection row answers `{"active":false}` (neither grants access); `GET /api/v1/version` fails closed (`500`) on query/decode errors (#277).
 - WebAuthn login-begin sends every account-lookup failure to the decoy response (anti-enumeration), so a
   distinct reply cannot reveal that an account exists.
-- `webauthn::list` skips an unreadable credential row in the display list only (frozen Go drops
-  late row errors the same way).
+- `webauthn::list` fails closed on row-iteration/decode errors (#286).
 - Push delivery skips a device whose row or token result cannot be decoded, and logs it to stderr
   with the error text only. Encrypt and send failures are not logged here.
 - Recovery `Principal::resolve` decode failures get the same non-enumerating reply as a refusal,
@@ -102,10 +100,7 @@ failures separately. Guest completion itself stays with #406.
 
 `issuance` owns frozen authserver discovery/version projections. Ordered struct
 fields differ from sorted Go maps; HTML escaping and transport newline remain
-byte significant. Public reads use no user identity. Version publication queries
-the existing `client_versions` table; its absence/error is Go's `up_to_date`
-fallback. The oracle creates and removes a legacy-table fixture for published
-versions without changing the canonical schema.
+byte significant. Public reads use no user identity. Version publication queries `client_versions` and fails closed (`500`) on query/decode errors (#277). WebPush device registration (`POST /auth/device/register`) requires an HTTPS endpoint and deduplicates identical subscriptions via `rust_identity_webpush_register` (#277). The oracle creates and removes a legacy-table fixture for published versions without changing the canonical schema.
 
 `issuance::ClientProof` seals internal-key or verified OAuth-client authority.
 Introspection reads only after this proof and possession of the token string;

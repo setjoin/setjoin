@@ -63,6 +63,17 @@
 	// CA-3b: cert-hint for failed-cert login banner (non-blocking, fail-open).
 	let certStatus = $state<'' | 'expired' | 'untrusted' | 'no_match'>('');
 
+	// #331: configured OIDC providers for SSO buttons (fail-open to empty list).
+	let oidcProviders = $state<Array<{ name: string }>>([]);
+
+	function oidcLoginHref(name: string): string {
+		const params = new URLSearchParams({ provider: name });
+		if (oidcOPContinuation) {
+			params.set('return_to', oidcOPContinuation);
+		}
+		return `/auth/oidc/login?${params.toString()}`;
+	}
+
 	onMount(async () => {
 		// Branding fetch only — wordmark theme sync is CSS-driven
 		try {
@@ -82,6 +93,19 @@
 			const s = cd.cert_status ?? '';
 			if (s === 'expired' || s === 'untrusted' || s === 'no_match') certStatus = s;
 		} catch { /* not critical — omit banner */ }
+
+		// #331: discover configured OIDC providers so each SSO button targets ?provider=<name>.
+		try {
+			const pr = await fetch('/auth/oidc/providers');
+			if (pr.ok) {
+				const pd = await pr.json() as { providers?: Array<{ name?: unknown }> };
+				if (Array.isArray(pd.providers)) {
+					oidcProviders = pd.providers
+						.filter((p): p is { name: string } => typeof p?.name === 'string' && p.name.trim().length > 0)
+						.map((p) => ({ name: p.name }));
+				}
+			}
+		} catch { /* fail-open — omit OIDC buttons when unavailable */ }
 	});
 
 	let forceChange = $state(false);
@@ -549,7 +573,11 @@
 							<div class="sj-login-sso-divider"><span>{t('login.sso_divider')}</span></div>
 							<div class="sj-login-sso-buttons">
 								<a class="sj-login-sso-btn" href="/auth/saml/default/login">{t('login.sso_saml')}</a>
-								<a class="sj-login-sso-btn" href="/auth/oidc/login">{t('login.sso_oidc')}</a>
+								{#each oidcProviders as provider (provider.name)}
+									<a class="sj-login-sso-btn" href={oidcLoginHref(provider.name)}>
+										{oidcProviders.length === 1 ? t('login.sso_oidc') : `${t('login.sso_oidc')} · ${provider.name}`}
+									</a>
+								{/each}
 							</div>
 						</div>
 					{/if}

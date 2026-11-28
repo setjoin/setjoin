@@ -365,7 +365,9 @@ BEGIN
         ('public.search_leader_release(text,bigint)'),
         ('public.search_leader_current()'),
         ('public.search_purge_enqueue(text,bigint,bigint,timestamptz,bigint)'),
-        ('public.search_purge_evict_trg_fn()')
+        ('public.search_purge_evict_trg_fn()'),
+        -- #299 (V302): webauthn_login_replays retention pruner stays strictly worker-only.
+        ('public.rust_identity_webauthn_replays_prune(integer)')
       ) AS exact_worker(signature)
      WHERE to_regprocedure(signature) IS NOT NULL
   LOOP

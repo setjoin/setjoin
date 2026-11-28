@@ -130,13 +130,42 @@ impl<'a> openidconnect::AsyncHttpClient<'a> for Transport {
         self.capped(request)
     }
 }
-#[derive(Clone, Default, Deserialize, serde::Serialize)]
-#[serde(default)]
+#[derive(Clone, Default, serde::Serialize)]
 pub struct Mapping {
     pub idp_group: String,
     pub distribution_group_id: Option<i64>,
     pub admin_role: Option<String>,
     pub department_id: Option<i64>,
+}
+impl<'de> Deserialize<'de> for Mapping {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use crate::saml::{ConfigType, GoConfig};
+        use serde::de::DeserializeSeed;
+        let fields = GoConfig(&[
+            ("idp_group", ConfigType::Text),
+            ("distribution_group_id", ConfigType::Integer),
+            ("admin_role", ConfigType::Text),
+            ("department_id", ConfigType::Integer),
+        ])
+        .deserialize(d)?;
+        Ok(Self {
+            idp_group: fields
+                .get("idp_group")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            distribution_group_id: fields
+                .get("distribution_group_id")
+                .and_then(serde_json::Value::as_i64),
+            admin_role: fields
+                .get("admin_role")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+            department_id: fields
+                .get("department_id")
+                .and_then(serde_json::Value::as_i64),
+        })
+    }
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -307,6 +336,12 @@ impl Registry {
     pub fn provider(&self, name: &str) -> Option<Arc<Provider>> {
         self.providers.get(name)
     }
+    pub fn provider_names(&self) -> Vec<String> {
+        self.providers.keys()
+    }
+    pub fn single_provider(&self) -> Option<Arc<Provider>> {
+        self.providers.single()
+    }
     /// Reload the registry. A watched registry requires a complete, live snapshot.
     pub fn reload(&self) -> impl Future<Output = Result<(), String>> + '_ {
         self.providers.reload(self.load_providers())
@@ -447,6 +482,28 @@ fn decode_secret(raw: &str) -> Option<Vec<u8>> {
         .decode(&clean)
         .or_else(|_| standard.decode(&clean))
         .ok()
+}
+
+/// Strict same-origin return path allowlist for post-SSO browser redirects (#331).
+pub fn safe_return_to(raw: &str) -> Option<String> {
+    if raw.is_empty()
+        || raw.len() > 512
+        || !raw.starts_with('/')
+        || raw.starts_with("//")
+        || raw.contains('\\')
+        || raw.bytes().any(|b| !(0x20..0x7f).contains(&b))
+    {
+        return None;
+    }
+    let base = url::Url::parse("https://setjoin.invalid").ok()?;
+    let joined = base.join(raw).ok()?;
+    if joined.origin() != base.origin() {
+        return None;
+    }
+    if joined.path().starts_with("/auth/oidc/") && joined.path() != "/auth/oidc/op/complete" {
+        return None;
+    }
+    Some(raw.to_owned())
 }
 
 /// RFC7636 grammar, before any provider lookup or network request (frozen Go).
@@ -618,5 +675,53 @@ impl Provider {
             raw,
             email_verified: claims.email_verified().unwrap_or(false),
         })
+    }
+}
+
+#[cfg(test)]
+mod wave5b_tests {
+    use super::*;
+
+    #[test]
+    fn mapping_decoder_is_case_insensitive_like_go() {
+        let m: Mapping = serde_json::from_str(
+            r#"{"IDP_GROUP":"Engineering","DiStRiBuTiOn_GrOuP_iD":42,"AdMiN_rOlE":"auditor","DePaRtMeNt_Id":7,"unknown_extra":{"nested":[1,2]}}"#,
+        )
+        .unwrap();
+        assert_eq!(m.idp_group, "Engineering");
+        assert_eq!(m.distribution_group_id, Some(42));
+        assert_eq!(m.admin_role.as_deref(), Some("auditor"));
+        assert_eq!(m.department_id, Some(7));
+
+        let null_fields: Mapping = serde_json::from_str(
+            r#"{"IDP_GROUP":"ops","ADMIN_ROLE":null,"DEPARTMENT_ID":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null_fields.idp_group, "ops");
+        assert_eq!(null_fields.admin_role, None);
+        assert_eq!(null_fields.department_id, None);
+    }
+
+    #[test]
+    fn safe_return_to_enforces_same_origin_allowlist() {
+        assert_eq!(safe_return_to("/apps").as_deref(), Some("/apps"));
+        assert_eq!(safe_return_to("/mail?tab=inbox").as_deref(), Some("/mail?tab=inbox"));
+        assert_eq!(
+            safe_return_to("/auth/oidc/op/complete?id=abc123").as_deref(),
+            Some("/auth/oidc/op/complete?id=abc123")
+        );
+        for rejected in [
+            "",
+            "https://evil.example/apps",
+            "//evil.example/apps",
+            "/\\evil.example",
+            "/apps\r\nSet-Cookie: x=1",
+            "/apps/\u{00e9}",
+            "/auth/oidc/login?provider=a",
+            "/auth/oidc/callback?code=1",
+            &format!("/{}", "a".repeat(600)),
+        ] {
+            assert_eq!(safe_return_to(rejected), None, "must reject {rejected:?}");
+        }
     }
 }

@@ -106,7 +106,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         c.execute("INSERT INTO webauthn_ceremonies(challenge_hash,user_id,kind,operation,target_ref,session_jti,token_scope,expires_at) VALUES($1,$2,'registration','webauthn.register',$1,'idmfa2-commit','session',now()+interval '5 minutes')",&[&challenge_hash,&a.user]).await.unwrap();
     }
     let codec = CookieCipher::new(f["secret"].as_str().unwrap().as_bytes());
-    let mut session = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(&handle),"expires":"0001-01-01T00:00:00Z"});
+    let mut session = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(&handle),"expires":"2099-01-01T00:00:00Z"});
     let (method, path, payload, operation) = match kind {
         "name" => (
             "PUT",

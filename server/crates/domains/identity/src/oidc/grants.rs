@@ -262,6 +262,12 @@ pub async fn code_exchange(
         if get("code_verifier").is_empty() {
             return Err(OAuthError::new("invalid_request", "code_verifier required"));
         }
+        if request.challenge_method != "S256" {
+            return Err(OAuthError::new(
+                "invalid_grant",
+                "unsupported code_challenge_method",
+            ));
+        }
         use subtle::ConstantTimeEq;
         let expected = B64.encode(Sha256::digest(get("code_verifier").as_bytes()));
         if !bool::from(expected.as_bytes().ct_eq(request.challenge.as_bytes())) {
@@ -318,6 +324,8 @@ async fn mint_fresh(
     let subject = user.to_string();
     let id = random_hex(16)?;
     let expiry = SystemTime::now() + Duration::from_secs(300);
+    let auth_time = (unix(request.auth_time) > 0).then_some(request.auth_time);
+    let acr = (!request.acr.is_empty()).then_some(request.acr.as_str());
     write(
         exec,
         user,
@@ -330,6 +338,9 @@ async fn mint_fresh(
             (&subject, Type::TEXT),
             (&request.scopes, Type::TEXT_ARRAY),
             (&expiry, Type::TIMESTAMPTZ),
+            (&auth_time, Type::TIMESTAMPTZ),
+            (&acr, Type::TEXT),
+            (&request.amr, Type::TEXT_ARRAY),
         ],
         |_| Ok(()),
         "create access token",
@@ -503,6 +514,9 @@ pub async fn refresh_exchange(
         r.try_get(4).map_err(|_| bad())?,
         r.try_get(5).map_err(|_| bad())?,
     );
+    let auth_time: Option<SystemTime> = r.try_get(6).map_err(|_| bad())?;
+    let acr: String = r.try_get(7).map_err(|_| bad())?;
+    let amr: Vec<String> = r.try_get(8).map_err(|_| bad())?;
     if owner_client != client.id {
         return Err(OAuthError::new("invalid_grant", ""));
     }
@@ -537,8 +551,7 @@ pub async fn refresh_exchange(
         }
         scopes = requested;
     }
-    // Go stores no authentication context on the refresh anchor. Preserve its
-    // aal1/pwd fallback and absent auth_time/nonce rather than inventing one.
+    // Preserve the original authentication context (auth_time, acr, amr) across refresh (#306).
     let request = Authorization {
         id,
         client: owner_client,
@@ -546,12 +559,16 @@ pub async fn refresh_exchange(
         state: String::new(),
         nonce: String::new(),
         challenge: String::new(),
+        challenge_method: String::new(),
         scopes,
         user: Some(user),
         done: false,
-        auth_time: UNIX_EPOCH,
-        acr: String::new(),
-        amr: Vec::new(),
+        auth_time: auth_time.unwrap_or(UNIX_EPOCH),
+        acr,
+        amr,
+        prompt: String::new(),
+        max_age: None,
+        created_at: UNIX_EPOCH,
     };
     // #523: every refresh redemption spends the presented token, narrowed scope
     // included; its access row joins the family. (Go minted without rotating.)

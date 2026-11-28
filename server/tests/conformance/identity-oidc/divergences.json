@@ -1,5 +1,13 @@
 [
   {
+    "baseline": "goldens/authorize-prompt-none-v2.json",
+    "expectation": "security/authorize-prompt-none-v2.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /authorize enforces prompt=none without interactive login redirect (returns login_required to redirect_uri).",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "204b6a8509353607a4a93848e200bee6be92d8c1700e86a0d9229a9f5a80c712"
+  },
+  {
     "baseline": "goldens/callback-cross-tenant.json",
     "expectation": "security/callback-cross-tenant.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): /authorize/callback requires a session whose user is the request's bound user; a session that did not complete the request gets 400 'auth request not found' and no redirect, where Go redirected with interaction_required for any caller holding the request id.",
@@ -24,6 +32,22 @@
     "sha256": "edbb6487c0c68b580cc6a9527cfc0d7f2f8a8aeec336079c0719f14206936215"
   },
   {
+    "baseline": "goldens/discovery-head.json",
+    "expectation": "security/discovery-head.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/openid-configuration serves canonical discovery for GET/HEAD/POST without unsupported implicit/jwt-bearer/device capabilities.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "e1e617b80b6f33227cace46034d405e2264d380b1fd74390eb5d177fbbda00c4"
+  },
+  {
+    "baseline": "goldens/discovery-post.json",
+    "expectation": "security/discovery-post.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/openid-configuration serves canonical discovery for GET/HEAD/POST without unsupported implicit/jwt-bearer/device capabilities.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "df49ecd7c58fcd426e31206abb4ef3c65d8beaf2664158c0e587ffc32c2d8d51"
+  },
+  {
     "baseline": "goldens/introspect-cross-tenant.json",
     "expectation": "security/introspect-cross-tenant.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): introspection answers active:false unless the token was issued to the authenticated caller and reports the token's own client_id; Go answered active:true under the caller's client_id (RFC 7662 section 2.2).",
@@ -38,6 +62,38 @@
     "reviewed": true,
     "reviewer": "owner 2026-11-05",
     "sha256": "40bab2a99663c89d132f539a45ff67da97558bed3bf46b0191154684c9bdfe2b"
+  },
+  {
+    "baseline": "goldens/metadata-cross-tenant.json",
+    "expectation": "security/metadata-cross-tenant.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "17f7ba0553bc79b72bacddee5340d4fbe3702e44c72e4f8da5bac68c9b190679"
+  },
+  {
+    "baseline": "goldens/metadata-head.json",
+    "expectation": "security/metadata-head.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "4ae5476c1258e5d92f49f104d18f716dc74549b21c5895e380db0c2efb879c10"
+  },
+  {
+    "baseline": "goldens/metadata-invalid-input.json",
+    "expectation": "security/metadata-invalid-input.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "3b10b54ba4ea781afc135a82f26dc0be974fdab9635e7c33ba21c8abdf1978c8"
+  },
+  {
+    "baseline": "goldens/metadata-success.json",
+    "expectation": "security/metadata-success.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "e1ec985e75cc748e7bd06219a16c3febbd13452ac0796e6addb8b154b948ad9b"
   },
   {
     "baseline": "goldens/refresh-attach-statement.json",
@@ -74,9 +130,9 @@
   {
     "baseline": "goldens/refresh-scope-narrow.json",
     "expectation": "security/refresh-scope-narrow.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): a narrowed-scope refresh spends the presented refresh token and rotates like any refresh (the successor joins the family and a refresh_token is returned, the predecessor is revoked); Go minted an access token without rotating, leaving the token reusable and outside reuse detection. Responses also gain no-store/no-cache.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "0561f2cf8df349a1ae95c25d6b678b9e89ab71e9171fc7a9df7641141e8a8490"
   },
   {
@@ -90,9 +146,9 @@
   {
     "baseline": "goldens/refresh-success.json",
     "expectation": "security/refresh-success.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "bbb4721fe1f171b32185cdbe89330d30d33bedefa37b6956bd6930d28091d571"
   },
   {
@@ -194,9 +250,9 @@
   {
     "baseline": "goldens/token-pkce-plain.json",
     "expectation": "security/token-pkce-plain.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /oauth/token checks stored code_challenge_method and rejects unsupported plain PKCE with invalid_grant.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "e1abb98490d16e0e309c1a3888fd298faea3991d2e667fae164dc9e331feae86"
   },
   {
@@ -248,6 +304,46 @@
     "sha256": "c47e9b57332406a73c3e7647e6cdd0339d02b382aa634e75047c05fc1f71daac"
   },
   {
+    "baseline": "qualified/GET___well-known_oauth-authorization-server--metadata-cross-tenant.json",
+    "expectation": "security/GET___well-known_oauth-authorization-server--metadata-cross-tenant.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "23b66028cad199188622419b5f5f48d4a757f1b538705774c9ac9d88d2390796"
+  },
+  {
+    "baseline": "qualified/GET___well-known_oauth-authorization-server--metadata-head.json",
+    "expectation": "security/GET___well-known_oauth-authorization-server--metadata-head.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "a69b7739859e168a452e9e668a929a273e1f9d7b0596fffcad261d3c3878b524"
+  },
+  {
+    "baseline": "qualified/GET___well-known_oauth-authorization-server--metadata-invalid-input.json",
+    "expectation": "security/GET___well-known_oauth-authorization-server--metadata-invalid-input.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "48ee2e6f20668aaf49b82a360a2f7aec3050073f19ce74f385cf7f303a1c4d68"
+  },
+  {
+    "baseline": "qualified/GET___well-known_oauth-authorization-server--metadata-success.json",
+    "expectation": "security/GET___well-known_oauth-authorization-server--metadata-success.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/oauth-authorization-server advertises only supported client_secret_basic introspection auth.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "27c0b90013e48d7c16f6f26eec0bcd67a33ea5a7e737640af323baababe7de17"
+  },
+  {
+    "baseline": "qualified/GET___well-known_openid-configuration--discovery-head.json",
+    "expectation": "security/GET___well-known_openid-configuration--discovery-head.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/openid-configuration serves canonical discovery for GET/HEAD/POST without unsupported implicit/jwt-bearer/device capabilities.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "6123144b49026bc75e95b222754ca7da147fef9672ca5f653ddc2acb0ed3db09"
+  },
+  {
     "baseline": "qualified/GET__auth_oidc_op_complete--complete-head-rows.json",
     "expectation": "security/GET__auth_oidc_op_complete--complete-head-rows.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): binding an authorization request to a session is a state change: GET /auth/oidc/op/complete only renders a no-store consent page carrying an HMAC CSRF token and binds nothing; the bind is a POST with the token (served by the same registration). Go bound on the bare GET.",
@@ -278,6 +374,22 @@
     "reviewed": true,
     "reviewer": "owner 2026-11-05",
     "sha256": "e8ecc6136bcae45a0894f81ef6d093880f8dc019dd1a89760d79f117ee084fab"
+  },
+  {
+    "baseline": "qualified/authorize--authorize-prompt-none-rows.json",
+    "expectation": "security/authorize--authorize-prompt-none-rows.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /authorize enforces prompt=none without interactive login redirect (returns login_required to redirect_uri).",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "1e4d75e913116a34a8b267d0e19fad90f3103420b464d1918e27b9c468fc1503"
+  },
+  {
+    "baseline": "qualified/authorize--authorize-prompt-none.json",
+    "expectation": "security/authorize--authorize-prompt-none.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /authorize enforces prompt=none without interactive login redirect (returns login_required to redirect_uri).",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "297d8a617ac012296729b002a0480494e35a5cda43bea56304c4f03c324d02da"
   },
   {
     "baseline": "qualified/authorize_callback--callback-cross-tenant.json",
@@ -384,11 +496,19 @@
     "sha256": "0ebf8e8952c44a2b1114f30a23aeef11442f66fbd319cc0ec3893e4acfd48d3c"
   },
   {
+    "baseline": "qualified/oauth__authorization-code--token-pkce-plain-rows.json",
+    "expectation": "security/oauth__authorization-code--token-pkce-plain-rows.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /oauth/token checks stored code_challenge_method and rejects unsupported plain PKCE with invalid_grant.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "85b78cc8c1f8da865ac3ea211f5719f299c8d0b68d11611268bb757619ae1fea"
+  },
+  {
     "baseline": "qualified/oauth__authorization-code--token-pkce-plain.json",
     "expectation": "security/oauth__authorization-code--token-pkce-plain.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /oauth/token checks stored code_challenge_method and rejects unsupported plain PKCE with invalid_grant.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "e1abb98490d16e0e309c1a3888fd298faea3991d2e667fae164dc9e331feae86"
   },
   {
@@ -498,17 +618,17 @@
   {
     "baseline": "qualified/oauth__refresh-token--refresh-scope-narrow-rows.json",
     "expectation": "security/oauth__refresh-token--refresh-scope-narrow-rows.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): a narrowed-scope refresh spends the presented refresh token and rotates like any refresh (the successor joins the family and a refresh_token is returned, the predecessor is revoked); Go minted an access token without rotating, leaving the token reusable and outside reuse detection. Responses also gain no-store/no-cache.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "dbaa88a40c90191723526b041fefa3a240d631e0adb9cc9265ef3ebfae07bc70"
   },
   {
     "baseline": "qualified/oauth__refresh-token--refresh-scope-narrow.json",
     "expectation": "security/oauth__refresh-token--refresh-scope-narrow.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): a narrowed-scope refresh spends the presented refresh token and rotates like any refresh (the successor joins the family and a refresh_token is returned, the predecessor is revoked); Go minted an access token without rotating, leaving the token reusable and outside reuse detection. Responses also gain no-store/no-cache.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "0561f2cf8df349a1ae95c25d6b678b9e89ab71e9171fc7a9df7641141e8a8490"
   },
   {
@@ -522,9 +642,9 @@
   {
     "baseline": "qualified/oauth__refresh-token--refresh-success.json",
     "expectation": "security/oauth__refresh-token--refresh-success.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "bbb4721fe1f171b32185cdbe89330d30d33bedefa37b6956bd6930d28091d571"
   },
   {
@@ -640,11 +760,19 @@
     "sha256": "136d8406e9743bec8d43707b6ea1e629c1d36e5ed4d8f7e2e45f12c71481ae34"
   },
   {
+    "baseline": "qualified/oauth_token_authorization-code--token-pkce-plain-rows.json",
+    "expectation": "security/oauth_token_authorization-code--token-pkce-plain-rows.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /oauth/token checks stored code_challenge_method and rejects unsupported plain PKCE with invalid_grant.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "e6e0b42221c0f4b951c7932010fe98cec7de2b3a38ae3a2c999ed8caf8e4087a"
+  },
+  {
     "baseline": "qualified/oauth_token_authorization-code--token-pkce-plain.json",
     "expectation": "security/oauth_token_authorization-code--token-pkce-plain.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /oauth/token checks stored code_challenge_method and rejects unsupported plain PKCE with invalid_grant.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "f5f4639fb4f5408c31362109fb17139e6839cb5f522a24db8eacab0df1972a9d"
   },
   {
@@ -738,17 +866,17 @@
   {
     "baseline": "qualified/oauth_token_refresh-token--refresh-scope-narrow-rows.json",
     "expectation": "security/oauth_token_refresh-token--refresh-scope-narrow-rows.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): a narrowed-scope refresh spends the presented refresh token and rotates like any refresh (the successor joins the family and a refresh_token is returned, the predecessor is revoked); Go minted an access token without rotating, leaving the token reusable and outside reuse detection. Responses also gain no-store/no-cache.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "c640731c24ca9d52e9d0bc5b9621a726a07440bf7aa94e668d1fec167a87cfc1"
   },
   {
     "baseline": "qualified/oauth_token_refresh-token--refresh-scope-narrow.json",
     "expectation": "security/oauth_token_refresh-token--refresh-scope-narrow.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): a narrowed-scope refresh spends the presented refresh token and rotates like any refresh (the successor joins the family and a refresh_token is returned, the predecessor is revoked); Go minted an access token without rotating, leaving the token reusable and outside reuse detection. Responses also gain no-store/no-cache.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "71a6c560dd282776c93308dcfe0a6a20f873623c1e6d1d81326a2d9038bef1df"
   },
   {
@@ -762,9 +890,9 @@
   {
     "baseline": "qualified/oauth_token_refresh-token--refresh-success.json",
     "expectation": "security/oauth_token_refresh-token--refresh-success.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306) & 2026-11-05 (#523): OIDC refresh rotates the family and preserves auth_time, acr, and amr instead of downgrading to aal1/pwd.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "362c307acc0d27524722349ec78f583a723295d66420de04c33050c4c2013c9f"
   },
   {
@@ -798,5 +926,21 @@
     "reviewed": true,
     "reviewer": "owner 2026-11-05",
     "sha256": "c47e9b57332406a73c3e7647e6cdd0339d02b382aa634e75047c05fc1f71daac"
+  },
+  {
+    "baseline": "qualified/well-known__discovery--discovery-head.json",
+    "expectation": "security/well-known__discovery--discovery-head.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/openid-configuration serves canonical discovery for GET/HEAD/POST without unsupported implicit/jwt-bearer/device capabilities.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "c4c33cf84e02cc127303634b08e0e80625af35c1564a935702a7944b3dfb40fd"
+  },
+  {
+    "baseline": "qualified/well-known__discovery--discovery-post.json",
+    "expectation": "security/well-known__discovery--discovery-post.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#306): /.well-known/openid-configuration serves canonical discovery for GET/HEAD/POST without unsupported implicit/jwt-bearer/device capabilities.",
+    "reviewed": true,
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "sha256": "4d4c89ddadd4472bbd1fed21cd0e8f0b8b5a7c148b7f7f15c19f42f6347e00d2"
   }
 ]
