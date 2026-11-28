@@ -15,6 +15,11 @@ tested by `bins/gateway/tests/secfix11.rs` and rejected-mutant proven by
 | Rollback floor | per-slug floor in `<store dir>.floor` (JSON, beside the store so the served directory and its snapshots are unchanged), written atomically before an upload becomes visible, max-merged with surviving sidecars at load, never lowered by pruning; an unreadable floor file disables the store | `airgap-floor-sidecar-only` |
 
 Goldens pinned in `platform/divergences.json` (expectations under `platform/security/`): the
-four `*-scoped` deploy/airgap routes with row effects, and the five storage read `*-scoped`
-cases. The oracle's scoped deploy cases observe the process through an org-wide probe user.
+four `*-scoped` deploy/airgap routes with row effects, the five storage read `*-scoped`
+cases, and post-Go fixes (#323: `deploy` persists `"ok"` as `"done"`, strips `:port`
+for PG hosts, uses each standby's credentials, validates stage 6 replication/recovery
+output, sanitizes invalid UTF-8 before persisting failed steps; `airgap` rejects
+backslashes on upload and backs up/restores previous bundle on sidecar failure;
+`recovery` returns a single 400 problem on invalid idempotency and `"access denied"`
+for BZ003). The oracle's scoped deploy cases observe the process through an org-wide probe user.
 Cases that run the wizard delete `deploy_remote_fence` before and after (the fence is durable).

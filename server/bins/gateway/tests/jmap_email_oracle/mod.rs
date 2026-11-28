@@ -218,6 +218,19 @@ pub async fn run(db: &Db, case: &str, mutation: Mutation) -> Result<(), BoxError
         .batch_execute("SELECT setval('imap_modseq_seq',1,false)")
         .await?;
     let mut fx = cases::fixture(&owner, &spec).await?;
+    // #259: `submission-recall` seeds an Inbox-only message, which now legitimately returns
+    // 404 notFound. For the recall notify/audit mutant tests (`NoNotify` / `NoRecallAudit`),
+    // tag the source message Sent so the recall succeeds and removing notify or audit is caught.
+    if spec.case == "submission-recall"
+        && matches!(mutation, Mutation::NoNotify | Mutation::NoRecallAudit)
+    {
+        owner
+            .query_typed(
+                "UPDATE messages SET folder_id = get_tag_id('Sent', mailbox_id) WHERE mailbox_id = $1 AND id = $2",
+                &[(&fx.a.mailbox, Type::INT8), (&fx.a.inbox_only, Type::INT8)],
+            )
+            .await?;
+    }
     let mut mutant_schema = None;
     let result = match mutant_database(db, &owner, mutation).await {
         Ok(Some((mutant, schema))) => {
@@ -1552,8 +1565,11 @@ async fn execute(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/conformance/jmap/divergences.json"),
         )?)?;
-        // An owner-approved security fix pins the golden and compares the reviewed expectation.
-        let mut expected_observation = if common::is_pinned(&path) {
+        // An owner-approved security fix or post-Go fix pins the golden and compares the reviewed expectation.
+        // Recall notify/audit mutant runs seed a Sent copy and compare against the baseline where notify + audit exist.
+        let use_baseline_for_recall_mutant = spec.case == "submission-recall"
+            && matches!(mutation, Mutation::NoNotify | Mutation::NoRecallAudit);
+        let mut expected_observation = if !use_baseline_for_recall_mutant && common::is_pinned(&path) {
             common::golden_doc(&path, "observation", &observed)["observation"].clone()
         } else {
             document["observation"].clone()
@@ -1589,7 +1605,7 @@ async fn execute(
                         .into(),
                 );
             }
-            let mut expected_effects = if common::is_pinned(&row_path) {
+            let expected_effects = if !use_baseline_for_recall_mutant && common::is_pinned(&row_path) {
                 common::golden_doc(&row_path, "effects", &row_effects)["effects"].clone()
             } else {
                 row_document["effects"].clone()

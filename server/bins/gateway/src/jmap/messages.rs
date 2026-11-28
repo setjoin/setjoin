@@ -583,19 +583,17 @@ impl<K: KeySource> JmapCommands<K> {
                 return crate::mailboxes::unknown_outcome(operation, ctx, rid)
             }
             CommandOutcome::Committed(()) => {}
-            // Go logs and answers 200 when its audit or block write fails.
-            CommandOutcome::RolledBack(_) => {}
+            // #310: do not report 200 "unsubscribed" when audit/sender-block write fails.
+            CommandOutcome::RolledBack(_) => {
+                return crate::mailboxes::bare(500, "failed to record unsubscribe", ctx, rid);
+            }
         }
-        let mut response = reply::response(
+        // #310: preserve application/json Content-Type from reply::response.
+        reply::response(
             "{\"status\":\"unsubscribed\"}\n".into(),
             ctx.identity.proto,
             a.request_id.clone(),
-        );
-        // Go writes this reply without a Content-Type, so the server sniffs text.
-        response
-            .headers_mut()
-            .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-        response
+        )
     }
 
     fn unsubscribe_client(&self) -> reqwest::Client {

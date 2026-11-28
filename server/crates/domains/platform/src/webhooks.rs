@@ -365,4 +365,13 @@ mod tests {
             Ok(())
         );
     }
+
+    #[test]
+    fn control_character_and_html_escaping_matches_go() {
+        let encoded = done(gs("\x00\x08\t\n\x0c\r\x1f\"\\<>&\u{2028}\u{2029}"));
+        assert_eq!(
+            encoded,
+            "\"\\u0000\\u0008\\t\\n\\u000c\\r\\u001f\\\"\\\\\\u003c\\u003e\\u0026\\u2028\\u2029\"\n"
+        );
+    }
 }

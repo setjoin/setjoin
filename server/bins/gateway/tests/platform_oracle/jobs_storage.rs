@@ -646,13 +646,20 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let legacy_location=action=="storage-migration-start"&&label=="success";
         let (release,waiting)=(source_release.clone(),source_waiting.clone());
         let(peer_wire,peer_errors,peer_capture)=(wire.clone(),wire_errors.clone(),capture.clone());
+        let uploaded: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let s3=common::fake_upstream(move |mut r| {
             let(peer_wire,peer_errors,peer_capture)=(peer_wire.clone(),peer_errors.clone(),peer_capture.clone());
             let(release,waiting)=(release.clone(),waiting.clone());
+            let uploaded=uploaded.clone();
             async move {
+            use http_body_util::BodyExt as _;
+            let bytes = if r.method() == hyper::Method::PUT {
+                r.body_mut().collect().await.unwrap().to_bytes()
+            } else {
+                bytes::Bytes::new()
+            };
             if peer_capture.load(std::sync::atomic::Ordering::SeqCst)&&!r.uri().query().unwrap_or("").contains("location") {
-                use http_body_util::BodyExt as _;
-                let bytes=r.body_mut().collect().await.unwrap().to_bytes();
                 if oss_scope {
                     let auth=r.headers().get("authorization").and_then(|v|v.to_str().ok()).unwrap_or("");
                     let credential=auth.split_whitespace().flat_map(|s|s.split(',')).find_map(|s|s.strip_prefix("Credential=")).unwrap_or("");
@@ -665,12 +672,32 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
                 } else {match common::s3::observe_list(&r,&bytes) {
                     Ok(signed)=>{
                         let listing=r.uri().query().is_some_and(|q|q.contains("list-type=2"));
-                        let mut entry=json!({"operation":if listing{"list"}else{"get"},"path":r.uri().path().trim_end_matches('/'),"signature_valid":signed["signature_valid"]});
+                        let op = if listing { "list" } else if r.method() == hyper::Method::PUT { "put" } else { "get" };
+                        let mut entry=json!({"operation":op,"path":r.uri().path().trim_end_matches('/'),"signature_valid":signed["signature_valid"]});
                         if aws_scope{entry["credential_scope"]=signed["scope"].clone();}
                         peer_wire.lock().unwrap().push(entry);
                     },
                     Err(error)=>peer_errors.lock().unwrap().push(error),
                 }}
+            }
+            if migration && r.method() == hyper::Method::PUT && r.uri().path().starts_with("/mailblobs/") && r.uri().query() == Some("x-id=PutObject") {
+                uploaded.lock().unwrap().insert(r.uri().path().to_owned(), bytes.to_vec());
+                return Response::builder().status(200).header("etag", "\"uploaded\"").body(common::full("")).unwrap();
+            }
+            if migration && r.method() == hyper::Method::GET && r.uri().path().starts_with("/mailblobs/") && r.uri().query() == Some("x-id=GetObject") {
+                if let Some(stored) = uploaded.lock().unwrap().get(r.uri().path()).cloned() {
+                    return Response::builder()
+                        .header("last-modified", "Thu, 01 Oct 2026 00:00:00 GMT")
+                        .header("content-type", "application/octet-stream")
+                        .header("content-length", stored.len().to_string())
+                        .body(common::full(stored))
+                        .unwrap();
+                }
+                return Response::builder()
+                    .status(404)
+                    .header("content-type", "application/xml")
+                    .body(common::full("<Error><Code>NoSuchKey</Code></Error>"))
+                    .unwrap();
             }
             if migration && r.method()==hyper::Method::GET && r.uri().path().starts_with("/mailblobs/") && (legacy_location || r.uri().query().unwrap_or("").is_empty()) {
                 if live_cancel && !list_error {

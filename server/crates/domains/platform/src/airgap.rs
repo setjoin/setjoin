@@ -320,7 +320,8 @@ impl Store {
             return Err(failed(400, "signed offline target metadata is required"));
         }
         let (filename, bytes) = file.ok_or_else(|| failed(400, "file is required"))?;
-        // filepath.Base on Unix; backslash is intentionally not a separator here.
+        // #323: reject backslash and path-traversal filenames at upload time so
+        // bundles cannot vanish on restart when load() validates valid_part().
         let trimmed = filename.trim_end_matches('/');
         let safe = if filename.is_empty() {
             "."
@@ -329,7 +330,7 @@ impl Store {
         } else {
             trimmed.rsplit('/').next().unwrap_or(trimmed)
         };
-        if matches!(safe, "." | "..") || safe.contains('/') {
+        if !valid_part(safe) {
             return Err(failed(400, "invalid filename"));
         }
         let mut staged = tempfile::Builder::new()
@@ -427,28 +428,47 @@ impl Store {
         }
         let previous = state.bundles.get(&slug).map(|b| b.bundle.filename.clone());
         let destination = self.dir.join(format!("{slug}_{safe}"));
-        staged.persist(&destination).map_err(internal)?;
-        let publish = (|| -> Result<(), Failure> {
-            let data = marshal_go(&bundle).map_err(internal)?;
-            let mut sidecar = tempfile::Builder::new()
-                .prefix(".airgap-metadata-")
+        // #323: prepare and sync the sidecar BEFORE touching the bundle destination,
+        // and back up any same-filename previous bundle so a failed sidecar publish
+        // never deletes the previously served bundle.
+        let data = marshal_go(&bundle).map_err(internal)?;
+        let mut sidecar = tempfile::Builder::new()
+            .prefix(".airgap-metadata-")
+            .tempfile_in(&self.dir)
+            .map_err(internal)?;
+        sidecar
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o640))
+            .map_err(internal)?;
+        sidecar.write_all(&data).map_err(internal)?;
+        sidecar.as_file().sync_all().map_err(internal)?;
+
+        let replacing_same = previous.as_deref() == Some(safe) && destination.exists();
+        let backup = if replacing_same {
+            let tmp = tempfile::Builder::new()
+                .prefix(".airgap-backup-")
                 .tempfile_in(&self.dir)
                 .map_err(internal)?;
-            sidecar
-                .as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o640))
-                .map_err(internal)?;
-            sidecar.write_all(&data).map_err(internal)?;
-            sidecar.as_file().sync_all().map_err(internal)?;
-            sidecar
-                .persist(self.dir.join(format!("{slug}.json")))
-                .map_err(internal)?;
-            Ok(())
-        })();
-        if let Err(error) = publish {
-            let _ = std::fs::remove_file(destination);
+            let backup_path = tmp.into_temp_path();
+            std::fs::copy(&destination, &backup_path).map_err(internal)?;
+            Some(backup_path)
+        } else {
+            None
+        };
+
+        staged.persist(&destination).map_err(internal)?;
+        if let Err(error) = sidecar
+            .persist(self.dir.join(format!("{slug}.json")))
+            .map_err(internal)
+        {
+            if let Some(backup_path) = backup {
+                let _ = backup_path.persist(&destination);
+            } else {
+                let _ = std::fs::remove_file(&destination);
+            }
             return Err(error);
         }
+        drop(backup);
         state.bundles.insert(
             slug.clone(),
             Admitted {
@@ -492,5 +512,19 @@ impl Store {
     pub fn encode_bundle(bundle: &Bundle) -> String {
         String::from_utf8(marshal_go(bundle).expect("offline update bundle")).expect("JSON UTF8")
             + "\n"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_part_rejects_backslashes_and_traversal() {
+        assert!(valid_part("desktop-2.5.0.tar.gz"));
+        assert!(!valid_part(r"foo\bar.tar.gz"));
+        assert!(!valid_part("../evil.tar.gz"));
+        assert!(!valid_part("a/b.tar.gz"));
+        assert!(!valid_part(""));
     }
 }

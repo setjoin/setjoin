@@ -218,5 +218,347 @@
     "issue": "#542",
     "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::migrate_get_scoped",
     "mutant": "storage-read-scoped-migrate-get"
+  },
+  {
+    "baseline": "goldens/deploy-start-success.json",
+    "sha256": "889e61a8d46190563ade63a13eec0763b03ac07bf022a8b65c90164952ff6a4e",
+    "expectation": "security/deploy-start-success.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists successful step status as 'done' (valid per deployment_steps_status_check) and verifies stage 6 output",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-success-row-effects.json",
+    "sha256": "2ee76953eb98a18966cc6a67f10692acdbc338be72e13b57690b58a5696698d6",
+    "expectation": "security/deploy-start-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists 'done' deployment_steps rows (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-rsa.json",
+    "sha256": "7c645bea08df66887b93121f012a1f8e592b3b3ed6a570380bbf15613c95c672",
+    "expectation": "security/deploy-start-rsa.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists successful step status as 'done' for RSA deployment",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-rsa-row-effects.json",
+    "sha256": "5691c83d40bff7d49f965f5ea404b0d3e9e7c9b2ea59547757edc3ffa7b7524f",
+    "expectation": "security/deploy-start-rsa-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists 'done' deployment_steps rows for RSA deployment (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-host-cert.json",
+    "sha256": "0085da41803feb415ba066e7260ce390339d15793c5821bdb9766c3140b1f087",
+    "expectation": "security/deploy-start-host-cert.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists successful step status as 'done' for host-cert deployment",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-host-cert-row-effects.json",
+    "sha256": "14e6606a5b23f50ff6273b151b58d84b5390bbb3cdc50855f791ab02978ef8e4",
+    "expectation": "security/deploy-start-host-cert-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists 'done' deployment_steps rows for host-cert deployment (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-duplicate-nodes.json",
+    "sha256": "4b536ea99d3ff06d8b219b584f61e8524b6a5dd7b008e8adf3e1dba525c87394",
+    "expectation": "security/deploy-start-duplicate-nodes.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists successful step status as 'done' for duplicate-nodes deployment",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-duplicate-nodes-row-effects.json",
+    "sha256": "a04dfb931a2033d025b16f71af577418ca1ec3ce4f0d6d3f93580cabaef000fe",
+    "expectation": "security/deploy-start-duplicate-nodes-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists 'done' deployment_steps rows for duplicate-nodes deployment (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-invalid-utf8.json",
+    "sha256": "293c9311a08021786397c2228c9b646de2306718a38e6da002f703c8b504006b",
+    "expectation": "security/deploy-start-invalid-utf8.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard sanitizes invalid UTF-8 SSH output so failed steps persist in deployment_steps",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-invalid-utf8-row-effects.json",
+    "sha256": "b2889e863c5e28e46250d90892d8859e497f5c369c77cf6e693bafde2d4b354f",
+    "expectation": "security/deploy-start-invalid-utf8-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists sanitized failed deployment_steps row on invalid UTF-8 output (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-truncated-utf8.json",
+    "sha256": "0a26958ecff8c9d054612d7ccb9501f64913d5c59a362ca6a616781c14672627",
+    "expectation": "security/deploy-start-truncated-utf8.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard sanitizes truncated UTF-8 SSH output so failed steps persist in deployment_steps",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/deploy-start-truncated-utf8-row-effects.json",
+    "sha256": "f33b660d543d7b5e360a80fd352a690874b7efd4eb193cc914cee621e4989595",
+    "expectation": "security/deploy-start-truncated-utf8-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#323): deploy wizard persists sanitized failed deployment_steps row on truncated UTF-8 output (row effects)",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-dr-start-list-error.json",
+    "sha256": "8f1ed1db96120bbd030de1c149cd43373089a269bfa317e8a790ddcb73081f3c",
+    "expectation": "security/storage-dr-start-list-error.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR scan marks scan status 'failed' when S3 listing fails instead of 'completed'",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-dr-start-list-error-row-effects.json",
+    "sha256": "237866fc81b99b4d3c3fa7a05b457d930330031d144eac49c02f640fb0185c2e",
+    "expectation": "security/storage-dr-start-list-error-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR scan marks scan status 'failed' on S3 listing error (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-dr-start-cursor-error.json",
+    "sha256": "5adf4fca80c4e698bcb6b8d2e0f7a9e90aea44fef67ae945929fc98030cd6d45",
+    "expectation": "security/storage-dr-start-cursor-error.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR scan marks scan status 'failed' when DB cursor iteration fails instead of 'completed'",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-dr-start-cursor-error-row-effects.json",
+    "sha256": "8410e391695a7c5590b9f5ef9eaa7eba89b8fd6c17d10f4312c22ffb19a0b35f",
+    "expectation": "security/storage-dr-start-cursor-error-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR scan marks scan status 'failed' on DB cursor error (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-reconcile-repeat.json",
+    "sha256": "941c8e45647679e35d436dd753a12f55b76d89e556d12061a97b69e86aca2578",
+    "expectation": "security/storage-reconcile-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR reconcile does not count an already-present blob conflict/no-op as reimported",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-reconcile-repeat-row-effects.json",
+    "sha256": "18ee309798b6882c99c0ee821c26288f87b9e7a7393ca51ed0f2f5b11aec19ea",
+    "expectation": "security/storage-reconcile-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): DR reconcile records reimported=0 when blob already exists (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-status-new-topology.json",
+    "sha256": "cf7a13830d533bfa8a36e6800935d00ba0b87a3921ee0f1dac45c084b180d81c",
+    "expectation": "security/storage-status-new-topology.json",
+    "reason": "post-Go fix 2026-11-28 (#321): GET /admin/storage/status projects modern SeaweedFS DataCenters topology arrays",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-success.json",
+    "sha256": "744e8a3e543d366726265855c7d3f1839d5b42fcd92786a3f7f2df45151d5d8b",
+    "expectation": "security/storage-migration-start-success.json",
+    "reason": "post-Go fix 2026-11-28 (#321): storage migration persists total_blobs as all catalog blobs seen instead of only migrated count",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-success-row-effects.json",
+    "sha256": "8ab6b7fea2d233462f4016baec77a02654c9f4594dfaec53c2fa749a994b7655",
+    "expectation": "security/storage-migration-start-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): storage migration persists total_blobs=1 even when migration fails (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-corrupt-source.json",
+    "sha256": "02ceea6e4aee456bd910e74d799a25353e54bad65ad2f8caa58a40d10264addb",
+    "expectation": "security/storage-migration-start-corrupt-source.json",
+    "reason": "post-Go fix 2026-11-28 (#321): storage migration persists total_blobs=1 on corrupt source failure",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-corrupt-source-row-effects.json",
+    "sha256": "3000a0252038999dde1fd2efe3099fc968c47c114a0c14e9ea0a43cf9533c8fe",
+    "expectation": "security/storage-migration-start-corrupt-source-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): storage migration persists total_blobs=1 on corrupt source failure (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3.json",
+    "sha256": "58211acfd1783f6a6ed17208ad27f0c8a4282ea269bef60761ac959015fa096e",
+    "expectation": "security/storage-migration-start-backup-s3.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP uploads via seekable TempFile and reaches cutover with migrated=1, total=1",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3-row-effects.json",
+    "sha256": "bdfae7e075f9681892c85eea969c70e56cfa2c22454afdb3d219b7c1336c80d9",
+    "expectation": "security/storage-migration-start-backup-s3-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP persists cutover with migrated=1, total=1 (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3-http-io.json",
+    "sha256": "9b953ad44e0ec2d1bcee71c22e106a7e3d1f816143cb5c3f25061953dea25a5b",
+    "expectation": "security/storage-migration-start-backup-s3-http-io.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP executes signed GET/PUT/GET and reaches cutover",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3-http-io-row-effects.json",
+    "sha256": "4423e6182f2a7e5b21f143b67cdbdbb208157add554d5da3e6a6500d53343b40",
+    "expectation": "security/storage-migration-start-backup-s3-http-io-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP persists cutover (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3-env-region.json",
+    "sha256": "3dd3ee266597b6ee72bc44b80f1dba082efb102ce4d1c9d7a76bd048dfce9eb9",
+    "expectation": "security/storage-migration-start-backup-s3-env-region.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP executes signed GET/PUT/GET with us-east-1 scope and reaches cutover",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/storage-migration-start-backup-s3-env-region-row-effects.json",
+    "sha256": "867b40468969ce3a2678d6dc4118cdee490a3eca14a940ac50ec64f88338726d",
+    "expectation": "security/storage-migration-start-backup-s3-env-region-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#321): backup_s3 migration over HTTP with env region persists cutover (row effects)",
+    "issue": "#321",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-accept-fork-without-consent.json",
+    "sha256": "a3c06b67a45ef3edd3c6522efae46330197e96c44d0e1381a6e1f7dc9df637c4",
+    "expectation": "security/recovery-accept-fork-without-consent.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-accept-scoped.json",
+    "sha256": "38906b1ee524065138c688e4c4c3d61471f560cb0d4e077faecacf973d4947cc",
+    "expectation": "security/recovery-accept-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-approve-scoped.json",
+    "sha256": "4cafccc971037cbe105d955924935c500a1dd4bb9cdd3e679ee2854b86c30712",
+    "expectation": "security/recovery-approve-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-approve-self.json",
+    "sha256": "5b20242ae07c9be688ca50046cc1b4b5749974fce9c181ba2b0d3f85263fa47e",
+    "expectation": "security/recovery-approve-self.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-artifacts-scoped.json",
+    "sha256": "0ef8f7db32ea3a266cae353e31256a7df3c835d658bcf9674f3bcda92d3e75c2",
+    "expectation": "security/recovery-artifacts-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-close-scoped.json",
+    "sha256": "4d52aa5e386481f30e5f28568cb80176b38584f2ff4dafce9d106eb90167fa78",
+    "expectation": "security/recovery-close-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-list-scoped.json",
+    "sha256": "0d9e0451ef91604a715120e45a88470b86fad75c6d1af6f25eacc9dc9988a3d2",
+    "expectation": "security/recovery-list-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-open-scoped.json",
+    "sha256": "5095b6b2c95932f20cff7ccef4166ffe189e7a41c0868c1f8853ca0e42c7d8a9",
+    "expectation": "security/recovery-open-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recovery-signals-scoped.json",
+    "sha256": "abbaaad7fdbc10754490b83adb991396f0621d14f33f7e4c586bce37a5437605",
+    "expectation": "security/recovery-signals-scoped.json",
+    "reason": "post-Go fix 2026-11-28 (#323): recovery BZ003 denial uses 'access denied' instead of misleading send-as text",
+    "issue": "#323",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
   }
 ]

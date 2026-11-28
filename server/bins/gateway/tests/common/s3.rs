@@ -93,7 +93,8 @@ fn observe_query<B>(
             )
         });
     let aws_get = allow_list && request.method() == hyper::Method::GET && query == "x-id=GetObject";
-    if !listing && !aws_get && !matches!(query, "" | "location=" | "retention=") {
+    let aws_put = allow_list && request.method() == hyper::Method::PUT && query == "x-id=PutObject";
+    if !listing && !aws_get && !aws_put && !matches!(query, "" | "location=" | "retention=") {
         return Err("unexpected cleanup query".into());
     }
     let mut parts = query.split('&').collect::<Vec<_>>();

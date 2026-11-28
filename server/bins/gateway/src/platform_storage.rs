@@ -84,9 +84,35 @@ impl Runtime {
         let directory = self.seaweed("/dir/status").await.unwrap_or(Value::Null);
         let mut topology = Vec::new();
         let mut volumes = Vec::new();
-        if let Some(centers) = directory["Topology"].as_object() {
+        fn push_datacenters(dcs: &[Value], topology: &mut Vec<Value>, volumes: &mut Vec<Value>) {
+            for dc in dcs.iter().filter(|d| d.is_object()) {
+                let dc_name = dc["Id"].as_str().unwrap_or("");
+                let mut racks = Vec::new();
+                if let Some(rack_list) = dc["Racks"].as_array() {
+                    for rack in rack_list.iter().filter(|r| r.is_object()) {
+                        let rack_name = rack["Id"].as_str().unwrap_or("");
+                        let nodes = rack["DataNodes"].as_array();
+                        racks.push(json!({"name": rack_name, "nodes": nodes.map_or(0, Vec::len)}));
+                        for node in nodes.into_iter().flatten().filter(|n| n.is_object()) {
+                            let vol_count = node["Volumes"]
+                                .as_array()
+                                .map(|a| a.len() as u64)
+                                .or_else(|| node["Volumes"].as_u64())
+                                .unwrap_or(0);
+                            volumes.push(json!({"url": node["Url"], "volumes": vol_count, "free": node["Free"], "max": node["Max"]}));
+                        }
+                    }
+                }
+                topology.push(json!({"name": dc_name, "racks": racks}));
+            }
+        }
+        // #321: project modern SeaweedFS DataCenters topology arrays as well as legacy map topology.
+        if let Some(dcs) = directory["Topology"]["DataCenters"].as_array() {
+            push_datacenters(dcs, &mut topology, &mut volumes);
+        } else if let Some(centers) = directory["Topology"].as_object() {
             for (name, center) in centers {
-                if center["DataCenters"].is_array() {
+                if let Some(dcs) = center["DataCenters"].as_array() {
+                    push_datacenters(dcs, &mut topology, &mut volumes);
                     continue;
                 }
                 let mut racks = Vec::new();
@@ -174,6 +200,7 @@ impl Runtime {
             // copy under tmp/blob-upload/* FIRST, then call blob_gc_reactivate_v2() so
             // purging_at is cleared ONLY in the same transaction that durably enqueues
             // blob.promote_verify. Clean up staging permanently if was_purging == false.
+            let mut already_present = false;
             if crate::blob_gc::is_bare_sha256(sha) {
                 use crate::recovery_worker::ObjectStore as _;
                 let Some(op) = crate::jmap::random() else {
@@ -200,8 +227,13 @@ impl Runtime {
                     // blob.promote_verify keeps its bytes; 24h sweep reaps if uncommitted.
                     continue;
                 };
-                let was_purging = serde_json::from_str::<Value>(&raw)
-                    .ok()
+                let parsed = serde_json::from_str::<Value>(&raw).ok();
+                already_present = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("reactivated").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let was_purging = parsed
+                    .as_ref()
                     .and_then(|v| v.get("was_purging").and_then(Value::as_bool))
                     .unwrap_or(false);
                 if !was_purging {
@@ -210,6 +242,10 @@ impl Runtime {
                         .delete_blob_checked(&staging_key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
                         .await;
                 }
+            }
+            // #321: if the blob already existed in `blobs` (conflict/no-op), do not count it as reimported.
+            if already_present {
+                continue;
             }
             let Ok(bucket) = self.store.bucket().await else {
                 continue;
@@ -392,63 +428,73 @@ impl Runtime {
                 biased;
                 _=stop.cancelled()=>{},
                 result=tokio::time::timeout(Duration::from_secs(2*60*60),runtime.scan(&db,id))=>{
-                    if result.is_ok() { completion.outcome="completed"; }
+                    if matches!(result, Ok(true)) { completion.outcome="completed"; }
                 }
             }
             drop(completion);
         });
         Ok(format!("{{\"id\":{id}}}\n"))
     }
-    async fn scan(&self, db: &setjoin_pg::workers::WorkerDatabase, id: i64) {
-        let Ok(db) = db.connect().await else { return };
+    async fn scan(&self, db: &setjoin_pg::workers::WorkerDatabase, id: i64) -> bool {
+        let Ok(db) = db.connect().await else {
+            return false;
+        };
         let Ok(mut keys) = scan_keys(&db).await else {
             scan_failed(&db, id).await;
-            return;
+            return false;
         };
         let mut counts = [0i64; 4];
         let mut details = vec![];
-        if let Ok(bucket) = self.store.bucket().await {
-            let mut token = None;
-            loop {
-                let Ok((page, code)) = bucket
-                    .list_page(String::new(), None, token, None, Some(1000))
-                    .await
-                else {
-                    break;
-                };
-                if code != 200 {
-                    break;
+        // #321: bucket/listing failures must fail the scan instead of completing with false missing counts.
+        let Ok(bucket) = self.store.bucket().await else {
+            scan_failed(&db, id).await;
+            return false;
+        };
+        let mut token = None;
+        loop {
+            let Ok((page, code)) = bucket
+                .list_page(String::new(), None, token, None, Some(1000))
+                .await
+            else {
+                scan_failed(&db, id).await;
+                return false;
+            };
+            if code != 200 {
+                scan_failed(&db, id).await;
+                return false;
+            }
+            for object in page.contents {
+                counts[0] += 1;
+                if !keys.remove(&object.key) {
+                    counts[1] += 1;
+                    details.push(
+                        json!({"sha256":object.key,"issue":"orphaned","size":object.size}),
+                    );
                 }
-                for object in page.contents {
-                    counts[0] += 1;
-                    if !keys.remove(&object.key) {
-                        counts[1] += 1;
-                        details.push(
-                            json!({"sha256":object.key,"issue":"orphaned","size":object.size}),
-                        );
-                    }
-                    if counts[0] % 1000 == 0 {
-                        scan_progress(&db, id, counts, &details, false).await;
-                        details.clear();
-                    }
+                if counts[0] % 1000 == 0 {
+                    scan_progress(&db, id, counts, &details, false).await;
+                    details.clear();
                 }
-                token = page.next_continuation_token.filter(|_| page.is_truncated);
-                if token.is_none() {
-                    break;
-                }
+            }
+            token = page.next_continuation_token.filter(|_| page.is_truncated);
+            if token.is_none() {
+                break;
             }
         }
         for sha in keys {
             counts[2] += 1;
             details.push(json!({"sha256":sha,"issue":"missing"}));
         }
-        if let Ok(rows) = scan_drift(&db).await {
-            for (sha, expected, actual) in rows {
-                counts[3] += 1;
-                details.push(json!({"sha256":sha,"issue":"refcount_drift","refCountExpected":expected,"refCountActual":actual}));
-            }
+        let Ok(rows) = scan_drift(&db).await else {
+            scan_failed(&db, id).await;
+            return false;
+        };
+        for (sha, expected, actual) in rows {
+            counts[3] += 1;
+            details.push(json!({"sha256":sha,"issue":"refcount_drift","refCountExpected":expected,"refCountActual":actual}));
         }
         scan_progress(&db, id, counts, &details, true).await;
+        true
     }
 }
 
@@ -528,24 +574,14 @@ impl Runtime {
         } else {
             target_store
         };
-        let source = Arc::new(
-            S3Store::new(
-                self.store.endpoint(),
-                &self.store.bucket_name(),
-                &config.access,
-                &config.secret,
-            )
-            .map_err(|e| Failure::Problem(500, format!("failed to create source driver: {e}")))?,
-        );
+        // #321: read source blobs with the primary store's own credentials, not the target's STORAGE_* credentials.
+        let source = self.store.clone();
         let _admission = self.admit()?;
         let db = self
             .db
             .clone()
             .ok_or_else(|| Failure::Problem(500, "database error".into()))?;
         let local = target == "posix";
-        let aws_plaintext_upload = target == "backup_s3"
-            && !config.endpoint.trim().is_empty()
-            && !config.endpoint.trim().starts_with("https://");
         let provider = if target == "backup_s3" { "s3" } else { target };
         let id = match setjoin_platform::storage::begin_migration(
             factory, user, admin, operation, provider,
@@ -575,13 +611,13 @@ impl Runtime {
                     stop,
                     cancel_requested,
                     local,
-                    aws_plaintext_upload,
                 )
                 .await;
             drop(completion);
         });
         Ok(format!("{{\"id\":{id},\"status\":\"started\"}}\n"))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn migrate(
         &self,
         db: &setjoin_pg::workers::WorkerDatabase,
@@ -591,7 +627,6 @@ impl Runtime {
         stop: tokio_util::sync::CancellationToken,
         cancel_requested: Arc<std::sync::atomic::AtomicBool>,
         local: bool,
-        aws_plaintext_upload: bool,
     ) -> &'static str {
         let writer = match db.connect().await {
             Ok(db) => db,
@@ -600,20 +635,11 @@ impl Runtime {
                 return "failed";
             }
         };
-        Self::set_migration_status(&writer, id, "backfill").await;
+        let _ = Self::set_migration_status(&writer, id, "backfill").await;
         // A dropped filesystem future can leave Tokio blocking work copying after
         // the run "exited". Join it; only cooperative network I/O may be interrupted.
         let result = self
-            .backfill(
-                db,
-                &writer,
-                id,
-                &source,
-                &target,
-                &stop,
-                local,
-                aws_plaintext_upload,
-            )
+            .backfill(db, &writer, id, &source, &target, &stop, local)
             .await;
         let status = if stop.is_cancelled() {
             if cancel_requested.load(std::sync::atomic::Ordering::SeqCst) {
@@ -626,21 +652,31 @@ impl Runtime {
         } else {
             "failed"
         };
-        Self::set_migration_status(&writer, id, status).await;
+        // #321: never acknowledge a terminal outcome (e.g. cancelled) when persistence failed.
+        if !Self::set_migration_status(&writer, id, status).await {
+            return "persist_failed";
+        }
         status
     }
     async fn set_migration_status(
         db: &setjoin_pg::workers::WorkerConnection,
         id: i64,
         status: &str,
-    ) {
+    ) -> bool {
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             migration_status_write(db, id, status),
         )
         .await;
-        match result { Ok(Ok(()))=>{},result=>eprintln!("storage migration {id} intended {status}; persistence failed {result:?}; reconcile row manually"), }
+        match result {
+            Ok(Ok(())) => true,
+            result => {
+                eprintln!("storage migration {id} intended {status}; persistence failed {result:?}; reconcile row manually");
+                false
+            }
+        }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn backfill(
         &self,
         db: &setjoin_pg::workers::WorkerDatabase,
@@ -650,11 +686,10 @@ impl Runtime {
         target: &setjoin_backup::store::Store,
         stop: &tokio_util::sync::CancellationToken,
         local: bool,
-        aws_plaintext_upload: bool,
     ) -> Result<usize, String> {
         let reader = db.connect().await.map_err(|e| e.to_string())?;
         let mut rows = migration_rows(&reader).await?;
-        let (mut migrated, mut failed) = (0i64, 0usize);
+        let (mut total, mut migrated, mut failed) = (0i64, 0i64, 0usize);
         loop {
             let next = tokio::select! {biased;_=stop.cancelled()=>return Err("migration stopped".into()),next=rows.next()=>next?};
             let Some(row) = next else { break };
@@ -665,16 +700,10 @@ impl Runtime {
             ) else {
                 continue;
             };
+            total += 1;
             // Go verifies a target by GET/read-back, never by existence alone.
             if Self::verify_cooperatively(target, &sha, size, stop, local).await? {
                 migrated += 1;
-                continue;
-            }
-            // Go's AWS SDK rejects the non-seekable tee reader over HTTP before
-            // consuming the lazy source or sending a PUT (trailing checksum).
-            if aws_plaintext_upload {
-                failed += 1;
-                eprintln!("storage migration {id} unreconciled object {sha}: unseekable stream is not supported without TLS and trailing checksum");
                 continue;
             }
             if stop.is_cancelled() {
@@ -684,7 +713,7 @@ impl Runtime {
                 Ok(()) => {
                     migrated += 1;
                     if migrated % 1000 == 0 && !stop.is_cancelled() {
-                        migration_progress(writer, id, migrated, Some(&sha)).await;
+                        migration_progress(writer, id, migrated, total, Some(&sha)).await;
                     }
                 }
                 Err(error) => {
@@ -699,7 +728,8 @@ impl Runtime {
         if stop.is_cancelled() {
             return Err("migration stopped".into());
         }
-        migration_progress(writer, id, migrated, None).await;
+        // #321: record total_blobs as all catalog blobs seen, not only successful copies.
+        migration_progress(writer, id, migrated, total, None).await;
         Ok(failed)
     }
     async fn verified(target: &setjoin_backup::store::Store, key: &str, size: i64) -> bool {
@@ -880,6 +910,7 @@ impl Runtime {
         })?;
         match outcome {
             "cancelled"=>Ok("{\"status\":\"cancelled\"}\n".into()),
+            "persist_failed"=>Err(Failure::Problem(500,format!("migration: failed to persist terminal state for migration {id}"))),
             "cutover"=>Err(Failure::Problem(409,format!("migration: not in a cancellable state: migration {id} rests at \"cutover\" — the run completed its backfill before the handshake could stop it"))),
             other=>Err(Failure::Problem(409,format!("migration: not in a cancellable state: migration {id} stopped at {} — not the cancelled outcome",quote(other)))),
         }
@@ -891,7 +922,8 @@ async fn scan_keys(
 ) -> Result<std::collections::BTreeSet<String>, String> {
     let mut rows = db.rows("SELECT sha256 FROM blobs", &[]).await?;
     let mut keys = std::collections::BTreeSet::new();
-    while let Ok(Some(row)) = rows.next().await {
+    // #321: propagate cursor errors rather than completing a partial scan.
+    while let Some(row) = rows.next().await? {
         if let Ok(key) = row.try_get::<_, String>(0) {
             keys.insert(key);
         }
@@ -917,7 +949,8 @@ async fn scan_drift(
         )
         .await?;
     let mut drift = vec![];
-    while let Ok(Some(row)) = rows.next().await {
+    // #321: propagate cursor errors rather than completing a partial drift check.
+    while let Some(row) = rows.next().await? {
         if let (Ok(key), Ok(expected), Ok(actual)) =
             (row.try_get(0), row.try_get(1), row.try_get(2))
         {
@@ -1004,14 +1037,16 @@ async fn migration_status_write(
 async fn migration_progress(
     db: &setjoin_pg::workers::WorkerConnection,
     id: i64,
-    count: i64,
+    migrated: i64,
+    total: i64,
     last: Option<&str>,
 ) {
     let result = if let Some(key) = last {
         db.execute(
-            "UPDATE storage_migrations SET migrated=$1,last_key=$2 WHERE id=$3",
+            "UPDATE storage_migrations SET migrated=$1,total_blobs=$2,last_key=$3 WHERE id=$4",
             &[
-                (&count, setjoin_pg::Type::INT8),
+                (&migrated, setjoin_pg::Type::INT8),
+                (&total, setjoin_pg::Type::INT8),
                 (&key, setjoin_pg::Type::TEXT),
                 (&id, setjoin_pg::Type::INT8),
             ],
@@ -1019,9 +1054,10 @@ async fn migration_progress(
         .await
     } else {
         db.execute(
-            "UPDATE storage_migrations SET migrated=$1,total_blobs=$1 WHERE id=$2",
+            "UPDATE storage_migrations SET migrated=$1,total_blobs=$2 WHERE id=$3",
             &[
-                (&count, setjoin_pg::Type::INT8),
+                (&migrated, setjoin_pg::Type::INT8),
+                (&total, setjoin_pg::Type::INT8),
                 (&id, setjoin_pg::Type::INT8),
             ],
         )

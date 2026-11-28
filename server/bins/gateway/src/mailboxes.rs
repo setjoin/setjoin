@@ -130,8 +130,46 @@ pub(crate) fn segment(path: &str, index: usize) -> String {
     ))
 }
 
-/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null keeps
-/// the zero value, unknown keys ignored.
+/// Go `encoding/json` field merge semantics on duplicate keys (#327): `null`
+/// clears slices (`Vec<T>`) and nullable pointers (`Option<T>`), while leaving
+/// non-null scalar values intact.
+pub(crate) trait GoMergeField: Sized {
+    fn merge_opt(&mut self, incoming: Option<Self>);
+}
+
+macro_rules! impl_scalar_go_merge {
+    ($($t:ty),+ $(,)?) => {
+        $(
+            impl GoMergeField for $t {
+                fn merge_opt(&mut self, incoming: Option<Self>) {
+                    if let Some(value) = incoming {
+                        *self = value;
+                    }
+                }
+            }
+        )+
+    };
+}
+
+impl_scalar_go_merge!(String, bool, i64, i32, u64, usize, f64);
+
+impl<T> GoMergeField for Vec<T> {
+    fn merge_opt(&mut self, incoming: Option<Self>) {
+        match incoming {
+            Some(value) => *self = value,
+            None => self.clear(),
+        }
+    }
+}
+
+impl<T> GoMergeField for Option<T> {
+    fn merge_opt(&mut self, incoming: Option<Self>) {
+        *self = incoming.flatten();
+    }
+}
+
+/// Go `json.NewDecoder(r.Body).Decode(&struct)`: case-folded keys, null clears
+/// slices/pointers and keeps prior scalar values, unknown keys ignored.
 macro_rules! body {
     ($name:ident { $($field:ident : $ty:ty = $key:literal),+ $(,)? }) => {
         #[derive(Default)]
@@ -152,9 +190,10 @@ macro_rules! body {
                         while let Some(key) = map.next_key::<String>()? {
                             match crate::guests_input::fold(&key).as_str() {
                                 $($key => {
-                                    if let Some(value) = map.next_value::<Option<$ty>>()? {
-                                        body.$field = value;
-                                    }
+                                    crate::mailboxes::GoMergeField::merge_opt(
+                                        &mut body.$field,
+                                        map.next_value::<Option<$ty>>()?,
+                                    );
                                 })+
                                 _ => {
                                     let _: serde::de::IgnoredAny = map.next_value()?;
@@ -1621,5 +1660,21 @@ mod tests {
             canonical_email(&"x".repeat(255)),
             Err("email exceeds 254 characters")
         );
+    }
+
+    #[test]
+    fn shared_body_decoder_clears_vec_and_option_on_duplicate_null() {
+        body!(SampleBody {
+            name: String = "name",
+            items: Vec<Option<String>> = "items",
+            limit: Option<i64> = "limit",
+        });
+        let parsed: SampleBody = serde_json::from_str(
+            r#"{"name":"keep","name":null,"items":["a","b"],"items":null,"limit":7,"limit":null}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.name, "keep");
+        assert!(parsed.items.is_empty());
+        assert_eq!(parsed.limit, None);
     }
 }

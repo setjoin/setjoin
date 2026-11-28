@@ -102,5 +102,140 @@
     "reviewed": true,
     "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
     "sha256": "9a4e0dc940ce1e8725e9218b709d3d41e747e35f3cef649af478b3e3db7b4f49"
+  },
+  {
+    "baseline": "goldens/cert-delete-cross-tenant.json",
+    "sha256": "de14163111e67aab0c672ae86b61555381948721ffd07d2e38b1fa74bbfd9c33",
+    "expectation": "security/cert-delete-cross-tenant.json",
+    "reason": "post-Go fix 2026-11-28 (#327): deleting a foreign own S/MIME certificate returns 404 certificate not found instead of 500",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/cert-delete-missing.json",
+    "sha256": "b020ec143111a57cbc3fc874ca8862fc7cb6b147470cf6db6662303df09c3c97",
+    "expectation": "security/cert-delete-missing.json",
+    "reason": "post-Go fix 2026-11-28 (#327): deleting a missing own S/MIME certificate returns 404 certificate not found instead of 500",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/cert-delete-repeat.json",
+    "sha256": "137aabbc4c4846f8dafb0dd293e91a80f9d70091e6af39b3bb5e9fcad82b24db",
+    "expectation": "security/cert-delete-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#327): repeated deletion of an own S/MIME certificate returns 404 certificate not found instead of 500",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/cert-list-db-error.json",
+    "sha256": "ededd8c82956d8a0e1737f33f7214e624f146cdafe17a6ff42c721ebcf8c5842",
+    "expectation": "security/cert-list-db-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): S/MIME own certificate list propagates SELECT errors as 500 instead of masking as 200 certs:null",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/cert-upload-mismatched-key.json",
+    "sha256": "884ab3c8ad57736647a1386d493fd3e6bbb7c442bd870e2f0afc4251fa571c94",
+    "expectation": "security/cert-upload-mismatched-key.json",
+    "reason": "post-Go fix 2026-11-28 (#327): S/MIME own certificate upload rejects mismatched cert/private key pair with 400",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/cert-upload-mismatched-key-rows.json",
+    "sha256": "6b51e1a3211a9491e557719389e3550f2bebdfa7291675b62c1d5a9e0c2ac293",
+    "expectation": "security/cert-upload-mismatched-key-rows.json",
+    "reason": "post-Go fix 2026-11-28 (#327): rejected mismatched S/MIME cert/key upload inserts no row (row effects)",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/hook-delete-db-error.json",
+    "sha256": "192d842f446a73a33969050f8f43b6ae6494c88926cc0cb5be47a069d3827282",
+    "expectation": "security/hook-delete-db-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service webhook DELETE propagates database errors as 500 instead of masking as 404",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/hook-list-db-error.json",
+    "sha256": "88974b3b919e35c15ce7727d0d8b935fc1194a2d9f932afad0d69887c0cd16e4",
+    "expectation": "security/hook-list-db-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service webhook list propagates SELECT errors as 500 instead of masking as 200 []",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-start-m365.json",
+    "sha256": "83e334238c7eea4d600d0ea68f6576bf46f596db7eb3b2259da3875a639495d8",
+    "expectation": "security/migration-start-m365.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service M365 migration consistently refuses with 403 admin-only instead of demanding targets[]",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-start-unknown-source.json",
+    "sha256": "deee9cde5f82a7717535e2a88dc5ac0285484b31e9b2cb3a766046a2cdc84bff",
+    "expectation": "security/migration-start-unknown-source.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service migration rejects unsupported sourceType with 400 instead of running an empty job",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-start-unknown-source-rows.json",
+    "sha256": "5265c163c42425e60119b467be57c3d8942ac6ccfaee71c0d62ccc2c36877083",
+    "expectation": "security/migration-start-unknown-source-rows.json",
+    "reason": "post-Go fix 2026-11-28 (#327): rejected unsupported migration sourceType inserts no migration_jobs row (row effects)",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-status-db-error.json",
+    "sha256": "a51f4c769c8edc7dc2d9e79aa999bfe925e45956a6e6514b99409e23482242cf",
+    "expectation": "security/migration-status-db-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service migration status propagates database errors as 500 instead of masking as 200 status:none",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-upload-store-error.json",
+    "sha256": "8a2fb298ee04a64b8c0a4b78a1b770baba8fa555ff3cd1fca6e09c6121911497",
+    "expectation": "security/migration-upload-store-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service migration upload propagates object storage errors as 500 instead of returning 200",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/migration-upload-store-vcf-error.json",
+    "sha256": "78c01180a15341f06ad8b007fba676e19a5f4c992e2127e27c0d4f4e09903eb7",
+    "expectation": "security/migration-upload-store-vcf-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): self-service migration upload propagates partial VCF storage errors as 500 instead of returning 200",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/recipient-list-db-error.json",
+    "sha256": "9d9c39942140a10e16f3d4c8e4dee97a5830cf1f442e337a0430309b74b87083",
+    "expectation": "security/recipient-list-db-error.json",
+    "reason": "post-Go fix 2026-11-28 (#327): S/MIME recipient certificate list propagates SELECT errors as 500 instead of masking as 200 certs:null",
+    "issue": "#327",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
   }
 ]

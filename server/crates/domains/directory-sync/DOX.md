@@ -92,13 +92,18 @@ with `INTERNAL_API_KEY`, default URL `http://localhost:8443`) are spawned after 
 response, as Go's goroutines; both are best effort. Rust calls the `deliver` reducer with
 Go's arguments and the same idempotency sentinel.
 
-Quirks kept on purpose: an empty page marshals `"Resources":null`; an invalid or foreign
-`syncToken` is `500 Query failed`; `active co/sw` and `id co/sw` filters are `500`;
-`replace` with `"value":null` and no path deactivates the user; GET group answers the
-path's raw id text; `PATCH` operations run one by one so earlier writes survive a later
-invalid operation; a body over 1 MiB is `413` only when the first JSON value is incomplete
-at the cap (`Connection: close`). Not mirrored: duplicate JSON keys that differ only by
-case merge in Go's field order, Rust applies them in sorted key order.
+Post-parity fixes (#172, pinned in `tests/conformance/scim/divergences.json`):
+empty list pages always marshal `"Resources":[]`; invalid or foreign `syncToken`
+values return `400 invalidValue`; invalid boolean/integer filter values and
+`co`/`sw` on `active`/`id` return `400 invalidFilter`; `replace` with `"value":null`
+and no path returns `400 invalidValue` (never deactivating users); `POST /Users`
+with `active:false` provisions a disabled account (`201`) without sending welcome
+mail; `PATCH /Users` revokes sessions only when `active` is explicitly set to
+`false`; `GET /Groups/{id}` returns the canonical numeric group id; `PATCH /Groups/{id}`
+validates all operations up front and executes them atomically in one transaction.
+Remaining limits: a body over 1 MiB is `413` only when the first JSON value is
+incomplete at the cap (`Connection: close`); duplicate JSON keys that differ only
+by case apply in sorted key order.
 
 Oracle: [CASES.md](../../../tests/conformance/scim/CASES.md).
 

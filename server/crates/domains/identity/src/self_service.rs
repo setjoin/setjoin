@@ -64,8 +64,7 @@ pub struct UserCertificate {
     pub is_default: bool,
 }
 
-/// Parse independently of the uploaded certificate, as frozen Go does. Key
-/// decoding/validation belongs to OpenSSL; no private arithmetic is implemented.
+/// Parse an uploaded private key DER blob with OpenSSL; no private arithmetic is implemented.
 pub fn smime_private_key_parses(der: &[u8]) -> bool {
     use openssl::{
         nid::Nid,
@@ -85,6 +84,22 @@ pub fn smime_private_key_parses(der: &[u8]) -> bool {
         Id::ED25519 | Id::X25519 => true,
         _ => false,
     }
+}
+
+/// Verify that a DER-encoded X.509 certificate's public key matches the DER-encoded
+/// private key (#327).
+pub fn smime_cert_matches_key(cert_der: &[u8], key_der: &[u8]) -> bool {
+    use openssl::{pkey::PKey, x509::X509};
+    let Ok(cert) = X509::from_der(cert_der) else {
+        return false;
+    };
+    let Ok(cert_pub) = cert.public_key() else {
+        return false;
+    };
+    let Ok(priv_key) = PKey::private_key_from_der(key_der) else {
+        return false;
+    };
+    cert_pub.public_eq(&priv_key)
 }
 
 /// Frozen Go's whole upload transaction: one owned upsert. The key is encrypted
@@ -203,30 +218,24 @@ pub async fn user_certificates(
     principal: &UserPrincipal,
 ) -> Result<Vec<UserCertificate>, StatementFailure> {
     let user = principal.user().get();
-    let mut tx = factory.begin_user_read(principal).await?;
-    let result = tx
-        .query_iterated_contract(&sql::SELF_SERVICE_L94, &[&user])
-        .await;
-    let rows = match result {
-        Ok(rows) => {
-            let _ = tx.finish().await;
-            rows
-        }
-        // Go ignores pgx's deferred permission failure and encodes a nil list.
-        Err(error) if error.sqlstate.as_deref() == Some("42501") => Vec::new(),
-        Err(error) => return Err(error),
+    let rows = factory
+        .run_user_read_contract(principal, &sql::SELF_SERVICE_L94, &[&user])
+        .await?;
+    let bad = |_| StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid user certificate row".into(),
     };
-    Ok(rows
-        .iter()
-        .filter_map(|row| {
-            Some(UserCertificate {
-                id: row.try_get(0).ok()?,
-                label: row.try_get(1).ok()?,
-                pem: row.try_get(2).ok()?,
-                is_default: row.try_get(3).ok()?,
+    rows.iter()
+        .map(|row| {
+            Ok(UserCertificate {
+                id: row.try_get(0).map_err(bad)?,
+                label: row.try_get(1).map_err(bad)?,
+                pem: row.try_get(2).map_err(bad)?,
+                is_default: row.try_get(3).map_err(bad)?,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Recipient metadata is user-owned; the PEM is used only for the capability hint.
@@ -246,34 +255,28 @@ pub async fn recipient_certificates(
     principal: &UserPrincipal,
 ) -> Result<Vec<RecipientCertificate>, StatementFailure> {
     let user = principal.user().get();
-    let mut tx = factory.begin_user_read(principal).await?;
-    let result = tx
-        .query_iterated_contract(&sql::SELF_SERVICE_L124, &[&user])
-        .await;
-    let rows = match result {
-        Ok(rows) => {
-            let _ = tx.finish().await;
-            rows
-        }
-        // Frozen pgx surfaces this at Rows.Next; Go omits Rows.Err.
-        Err(error) if error.sqlstate.as_deref() == Some("42501") => Vec::new(),
-        Err(error) => return Err(error),
+    let rows = factory
+        .run_user_read_contract(principal, &sql::SELF_SERVICE_L124, &[&user])
+        .await?;
+    let bad = |_| StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid recipient certificate row".into(),
     };
-    Ok(rows
-        .iter()
-        .filter_map(|r| {
-            Some(RecipientCertificate {
-                id: r.try_get(0).ok()?,
-                email: r.try_get(1).ok()?,
-                label: r.try_get(2).ok()?,
-                source: r.try_get(3).ok()?,
-                before: r.try_get(4).ok()?,
-                after: r.try_get(5).ok()?,
-                fingerprint: r.try_get(6).ok()?,
-                pem: r.try_get(7).ok()?,
+    rows.iter()
+        .map(|r| {
+            Ok(RecipientCertificate {
+                id: r.try_get(0).map_err(bad)?,
+                email: r.try_get(1).map_err(bad)?,
+                label: r.try_get(2).map_err(bad)?,
+                source: r.try_get(3).map_err(bad)?,
+                before: r.try_get(4).map_err(bad)?,
+                after: r.try_get(5).map_err(bad)?,
+                fingerprint: r.try_get(6).map_err(bad)?,
+                pem: r.try_get(7).map_err(bad)?,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Single owned dedup upsert; Go preserves original PEM/dates/first_seen on conflict.
@@ -351,28 +354,35 @@ pub async fn recipient_certificate_delete(
     preserve_operation_id(outcome, operation)
 }
 
-/// Frozen Go's latest non-completed job. Every lookup remains actor-owned;
-/// any query/scan error is the status:none projection, as in QueryRow.Scan.
-pub async fn migration_status(factory: &TxFactory, principal: &UserPrincipal) -> Option<String> {
+/// Latest non-completed job owned by the actor (#327).
+/// Returns `Ok(None)` only when no matching job exists; query/scan errors propagate as `Err`.
+pub async fn migration_status(
+    factory: &TxFactory,
+    principal: &UserPrincipal,
+) -> Result<Option<String>, StatementFailure> {
     let user = principal.user().get();
-    let mut tx = factory.begin_user_read(principal).await.ok()?;
-    let rows = tx
-        .query_iterated_contract(&sql::SELF_SERVICE_L177, &[&user])
-        .await
-        .ok()?;
-    let _ = tx.finish().await;
-    let row = rows.first()?;
-    let id: i64 = row.try_get(0).ok()?;
-    let source: String = row.try_get(1).ok()?;
-    let status: String = row.try_get(2).ok()?;
-    let strategy: String = row.try_get(3).ok()?;
-    let progress: Option<String> = row.try_get(4).ok()?;
-    let errors: Option<String> = row.try_get(5).ok()?;
-    let started: Option<String> = row.try_get(6).ok()?;
-    let completed: Option<String> = row.try_get(7).ok()?;
-    let created: String = row.try_get(8).ok()?;
+    let rows = factory
+        .run_user_read_contract(principal, &sql::SELF_SERVICE_L177, &[&user])
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let bad = |_| StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid migration status row".into(),
+    };
+    let id: i64 = row.try_get(0).map_err(bad)?;
+    let source: String = row.try_get(1).map_err(bad)?;
+    let status: String = row.try_get(2).map_err(bad)?;
+    let strategy: String = row.try_get(3).map_err(bad)?;
+    let progress: Option<String> = row.try_get(4).map_err(bad)?;
+    let errors: Option<String> = row.try_get(5).map_err(bad)?;
+    let started: Option<String> = row.try_get(6).map_err(bad)?;
+    let completed: Option<String> = row.try_get(7).map_err(bad)?;
+    let created: String = row.try_get(8).map_err(bad)?;
     let quoted = |value: serde_json::Value| compact_raw(&value.to_string());
-    Some(format!(
+    Ok(Some(format!(
         "{{\"completed_at\":{},\"conflict_strategy\":{},\"created_at\":{},\"error_log\":{},\"id\":{},\"progress\":{},\"source_type\":{},\"started_at\":{},\"status\":{}}}\n",
         quoted(json!(completed)),
         quoted(json!(strategy)),
@@ -383,7 +393,7 @@ pub async fn migration_status(factory: &TxFactory, principal: &UserPrincipal) ->
         quoted(json!(source)),
         quoted(json!(started)),
         quoted(json!(status))
-    ))
+    )))
 }
 
 /// One owned history deletion via owning migration reducer.
@@ -533,52 +543,56 @@ pub async fn webhook_count(
 }
 
 /// Self-service subscriptions expose metadata only. The creator comes from the
-/// verified session; Go skips scan failures and ignores deferred iteration errors.
+/// verified session; query and scan errors propagate instead of masking as 200 [] (#327).
 pub async fn webhooks(
     factory: &TxFactory,
     principal: &UserPrincipal,
 ) -> Result<String, StatementFailure> {
     let user = principal.user().get();
-    let mut tx = factory.begin_user_read(principal).await?;
-    let rows = match tx
-        .query_iterated_contract(&sql::SELF_WEBHOOK_LIST, &[&user])
-        .await
-    {
-        Ok(rows) => {
-            let _ = tx.finish().await;
-            rows
-        }
-        // pgx exposes the permission failure at Rows.Next, which this frozen
-        // list handler never checks. Our driver may receive it before metadata.
-        Err(error) if error.sqlstate.as_deref() == Some("42501") => Vec::new(),
-        Err(error) => return Err(error),
+    let rows = factory
+        .run_user_read_contract(principal, &sql::SELF_WEBHOOK_LIST, &[&user])
+        .await?;
+    let bad = || StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "invalid webhook row".into(),
     };
-    let values = rows
-        .iter()
-        .filter_map(|row| {
-            let types: String = row.try_get(2).ok()?;
-            // json.Unmarshal into []string keeps a nil slice for non-arrays and
-            // zero-value elements when a stored element is not a string.
-            let types = match serde_json::from_str::<serde_json::Value>(&types).ok()? {
-                serde_json::Value::Array(xs) => {
-                    json!(xs
-                        .iter()
-                        .map(|x| x.as_str().unwrap_or(""))
-                        .collect::<Vec<_>>())
-                }
-                _ => serde_json::Value::Null,
-            };
-            Some(object(&[
-                ("id", json!(row.try_get::<_, i64>(0).ok()?)),
-                ("url", json!(row.try_get::<_, String>(1).ok()?)),
-                ("eventTypes", types),
-                ("scope", json!(row.try_get::<_, String>(3).ok()?)),
-                ("isActive", json!(row.try_get::<_, bool>(4).ok()?)),
-                ("createdAt", json!(row.try_get::<_, String>(5).ok()?)),
-                ("updatedAt", json!(row.try_get::<_, String>(6).ok()?)),
-            ]))
-        })
-        .collect::<Vec<_>>();
+    let mut values = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let types: String = row.try_get(2).map_err(|_| bad())?;
+        // json.Unmarshal into []string keeps a nil slice for non-arrays and
+        // zero-value elements when a stored element is not a string.
+        let types = match serde_json::from_str::<serde_json::Value>(&types).map_err(|_| bad())? {
+            serde_json::Value::Array(xs) => {
+                json!(xs
+                    .iter()
+                    .map(|x| x.as_str().unwrap_or(""))
+                    .collect::<Vec<_>>())
+            }
+            _ => serde_json::Value::Null,
+        };
+        values.push(object(&[
+            ("id", json!(row.try_get::<_, i64>(0).map_err(|_| bad())?)),
+            ("url", json!(row.try_get::<_, String>(1).map_err(|_| bad())?)),
+            ("eventTypes", types),
+            (
+                "scope",
+                json!(row.try_get::<_, String>(3).map_err(|_| bad())?),
+            ),
+            (
+                "isActive",
+                json!(row.try_get::<_, bool>(4).map_err(|_| bad())?),
+            ),
+            (
+                "createdAt",
+                json!(row.try_get::<_, String>(5).map_err(|_| bad())?),
+            ),
+            (
+                "updatedAt",
+                json!(row.try_get::<_, String>(6).map_err(|_| bad())?),
+            ),
+        ]));
+    }
     Ok(format!("[{}]\n", values.join(",")))
 }
 
@@ -985,4 +999,41 @@ pub async fn read_receipt(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn self_signed_rsa() -> (Vec<u8>, Vec<u8>) {
+        use openssl::{
+            asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509::X509Builder,
+        };
+        let rsa = Rsa::generate(2048).unwrap();
+        let key = PKey::from_rsa(rsa).unwrap();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        let now = Asn1Time::days_from_now(0).unwrap();
+        let later = Asn1Time::days_from_now(30).unwrap();
+        builder.set_not_before(&now).unwrap();
+        builder.set_not_after(&later).unwrap();
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        (
+            builder.build().to_der().unwrap(),
+            key.private_key_to_der().unwrap(),
+        )
+    }
+
+    #[test]
+    fn smime_cert_key_pair_matching_accepts_pair_and_rejects_mismatch() {
+        let (cert_a, key_a) = self_signed_rsa();
+        let (cert_b, key_b) = self_signed_rsa();
+        assert!(smime_private_key_parses(&key_a));
+        assert!(smime_cert_matches_key(&cert_a, &key_a));
+        assert!(smime_cert_matches_key(&cert_b, &key_b));
+        assert!(!smime_cert_matches_key(&cert_a, &key_b));
+        assert!(!smime_cert_matches_key(&cert_b, &key_a));
+        assert!(!smime_cert_matches_key(b"not-der", &key_a));
+    }
 }
