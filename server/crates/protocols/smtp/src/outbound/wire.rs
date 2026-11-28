@@ -264,7 +264,7 @@ impl Session {
             .command(&format!("RCPT TO:<{to}>"))
             .await
             .unwrap_or_default();
-        if !line.starts_with("250") {
+        if !line.starts_with("250") && !line.starts_with("251") {
             return Err(refused("rcpt to rejected", line, self.tls));
         }
         self.deadline = tokio::time::Instant::now() + self.data_timeout;

@@ -1007,15 +1007,18 @@ async fn build_with_keys<K: KeySource + 'static>(
         }),
     };
     table = table
-        .with(crate::surface::SurfaceRoute {
-            discovery: None,
-            fallback: Some(Arc::new(catchall.clone())),
-            exec: assist_exec.clone(),
-            worker: Some(surface_worker),
-            keys: assist_keys.clone(),
-            issuer: assist_issuer.clone(),
-            health: health_gate,
-            config: surface_config,
+        .with(crate::surface::ReloadingSurfaceRoute {
+            configuration: configuration.clone(),
+            inner: crate::surface::SurfaceRoute {
+                discovery: None,
+                fallback: Some(Arc::new(catchall.clone())),
+                exec: assist_exec.clone(),
+                worker: Some(surface_worker),
+                keys: assist_keys.clone(),
+                issuer: assist_issuer.clone(),
+                health: health_gate,
+                config: surface_config,
+            },
         })
         .with(crate::assist::AssistRoute {
             exec: assist_exec,

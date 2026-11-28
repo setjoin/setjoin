@@ -127,18 +127,17 @@ deadline) and oracle-tested with an injected test sink (`tests/secevents_recorde
 Go overlay `secevents_tick_test.go.txt`); a later ticket that admits a producer passes
 its sink to `SecurityEventDelivery::new`.
 
-`RUST_WORKERS_ON=tls-rpt-report` (#323, `src/tls_rpt.rs`) takes Go's `smtp.TLSRPTWorker`
-(refuses without `GO_WORKERS_OFF=tls-rpt-report`; it POSTs reports and deletes the sent
-sessions, so two copies would double both). Worker credential; first pass after 10 minutes,
-then every 24 h, only while `feature.tls_rpt` is ON (default; read once at start like Go's
-launch gate). Per (domain, report URI) pair for yesterday's UTC date: `https://` URIs POST
-`json.MarshalIndent` bytes (`application/tlsrpt+json`, SSRF-guarded client, no redirects) and
-delete that domain/date's rows on ANY answer; a failed POST, `mailto:`, empty or other schemes
-keep the rows. The organisation name is `HOSTNAME` (Go's `cfg.Hostname`; a config-file value
-is not readable here). The `tls_rpt_sessions` table exists only in the archived 035 migration,
-so on a current schema both Go and Rust find no table and do nothing. Oracle:
-`tests/tls_rpt_recorded.rs` (`tick()` seam; Go overlays `tls_rpt_tick_test.go.txt` +
-`tls_rpt_source.go.txt` replace the inline client), `tests/tls_rpt_startup.rs`.
+`RUST_WORKERS_ON=tls-rpt-report` (#323, #282, `src/tls_rpt.rs`) owns TLS-RPT report
+submission on the worker credential (first pass after 10 minutes, then every 24 h,
+only while `feature.tls_rpt` is ON). Per (domain, report URI) pair for yesterday's
+UTC date: `https://` URIs POST `application/tlsrpt+json` via the SSRF-guarded client
+(no redirects) and delete session rows ONLY on 2xx responses (non-2xx keeps rows for
+retry); `mailto:` URIs enqueue an RFC 8460 `multipart/report; report-type="tlsrpt"`
+message with gzip+base64 `application/tlsrpt+gzip` attachment into `outbound_queue`
+and delete session rows on successful enqueue; other/empty schemes keep rows. DB
+connect/query failures (including missing `tls_rpt_sessions` on active schema) are
+logged explicitly rather than silently swallowed. The organisation name is `HOSTNAME`.
+Tests: `tests/tls_rpt_recorded.rs`, `tests/tls_rpt_startup.rs`.
 
 `smime-trust-listener` (#328/#526, `src/smime_trust.rs`) observes
 `smime_trust_changed` in each process owning a trust cache. Native inbound SMTP
@@ -240,14 +239,16 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   composer is nil in Go, so claimed exports complete failed with Go's reason. The breakout
   absence grace map is process-local. Oracle: `tests/meet_worker_recorded.rs` (frozen Go with
   only this worker on, first tick 60 s after launch, so each recording takes ~75 s).
-- **`dmarc-report`** (`src/dmarc_report.rs`, #324): `RUST_WORKERS_ON=dmarc-report` with
+- **`dmarc-report`** (`src/dmarc_report.rs`, #324, #245): `RUST_WORKERS_ON=dmarc-report` with
   `GO_WORKERS_OFF=dmarc-report` (startup refuses otherwise) and only while
   `feature.dmarc_reporting` is on (read once at start, absent row = on). Worker credential;
-  first pass 5 min after start, then 24 h after each finished pass. Go's `sendReports`: per
-  `(report_uri, domain)` older than 1 h it queues an inline-raw report email in
-  `outbound_queue` and deletes that domain's `dmarc_reports`. Mirrors Go's raw-XML-labelled-gzip
-  attachment. Oracle: `tests/dmarc_report_recorded.rs` (Go's unexported `sendReports` via the
-  `dmarc_report_tick_test.go.txt` overlay) and `tests/dmarc_report_startup.rs`.
+  first pass 5 min after start, then 24 h after each finished pass. Per
+  `(report_uri, domain)` older than 1 h it resolves real `source_ip` from `message_trace` when
+  present, emits accurate per-row/per-outcome `dkim`/`spf` `<record>` blocks with deterministic
+  org-name ordering (`ORDER BY end_time DESC, id DESC LIMIT 1`), gzip-compresses and base64-encodes
+  the `dmarc.xml.gz` attachment, queues the inline email in `outbound_queue`, and deletes that
+  domain's `dmarc_reports` (#245). Oracle: `tests/dmarc_report_recorded.rs` (post-parity diffs
+  pinned in `tests/conformance/drain/divergences.json`) and `tests/dmarc_report_startup.rs`.
 
 Verification after integration changes: replay `rtc_recorded`, `rtc_dispatch`,
 `meet_worker_recorded`, `meet_worker_startup`, then `inventory_guard` serially
@@ -538,17 +539,21 @@ Federation whole-listener swap (#347): `main.rs` starts the native inherited
 and guarded independent residue reaper. Configuration, oracle and shutdown
 contracts: [Federation DOX](../../crates/protocols/federation/DOX.md#native-activation-and-delivery-347).
 
-F18 SSE (#319): `main.rs` constructs `EventSourceRoute::new(&push)` after WS
+F18 SSE (#319, #264): `main.rs` constructs `EventSourceRoute::new(&push)` after WS
 production-origin configuration, then installs it beside WS and Chat presence.
 All three use one registry; the two push transports also share the client
 counter and direct-DSN notification hub. Idle SSE streams emit server-side
 `: keepalive\n\n` comment frames every 30 s when the client sends no `ping`
 or a larger interval, apply the 120 s write deadline per write (so healthy idle
-streams survive past 120 s across keepalives), and jitter periodic 300 s session
-re-validation by ±20% (#390). The SSE inventory row is ON; the
+streams survive past 120 s across keepalives), jitter periodic 300 s session
+re-validation by ±20% (#390), deliver control notifications (`offline.wipe`,
+`capsChanged`, `MailWorkEvent`) instead of discarding them, prefix every line of
+multiline JSON payloads with `data: `, and cap/check `?ping=` intervals (`<= 86400 s`)
+without arithmetic overflow (#264). The SSE inventory row is ON; the
 [family contract](../../crates/domains/jmap/DOX.md) and
 [recorded oracle](../../tests/conformance/jmap/sse/README.md) define lifetime,
-query, wire and native HS256/SM2 (#356a) parity. No shared-effect worker or
+query, wire and native HS256/SM2 (#356a) parity (post-parity diffs pinned in
+`tests/conformance/jmap/divergences.json`). No shared-effect worker or
 Go-off setting changes. The executable test leaves the Go mail upstream unset;
 its required auth-upstream setting is an unreachable #331 endpoint and receives
 no request.
@@ -803,27 +808,27 @@ registered in `tests/conformance/authz-deny/divergences.json`.
 optional `SETJOIN_CONFIG` YAML, then overrides only for existing keys using
 Go's first-underscore/double-underscore transform and unique conventional-name
 fallback. `config.env` is supplied by systemd as the process environment, as in
-Go. The YAML parser is the workspace's `serde-saphyr`; scalar conversions and
-undeclared login-field behavior preserve Go. The recorded precedence table and
+Go. The YAML parser is the workspace's `serde-saphyr`; scalar conversions
+preserve Go and `auth.login_field` / `auth.login_domain_hint` are decoded from
+YAML and environment overrides (`#284`). The recorded precedence table and
 recording overlay live in [gateway-config](../../tests/conformance/gateway-config/README.md).
 
 `Runtime` publishes a newly validated config snapshot on SIGHUP and
 `POST /api/admin/reload`; both refresh `trusted_proxy_ips` through the request
-credential. Missing/malformed/empty arrays retain the prior set; a nonempty
-array replaces it, discarding invalid members. The executable defaults to Go's
-loopback proxy trust unless `GATEWAY_TRUSTED_PROXIES` is supplied. The reload
-loop is process local (both Go and Rust may run it), coalesces signals, and joins
-on shutdown. It needs no shared-effect worker handover. Direct DSNs remain
-LISTEN-only.
+credential and update live profile-dependent surface handlers (`ReloadingSurfaceRoute`
+overlays `Runtime::current_settings()` onto `/.well-known/setjoin`, `/downloads/asset/*`,
+and autoconfig on every request, `#284`). Missing/malformed/empty proxy arrays retain
+the prior set; a nonempty array replaces it, discarding invalid members. The executable
+defaults to Go's loopback proxy trust unless `GATEWAY_TRUSTED_PROXIES` is supplied.
+The reload loop is process local, coalesces signals, and joins on shutdown. Direct DSNs
+remain LISTEN-only.
 
-Go's HTTP report is only `{"status":"reloaded"}`, without a restart-required
-list. Boot handlers, network detection, website assets, SCIM registration and
-AD enablement retain startup configuration; the config pointer has no handler
-readers in frozen Go. `config.env` changes need a process restart. The public
-bare reload path remains the 308 API alias; auth's same-named internal route
-belongs only to its direct listener. An auth-only inventory used by the
-recording/replay front door selects that listener's `/admin/reload`; including
-gateway listener entries retains the public alias (#516).
+The HTTP report is `{"status":"reloaded"}`. Static boot route registration (SCIM,
+website assets, AD enablement) retains startup configuration; `config.env` changes
+need a process restart. The public bare reload path remains the 308 API alias; auth's
+same-named internal route belongs only to its direct listener. An auth-only inventory
+used by the recording/replay front door selects that listener's `/admin/reload`;
+including gateway listener entries retains the public alias (#516).
 Reload uses Go's `system.config` gate,
 including signed scoped grants, and the existing durable console-denial audit.
 The oracle includes raw responses, audits, repeat/invalid loads, native zero-Go

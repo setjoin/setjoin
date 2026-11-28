@@ -115,10 +115,43 @@ pub async fn prepare_config(
     })
 }
 
-/// Go `ldapConnErrorMessage`.
+/// Validate LDAP runtime settings BEFORE persisting them to `system_config` (#179)
+/// so an invalid filter, boolean flag, or subject attribute returns 400 with zero
+/// rows written instead of saving broken config and failing 500 on reload.
+pub fn validate_ldap_settings(raw: &Map<String, Value>) -> Result<(), &'static str> {
+    if let Some(val) = raw.get("ldap_sync_enabled").and_then(Value::as_str) {
+        if !val.is_empty() && super::parse_bool(val).is_none() {
+            return Err("LDAP sync enabled flag is invalid");
+        }
+    }
+    if let Some(val) = raw.get("ldap_sync_tls").and_then(Value::as_str) {
+        if !val.is_empty() && super::parse_bool(val).is_none() {
+            return Err("LDAP sync TLS mode is invalid");
+        }
+    }
+    if let Some(val) = raw.get("ldap_sync_user_filter").and_then(Value::as_str) {
+        if super::admit_filter(val).is_err() {
+            return Err("invalid LDAP user filter");
+        }
+    }
+    if let Some(val) = raw
+        .get("ldap_sync_subject_attribute")
+        .and_then(Value::as_str)
+    {
+        if !val.is_empty() && !super::valid_attribute_name(val) {
+            return Err("invalid LDAP subject attribute");
+        }
+    }
+    Ok(())
+}
+
+/// Go `ldapConnErrorMessage` (with distinct search failure classification, #179).
 pub fn conn_error_message(class: Option<super::ConnClass>) -> &'static str {
     match class {
         Some(super::ConnClass::BindAuth) => "Bind failed. Check the bind DN and password.",
+        Some(super::ConnClass::Search) => {
+            "Directory search failed. Check the base DN and user filter."
+        }
         Some(super::ConnClass::Network) => {
             "Could not reach the directory server. Check the host, port, and network path."
         }

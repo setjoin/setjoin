@@ -495,9 +495,19 @@ impl Authed<'_> {
                         "presenterGeneration, checkpointSeq and pageIndex are required",
                     ));
                 };
+                // Validate pageIndex fits the reducer's int4 / 0..MAX_PAGES domain up front
+                // so huge values never hit SQL int4 overflow (500); mapping out-of-range
+                // values to -1 preserves the reducer's auth/fence/state ordering before BZ276 (422).
+                let safe_page = if (0..MAX_PAGES).contains(&page) {
+                    page
+                } else {
+                    -1
+                };
                 (
-                    setjoin_meet::presentation_page(factory, user, id, pid, gen, seq, page, op)
-                        .await,
+                    setjoin_meet::presentation_page(
+                        factory, user, id, pid, gen, seq, safe_page, op,
+                    )
+                    .await,
                     "page.changed",
                     |f| Some(format!("{{\"pageIndex\":{}}}", f.page)),
                 )

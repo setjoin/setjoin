@@ -160,9 +160,20 @@ pub async fn trend(
     }))
 }
 
-/// `GET /admin/auth-log`: filters bind as in Go; `limit` is the raw text (Go binds the
-/// string, so a non-integer or negative value is a database error that Go ignores). The first row
-/// with a NULL email fails Go's `Scan` into a string, which ends the iteration.
+/// Outcome error for `GET /admin/auth-log` (#245): distinguishes caller input
+/// validation errors (400) from database/scan failures (500).
+#[derive(Debug)]
+pub enum AuthLogError {
+    BadRequest(&'static str),
+    Db(StatementFailure),
+}
+
+const AUTH_LOG_DEFAULT_LIMIT: i64 = 200;
+const AUTH_LOG_MAX_LIMIT: i64 = 10_000;
+
+/// `GET /admin/auth-log` (#245): validates `limit` (1..=10000) and `since` (PostgreSQL
+/// interval) up front / via SQLSTATE (returning 400 on bad input), handles NULL `email`
+/// safely as `""` without truncating rows, and propagates DB/scan failures as 500.
 pub async fn auth_log(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -171,14 +182,22 @@ pub async fn auth_log(
     since: &str,
     email: &str,
     limit: &str,
-) -> Result<String, StatementFailure> {
+) -> Result<String, AuthLogError> {
     let provider_arg = if provider == "all" { "" } else { provider };
     let event_arg = if event == "all" { "" } else { event };
-    let limit_arg = if limit.is_empty() { "200" } else { limit };
-    // pgx reports a Bind-time error (a bad interval or LIMIT text) through `Rows.Err`, which
-    // Go never checks: the handler answers an empty list. Only a failure with no server
-    // verdict (pool, timeout) is Go's `Query` error.
-    let mut tx = factory.begin_admin_read(admin).await?;
+    let limit_num: i64 = if limit.is_empty() {
+        AUTH_LOG_DEFAULT_LIMIT
+    } else {
+        match limit.parse::<i64>() {
+            Ok(n) if (1..=AUTH_LOG_MAX_LIMIT).contains(&n) => n,
+            _ => return Err(AuthLogError::BadRequest("invalid limit")),
+        }
+    };
+    let limit_arg = limit_num.to_string();
+    let mut tx = factory
+        .begin_admin_read(admin)
+        .await
+        .map_err(AuthLogError::Db)?;
     let rows = match tx
         .query_iterated_contract(
             &sql::DMARC_AUTH_LOG,
@@ -187,34 +206,41 @@ pub async fn auth_log(
         .await
     {
         Ok(rows) => {
-            let _ = tx.finish().await;
+            tx.finish().await.map_err(AuthLogError::Db)?;
             rows
-        }
-        Err(failure) if failure.sqlstate.is_some() => {
-            let _ = tx.finish().await;
-            vec![]
         }
         Err(failure) => {
             let _ = tx.finish().await;
-            return Err(failure);
+            if !since.is_empty()
+                && matches!(
+                    failure.sqlstate.as_deref(),
+                    Some("22007" | "22P02" | "22008" | "22015")
+                )
+            {
+                return Err(AuthLogError::BadRequest("invalid since"));
+            }
+            return Err(AuthLogError::Db(failure));
         }
     };
-    // A failed `Scan` (NULL email) makes pgx close the rows: Go keeps what it had and stops.
-    let items: Vec<String> = rows
-        .iter()
-        .map_while(|r| {
-            let user: Option<i64> = r.try_get(1).ok()?;
-            Some(format!(
-                "{{\"id\":{}{},\"email\":{},\"event\":{},\"provider\":{},\"ipAddress\":{},\"occurredAt\":{}}}",
-                r.try_get::<_, i64>(0).ok()?,
-                user.map_or(String::new(), |u| format!(",\"userId\":{u}")),
-                s(&r.try_get::<_, String>(2).ok()?),
-                s(&r.try_get::<_, String>(3).ok()?),
-                s(&r.try_get::<_, String>(4).ok()?),
-                s(&r.try_get::<_, String>(5).ok()?),
-                s(&r.try_get::<_, String>(6).ok()?),
-            ))
-        })
-        .collect();
+    let mut items = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: i64 = r.try_get(0).map_err(|_| AuthLogError::Db(invalid()))?;
+        let user: Option<i64> = r.try_get(1).map_err(|_| AuthLogError::Db(invalid()))?;
+        let row_email: Option<String> = r.try_get(2).map_err(|_| AuthLogError::Db(invalid()))?;
+        let row_event: String = r.try_get(3).map_err(|_| AuthLogError::Db(invalid()))?;
+        let row_provider: String = r.try_get(4).map_err(|_| AuthLogError::Db(invalid()))?;
+        let ip: String = r.try_get(5).map_err(|_| AuthLogError::Db(invalid()))?;
+        let occurred: String = r.try_get(6).map_err(|_| AuthLogError::Db(invalid()))?;
+        items.push(format!(
+            "{{\"id\":{}{},\"email\":{},\"event\":{},\"provider\":{},\"ipAddress\":{},\"occurredAt\":{}}}",
+            id,
+            user.map_or(String::new(), |u| format!(",\"userId\":{u}")),
+            s(row_email.as_deref().unwrap_or("")),
+            s(&row_event),
+            s(&row_provider),
+            s(&ip),
+            s(&occurred),
+        ));
+    }
     Ok(done(format!("[{}]", items.join(","))))
 }

@@ -82,9 +82,9 @@ self-scope by slug/secret and run as one autocommit statement (`exec.read`, no
 receipt, no mailbox). Lobby gates: `feature.meet`, then `meet.guest_access` (create
 only); no LiveKit gate. Poll strips `grant`, mints inside a per-process 15 minute
 window (second layer; the reducer fence is the first) and sorts keys as Go's map
-encoder does. Webhook: 1 MiB cap (413), bad/absent/expired token or digest (401,
-also Go's answer for a body protojson refuses), unknown events and non-UUID rooms
-(200). Egress info is projected to the fields the reducer reads (status, error,
+encoder does. Webhook: 1 MiB cap (413), bad/absent/expired token or digest (401), malformed
+JSON/protojson body including duplicate fields (400, #176), unknown events and non-UUID rooms
+(200). `DeleteRoom` signs with room-scoped `roomAdmin` instead of `roomCreate` (#176). Egress info is projected to the fields the reducer reads (status, error,
 file size/duration), omitting protojson defaults.
 
 Tests: `--test meet_a_recorded` (frozen-Go goldens with fake LiveKit/Egress: every
@@ -112,8 +112,10 @@ peripheral (Egress start/stop, ASR start/stop) only follows the committed fact.
 Recording start is reducer, room lookup, Egress `StartRoomCompositeEgress`, then
 `meeting_recording_bind_egress` (a failed or busy start binds `p_ok=false`, so the banner
 rolls back); captions start rolls the flag back the same way. The staging key
-`meet-egress/<id>-<room>.mp4` and the S3 sink (`S3_*`, scheme prepended exactly as Go
-does) are server-composed. Presentation responses are the committed fact plus the
+`meet-egress/<id>-<room>.mp4` and the S3 sink (`S3_*`, preserving any existing `http://` or
+`https://` scheme on `S3_ENDPOINT` without double-prepending, #178) are server-composed.
+`pagePresentation` validates `pageIndex` against `0..500` up front so huge values answer
+`422` (`BZ276`) instead of hitting SQL int4 overflow `500` (#178). Presentation responses are the committed fact plus the
 versioned `t:"presentation"` frame, omitted when Go's encoder would refuse it (14000
 bytes, page range, annotation reference shape). The checkpoint read keeps Go's
 per-process 5/s burst-2 budget (429 with a 1-30 s `Retry-After`).
@@ -123,7 +125,7 @@ ASR bot; changed-status, silent-peripheral and no-tenant-filter mutants; COMMIT-
 the four start/stop reducers and prepare), `--test meet_b_dispatch` (executable, both
 kill switches). Recorded Go facts: host/cohost bypass the generation fence on degrade,
 recover, end and presenter; a non-participant sees `404` (anti-oracle), a plain member
-`403`; the S3 endpoint is `http://` + `S3_ENDPOINT` even when it already names a scheme.
+`403`. Post-parity fixes (#176/#178) are SHA-256-pinned in `tests/conformance/meet/divergences.json`.
 
 ## Sub-router-c (#288)
 

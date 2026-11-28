@@ -252,3 +252,21 @@ without Go `authserverd` chaining, so `START`/`STOP` and the login probe are unc
 - `recovery::activate()` calls `host::require_unit_binaries` on the target rollback cohort BEFORE
   `host::stop()` and `stage::previous()`, preventing unified hosts from stopping onto a Release N-1
   cohort lacking `setjoind`.
+
+## Mirror-agnostic fetching and manifest anti-replay (#147)
+
+- `stage::verify_tree_for_upgrade` (used across `run.rs` upgrade steps and `stage::stage`) enforces
+  `validate_manifest_freshness` against `published_at`, `expires_at`, optional `not_after`, and the
+  currently installed managed release's version and `published_at` (refusing expired or older-than-installed
+  manifests on forward upgrades while leaving automatic `run::rollback` and operator `recovery::activate`
+  unaffected). `verify` also accepts optional `--installed-version`, `--installed-published-at`, and `--rollback`.
+- `mirrors.rs` and `setjoin-updater fetch` implement ordered mirror lists (`--mirrors`,
+  `SETJOIN_RELEASE_MIRRORS`, or `--execution-config` loading `releaseOrigin`/`releaseMirrors`
+  with precedence `--mirrors` > `SETJOIN_RELEASE_MIRRORS` > `execution.json`) with canonical
+  origin fallback: every candidate URL requires `https://` (or loopback `http://`), rejects
+  embedded credentials, queries/fragments, backslashes, and URL-rewriting proxy patterns,
+  disables HTTP redirects (no SSRF or cross-host credential leakage), uses streaming-safe
+  connect/read timeouts (15s connect, 30s idle read, configurable via `--read-timeout-seconds`),
+  refuses symlink destinations, and verifies Ed25519 signatures, expiry/anti-replay, and
+  per-artifact SHA-256 locally identically regardless of source. Tampered mirror responses are
+  logged, rejected, and fall back cleanly to the next mirror or canonical origin.

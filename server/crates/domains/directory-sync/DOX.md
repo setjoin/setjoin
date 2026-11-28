@@ -121,23 +121,28 @@ sets (the rest are the function defaults, which equal Go's explicit NULL/false).
 
 State: no cached worker. `LdapRuntime::reload` is Go's `ReloadConfig` run on demand
 (per request and per tick), so a config write that Go still handles is seen at once; a
-failing reload means "no worker" (503 not configured), as in Go. `PUT config` seals `*_enc`
+failing reload means "no worker" (503 not configured), as in Go. `PUT config` validates `ldap_sync_enabled`, `ldap_sync_tls`, `ldap_sync_user_filter`, and
+`ldap_sync_subject_attribute` up front (400 with zero rows persisted, #179), seals `*_enc`
 keys with `setjoin-config-secret` (the `[ENCRYPTED]` echo preserves the stored secret, an
 absent one is `500 failed to save LDAP config`), upserts all keys in one receipted
-statement (`F02`/`ldap_config_set`), reloads and wakes the loop.
+statement (`F02`/`ldap_config_set`), reloads and wakes the loop once (coalesced `Notify`, #179).
+`DryRun(5)` (test-connection) issues a single bounded paged search (`size=5`, `sizeLimit=5`)
+and stops at the sample limit instead of paging the full directory (#179). Search failures are
+classified distinctly (`ConnClass::Search`) from network errors (#179).
 
 Worker: `RUST_WORKERS_ON=ldap-sync` requires `GO_WORKERS_OFF=ldap-sync` (startup refuses
-otherwise). Credential is `DB_WORKER_DSN` falling back to `DB_DSN` (Go's reloaded worker
-uses the request pool; see BUGS in the ticket). Process-local state is derived from the
+otherwise). Credential is `DB_WORKER_DSN` falling back to `DB_DSN` (BYPASSRLS under FORCE RLS, #179).
+Process-local state is derived from the
 database, so routes work with or without the Rust worker; run routes and worker together.
 
 Parity limits, all deliberate and not oracle-visible: `canonical_address` uses mailparse
 where Go uses `net/mail`; ldap3's own filter parser re-reads the canonical filter (an
 attribute name outside ldap3's grammar fails at search time where Go would send it);
-non-UTF-8 attribute values are not carried; the legacy-path anchor code mirrors Go but is
-unreachable through the handler (a subject attribute always selects the normalized path).
-Go's config-change hook also launches an extra coalesced `SyncNow`; Rust relies on the
-restart cycle only.
+non-UTF-8 attribute values are not carried; dead legacy-path anchor code in `upsert_user`
+was removed (#179; a subject attribute always selects the normalized path).
+Go's config-change hook also launched an extra coalesced `SyncNow`; Rust relies on a single
+coalesced `Notify` wakeup (#179). Post-parity fixes (#179) are SHA-256-pinned in
+`tests/conformance/directory-sync/divergences.json`.
 
 Oracle: `cargo test -p setjoin-gateway --test ldap_runtime -- --test-threads=1`
 (cases `tests/ldap_oracle/scenarios.rs`; goldens `goldens/ldap-<route>-<case>.json`,

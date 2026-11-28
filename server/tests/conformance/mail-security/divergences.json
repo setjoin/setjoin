@@ -280,5 +280,104 @@
     "reviewer": "wave3c-fix (#234)",
     "reviewed": true,
     "review": "post-Go functional fix (#234)"
+  },
+  {
+    "baseline": "goldens/dmarc-live-success.json",
+    "sha256": "91a835ac5ca1a0cc017bb375549010987228f747ae36151d637cda2aa5ec2cb5",
+    "expectation": "security/dmarc-live-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/dmarc/live filters today active window instead of yesterday end_time)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::live_counts_todays_active_record_dmarc_result_window"
+  },
+  {
+    "baseline": "goldens/dmarc-live-scoped.json",
+    "sha256": "e69027b793edecfe2ba54ad41dce5734e09a895b0fcc7a33eb312c55d09934c8",
+    "expectation": "security/dmarc-live-scoped.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/dmarc/live filters today active window instead of yesterday end_time)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::live_counts_todays_active_record_dmarc_result_window"
+  },
+  {
+    "baseline": "goldens/dmarc-live-ignored-query.json",
+    "sha256": "8eb2d6761b01193ce6e7f27f10a70fa7f388b093e1871de5898bb40bb97a2d9a",
+    "expectation": "security/dmarc-live-ignored-query.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/dmarc/live filters today active window instead of yesterday end_time)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::live_counts_todays_active_record_dmarc_result_window"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-success.json",
+    "sha256": "525510deda5eac63ca57d9c52ff1790ca20bc352cec73872ddbb6ee4192edbb9",
+    "expectation": "security/dmarc-auth-log-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log handles NULL email safely without truncating the list)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_success"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-provider-all.json",
+    "sha256": "bafd648d5e2af534a8a182d76f20178d7f56b35ec2f733589ef96d520499f2ff",
+    "expectation": "security/dmarc-auth-log-provider-all.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log handles NULL email safely without truncating the list)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_provider_all"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-bad-since.json",
+    "sha256": "a2115e18797f22c68154671de998a568f3188c2429a174ee60a1138f84837b3f",
+    "expectation": "security/dmarc-auth-log-bad-since.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log rejects invalid since with 400 instead of 200 [])",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_bad_since"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-bad-limit.json",
+    "sha256": "9b52f2e57448a3ffaf4eeab64ed4ce13b2275901adbeee2f046a48abc2e78317",
+    "expectation": "security/dmarc-auth-log-bad-limit.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log rejects invalid limit with 400 instead of 200 [])",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_bad_limit"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-negative-limit.json",
+    "sha256": "4dbfddd258be10a38226360b68306a669b48e07c55576bdca408e4c6c31dad63",
+    "expectation": "security/dmarc-auth-log-negative-limit.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log rejects negative limit with 400 instead of 200 [])",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_negative_limit"
+  },
+  {
+    "baseline": "goldens/dmarc-auth-log-zero-limit.json",
+    "sha256": "6681774c99ec5d5ee46375a982e024834264ced3e10eef637cd2e8aef94ca577",
+    "expectation": "security/dmarc-auth-log-zero-limit.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: GET /admin/auth-log rejects zero limit with 400 instead of 200 [])",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_zero_limit"
   }
 ]

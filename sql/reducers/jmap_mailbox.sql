@@ -22,6 +22,7 @@ CREATE OR REPLACE FUNCTION jmap_mailbox_get(
 ) RETURNS JSONB AS $$
 DECLARE
   v_result    JSONB := '[]'::JSONB;
+  v_obj       JSONB;
   v_row       RECORD;
   v_state     BIGINT;
   v_found     TEXT[] := ARRAY[]::TEXT[];
@@ -49,7 +50,7 @@ BEGIN
       AND (p_ids IS NULL OR t.id = ANY(p_ids))
     ORDER BY t.sort_order, t.name
   LOOP
-    v_result := v_result || jsonb_build_object(
+    v_obj := jsonb_build_object(
       'id', v_row.id::TEXT,
       'name', v_row.name,
       'parentId', CASE WHEN v_row.parent_id IS NOT NULL THEN v_row.parent_id::TEXT END,
@@ -80,10 +81,20 @@ BEGIN
         'mayCreateChild', v_row.share_permission IS NULL,
         'mayRename', v_row.share_permission IS NULL AND v_row.tag_type = 'user',
         'mayDelete', v_row.share_permission IS NULL AND v_row.tag_type = 'user',
-        'maySubmit', v_row.share_permission IN ('send_as','send_on_behalf','full_access')
+        'maySubmit', v_row.share_permission IS NULL OR v_row.share_permission IN ('send_as','send_on_behalf','full_access')
       ),
       'isSubscribed', v_row.imap_expose
     );
+    -- Property projection (RFC 8620 §5.1, #261): when p_properties is given,
+    -- retain only requested keys plus id.
+    IF p_properties IS NOT NULL THEN
+      v_obj := (
+        SELECT COALESCE(jsonb_object_agg(k, v), '{}'::JSONB)
+        FROM jsonb_each(v_obj) AS e(k, v)
+        WHERE e.k = 'id' OR e.k = ANY(p_properties)
+      );
+    END IF;
+    v_result := v_result || v_obj;
     v_found := v_found || v_row.id::TEXT;
   END LOOP;
 

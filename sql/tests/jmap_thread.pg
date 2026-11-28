@@ -1,6 +1,6 @@
 -- pgTAP: jmap_thread.sql — thread operations
 BEGIN;
-SELECT plan(6);
+SELECT plan(9);
 
 INSERT INTO domains (name, is_local) VALUES ('thr.test', TRUE);
 -- ADR-003: DIVERGENT ids (user 105601 != mailbox 5601). Reducer takes the MAILBOX id.
@@ -44,8 +44,37 @@ SELECT is(
   ),
   'thread_get golden envelope: list has the live thread, notFound has the missing id'
 );
--- (No NULL-ids edge for thread_get: its FOREACH-over-p_ids requires a non-NULL
--- array — pre-existing contract, unchanged by the seam, so not exercised here.)
+-- ── #261: NULL p_ids returns all non-deleted threads; empty array returns empty ──
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, thread_id, raw_ref, received_at, is_deleted)
+  VALUES (5651, 5601, get_tag_id('Inbox', 5601), '<m2@thr>', 'Del', 'x@e.com', 10, 'tDel', 's3://r2', '2030-01-02T00:00:00Z', TRUE);
+
+SELECT is(
+  jmap_thread_get(5601, NULL),
+  jsonb_build_object(
+    'accountId', '5601',
+    'state',     (SELECT jmap_email_state::TEXT FROM mailboxes WHERE id = 5601),
+    'list',      jsonb_build_array(jsonb_build_object('id','tA','emailIds', jsonb_build_array('5650'))),
+    'notFound',  NULL
+  ),
+  'thread_get(NULL) returns all non-deleted threads without 22004 error'
+);
+
+SELECT is(
+  jmap_thread_get(5601),
+  jmap_thread_get(5601, NULL),
+  'thread_get with omitted p_ids defaults to NULL (all threads)'
+);
+
+SELECT is(
+  jmap_thread_get(5601, ARRAY[]::TEXT[]),
+  jsonb_build_object(
+    'accountId', '5601',
+    'state',     (SELECT jmap_email_state::TEXT FROM mailboxes WHERE id = 5601),
+    'list',      '[]'::jsonb,
+    'notFound',  NULL
+  ),
+  'thread_get(ARRAY[]::TEXT[]) returns empty list and null notFound'
+);
 
 -- ── DESYNC REGRESSION (arch A4): thread_get and thread_changes MUST read the same
 -- counter. Bump jmap_email_state to simulate email activity, then prove the state

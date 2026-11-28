@@ -442,6 +442,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     if !ldap_admin::validate_config(&body) {
                         return fail(400, "invalid LDAP config", &c, &id);
                     }
+                    if let Err(msg) = ldap_admin::validate_ldap_settings(&body) {
+                        return fail(400, msg, &c, &id);
+                    }
                     let prepared = match ldap_admin::prepare_config(
                         rt.codec().await,
                         ldap_admin::Kind::Ldap,

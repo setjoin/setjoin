@@ -92,7 +92,10 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         ];
         let args = args::decode(cx.args(), "", FIELDS)?;
         let scope = seam::resolve(cx, args.str("accountId")).await?;
-        let (ids, bad) = seam::parse_id_list(args.strings("ids").unwrap_or(&[]));
+        let (ids, bad) = match args.strings("ids") {
+            Some(raw) => seam::parse_id_list(raw),
+            None => (None, Vec::new()),
+        };
         let raw = seam::read(cx, &scope, GET_SQL, &[(&ids, Type::INT8_ARRAY)]).await?;
         Ok(Answer {
             name: "Calendar/get",
