@@ -706,6 +706,9 @@ async fn run_inner(
             if slice == "quarantine" {
                 quarantine::normalize_wave27_expected(action, label, &mut expected);
             }
+            if slice == "spam" {
+                spam::normalize_wave3c_expected(action, &mut expected);
+            }
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;

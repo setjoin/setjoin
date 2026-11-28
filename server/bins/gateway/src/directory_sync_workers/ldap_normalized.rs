@@ -5,7 +5,7 @@
 use super::ldap_engine::{Res, Worker};
 use super::log_warn_ldap as log_warn;
 use serde_json::{json, Value};
-use setjoin_directory_sync::ldap::client::{normalize_dn, LdapUser};
+use setjoin_directory_sync::ldap::client::{normalize_dn, ClientError, LdapUser};
 use setjoin_directory_sync::ldap::{
     build_sync_filter, canonical_address, go_duration, new_uuid, SyncResult,
 };
@@ -502,6 +502,91 @@ fn stamp_cursor(stamp: &str) -> String {
     json!({"modifyTimestamp": stamp}).to_string()
 }
 
+/// Classified failure from a directory connector fetch so `identity_sources`
+/// records a canonical `last_error_code` alongside `last_failure_at` (#186).
+#[derive(Debug, Clone)]
+pub struct FetchError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl FetchError {
+    pub fn unreachable(message: String) -> Self {
+        Self {
+            code: "DIRECTORY_UNREACHABLE",
+            message,
+        }
+    }
+
+    pub fn search(message: String) -> Self {
+        Self {
+            code: "DIRECTORY_SEARCH_FAILED",
+            message,
+        }
+    }
+
+    pub fn other(message: String) -> Self {
+        Self {
+            code: "SYNC_FAILED",
+            message,
+        }
+    }
+
+    pub fn from_client(error: ClientError) -> Self {
+        match error {
+            ClientError::Bind {
+                invalid_credentials: true,
+                message,
+            } => Self {
+                code: "BIND_AUTH_FAILED",
+                message,
+            },
+            ClientError::Connect(message) | ClientError::Bind { message, .. } => Self {
+                code: "DIRECTORY_UNREACHABLE",
+                message,
+            },
+            ClientError::Search(message) => Self {
+                code: "DIRECTORY_SEARCH_FAILED",
+                message,
+            },
+        }
+    }
+}
+
+/// Record source-level health failure fenced by `(id, generation)` so source
+/// health surfaces unreachable directories, rejected binds, and blocked cycles (#186).
+pub(crate) async fn record_source_failure(
+    c: &WorkerConnection,
+    source_id: i64,
+    generation: i64,
+    error_code: &str,
+) -> Res<()> {
+    let code = if error_code.is_empty()
+        || error_code.len() > 64
+        || !error_code
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        "SYNC_FAILED"
+    } else {
+        error_code
+    };
+    c.query(
+        "UPDATE identity_sources \
+         SET last_failure_at = statement_timestamp(), \
+             last_error_code = $3, \
+             updated_at = statement_timestamp() \
+         WHERE id = $1 AND generation = $2",
+        &[
+            (&source_id, Type::INT8),
+            (&generation, Type::INT8),
+            (&code, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 /// `directorysync.Connector`: what differs between directory families. The
 /// cursor is carried as an opaque text state, encoded to JSON for the inbox.
 pub trait Connector {
@@ -518,7 +603,7 @@ pub trait Connector {
     fn fetch(
         &self,
         before: &str,
-    ) -> impl std::future::Future<Output = Res<(Vec<Object>, String)>> + Send;
+    ) -> impl std::future::Future<Output = Result<(Vec<Object>, String), FetchError>> + Send;
 }
 
 /// The LDAP connector (`ldapsync.normalizedConnector`).
@@ -552,19 +637,23 @@ impl Connector for LdapConnector<'_> {
     fn encode_cursor(&self, state: &str) -> String {
         stamp_cursor(state)
     }
-    async fn fetch(&self, before: &str) -> Res<(Vec<Object>, String)> {
+    async fn fetch(&self, before: &str) -> Result<(Vec<Object>, String), FetchError> {
         let worker = self.0;
-        let mut ldap = worker.client.connect().await.map_err(|e| e.to_string())?;
+        let mut ldap = worker
+            .client
+            .connect()
+            .await
+            .map_err(FetchError::from_client)?;
         worker
             .client
             .bind(&mut ldap)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(FetchError::from_client)?;
         let users = worker
             .client
             .search_users(&mut ldap, &build_sync_filter(&worker.filter, before), 500)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(FetchError::from_client)?;
         let _ = ldap.unbind().await;
         let mut after = before.to_owned();
         for u in &users {
@@ -648,10 +737,19 @@ pub async fn sync_with<C: Connector>(
         return Ok(result);
     }
     let outcome = run(connector, &c, &source, instance, started, &mut result).await;
+    if let Err(ref failure) = outcome {
+        if let Err(rec_err) =
+            record_source_failure(&c, source.id, source.generation, failure.code).await
+        {
+            log_warn(&format!(
+                "{label} sync: record identity source failure: {rec_err}"
+            ));
+        }
+    }
     if let Err(e) = lease_release(&c, &source, instance).await {
         log_warn(&format!("{label} sync: release identity source lease: {e}"));
     }
-    outcome.map(|_| result)
+    outcome.map(|_| result).map_err(|e| e.message)
 }
 
 async fn run<C: Connector>(
@@ -661,7 +759,7 @@ async fn run<C: Connector>(
     instance: &str,
     started: Instant,
     result: &mut SyncResult,
-) -> Res<()> {
+) -> Result<(), FetchError> {
     let label = connector.label();
     // Drain the one durable open batch before contacting the directory.
     let resumed = c
@@ -676,13 +774,14 @@ async fn run<C: Connector>(
         .await
         .map_err(|e| {
             result.errors = 1;
-            format!(
+            FetchError::other(format!(
                 "resume {label} identity source batch: load unfinished identity source batch: {e}"
-            )
+            ))
         })?;
     let raw: String = resumed.first().map(|r| r.get(0)).unwrap_or_default();
-    let found: Value = serde_json::from_str(&raw)
-        .map_err(|e| format!("decode unfinished identity source batch: {e}"))?;
+    let found: Value = serde_json::from_str(&raw).map_err(|e| {
+        FetchError::other(format!("decode unfinished identity source batch: {e}"))
+    })?;
     if found["found"].as_bool() == Some(true) {
         let batch = found["batchId"].as_str().unwrap_or("").to_owned();
         if batch.is_empty()
@@ -690,7 +789,9 @@ async fn run<C: Connector>(
                 && !found["generation"].is_number()
         {
             result.errors = 1;
-            return Err("unfinished identity source batch response is incomplete".into());
+            return Err(FetchError::other(
+                "unfinished identity source batch response is incomplete".into(),
+            ));
         }
         let keys: Vec<String> = found["objectKeys"]
             .as_array()
@@ -705,7 +806,10 @@ async fn run<C: Connector>(
             drain(c, source, &batch, &keys, count, Instant::now(), instance).await;
         if let Some(e) = error {
             result.errors = 1;
-            return Err(format!("resume {label} identity source batch: {e}"));
+            return Err(FetchError {
+                code: "BATCH_BLOCKED",
+                message: format!("resume {label} identity source batch: {e}"),
+            });
         }
         result.checked = count as i64;
         result.updated = finish.applied;
@@ -714,13 +818,17 @@ async fn run<C: Connector>(
         return Ok(());
     }
 
-    let before = connector.decode_cursor(&source.cursor)?;
+    let before = connector
+        .decode_cursor(&source.cursor)
+        .map_err(FetchError::other)?;
     let (objects, after) = connector.fetch(&before).await?;
     result.checked = objects.len() as i64;
-    let (staged, quarantines) = entries(&objects, result, label, connector.forbid_duplicates())?;
+    let (staged, quarantines) = entries(&objects, result, label, connector.forbid_duplicates())
+        .map_err(FetchError::other)?;
     record_quarantines(c, source, instance, &quarantines, label)
         .await
-        .inspect_err(|_| result.errors = 1)?;
+        .inspect_err(|_| result.errors = 1)
+        .map_err(FetchError::other)?;
     let (before_json, after_json) = (
         connector.encode_cursor(&before),
         connector.encode_cursor(&after),
@@ -740,7 +848,15 @@ async fn run<C: Connector>(
             let page = &staged[start.min(staged.len())..end];
             let finish = apply_page(c, source, cursor, page, instance)
                 .await
-                .inspect_err(|_| result.errors = 1)?;
+                .inspect_err(|_| result.errors = 1)
+                .map_err(|message| FetchError {
+                    code: if message.contains("blocked") {
+                        "BATCH_BLOCKED"
+                    } else {
+                        "SYNC_FAILED"
+                    },
+                    message,
+                })?;
             if pass == passes - 1 {
                 let disables = page
                     .iter()

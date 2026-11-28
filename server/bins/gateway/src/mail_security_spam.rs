@@ -16,13 +16,11 @@ use setjoin_mail_security::sql as mailsec_sql;
 use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
 use sha2::{Digest, Sha256};
 
-/// How Go's handler wrote the answer.
+/// How the handler writes the answer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// `httputil.WriteJSON`: `application/json`.
+    /// `application/json`.
     Json,
-    /// `WriteHeader` before `Encode`: nothing sets a type, so net/http sniffs it.
-    Plain,
     /// A reducer's jsonb written verbatim: JSON type, no trailing newline.
     Raw,
 }
@@ -33,19 +31,13 @@ struct Out<'a> {
     head: bool,
 }
 impl Out<'_> {
-    fn send(&self, body: String, status: u16, kind: Kind, etag: Option<&str>) -> Response<Body> {
+    fn send(&self, body: String, status: u16, _kind: Kind, etag: Option<&str>) -> Response<Body> {
         // net/http buffers 2 KiB of a handler's output; a larger single write is
         // flushed before the handler returns and sent chunked.
         let chunked = body.len() > 2048 && !self.head;
         let mut response =
             crate::jmap::reply::response(body, self.c.identity.proto, self.id.to_owned());
         *response.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-        if kind == Kind::Plain {
-            response.headers_mut().insert(
-                "content-type",
-                hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
-            );
-        }
         if let Some(tag) = etag {
             if let Ok(v) = format!("\"{tag}\"").parse() {
                 response.headers_mut().insert("etag", v);
@@ -283,9 +275,7 @@ pub(crate) async fn handle(
                 )
                 .await
                 {
-                    CommandOutcome::Committed(_) => {
-                        out.send("{\"status\":\"ok\"}\n".into(), 200, Kind::Plain, None)
-                    }
+                    CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
                     CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                     CommandOutcome::Unknown { operation } => unknown(operation),
                 };
@@ -355,14 +345,12 @@ pub(crate) async fn handle(
                 return out.bare(400, "sender is required");
             }
             match db::never_block(factory, user, &body.sender, operation).await {
-                CommandOutcome::Committed(_) => out.send(
+                CommandOutcome::Committed(_) => out.json(
                     format!(
                         "{{\"list\":\"safe\",\"sender\":{},\"status\":\"ok\"}}\n",
                         setjoin_mail_security::s(&body.sender)
                     ),
                     200,
-                    Kind::Plain,
-                    None,
                 ),
                 CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                 CommandOutcome::Unknown { operation } => unknown(operation),
@@ -493,9 +481,7 @@ pub(crate) async fn handle(
                 return out.bare(400, "enabled is required");
             };
             match db::external_put(factory, user, enabled, operation).await {
-                CommandOutcome::Committed(_) => {
-                    out.send("{\"status\":\"ok\"}\n".into(), 200, Kind::Plain, None)
-                }
+                CommandOutcome::Committed(_) => out.json("{\"status\":\"ok\"}\n".into(), 200),
                 CommandOutcome::RolledBack(_) => out.bare(500, "database error"),
                 CommandOutcome::Unknown { operation } => unknown(operation),
             }

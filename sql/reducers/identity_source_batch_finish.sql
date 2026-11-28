@@ -89,7 +89,13 @@ BEGIN
            SET state = 'blocked',
                last_error_code = COALESCE(last_error_code,'IDENTITY_PENDING'),
                updated_at = statement_timestamp()
-         WHERE source_id = p_source_id AND batch_id = p_batch_id;
+         WHERE source_id = p_source_id AND batch_id = p_batch_id
+         RETURNING last_error_code INTO v_batch.last_error_code;
+        UPDATE identity_sources
+           SET last_failure_at = statement_timestamp(),
+               last_error_code = COALESCE(v_batch.last_error_code, 'IDENTITY_PENDING'),
+               updated_at = statement_timestamp()
+         WHERE id = p_source_id AND generation = p_expected_generation;
         RETURN jsonb_build_object(
             'state','blocked','pending',v_pending,
             'cursorAdvanced',false

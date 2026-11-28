@@ -349,7 +349,9 @@ impl IdentitySourceRuntime {
         .map_err(|e| format!("query active identity sources: {e}"))
     }
 
-    /// Go `identityMain`'s `Start`: the first reconciliation must succeed.
+    /// Initial catalog reconciliation at startup: a catalog-wide DB load failure
+    /// still fails boot, while per-source decode or build failures are isolated
+    /// so one broken catalog row cannot block startup (#186).
     pub async fn start(&self) -> Res<()> {
         self.reconcile()
             .await
@@ -365,7 +367,7 @@ impl IdentitySourceRuntime {
     }
 
     async fn apply(&self, snapshot: Snapshot, load_error: Option<String>) -> Res<()> {
-        let mut errors: Vec<String> = load_error.into_iter().collect();
+        let errors: Vec<String> = load_error.into_iter().collect();
         if !snapshot.authoritative || !snapshot.master_enabled {
             self.supervise(Vec::new()).await;
             return join(errors);
@@ -373,16 +375,37 @@ impl IdentitySourceRuntime {
         for invalid in &snapshot.invalid {
             log(&format!("source isolated: {invalid}"));
         }
-        errors.extend(self.supervise(snapshot.entries).await);
+        let build_failures = self.supervise(snapshot.entries).await;
+        for (source_id, generation, key, error) in build_failures {
+            log(&format!(
+                "source isolated: build source worker {source_id} ({key:?}): {error}"
+            ));
+            if let Ok(conn) = self.db.connect().await {
+                if let Err(rec_err) = super::ldap_normalized::record_source_failure(
+                    &conn,
+                    source_id,
+                    generation,
+                    "SOURCE_BUILD_FAILED",
+                )
+                .await
+                {
+                    log(&format!(
+                        "record build failure for source {source_id} ({key:?}): {rec_err}"
+                    ));
+                }
+            }
+        }
         join(errors)
     }
 
     /// Go `Supervisor.Reconcile`: build what is new or moved, stop what left or
     /// moved (a failed build still stops the old generation), start what built.
-    async fn supervise(&self, mut entries: Vec<Entry>) -> Vec<String> {
+    /// Returns per-source build failures so callers can isolate and record them
+    /// without failing healthy sibling sources or blocking boot (#186).
+    async fn supervise(&self, mut entries: Vec<Entry>) -> Vec<(i64, i64, String, String)> {
         let mut workers = self.workers.lock().await;
         entries.sort_by_key(|e| e.source_id);
-        let mut errors = Vec::new();
+        let mut failures = Vec::new();
         let mut built: HashMap<i64, Built> = HashMap::new();
         for entry in &entries {
             if workers
@@ -396,7 +419,7 @@ impl IdentitySourceRuntime {
                     built.insert(entry.source_id, worker);
                 }
                 Err(error) => {
-                    errors.push(format!("build source worker {}: {error}", entry.source_id))
+                    failures.push((entry.source_id, entry.generation, entry.key.clone(), error));
                 }
             }
         }
@@ -429,7 +452,7 @@ impl IdentitySourceRuntime {
                 },
             );
         }
-        errors
+        failures
     }
 
     /// Go `identitySourceWorkerBuilder.Build`.

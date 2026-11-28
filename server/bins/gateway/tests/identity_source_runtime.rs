@@ -727,7 +727,60 @@ async fn run(case: &str, gate: bool, mutant: Mutant) -> Opt {
                 golden::record(&path, &value)?;
             }
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            if matches!(case, "failures" | "tick" | "incremental") {
+                // Wave 3C (#186) deterministic expectation normalization: failing directories
+                // and blocked batches now record non-NULL last_failure_at and canonical
+                // last_error_code on identity_sources instead of leaving source health NULL.
+                if let Some(sources) = expected
+                    .pointer_mut("/observation/after/sources")
+                    .and_then(Value::as_array_mut)
+                {
+                    for s in sources {
+                        match (case, s["key"].as_str()) {
+                            ("failures", Some("ad:beta")) => {
+                                s["failure"] = json!(true);
+                                s["error"] = json!("BIND_AUTH_FAILED");
+                            }
+                            ("failures", Some("ldap:alpha")) => {
+                                s["failure"] = json!(true);
+                                s["error"] = json!("DIRECTORY_UNREACHABLE");
+                            }
+                            ("tick" | "incremental", Some("ad:beta" | "ldap:alpha")) => {
+                                s["failure"] = json!(true);
+                                s["error"] = json!("BATCH_BLOCKED");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            // Normalize `inbox` array order by `(source, object_key, state)` on both
+            // sides: the snapshot query orders by `jsonb::text`, whose collation differs
+            // between Linux glibc `en_US.utf8` and macOS/C locales.
+            let sort_inbox = |obs: &mut Value| {
+                for phase in ["before", "after"] {
+                    if let Some(arr) = obs
+                        .pointer_mut(&format!("/{phase}/inbox"))
+                        .and_then(Value::as_array_mut)
+                    {
+                        arr.sort_by(|a, b| {
+                            (
+                                a["source"].as_str().unwrap_or(""),
+                                a["object_key"].as_str().unwrap_or(""),
+                                a["state"].as_str().unwrap_or(""),
+                            )
+                                .cmp(&(
+                                    b["source"].as_str().unwrap_or(""),
+                                    b["object_key"].as_str().unwrap_or(""),
+                                    b["state"].as_str().unwrap_or(""),
+                                ))
+                        });
+                    }
+                }
+            };
+            sort_inbox(&mut expected["observation"]);
+            sort_inbox(&mut observation);
             let compared = golden::compare(&expected["observation"], &observation);
             match mutant {
                 Mutant::None => {
@@ -1067,6 +1120,86 @@ async fn a_stopped_workers_lease_is_released() -> Opt {
             .await?
             .get(0);
         assert_eq!(left, 0, "the stopped worker's lease is released");
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    cleanup(&st, &keys).await?;
+    result
+}
+
+/// Wave 3C (#186): one active catalog source with a build error (for example an invalid
+/// LDAP userFilter that passes document decode) must be isolated at boot so server startup
+/// still succeeds, the failing source records `last_failure_at`/`last_error_code`, and
+/// healthy sibling sources still run and sync.
+#[tokio::test]
+async fn bad_catalog_source_does_not_block_boot_and_records_failure() -> Opt {
+    let _serial = SERIAL.lock().await;
+    let Some(st) = setup().await? else {
+        return Ok(());
+    };
+    let list = vec![
+        Src {
+            filter: "((unbalanced",
+            ..src("ldap:badbuild", "ldap", "active", 3)
+        },
+        Src {
+            subject: "msDS-ConsistencyGuid",
+            filter: "(&(objectClass=user)(objectCategory=person)(department=Eng*))",
+            ..src("ad:healthy", "ad", "active", 4)
+        },
+    ];
+    let mut keys: Vec<String> = list.iter().map(|s| s.key.to_owned()).collect();
+    keys.push("legacy:ad".into());
+    let mut dirs = vec![];
+    for s in &list {
+        dirs.push(directory(s, &st.domain).await?);
+    }
+    let result = async {
+        seed(&st, &list, &dirs, true, None).await?;
+        let runtime = IdentitySourceRuntime::with_parts(
+            setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?,
+            Some(st.codec.clone()),
+            decode,
+            15,
+            15,
+        );
+        // Must NOT fail boot even though `ldap:badbuild` fails `build()`.
+        runtime.start().await?;
+        assert_eq!(
+            runtime.running().await.len(),
+            1,
+            "only the healthy sibling source should be running"
+        );
+        let row = st
+            .owner
+            .query_one(
+                "SELECT last_failure_at IS NOT NULL, last_error_code \
+                 FROM identity_sources WHERE source_key = 'ldap:badbuild'",
+                &[],
+            )
+            .await?;
+        assert!(
+            row.get::<_, bool>(0),
+            "bad catalog source must stamp last_failure_at"
+        );
+        assert_eq!(
+            row.get::<_, Option<String>>(1).as_deref(),
+            Some("SOURCE_BUILD_FAILED"),
+            "bad catalog source must stamp last_error_code"
+        );
+        // Wait for the healthy sibling source to finish its initial sync cycle.
+        until("healthy sibling source to record last_success_at", || async {
+            st.owner
+                .query_one(
+                    "SELECT last_success_at IS NOT NULL FROM identity_sources WHERE source_key = 'ad:healthy'",
+                    &[],
+                )
+                .await
+                .map(|r| r.get::<_, bool>(0))
+                .unwrap_or(false)
+        })
+        .await?;
+        runtime.stop().await;
         Ok::<_, BoxError>(())
     }
     .await;

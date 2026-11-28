@@ -372,7 +372,130 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
     } else {
         &mut doc["effects"]
     };
+    let html_s = |v: &str| {
+        setjoin_mail_security::s(v)
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e")
+            .replace('&', "\\u0026")
+    };
     match (action, label) {
+        ("user-list", _) if is_obs => {
+            let mut rows: Vec<&Spec> = SPECS.iter().filter(|s| s.mine).collect();
+            if label == "foreign" {
+                rows.clear();
+            }
+            let (limit, offset): (usize, usize) = match label {
+                "limit" => (1, 0),
+                "offset" => (1, 1),
+                _ => (50, 0),
+            };
+            let items: Vec<String> = rows
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|sp| {
+                    let mut obj = format!(
+                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"subject\":{},\"fromAddr\":{},\"reason\":{}",
+                        sp.key,
+                        sp.key,
+                        html_s(sp.subject),
+                        html_s(sp.from),
+                        html_s(sp.reason),
+                    );
+                    if let Some(v) = sp.virus {
+                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
+                    }
+                    obj.push_str(&format!(
+                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
+                        html_s(sp.at),
+                    ));
+                    if sp.state == "released" {
+                        obj.push_str(",\"releasedAt\":\"2026-10-02T00:00:00Z\"");
+                    }
+                    if sp.state == "rejected" {
+                        obj.push_str(",\"rejectedAt\":\"2026-10-03T00:00:00Z\"");
+                    }
+                    obj.push_str(",\"sizeBytes\":10}");
+                    obj
+                })
+                .collect();
+            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+        }
+        ("admin-list", _) if is_obs && label != "denied" => {
+            let rows: Vec<&Spec> = SPECS
+                .iter()
+                .filter(|sp| match label {
+                    "scoped" => !sp.mine,
+                    "active" => sp.state == "active",
+                    "released" => sp.state == "released",
+                    "rejected" => sp.state == "rejected",
+                    "q-subject" => sp.subject.to_ascii_lowercase().contains("invoice"),
+                    "q-from" => sp.from.to_ascii_lowercase().contains("corp.test"),
+                    _ => true,
+                })
+                .collect();
+            let (limit, offset): (usize, usize) = match label {
+                "limit" => (1, 0),
+                "offset" => (1, 1),
+                _ => (50, 0),
+            };
+            let items: Vec<String> = rows
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|sp| {
+                    let (mb, who, recip) = if sp.mine {
+                        ("<mailbox-actor>", "<actor>", "mailsec1-actor@host-a.test")
+                    } else {
+                        ("<mailbox-other>", "<other>", "mailsec1-other@host-b.test")
+                    };
+                    let mut obj = format!(
+                        "{{\"id\":\"<{}>\",\"messageId\":\"<msg-{}>\",\"mailboxId\":\"{}\",\"subject\":{},\"fromAddr\":{},\"originalTag\":\"Inbox\",\"reason\":{},\"reasonType\":{}",
+                        sp.key,
+                        sp.key,
+                        mb,
+                        html_s(sp.subject),
+                        html_s(sp.from),
+                        html_s(sp.reason),
+                        html_s(sp.kind),
+                    );
+                    if let Some(v) = sp.virus {
+                        obj.push_str(&format!(",\"virusName\":{}", html_s(v)));
+                    }
+                    obj.push_str(&format!(
+                        ",\"previewToken\":\"<value>\",\"quarantinedAt\":{}",
+                        html_s(sp.at),
+                    ));
+                    if sp.state == "released" {
+                        obj.push_str(&format!(
+                            ",\"releasedAt\":\"2026-10-02T00:00:00Z\",\"releasedBy\":\"{who}\""
+                        ));
+                    }
+                    if sp.state == "rejected" {
+                        obj.push_str(&format!(
+                            ",\"rejectedAt\":\"2026-10-03T00:00:00Z\",\"rejectedBy\":\"{who}\""
+                        ));
+                    }
+                    obj.push_str(&format!(
+                        ",\"sizeBytes\":10,\"recipient\":{}}}",
+                        html_s(recip)
+                    ));
+                    obj
+                })
+                .collect();
+            let body = format!("{{\"items\":[{}]}}\n", items.join(","));
+            let chunked = body.len() > 2048;
+            doc["observation"]["response"]["body"] = json!(body);
+            doc["observation"]["response"]["headers"]["content-length"] =
+                json!([body.len().to_string()]);
+            if chunked {
+                doc["observation"]["response"]["headers"]["transfer-encoding"] =
+                    json!(["chunked"]);
+            }
+        }
         ("admin-release" | "user-release", "success") => {
             apply_release_phase(effects, "after");
         }
