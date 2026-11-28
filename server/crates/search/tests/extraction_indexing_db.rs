@@ -356,7 +356,11 @@ async fn seed_drive_file_with_chunk(
 async fn ac1_content_addressed_dedup_extracts_strictly_once_across_mail_and_drive() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-SEARCH-557-SKIP (reason=no-dsn)");
             return;
@@ -519,7 +523,11 @@ async fn ac1_content_addressed_dedup_extracts_strictly_once_across_mail_and_driv
 async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without_aborting_batch() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-SEARCH-557-SKIP (reason=no-dsn)");
             return;
@@ -722,7 +730,11 @@ async fn ac2_encrypted_unsupported_oversized_and_corrupt_index_filenames_without
 async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_watermark() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-SEARCH-557-SKIP (reason=no-dsn)");
             return;
@@ -1231,7 +1243,11 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
 async fn ac4_search_extracted_text_gc_sweep_reclaims_orphans_and_preserves_live_and_admin_trash() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-SEARCH-557-SKIP (reason=no-dsn)");
             return;
@@ -1396,7 +1412,11 @@ async fn ac4_search_extracted_text_gc_sweep_reclaims_orphans_and_preserves_live_
 async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_batch() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -1541,7 +1561,11 @@ async fn per_key_chronological_upsert_then_delete_and_empty_index_delete_only_ba
 async fn batch_chunking_exceeding_16mb_inflight_cap_succeeds() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -1617,7 +1641,11 @@ async fn batch_chunking_exceeding_16mb_inflight_cap_succeeds() {
 async fn drive_spoofed_content_sha256_does_not_leak_or_poison_shared_cache() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -1768,7 +1796,11 @@ async fn drive_spoofed_content_sha256_does_not_leak_or_poison_shared_cache() {
 async fn production_triggers_capture_writes_into_outbox_and_workqueue_e2e() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -1914,7 +1946,11 @@ async fn production_triggers_capture_writes_into_outbox_and_workqueue_e2e() {
 async fn gap_free_out_of_order_commits_never_skip_lower_seq() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -2031,7 +2067,11 @@ async fn gap_free_out_of_order_commits_never_skip_lower_seq() {
 async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_attachments() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };
@@ -2251,7 +2291,11 @@ async fn attachment_delete_reindexes_parent_mail_and_message_cascade_evicts_atta
 async fn drive_missing_chunks_fails_closed_without_bare_sha_s3_fallback() {
     let _guard = DB_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => return,
         DbGate::Missing => panic!("REQUIRE_DB=1 set but TEST_DB_DSN/DB_DSN is absent"),
     };

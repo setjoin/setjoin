@@ -134,7 +134,11 @@ impl ContentExtractor for CountingExtractor {
 async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e() {
     let _guard = GW_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-GATEWAY-557-SKIP (reason=no-dsn)");
             return;
@@ -624,7 +628,11 @@ async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e()
 async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     let _serial = GW_TEST_LOCK.lock().await;
     let dsn = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, .. } => dsn,
+        DbGate::Run { dsn, direct, .. } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            dsn
+        }
         DbGate::Skip => {
             eprintln!("GATEWAY-SEARCH-WORKER-33-SKIP");
             return;
