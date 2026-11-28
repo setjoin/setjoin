@@ -61,8 +61,11 @@ pub const BLOB_OWNED: SqlContract = SqlContract {
 pub const EMAIL_RECOVER: SqlContract = SqlContract {
     id: "jmap.email_recover",
     domain: "jmap",
-    sql: "SELECT jmap_email_recover($1, $2::bigint[])::text",
-    params: &[Type::INT8, Type::INT8_ARRAY],
+    sql: "WITH audit AS ( \
+            INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details) \
+            VALUES ($1, $2, 'email_recover', NULL, jsonb_build_object('operation', $3::text)) RETURNING 1) \
+          SELECT r::text FROM jmap_email_recover($1, $4::bigint[]) AS r, audit",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8_ARRAY],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -72,8 +75,11 @@ pub const EMAIL_RECOVER: SqlContract = SqlContract {
 pub const EMAIL_PURGE: SqlContract = SqlContract {
     id: "jmap.email_purge",
     domain: "jmap",
-    sql: "SELECT jmap_email_purge($1, $2::bigint[])::text",
-    params: &[Type::INT8, Type::INT8_ARRAY],
+    sql: "WITH audit AS ( \
+            INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details) \
+            VALUES ($1, $2, 'email_purge', NULL, jsonb_build_object('operation', $3::text)) RETURNING 1) \
+          SELECT r::text FROM jmap_email_purge($1, $4::bigint[]) AS r, audit",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT8_ARRAY],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::MailboxReadWrite,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -480,7 +486,7 @@ pub const IDENTITY_DELEGATED: SqlContract = SqlContract {
 pub const IDENTITY_STATE: SqlContract = SqlContract {
     id: "jmap.identity_state",
     domain: "jmap",
-    sql: "SELECT floor(extract(epoch FROM updated_at))::bigint FROM users WHERE id=$1",
+    sql: "SELECT floor(extract(epoch FROM updated_at) * 1000000)::bigint FROM users WHERE id=$1",
     params: &[Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
@@ -866,7 +872,7 @@ pub const SET_SEEN: SqlContract = SqlContract {
             INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details) \
             VALUES ($1, $2, 'email_set', NULL, jsonb_build_object('operation', $3::text)) RETURNING 1) \
           SELECT (r->>'oldState')::bigint, (r->>'newState')::bigint, \
-            r->'updated' @> jsonb_build_array($4::bigint), \
+            r->'updated' ? ($4::bigint::text), \
             r->'notUpdated'->($4::bigint::text)->>'type', \
             (r->'notUpdated'->($4::bigint::text))::text \
           FROM jmap_email_set_update($1, jsonb_build_object($4::bigint::text, \

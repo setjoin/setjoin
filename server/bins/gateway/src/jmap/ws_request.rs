@@ -378,11 +378,18 @@ fn check_float64(value: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-/// encoding/json decodes reference documents into any (all numbers float64).
-/// Re-encoding uses its fixed/exponent thresholds and explicit positive sign.
+/// Re-encode resolved JSON result-reference values while preserving exact
+/// 64-bit integer precision (#263). Non-integer floats keep fixed/exponent
+/// formatting with explicit positive exponent signs.
 fn resolved_json(value: &Value) -> String {
     match value {
         Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                return i.to_string();
+            }
+            if let Some(u) = n.as_u64() {
+                return u.to_string();
+            }
             let n = n.as_f64().expect("checked float64");
             if n != 0.0 && !(1e-6..1e21).contains(&n.abs()) {
                 let text = format!("{n:e}");
@@ -625,5 +632,15 @@ mod family_tests {
             request_error_status("r1", "serverFail", 500, "internal error"),
             r#"{"@type":"RequestError","requestId":"r1","type":"urn:ietf:params:jmap:error:serverFail","status":500,"detail":"internal error"}"#
         );
+    }
+
+    #[test]
+    fn resolved_json_preserves_exact_64bit_integers() {
+        let big: Value = serde_json::from_str("9007199254740993").unwrap();
+        assert_eq!(resolved_json(&big), "9007199254740993");
+        let neg: Value = serde_json::from_str("-9007199254740993").unwrap();
+        assert_eq!(resolved_json(&neg), "-9007199254740993");
+        let exp: Value = serde_json::from_str("1e21").unwrap();
+        assert_eq!(resolved_json(&exp), "1e+21");
     }
 }

@@ -268,9 +268,14 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     "origin not allowed\n",
                 );
             }
-            // Retain Go's load/check/add shape; the count includes authentication
-            // work and remains held for the entire upgraded connection.
-            if clients.load(Ordering::SeqCst) >= max {
+            // Atomically reserve a connection slot under the cap; the permit
+            // remains held for the entire upgraded connection.
+            if clients
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n < max).then_some(n + 1)
+                })
+                .is_err()
+            {
                 return plain(
                     &request,
                     &context,
@@ -278,7 +283,6 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     "too many connections\n",
                 );
             }
-            clients.fetch_add(1, Ordering::SeqCst);
             let permit = Permit(clients);
             let Some(token) = cookie(request.headers()) else {
                 return plain(
@@ -330,8 +334,6 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 Some((405, "Method Not Allowed\n"))
             } else if !has("sec-websocket-version", "13") {
                 Some((400, "Bad Request\n"))
-            } else if origin_host.is_some_and(|h| !h.eq_ignore_ascii_case(host)) {
-                Some((403, "Forbidden\n"))
             } else {
                 use base64::Engine;
                 let valid = request
@@ -366,6 +368,47 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 }
                 return response;
             }
+            let user = identity.user_id();
+            let mailbox = match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
+                &commands.exec,
+                user,
+            )
+            .await
+            {
+                Ok(Some((mb, true))) => mb,
+                Ok(Some((_, false))) => {
+                    return plain(
+                        &request,
+                        &context,
+                        StatusCode::FORBIDDEN,
+                        "mailbox access suspended\n",
+                    );
+                }
+                Ok(None) => {
+                    return plain(
+                        &request,
+                        &context,
+                        StatusCode::FORBIDDEN,
+                        "no primary mailbox\n",
+                    );
+                }
+                Err(_) => {
+                    return plain(
+                        &request,
+                        &context,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "service unavailable\n",
+                    );
+                }
+            };
+            let (Ok(actor), Ok(mailbox_id)) = (ActorId::new(user), MailboxId::new(mailbox)) else {
+                return plain(
+                    &request,
+                    &context,
+                    StatusCode::FORBIDDEN,
+                    "no primary mailbox\n",
+                );
+            };
             let mut handshake = Request::builder()
                 .method("GET")
                 .uri(request.uri())
@@ -393,31 +436,6 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     Some(config),
                 )
                 .await;
-                let user = identity.user_id();
-                let mailbox = match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
-                    &commands.exec,
-                    user,
-                )
-                .await
-                {
-                    Ok(Some((mb, true))) => mb,
-                    // Frozen Go WS (unlike SSE) closes mailbox-less guests; Wave 1.4 (#542)
-                    // also closes mailboxes whose lifecycle access is blocked.
-                    Ok(Some((_, false))) => {
-                        let _ = socket
-                            .close(Some(CloseFrame {
-                                code: CloseCode::Policy,
-                                reason: "mailbox access suspended".into(),
-                            }))
-                            .await;
-                        return;
-                    }
-                    _ => return,
-                };
-                let (Ok(actor), Ok(mailbox_id)) = (ActorId::new(user), MailboxId::new(mailbox))
-                else {
-                    return;
-                };
                 let scope = MailboxAuthContext::from_authenticated_session(
                     actor,
                     mailbox_id,

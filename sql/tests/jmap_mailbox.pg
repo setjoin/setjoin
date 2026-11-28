@@ -1,6 +1,6 @@
 -- pgTAP: jmap_mailbox.sql — mailbox query with filters, sort, pagination
 BEGIN;
-SELECT plan(12);
+SELECT plan(18);
 
 INSERT INTO domains (name, is_local) VALUES ('mbx.test', TRUE);
 -- ADR-003: DIVERGENT ids (user 105001 != mailbox 5001). The reducer takes the
@@ -124,6 +124,55 @@ SELECT ok(
      (SELECT id FROM tags WHERE mailbox_id=5001 AND name='Inbox')::TEXT, '{"color":"blue"}'::JSONB))
    ->'notUpdated') ? (SELECT id FROM tags WHERE mailbox_id=5001 AND name='Inbox')::TEXT,
   'a system tag cannot be recolored (notUpdated)'
+);
+
+-- ── #261: owner myRights.maySubmit is true (not NULL), delegates respect grant ──
+SELECT is(
+  (jmap_mailbox_get(5001, ARRAY[(SELECT id FROM tags WHERE mailbox_id=5001 AND name='Inbox')])
+     ->'list'->0->'myRights'->'maySubmit'),
+  'true'::jsonb,
+  'owner mailbox has myRights.maySubmit = true (not NULL)'
+);
+SELECT is(
+  (jmap_mailbox_get(5001, ARRAY[(SELECT id FROM tags WHERE mailbox_id=5002 AND name='Inbox')])
+     ->'list'->0->'myRights'->'maySubmit'),
+  'false'::jsonb,
+  'read-only delegate mailbox has myRights.maySubmit = false'
+);
+INSERT INTO mailboxes (id, user_id, domain_id, email, display_name, type, is_primary)
+  VALUES (5004, NULL, (SELECT id FROM domains WHERE name='mbx.test'), 'sales@mbx.test', 'Sales', 'personal', FALSE);
+INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by)
+  VALUES (5004, 105001, 'send_as', 105001);
+SELECT is(
+  (jmap_mailbox_get(5001, ARRAY[(SELECT id FROM tags WHERE mailbox_id=5004 AND name='Inbox')])
+     ->'list'->0->'myRights'->'maySubmit'),
+  'true'::jsonb,
+  'send_as delegate mailbox has myRights.maySubmit = true'
+);
+
+-- ── #261: jmap_mailbox_get honors p_properties projection (retaining id) ─────
+SELECT is(
+  (SELECT array_agg(k ORDER BY k)
+     FROM jsonb_object_keys(
+       jmap_mailbox_get(5001, ARRAY[(SELECT id FROM tags WHERE mailbox_id=5001 AND name='Inbox')], ARRAY['name','role'])
+       ->'list'->0
+     ) k),
+  ARRAY['id','name','role']::TEXT[],
+  'p_properties projects only id + requested fields'
+);
+SELECT is(
+  (SELECT array_agg(k ORDER BY k)
+     FROM jsonb_object_keys(
+       jmap_mailbox_get(5001, ARRAY[(SELECT id FROM tags WHERE mailbox_id=5001 AND name='Inbox')], ARRAY[]::TEXT[])
+       ->'list'->0
+     ) k),
+  ARRAY['id']::TEXT[],
+  'empty p_properties returns id only'
+);
+SELECT is(
+  jsonb_array_length(jmap_mailbox_get(5001, ARRAY[]::BIGINT[])->'list'),
+  0,
+  'empty p_ids returns empty list'
 );
 
 SELECT * FROM finish();
