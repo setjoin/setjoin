@@ -176,16 +176,19 @@ Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #32
   audited `console.denied`). Failed reads mirror Go's ignored errors: live counts zero, a missing
   scoped domain answers the empty document, empty lists are `null` (`byDomain`, `failures`, `days`)
   except the auth log (`[]`) and trend for a vanished scoped domain (`{"days":[]}`).
-- `live` counts rows whose `end_time` equals today's UTC midnight, but Go's recorder writes
-  `end_time` = tomorrow's midnight, so only rows that closed at midnight are seen (frozen-Go bug,
-  mirrored). Per-domain `policy` is `domains.dmarc_policy`, `""` for an unknown domain.
+- `live` filters today's active UTC window (`begin_time < tomorrow 00:00Z AND end_time > today 00:00Z`, #245),
+  so rows written by `RecordDMARCResult` (`end_time` = tomorrow's midnight) are counted. Per-domain `policy` is `domains.dmarc_policy`, `""` for an unknown domain.
 - `failures`: `ParseLimitOffset(100,200)`; a scoped admin adds `mb.domain_id`; any read or scan
   error is `WriteProblemStatus` 500 "database error". `trend`: 30 days, scoped by domain name.
-- `auth-log`: filters bind as Go's (provider/event `all` = none, `since` is an interval text, email
-  `ILIKE`); `limit` and `since` bind as text, so a bad value fails at Bind; pgx surfaces that through
-  `Rows.Err`, which Go ignores, so the answer is `[]` 200 (a pool failure is Go's 500 "query
-  failed"). A NULL email fails Go's `Scan` into a string; pgx then closes the rows, so the list ends before that row.
+- `auth-log`: validates `limit` (`1..=10000`) and `since` (PostgreSQL interval) returning `400`
+  on bad input, handles NULL `email` safely (`""`) without truncating rows, and propagates
+  DB/scan errors as `500` instead of silently returning `200 []` (#245).
+- `dmarc-report` (`bins/gateway/src/dmarc_report.rs`): gzip-compresses and base64-encodes the
+  `dmarc.xml.gz` attachment, resolves real `source_ip` from `message_trace` when present, emits
+  per-row/per-outcome `<record>` blocks with accurate `dkim`/`spf` results, and orders org-name
+  lookup deterministically (`ORDER BY end_time DESC, id DESC LIMIT 1`, #245).
 - Oracle dates are run-relative: `mailsec_oracle::dmarc::mask_days` renders `"<today-N>"`.
+  Post-parity fixes (#245) are SHA-256-pinned in `tests/conformance/{mail-security,drain}/divergences.json`.
 
 ## Security fix: quarantine domain scope (#448, #511)
 

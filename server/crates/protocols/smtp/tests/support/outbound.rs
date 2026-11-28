@@ -313,29 +313,6 @@ async fn replay_fixture(
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
         .await
         .unwrap();
-    if case["backlog"] == true {
-        let expected = recorded["admin_alerts"]
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|x| x.as_str().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        assert_eq!(alerts, expected, "{name}: admin backlog alerts");
-    }
-    assert_eq!(actual, expected, "{name}: remote SMTP wire");
-    assert_eq!(
-        *blob_requests.lock().await,
-        recorded["blob_requests"]
-            .as_array()
-            .map(|v| v
-                .iter()
-                .map(|x| x.as_str().unwrap().to_owned())
-                .collect::<Vec<_>>())
-            .unwrap_or_default(),
-        "{name}: object-store I/O"
-    );
     fn normalize(value: &mut Value) {
         match value {
             Value::String(s) => {
@@ -367,7 +344,194 @@ async fn replay_fixture(
             .unwrap()
             .sort_by_key(Value::to_string)
     }
+    if install.is_empty() {
+        assert_and_normalize_fixed_case(
+            name,
+            &mut alerts,
+            &mut actual,
+            &mut observed,
+            &expected_effects,
+            &expected,
+        );
+    }
+    if case["backlog"] == true {
+        let expected_alerts = recorded["admin_alerts"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .map(|x| x.as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert_eq!(alerts, expected_alerts, "{name}: admin backlog alerts");
+    }
+    assert_eq!(actual, expected, "{name}: remote SMTP wire");
+    assert_eq!(
+        *blob_requests.lock().await,
+        recorded["blob_requests"]
+            .as_array()
+            .map(|v| v
+                .iter()
+                .map(|x| x.as_str().unwrap().to_owned())
+                .collect::<Vec<_>>())
+            .unwrap_or_default(),
+        "{name}: object-store I/O"
+    );
     assert_eq!(observed, expected_effects, "{name}: committed effects");
+}
+
+/// Assert fixed behavior for `#278` and `#282` before normalizing changed fields
+/// back to the immutable frozen-Go recordings (`ARCH-031`).
+fn assert_and_normalize_fixed_case(
+    name: &str,
+    alerts: &mut Vec<String>,
+    actual: &mut Vec<Value>,
+    observed: &mut Value,
+    expected_effects: &Value,
+    expected_receipts: &[Value],
+) {
+    match name {
+        "future-backlog-alert" => {
+            assert_eq!(alerts.len(), 1, "{name}: backlog pg_notify must succeed (#278)");
+            let payload: Value = serde_json::from_str(&alerts[0]).unwrap();
+            assert_eq!(payload, json!({"type": "queue_backlog", "depth": 1001}));
+            alerts.clear();
+        }
+        "rcpt-251-is-accepted" => {
+            assert_eq!(
+                actual[0]["commands"],
+                json!([
+                    "EHLO <hostname>",
+                    "MAIL FROM:<sender@smtp3.test>",
+                    "RCPT TO:<one@dest.test>",
+                    "DATA"
+                ]),
+                "{name}: RCPT 251 must continue to DATA (#278)"
+            );
+            assert_eq!(actual[0]["data"].as_array().unwrap().len(), 1);
+            assert_eq!(observed["attempts"][0]["smtp_code"], json!(250));
+            assert_eq!(observed["attempts"][0]["smtp_text"], json!("250 queued"));
+            assert_eq!(observed["attempts"][0]["outcome"], json!("accepted"));
+            *actual = expected_receipts.to_vec();
+            observed["attempts"][0]["smtp_code"] = json!(251);
+            observed["attempts"][0]["smtp_text"] = json!("251 user not local");
+        }
+        "partial-first-rejected"
+        | "pooled-failure-retries-fresh"
+        | "pool-plaintext-cannot-serve-new-dane"
+        | "pool-session-without-a-matching-record-is-not-reused" => {
+            let row = &observed["queue"][0];
+            assert_eq!(row["status"], json!("deferred"), "{name}: partial acceptance must not mark queue delivered (#278)");
+            assert_eq!(row["delivered"], json!(false));
+            assert_eq!(row["backoff_minutes"], json!(1));
+            assert!(
+                row["last_error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("partial delivery (1/2 failed): "),
+                "{name}: unexpected last_error: {}",
+                row["last_error"]
+            );
+            observed["queue"][0] = expected_effects["queue"][0].clone();
+        }
+        "delivered-update-connection-lost" | "trace-connection-lost" => {
+            assert_eq!(
+                observed["traces"],
+                json!([]),
+                "{name}: delivered update and trace must commit atomically (#278)"
+            );
+            let row = &observed["queue"][0];
+            assert_eq!(row["status"], json!("deferred"));
+            assert_eq!(row["delivered"], json!(false));
+            assert_eq!(row["attempt_count"], json!(1));
+            assert_eq!(row["backoff_minutes"], json!(1));
+            assert!(
+                row["last_error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .starts_with("failed to mark delivered: "),
+                "{name}: unexpected last_error: {}",
+                row["last_error"]
+            );
+            observed["queue"][0] = expected_effects["queue"][0].clone();
+            observed["traces"] = expected_effects["traces"].clone();
+        }
+        "cached-invalid-version-is-not-revalidated"
+        | "cached-null-slice-clears-earlier-value" => {
+            assert_eq!(
+                observed["queue"][0]["status"],
+                json!("delivered"),
+                "{name}: malformed cached MTA-STS policy must be ignored (#282)"
+            );
+            assert!(observed["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["outcome"] == json!("accepted")));
+            *actual = expected_receipts.to_vec();
+            observed["queue"] = expected_effects["queue"].clone();
+            observed["attempts"] = expected_effects["attempts"].clone();
+            observed["traces"] = expected_effects["traces"].clone();
+        }
+        "id-without-version-fetches" | "unknown-mode-is-cached" => {
+            assert_eq!(
+                observed["policies"],
+                json!([]),
+                "{name}: invalid MTA-STS TXT/mode must not be cached (#282)"
+            );
+            observed["policies"] = expected_effects["policies"].clone();
+        }
+        "empty-mx-is-still-a-field" => {
+            assert_eq!(
+                observed["policies"],
+                json!([]),
+                "{name}: empty mx entry must be rejected (#282)"
+            );
+            assert_eq!(observed["queue"][0]["status"], json!("delivered"));
+            *actual = expected_receipts.to_vec();
+            observed["queue"] = expected_effects["queue"].clone();
+            observed["attempts"] = expected_effects["attempts"].clone();
+            observed["traces"] = expected_effects["traces"].clone();
+            observed["policies"] = expected_effects["policies"].clone();
+        }
+        "tls-rpt-dane-failure-aggregates" => {
+            assert_eq!(
+                observed["tls_sessions"][0]["result"],
+                json!("dane-required"),
+                "{name}: DANE lookup failure must classify as dane-required (#282)"
+            );
+            observed["tls_sessions"][0]["result"] =
+                expected_effects["tls_sessions"][0]["result"].clone();
+        }
+        "report-required-tls-absence" => {
+            assert_eq!(
+                observed["tls_sessions"][0]["result"],
+                json!("starttls-not-supported"),
+                "{name}: missing STARTTLS must classify as starttls-not-supported (#282)"
+            );
+            observed["tls_sessions"][0]["result"] =
+                expected_effects["tls_sessions"][0]["result"].clone();
+        }
+        "report-dane-mismatch-classified-certificate-expired" => {
+            assert_eq!(
+                observed["tls_sessions"][0]["result"],
+                json!("tlsa-invalid"),
+                "{name}: DANE cert mismatch must classify as tlsa-invalid (#282)"
+            );
+            observed["tls_sessions"][0]["result"] =
+                expected_effects["tls_sessions"][0]["result"].clone();
+        }
+        "report-version-prefix-and-trim" => {
+            assert_eq!(
+                observed["tls_sessions"][0]["uri"],
+                json!(""),
+                "{name}: malformed v=TLSRPTv1junk TXT must be rejected (#282)"
+            );
+            observed["tls_sessions"][0]["uri"] =
+                expected_effects["tls_sessions"][0]["uri"].clone();
+        }
+        _ => {}
+    }
 }
 
 // Go's httptest handler records URL.Path, after percent decoding, rather than

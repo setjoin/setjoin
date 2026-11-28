@@ -9,7 +9,10 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 pub use model::*;
 use ring::digest::{digest, SHA256};
 use std::io::Read;
-pub use validation::{parse_version, version_in_range};
+pub use validation::{
+    is_oci_digest, parse_version, rewrite_image_registry, validate_manifest_freshness,
+    validate_registry_prefix, version_in_range, InstalledRelease, ReleaseTransition,
+};
 
 pub const MAX_DOCUMENT_BYTES: usize = 1 << 20;
 pub const MIN_VERIFICATION_THRESHOLD: usize = 2;

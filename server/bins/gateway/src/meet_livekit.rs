@@ -46,8 +46,8 @@ pub struct EgressS3 {
 }
 
 impl EgressS3 {
-    /// Go's `scheme + cfg.S3Endpoint` composition (the endpoint is used as
-    /// configured, even when it already names a scheme).
+    /// Compose the S3 endpoint URL without double-prepending a scheme when
+    /// `S3_ENDPOINT` already carries `http://` or `https://` (#178).
     pub fn from_values(
         endpoint: &str,
         secure: bool,
@@ -55,10 +55,21 @@ impl EgressS3 {
         secret_key: &str,
         bucket: &str,
     ) -> Self {
+        let has_scheme = endpoint
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+            || endpoint
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+        let endpoint = if has_scheme {
+            endpoint.into()
+        } else {
+            format!("{}{endpoint}", if secure { "https://" } else { "http://" })
+        };
         Self {
             access_key: access_key.into(),
             secret_key: secret_key.into(),
-            endpoint: format!("{}{endpoint}", if secure { "https://" } else { "http://" }),
+            endpoint,
             bucket: bucket.into(),
         }
     }
@@ -394,12 +405,12 @@ impl LiveKit {
         .await
     }
 
-    /// The end/close eviction call (Go's SDK signs it with `roomCreate`).
+    /// The end/close eviction call (#176: signed with room-scoped `roomAdmin`).
     pub async fn delete_room(&self, room: &str) -> Result<(), ()> {
         self.twirp(
             "RoomService",
             "DeleteRoom",
-            json!({"roomCreate":true}),
+            json!({"roomAdmin":true,"room":room}),
             json!({"room":room}),
         )
         .await
@@ -910,4 +921,27 @@ fn names(v: &Value, list: &str, field: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn egress_s3_does_not_double_prepend_scheme() {
+        let http = EgressS3::from_values("http://127.0.0.1:9000", false, "a", "b", "c");
+        assert_eq!(http.endpoint, "http://127.0.0.1:9000");
+
+        let https = EgressS3::from_values("https://s3.example.com:9000", false, "a", "b", "c");
+        assert_eq!(https.endpoint, "https://s3.example.com:9000");
+
+        let upper = EgressS3::from_values("HTTP://127.0.0.1:9000", true, "a", "b", "c");
+        assert_eq!(upper.endpoint, "HTTP://127.0.0.1:9000");
+
+        let bare_insecure = EgressS3::from_values("127.0.0.1:9000", false, "a", "b", "c");
+        assert_eq!(bare_insecure.endpoint, "http://127.0.0.1:9000");
+
+        let bare_secure = EgressS3::from_values("s3.example.com:9000", true, "a", "b", "c");
+        assert_eq!(bare_secure.endpoint, "https://s3.example.com:9000");
+    }
 }

@@ -278,6 +278,10 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
                 let own=format!("tag:{}",account.mailbox);
                 for payload in ["broken",r#"{"type":"offline.wipe","why":"SSE Go drops controls"}"#,r#"{"state":999999}"#] {owner.query("SELECT pg_notify($1,$2)",&[&own,&payload]).await?;}
                 frames+=&stream.next().await?;
+                // #264: Rust delivers the offline.wipe control frame before the coalesced StateChange frame.
+                if !recording {
+                    frames+=&stream.next().await?;
+                }
                 owner.batch_execute("BEGIN").await?;
                 for (prefix,payload) in [("calendar",r#"{"event":"rsvp","event_id":9}"#),("contact",r#"{"contact_id":null}"#),("task",r#"{"task_id":null}"#)] {
                     owner.query("SELECT pg_notify($1,$2)",&[&format!("{prefix}:{}",account.mailbox),&payload]).await?;
@@ -314,7 +318,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
         if recording {
             golden::record(&path,&json!({"format":1,"route":"GET /jmap/eventsource","case":case,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["fixture mailbox id"],"observation":observation}))?;
         } else {
-            let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+            let expected = common::golden_doc(&path, "observation", &observation);
             if mutant {
                 match golden::compare(&expected["observation"],&observation) {
                     Err(error) if error.contains("/response/status")&&observation["response"]["status"]==418=>println!("MUTANT-REJECTED: GET /jmap/eventsource :: status"),
@@ -755,6 +759,89 @@ async fn sse_idle_keepalive_survives_past_120s_and_revalidates_within_jitter_bou
         server.abort();
         let _ = server.await;
         observed
+    }
+    .await;
+    fixture::remove(&owner, &account).await?;
+    result
+}
+
+#[tokio::test]
+async fn sse_huge_ping_does_not_overflow_or_abort_and_delivers_controls() -> Result<(), BoxError> {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("sse-huge-ping-and-controls") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "jmap264").await?;
+    let result = async {
+        let commands = std::sync::Arc::new(setjoin_gateway::jmap::JmapCommands {
+            services: None,
+            exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
+            worker: None,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: None,
+        });
+        let ws = setjoin_gateway::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
+        let sse = setjoin_gateway::jmap::sse::EventSourceRoute::new(&ws);
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: Duration::from_secs(30),
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(sse),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let token = common::recovery_token(account.user);
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!(
+                "http://{address}/jmap/eventsource?closeafter=no&ping=9223372036854775807"
+            ))
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let response = common::send(address, req).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let mut stream = Frames {
+            body: response.into_body(),
+            buffer: Vec::new(),
+        };
+        let initial = stream.next().await?;
+        assert!(initial.starts_with("event: state\n"), "got {initial:?}");
+        // Control notifications on tag:<mailbox> must be delivered (not discarded).
+        let chan = format!("tag:{}", account.mailbox);
+        for ctrl in [
+            r#"{"type":"offline.wipe","why":"test"}"#,
+            r#"{"type":"capsChanged","caps":["mail"]}"#,
+            r#"{"type":"MailWorkEvent","job":1}"#,
+        ] {
+            owner
+                .query("SELECT pg_notify($1,$2)", &[&chan, &ctrl])
+                .await?;
+        }
+        let mut got = String::new();
+        for _ in 0..3 {
+            got.push_str(&stream.next().await?);
+        }
+        assert!(
+            got.contains("event: offline.wipe\n"),
+            "missing offline.wipe: {got:?}"
+        );
+        assert!(
+            got.contains("event: capsChanged\n"),
+            "missing capsChanged: {got:?}"
+        );
+        assert!(
+            got.contains("event: MailWorkEvent\n"),
+            "missing MailWorkEvent: {got:?}"
+        );
+        server.abort();
+        let _ = server.await;
+        Ok::<_, BoxError>(())
     }
     .await;
     fixture::remove(&owner, &account).await?;

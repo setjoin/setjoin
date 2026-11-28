@@ -299,3 +299,16 @@ restart retains the sockets, stop/uninstall closes them. Whole-release recovery
 restores matching binaries, descriptor set and config. Verification:
 `deploy/scripts/test-imap-sockets.sh`, existing TLS/front-door/upgrade/lifecycle
 render tests and the native IMAP policy/effect replay in the Rust crate.
+
+## Mirror-agnostic image registry & release mirrors (#147)
+
+`deploy/scripts/lib-livekit.sh` and `deploy/scripts/install.sh` support optional
+`SETJOIN_IMAGE_REGISTRY` / `--image-registry <host[:port][/path]>` to rewrite the registry
+prefix of digest-pinned sidecar images (`EGRESS_IMAGE`, `FUNASR_IMAGE`) via
+`rewrite_pinned_image_registry` while strictly requiring and preserving their immutable
+`@sha256:<64-hex>` digest pins (unpinned images and scheme-bearing/URL-rewriting prefixes are
+refused fail-closed; failed mirror pulls fall back to canonical digest-pinned origin images).
+Optional `SETJOIN_RELEASE_MIRRORS` (comma-separated HTTPS or loopback HTTP base URLs, validated
+by `validate_release_mirror_url` with no redirects on mirrors and local SHA-256 verification via
+`download_pinned_asset`) accelerates pinned binary downloads with automatic origin fallback; no
+third-party proxy is shipped or recommended by default. Verification: `deploy/scripts/test-livekit-render.sh` (Cases 17–18).

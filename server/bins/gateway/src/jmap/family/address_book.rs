@@ -54,7 +54,10 @@ fn address_book_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             ],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
-        let (ids, bad) = parse_id_list(args.strings("ids").unwrap_or_default());
+        let (ids, bad) = match args.strings("ids") {
+            Some(raw) => parse_id_list(raw),
+            None => (None, Vec::new()),
+        };
         let raw = read(
             cx,
             &scope,
@@ -131,7 +134,10 @@ fn contact_group_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             &[("accountId", Kind::Str), ("ids", Kind::Strings)],
         )?;
         let scope = resolve(cx, args.str("accountId")).await?;
-        let (ids, bad) = parse_id_list(args.strings("ids").unwrap_or_default());
+        let (ids, bad) = match args.strings("ids") {
+            Some(raw) => parse_id_list(raw),
+            None => (None, Vec::new()),
+        };
         let raw = read(
             cx,
             &scope,

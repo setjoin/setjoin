@@ -44,5 +44,203 @@
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
     "secure_test": "bins/gateway/tests/meet_recorded.rs::role_ended"
+  },
+  {
+    "baseline": "goldens/end-success.json",
+    "sha256": "61e751b26fd4c1810e039bbcb1e2634872d2fe9bd5ba2c109e542a6603b394fa",
+    "expectation": "security/end-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_success"
+  },
+  {
+    "baseline": "goldens/end-repeat.json",
+    "sha256": "e8e0945fb78dba28b4f3511b42d9ea2cc51d80b62d52f4c99e3a3b602e6dabae",
+    "expectation": "security/end-repeat.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_repeat"
+  },
+  {
+    "baseline": "goldens/end-breakouts.json",
+    "sha256": "38e622bae7cee6e5f0475d0cee834b29a364ddc8d0ae1f9b4045dacb0eda73fc",
+    "expectation": "security/end-breakouts.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_breakouts"
+  },
+  {
+    "baseline": "goldens/end-recording.json",
+    "sha256": "a4e6a4e49ea33faef477ebfffe64b08648585f3dc55336e2b7887251911ed7a5",
+    "expectation": "security/end-recording.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_recording"
+  },
+  {
+    "baseline": "goldens/end-livekit_fail.json",
+    "sha256": "7a2c9ff8633e99b38e7a6125f6b8e370f135c922aa494dafbe47d753fbaabe5c",
+    "expectation": "security/end-livekit_fail.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_livekit_fail"
+  },
+  {
+    "baseline": "goldens/bo_close-success.json",
+    "sha256": "d89582dd8aa080a081fcbb05931a88fd9b7fa61315df1595ae969af1cb67e371",
+    "expectation": "security/bo_close-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_success"
+  },
+  {
+    "baseline": "goldens/bo_close-repeat.json",
+    "sha256": "7a1efb34c60aa4c8bb169273e2a53ab41c06fabf9534623475f4bc6bced8c2cf",
+    "expectation": "security/bo_close-repeat.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_repeat"
+  },
+  {
+    "baseline": "goldens/bo_close-livekit_fail.json",
+    "sha256": "d8de7b4007fc04b3cd85890de780e813f0796a57fd5fbae773f559e89d393baa",
+    "expectation": "security/bo_close-livekit_fail.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_livekit_fail"
+  },
+  {
+    "baseline": "goldens/webhook-invalid.json",
+    "sha256": "e953c64ad2f7749f592b78af1a4d11b6703737d695ac9878e0b336176de27d3a",
+    "expectation": "security/webhook-invalid.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: malformed webhook payload returns 400 instead of 401)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::webhook_invalid"
+  },
+  {
+    "baseline": "goldens/worker-ended-room-delete.json",
+    "sha256": "eb82dd91679e98f6b6ceb5ad0ef111a634564d38b9acb23dd20e38bf3250cc2e",
+    "expectation": "security/worker-ended-room-delete.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::ended_room_delete"
+  },
+  {
+    "baseline": "goldens/worker-breakout-room-gc.json",
+    "sha256": "5eca7b443561c7b560247c7f144bbdf0391db3027cf8990c90ef6adc46ba1b9a",
+    "expectation": "security/worker-breakout-room-gc.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::breakout_room_gc"
+  },
+  {
+    "baseline": "goldens/worker-captions-orphan.json",
+    "sha256": "e5c6892ee16b71fef3c48d629984f6bf82d0b9b2cc6e5fb92098eff99588a0de",
+    "expectation": "security/worker-captions-orphan.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::captions_orphan"
+  },
+  {
+    "baseline": "goldens/worker-recording-ended-residue.json",
+    "sha256": "6544bc443bd27ba130f7270d0a94a929eb240feed5d8f209578e8f62837d5176",
+    "expectation": "security/worker-recording-ended-residue.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#176: DeleteRoom signs with room-scoped roomAdmin instead of roomCreate)",
+    "issue": "#176",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::recording_ended_residue"
+  },
+  {
+    "baseline": "goldens/rec_start-success.json",
+    "sha256": "98587f1d46f48cc7195ef38cd53ec252385d564044b5e7d1025d91bbaaf8dff4",
+    "expectation": "security/rec_start-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#178: EgressS3 preserves existing http/https scheme on S3_ENDPOINT instead of prepending http://)",
+    "issue": "#178",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_success"
+  },
+  {
+    "baseline": "goldens/rec_start-busy.json",
+    "sha256": "d7bbca0b5ed4ba589a26cd30c82cdbc83b918af14ed8842d99412d80fd984bb1",
+    "expectation": "security/rec_start-busy.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#178: EgressS3 preserves existing http/https scheme on S3_ENDPOINT instead of prepending http://)",
+    "issue": "#178",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_busy"
+  },
+  {
+    "baseline": "goldens/rec_start-egress_fail.json",
+    "sha256": "2471292393aefb67d259e3605ed9f7ba2e31ccf2760d84bfc56462aa001b691d",
+    "expectation": "security/rec_start-egress_fail.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#178: EgressS3 preserves existing http/https scheme on S3_ENDPOINT instead of prepending http://)",
+    "issue": "#178",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_egress_fail"
+  },
+  {
+    "baseline": "goldens/rec_start-repeat.json",
+    "sha256": "ab78ca3b174274050d08c0bd83e4c65a217eb370db20801e9b44f6b69d5e32c3",
+    "expectation": "security/rec_start-repeat.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#178: EgressS3 preserves existing http/https scheme on S3_ENDPOINT instead of prepending http://)",
+    "issue": "#178",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_repeat"
+  },
+  {
+    "baseline": "goldens/page-huge.json",
+    "sha256": "5066bf262234528d0b81851feae3a897975ff1a09eaacaf36ba21d67d8cca732",
+    "expectation": "security/page-huge.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#178: pagePresentation validates pageIndex up front so out-of-range values answer 422 BZ276 instead of SQL int4 overflow 500)",
+    "issue": "#178",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::page_huge"
   }
 ]
