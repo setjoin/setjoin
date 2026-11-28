@@ -93,9 +93,11 @@ fn spawn_with_activated_fds(
     }
     unsafe {
         cmd.pre_exec(move || {
-            // Move source FDs above the target range [3..3+N) first to avoid clobbering.
+            // Move source FDs above both the target range [3..3+N) and every
+            // source FD so staging never clobbers an uncopied listener FD.
             let n = raw_fds.len() as i32;
-            let high_base = 3 + n + 8;
+            let max_src = raw_fds.iter().copied().max().unwrap_or(0);
+            let high_base = max_src.max(3 + n) + 8;
             let mut staged = Vec::with_capacity(raw_fds.len());
             for (i, &src) in raw_fds.iter().enumerate() {
                 let tmp_fd = high_base + i as i32;
