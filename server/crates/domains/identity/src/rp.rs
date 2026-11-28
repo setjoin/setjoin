@@ -491,7 +491,7 @@ pub fn safe_return_to(raw: &str) -> Option<String> {
         || !raw.starts_with('/')
         || raw.starts_with("//")
         || raw.contains('\\')
-        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || raw.bytes().any(|b| !(0x20..0x7f).contains(&b))
     {
         return None;
     }
@@ -716,6 +716,7 @@ mod wave5b_tests {
             "//evil.example/apps",
             "/\\evil.example",
             "/apps\r\nSet-Cookie: x=1",
+            "/apps/\u{00e9}",
             "/auth/oidc/login?provider=a",
             "/auth/oidc/callback?code=1",
             &format!("/{}", "a".repeat(600)),

@@ -612,24 +612,30 @@ impl AuthServer {
                 )))
                 .unwrap();
         }
-        if let Ok(Some(pending)) = oidc::request(&self.auth_db, id).await {
-            if pending.user().is_none() && !pending.done() {
-                if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
-                    return Self::failure(401, detail, "");
-                }
-            }
+        let pending = match oidc::request(&self.auth_db, id).await {
+            Ok(Some(r)) if r.user().is_none() && !r.done() => r,
+            Ok(_) => return invalid(),
+            Err(_) => return Self::failure(503, "unable to verify authorization request", ""),
+        };
+        if let Some(detail) = Self::oidc_reauth_required(&session, &pending) {
+            return Self::failure(401, detail, "");
         }
         self.oidc_bind(&method, &session, id).await
+    }
+    fn oidc_session_auth_time(session: &setjoin_identity::session::Session) -> i64 {
+        session
+            .claims()
+            .get("auth_time")
+            .and_then(Value::as_i64)
+            .filter(|&t| t > 0)
+            .or_else(|| session.claims().get("iat").and_then(Value::as_i64))
+            .unwrap_or(0)
     }
     fn oidc_reauth_required(
         session: &setjoin_identity::session::Session,
         pending: &oidc::Authorization,
     ) -> Option<&'static str> {
-        let auth_time = session
-            .claims()
-            .get("auth_time")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
+        let auth_time = Self::oidc_session_auth_time(session);
         if pending.prompt().split(' ').any(|p| p == "login") {
             let created = pending
                 .created_at()
@@ -796,7 +802,7 @@ impl AuthServer {
                 };
                 if let Some(max_age)=max_age {
                     let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                    let auth_time=session.claims().get("auth_time").and_then(Value::as_i64).unwrap_or(0);
+                    let auth_time=Self::oidc_session_auth_time(&session);
                     if auth_time<=0 || now.saturating_sub(auth_time)>max_age {
                         return fail("login_required","authentication age exceeds max_age");
                     }

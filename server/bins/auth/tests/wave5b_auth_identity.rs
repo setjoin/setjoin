@@ -42,30 +42,56 @@ async fn read(resp: Response<Body>) -> (u16, hyper::HeaderMap, String) {
     )
 }
 
-fn access_jwt(uid: i64, email: &str, auth_time: i64, acr: &str, amr: &[&str]) -> String {
+fn access_jwt_full(
+    uid: i64,
+    email: &str,
+    fam: &str,
+    iat: i64,
+    auth_time: Option<i64>,
+    acr: &str,
+    amr: &[&str],
+) -> String {
     let keys = keys_fixture();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let claims = json!({
+    let mut claims = json!({
         "uid": uid,
         "email": email,
         "typ": "access",
         "iss": "mailserver",
         "aud": ["mailserver-gateway"],
-        "iat": now,
-        "nbf": now,
+        "iat": iat,
+        "nbf": iat.min(now),
         "exp": now + 3600,
         "jti": format!("wave5b-jti-{}", uuid::Uuid::new_v4()),
-        "fam": format!("{}", uuid::Uuid::new_v4()),
-        "auth_time": auth_time,
+        "fam": fam,
         "acr": acr,
         "amr": amr,
     });
+    if let Some(at) = auth_time {
+        claims["auth_time"] = json!(at);
+    }
     setjoin_authz::legacy_jwt::sign_hs256(
         keys["secret"].as_str().unwrap().as_bytes(),
         &claims.to_string(),
+    )
+}
+
+fn access_jwt(uid: i64, email: &str, auth_time: i64, acr: &str, amr: &[&str]) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    access_jwt_full(
+        uid,
+        email,
+        &uuid::Uuid::new_v4().to_string(),
+        now,
+        Some(auth_time),
+        acr,
+        amr,
     )
 }
 
@@ -424,11 +450,29 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        let stale_tok = access_jwt(a.user, &email, now - 600, "aal2", &["pwd", "otp"]);
-        let fresh_tok = access_jwt(a.user, &email, now + 2, "aal2", &["pwd", "otp"]);
+        let shared_fam = uuid::Uuid::new_v4().to_string();
+        let stale_tok = access_jwt_full(
+            a.user,
+            &email,
+            &shared_fam,
+            now - 600,
+            Some(now - 600),
+            "aal2",
+            &["pwd", "otp"],
+        );
+        let fresh_tok = access_jwt_full(
+            a.user,
+            &email,
+            &shared_fam,
+            now + 2,
+            Some(now + 2),
+            "aal2",
+            &["pwd", "otp"],
+        );
         let stale_auth = format!("Bearer {stale_tok}");
         let fresh_auth = format!("Bearer {fresh_tok}");
-        let challenge = B64.encode(Sha256::digest(b"wave5b-verifier-0123456789012345678901234567890"));
+        let challenge =
+            B64.encode(Sha256::digest(b"wave5b-verifier-0123456789012345678901234567890"));
 
         // 1. prompt=none with valid session returns consent_required to redirect_uri, never /op/complete.
         let q_none = format!(
@@ -442,7 +486,10 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await;
         assert_eq!(st, 302, "prompt=none failed: {raw_none}");
         let loc = hdrs.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(loc.contains("error=consent_required"), "authenticated prompt=none must return consent_required, got {loc}");
+        assert!(
+            loc.contains("error=consent_required"),
+            "authenticated prompt=none must return consent_required, got {loc}"
+        );
 
         // 2. prompt=none with stale session + max_age=60 returns login_required.
         let q_none_age = format!("{q_none}&max_age=60");
@@ -454,9 +501,13 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await;
         assert_eq!(st, 302);
         let loc = hdrs.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(loc.contains("error=login_required"), "stale prompt=none+max_age must return login_required, got {loc}");
+        assert!(
+            loc.contains("error=login_required"),
+            "stale prompt=none+max_age must return login_required, got {loc}"
+        );
 
-        // 3. prompt=login + max_age=60 redirects stale session GET /op/complete back to login, succeeds with fresh session.
+        // 3. prompt=login + max_age=60 redirects stale session GET /op/complete back to login,
+        //    strictly rejects stale POST with 401 (same CSRF family), and succeeds with fresh session.
         let q_login = format!(
             "/authorize?client_id={client_id}&redirect_uri=https%3A%2F%2Frp.wave5b.test%2Fcb&response_type=code&scope=openid&state=s2&code_challenge={challenge}&code_challenge_method=S256&prompt=login&max_age=60"
         );
@@ -474,7 +525,10 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await;
         assert_eq!(st, 302);
         let login_loc = hdrs.get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
-        assert!(login_loc.starts_with("/?continue="), "stale session must reauth, got {login_loc}");
+        assert!(
+            login_loc.starts_with("/?continue="),
+            "stale session must reauth, got {login_loc}"
+        );
 
         // Fresh session gets 200 consent page on GET
         let (st, _, page) = read(
@@ -485,9 +539,15 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await;
         assert_eq!(st, 200, "fresh session should see consent page: {page}");
         let req_id = complete_url.split("id=").nth(1).unwrap();
-        let csrf = page.split("name=\"csrf\" value=\"").nth(1).unwrap().split('"').next().unwrap();
+        let csrf = page
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
 
-        // POST with stale session rejected with 401
+        // POST with stale session sharing the same CSRF family must be strictly rejected with 401
         let form = format!("id={req_id}&csrf={csrf}");
         let (st_stale_post, _, raw) = read(
             server
@@ -504,8 +564,10 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
                 .await,
         )
         .await;
-        // Note: CSRF token is bound to fresh session's family, so let's also test with same family + stale auth_time -> 401
-        assert!(st_stale_post == 401 || st_stale_post == 403, "stale POST refused: {st_stale_post} {raw}");
+        assert_eq!(
+            st_stale_post, 401,
+            "stale POST with matching CSRF family must return 401, got {st_stale_post}: {raw}"
+        );
 
         // POST with fresh session succeeds -> 302 /authorize/callback?id=...
         let (st_ok_post, hdrs_ok, raw_ok) = read(
@@ -525,6 +587,124 @@ async fn wave5b_306_prompt_login_and_max_age_enforced_at_op_complete() {
         .await;
         assert_eq!(st_ok_post, 302, "fresh POST must succeed: {raw_ok}");
         assert!(hdrs_ok
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("/authorize/callback?id="));
+
+        // 4. Real /auth/login-style tokens without "auth_time" fall back to "iat":
+        //    stale iat is rejected and fresh iat is accepted (no infinite login loop).
+        let iat_fam = uuid::Uuid::new_v4().to_string();
+        let iat_stale = format!(
+            "Bearer {}",
+            access_jwt_full(a.user, &email, &iat_fam, now - 600, None, "aal1", &["pwd"])
+        );
+        let iat_fresh = format!(
+            "Bearer {}",
+            access_jwt_full(a.user, &email, &iat_fam, now + 2, None, "aal1", &["pwd"])
+        );
+
+        // prompt=none + max_age=60 with iat-only tokens
+        let (st, hdrs, _) = read(
+            server
+                .handle(req("GET", &q_none_age, "", &[("authorization", &iat_stale)]))
+                .await,
+        )
+        .await;
+        assert_eq!(st, 302);
+        assert!(hdrs
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("error=login_required"));
+
+        let (st, hdrs, _) = read(
+            server
+                .handle(req("GET", &q_none_age, "", &[("authorization", &iat_fresh)]))
+                .await,
+        )
+        .await;
+        assert_eq!(st, 302);
+        assert!(
+            hdrs.get("location")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .contains("error=consent_required"),
+            "fresh iat-only token must pass max_age check under prompt=none"
+        );
+
+        // prompt=login + max_age=60 with iat-only tokens on GET & POST /auth/oidc/op/complete
+        let (st, hdrs, _) = read(server.handle(req("GET", &q_login, "", &[])).await).await;
+        assert_eq!(st, 302);
+        let complete_url2 = hdrs.get("location").unwrap().to_str()?.to_owned();
+        let req_id2 = complete_url2.split("id=").nth(1).unwrap();
+
+        let (st, hdrs, _) = read(
+            server
+                .handle(req("GET", &complete_url2, "", &[("authorization", &iat_stale)]))
+                .await,
+        )
+        .await;
+        assert_eq!(st, 302);
+        assert!(hdrs
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("/?continue="));
+
+        let (st, _, page2) = read(
+            server
+                .handle(req("GET", &complete_url2, "", &[("authorization", &iat_fresh)]))
+                .await,
+        )
+        .await;
+        assert_eq!(st, 200, "fresh iat-only token must render consent page: {page2}");
+        let csrf2 = page2
+            .split("name=\"csrf\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let form2 = format!("id={req_id2}&csrf={csrf2}");
+
+        let (st_iat_stale_post, _, raw) = read(
+            server
+                .handle(req(
+                    "POST",
+                    "/auth/oidc/op/complete",
+                    &form2,
+                    &[
+                        ("authorization", &iat_stale),
+                        ("content-type", "application/x-www-form-urlencoded"),
+                        ("sec-fetch-site", "same-origin"),
+                    ],
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(
+            st_iat_stale_post, 401,
+            "stale iat-only POST must return 401, got {st_iat_stale_post}: {raw}"
+        );
+
+        let (st_iat_fresh_post, hdrs_iat_ok, raw_iat_ok) = read(
+            server
+                .handle(req(
+                    "POST",
+                    "/auth/oidc/op/complete",
+                    &form2,
+                    &[
+                        ("authorization", &iat_fresh),
+                        ("content-type", "application/x-www-form-urlencoded"),
+                        ("sec-fetch-site", "same-origin"),
+                    ],
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(st_iat_fresh_post, 302, "fresh iat-only POST must succeed: {raw_iat_ok}");
+        assert!(hdrs_iat_ok
             .get("location")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
@@ -903,6 +1083,31 @@ async fn wave5b_331_oidc_providers_single_default_and_303_return_to() {
         assert!(
             !cookies2.iter().any(|c| c.starts_with("oidc_return_to=")),
             "external return_to must be ignored: {cookies2:?}"
+        );
+
+        // 5. Stale oidc_return_to cookie is cleared when /auth/oidc/login is called without a valid return_to.
+        let (st3, hdrs3, _) = read(
+            server
+                .handle(req(
+                    "GET",
+                    "/auth/oidc/login?provider=okta-wave5b",
+                    "",
+                    &[("cookie", "oidc_return_to=%2Fstale")],
+                ))
+                .await,
+        )
+        .await;
+        assert_eq!(st3, 302);
+        let clear_cookies: Vec<String> = hdrs3
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            clear_cookies
+                .iter()
+                .any(|c| c.starts_with("oidc_return_to=;") && c.contains("Max-Age=0")),
+            "stale oidc_return_to must be cleared: {clear_cookies:?}"
         );
 
         Ok(())

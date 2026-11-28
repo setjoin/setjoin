@@ -101,6 +101,11 @@ impl AuthServer {
                 "set-cookie",
                 format!("oidc_return_to={encoded}; Max-Age=600; HttpOnly{secure}; SameSite={site}"),
             );
+        } else if cookie_value(req.headers(), "oidc_return_to").is_some() {
+            reply = reply.header(
+                "set-cookie",
+                format!("oidc_return_to=; Max-Age=0; HttpOnly{secure}; SameSite={site}"),
+            );
         }
         reply
             .body(body(if req.method() != Method::GET {

@@ -1150,7 +1150,7 @@ impl RelyingParty {
             let Some(C::Array(items)) = statement else {
                 return Err("Invalid attestation format".into());
             };
-            if items.len() < 2 {
+            if !(2..=8).contains(&items.len()) {
                 return Err("Invalid attestation format".into());
             }
             for item in items {
@@ -1427,7 +1427,7 @@ pub async fn lookup_operation(
     }
 }
 
-/// The Go CTAP decoder reads one value and limits nested maps/arrays to four.
+/// The CTAP decoder reads one value and limits nested maps/arrays to 16 (#286).
 /// Extension bytes stay opaque, as in Go's AuthenticatorData.Unmarshal.
 fn go_cbor_first(bytes: &[u8]) -> Option<(serde_cbor_2::Value, usize)> {
     use serde::de::DeserializeSeed;
@@ -1437,8 +1437,8 @@ fn go_cbor_first(bytes: &[u8]) -> Option<(serde_cbor_2::Value, usize)> {
 }
 
 // Serde owns all CBOR decoding. This schema visitor preserves Go's duplicate,
-// definite-length, untagged and four-container rules before values lose their
-// wire distinctions. With from_slice, definite strings/bytes are borrowed;
+// definite-length, untagged and 16-container depth rules before values lose
+// their wire distinctions. With from_slice, definite strings/bytes are borrowed;
 // indefinite concatenations use the non-borrowed visitor methods and are refused.
 struct GoCborSeed(u8);
 struct GoCborVisitor(u8);
