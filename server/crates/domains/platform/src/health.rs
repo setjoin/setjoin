@@ -93,9 +93,7 @@ pub async fn evaluate_with_boot_posture(
     let mut checked: Vec<(String, String)> = Vec::new();
     let mut overall = "ok";
     for row in &rows {
-        // A row pgx cannot scan (a NULL `details`) ends Go's iteration with the scan error,
-        // which `rows.Err()` then reports: the whole verdict is its internal error.
-        let (Ok(name), Ok(status), Ok(value), Ok(threshold), Ok(Some(details)), Ok(at)) = (
+        let (Ok(name), Ok(status), Ok(value), Ok(threshold), Ok(details), Ok(at)) = (
             row.try_get::<_, String>(0),
             row.try_get::<_, String>(1),
             row.try_get::<_, Option<f64>>(2),
@@ -103,12 +101,12 @@ pub async fn evaluate_with_boot_posture(
             row.try_get::<_, Option<String>>(4),
             row.try_get::<_, String>(5),
         ) else {
-            // Go has already dispatched for the rows before the one it could not scan.
             if let Some(alerts) = alerts {
                 alerts(checked).await;
             }
             return Verdict::Internal;
         };
+        let details = details.unwrap_or_default();
         checked.push((name.clone(), status.clone()));
         if status == "error" {
             overall = "error";

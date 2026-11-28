@@ -540,6 +540,7 @@ fn is_group_b(what: Action) -> bool {
 /// What a group-1b handler needs from the request.
 struct Call<'a> {
     factory: &'a setjoin_authz::principals::TxFactory,
+    worker: &'a ScopedExecutor,
     user: &'a setjoin_authz::principals::UserPrincipal,
     admin: &'a setjoin_authz::principals::AdminPermissionProof,
     operation: [u8; 16],
@@ -982,14 +983,16 @@ async fn serve_b(
             if body.subject.is_empty() || body.body_text.is_empty() {
                 return call.error(400, "subject and plain-text body are required");
             }
-            match welcome::test_send(
-                factory,
-                user,
+            let actor_id = user.user().get();
+            match crate::mailboxes::worker_write_contract_family(
+                call.worker,
                 admin,
-                &body.subject,
-                &body.body_text,
-                &body.body_html,
+                setjoin_platform::FAMILY,
+                "welcome_email_test_send",
+                &setjoin_platform::sql::WELCOME_TEST_SEND,
+                &[&actor_id, &body.subject, &body.body_text, &body.body_html],
                 call.operation,
+                welcome::parse_test_send,
             )
             .await
             {
@@ -1101,10 +1104,10 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(
-                &exec,
-                Some(worker.as_ref().unwrap_or(&exec)),
-            ) else {
+            let worker_exec = worker.as_ref().unwrap_or(&exec);
+            let Some(factory) =
+                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
+            else {
                 return bare(503, "service unavailable", &c, &id);
             };
             let ip = c.identity.client_ip.to_string();
@@ -1196,6 +1199,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             if is_group_b(what) {
                 let call = Call {
                     factory: &factory,
+                    worker: worker_exec,
                     user: &user_principal,
                     admin: &admin_proof,
                     operation,

@@ -114,15 +114,15 @@ SELECT create_monthly_partitions(5);
 SELECT is(current_setting('lock_timeout'), '500ms',
   'caller tighter lock_timeout is preserved across partition creation (#334)');
 
--- #297: non-benign DDL errors (e.g. insufficient_privilege 42501 when called
--- as an unprivileged runtime role) must propagate as an exception instead of
--- being downgraded to WARNING and silently returning success.
+-- #297: non-benign partition DDL errors (e.g. 42501 insufficient_privilege on
+-- missing partitions) must propagate as an exception instead of being
+-- downgraded to WARNING and silently returning success.
 SET LOCAL ROLE setjoin_app;
 SELECT throws_ok(
   'SELECT create_monthly_partitions(6)',
   'P0001',
   NULL,
-  'non-benign partition DDL failure (42501) raises an exception instead of silent success (#297)'
+  'non-benign partition DDL failure (42501) on missing partition raises an exception instead of silent success (#297)'
 );
 RESET ROLE;
 

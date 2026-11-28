@@ -21,11 +21,11 @@ security seed tripwire; connector secrets then named secrets in separate
 transactions. No worker transfer flags select boot steps.
 
 Credentials: request DSN for schema/RLS, health/config/toggles; owner DSN for
-partition DDL; worker DSN for cross-tenant recovery/report. Empty owner/worker
-settings retain Go's DB_DSN fallback. No SET ROLE. Recovery and report call
-existing reducers. Config upgrades lock Go's candidate rows, authenticate all
-existing envelopes before writes, seal through `setjoin-config-secret`, and
-apply the batch through a reducer. A failed batch rolls back.
+partition DDL (skipped when `DB_OWNER_DSN` is unset per DEPLOY-004 so runtime units
+never attempt DDL as `setjoin_app`, #297); worker DSN for cross-tenant recovery/report.
+No SET ROLE. Recovery and report call existing reducers. Config upgrades lock Go's
+candidate rows, authenticate all existing envelopes before writes, seal through
+`setjoin-config-secret`, and apply the batch through a reducer. A failed batch rolls back.
 
 Post-Go fixes (#297): fatal boot refusals (DB pools, S3 init, partition ensure, startup
 recovery, WORM init, toggle init, security seed tripwire, schema/RLS/config.env/EK01 errors)

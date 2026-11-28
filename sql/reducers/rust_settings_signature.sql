@@ -13,6 +13,9 @@ CREATE OR REPLACE FUNCTION rust_settings_signature_put(
 DECLARE
  v_others integer; v_id bigint;
 BEGIN
+ -- Serialize concurrent signature writes for the same user so the 100-row cap
+ -- cannot be bypassed by parallel inserts (Issue #232).
+ PERFORM 1 FROM users WHERE id = p_user FOR UPDATE;
  SELECT COUNT(*) INTO v_others FROM user_signatures
   WHERE user_id = p_user AND alias_email <> p_alias;
  IF v_others >= 100 THEN RETURN -1; END IF;

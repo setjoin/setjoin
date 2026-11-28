@@ -107,15 +107,15 @@ pub async fn run_for_subsystems(
         None
     };
     let raw_owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
-    let owner_dsn = raw_owner_dsn.clone().unwrap_or_else(|| dsn.clone());
-    let owner = if subsystems.workers {
-        Some(
-            connect(&owner_dsn)
+    // Per DEPLOY-004, production runtime units intentionally omit DB_OWNER_DSN;
+    // never fall back to DB_DSN (setjoin_app) for owner-only partition DDL (#297).
+    let owner = match (subsystems.workers, raw_owner_dsn.as_deref()) {
+        (true, Some(owner_dsn)) => Some(
+            connect(owner_dsn)
                 .await
                 .map_err(|_| refuse(1, "owner database pool failed"))?,
-        )
-    } else {
-        None
+        ),
+        _ => None,
     };
     // Pass effective `worker_dsn` (so omitting DB_WORKER_DSN fails closed
     // loudly instead of silently reusing DB_DSN) and `raw_owner_dsn` (so
@@ -168,6 +168,11 @@ pub async fn run_for_subsystems(
         log(
             "INFO",
             "monthly partitions ready (current + next month, catalog-derived)",
+        );
+    } else if subsystems.workers {
+        log(
+            "INFO",
+            "monthly partition ensure skipped (DB_OWNER_DSN unset; owned by maintenance timer per DEPLOY-004)",
         );
     }
     if let Some(worker) = &worker {

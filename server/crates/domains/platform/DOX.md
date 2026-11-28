@@ -131,9 +131,11 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
   with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
   `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
-  own. A `health_history` row with NULL `details` makes Go answer `internal error` (kept).
-- SoD and welcome test-send are mirrored by reducers (`sql/DOX.md`). Frozen Go's test
-  send always answers 500 under RLS; the goldens record that.
+  own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
+  (#236).
+- SoD (`admin_sod_precheck` ordered deterministically) and welcome test-send are handled by
+  reducers (`sql/DOX.md`); welcome test-send runs on the worker credential, delivers into the
+  actor's primary mailbox, and answers 202 (#236).
 - Auth-methods update relies on the table trigger's `config_changed` for chains to reload (Go
   reloads its own chain synchronously).
 
@@ -141,13 +143,15 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
 
 Go's `admin.WebhooksHandler`. Reads gate on `requireSystemPerm`, create/delete/rotate on
 `requireSystemConfig` (a refusal writes `console.denied` and answers the bare 403). List and
-deliveries have no ownership filter in Go (any permitted admin sees every subscription and
-any subscription's delivery log); delete and rotate are creator-only (`id AND user_id` in the
-same WHERE, so another admin's subscription is a 404). Responses use Go's struct order and
+deliveries filter to `scope = 'organization' OR user_id = actor` (#240, pinned in
+`divergences.json`); delete and rotate are creator-only (`id AND user_id` in the same WHERE, so
+another admin's subscription is a 404). Non-numeric `{id}` segments on deliveries/delete/rotate
+return 400 `invalid webhook id` (#240). Responses use Go's struct order and
 `omitempty` rules (`userId`, `responseCode`, `latencyMs`; `errorMessage` only when non-NULL);
 `eventTypes` decodes like `json.Unmarshal` into `[]string` (non-string elements become `""`,
-anything but an array `null`). Create validates in Go's order and decodes with
-case-folded keys; the url is not validated (Go does not).
+anything but an array `null`). Create validates in Go's order, decodes with case-folded keys,
+and enforces SSRF/scheme URL validation (400 `invalid webhook url` for non-http(s), loopback,
+private, metadata, or `localhost` targets, #240).
 
 - **Secrets** (`webhook_secret.rs`): `SecretCodec` seals the generated 32-byte hex secret as an
   EK01 column envelope (`config-secret::seal_column`, master = `JWT_SECRET` raw bytes, key id
@@ -202,13 +206,13 @@ org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse 
   domain-scoped caller's reach under the owner-approved #456/#512 security fix. The two
   scoped replay cases retain hash-pinned Go baselines and exact reviewed expectations in
   `tests/conformance/platform/divergences.json`; the shared `common::golden_doc` loader
-  validates the approval and baseline digest. Frozen Go exposed every device. Go ignores `rows.Scan` errors and pgx
-  stops a result set at the first one, so a NULL column ends a list with a partly filled
-  entry; `devices` scans `last_seen` into a string, which pgx refuses for every value, so it
-  never lists more than the first row (empty string `last_seen`) and `devices` is `null`
-  when empty. Push: the `notification_queue` insert fails (no such table) and only
-  `pg_notify('update_available', <count>)` lands, one receipted statement; Go answers 204
-  either way. Body cap is 16 MiB here (Go has none).
+  validates the approval and baseline digest. Post-Go fixes (#238, pinned in `divergences.json`):
+  upgrade history treats NULL `downtime_ms` as 0 without truncating rows; `summary` coalesces
+  NULL `platform` to `"unknown"` with deterministic ordering; `devices` returns all paged rows
+  with independent nullable fields, real RFC 3339 `last_seen`, and `"devices":[]` when empty.
+  Push runs on the worker credential in one atomic CTE statement that enqueues a durable
+  `updates.push_notify` job via `work_enqueue` and emits `pg_notify('update_available', <count>)`,
+  answering 204 on commit (500 on rollback, 503 on unknown). Body cap is 16 MiB here.
 - `upgrades`: every route calls one `upgrade_*` reducer with the verified actor (never a
   request field) and writes its JSONB verbatim, no trailing newline; SQL NULL is an empty 200
   body. Writes are one receipted statement. Updater codes BZ242-BZ251 classify like

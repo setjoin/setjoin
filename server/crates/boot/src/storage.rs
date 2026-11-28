@@ -404,10 +404,15 @@ mod tests {
     #[test]
     fn from_lookup_matches_go_minio_precedence() {
         let lookup = |pairs: &[(&str, &str)]| {
-            let entries: Vec<(String, String)> =
-                pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let entries: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
             Store::from_lookup(move |k| {
-                entries.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone())
+                entries
+                    .iter()
+                    .find(|(name, _)| name == k)
+                    .map(|(_, v)| v.clone())
             })
         };
         let store = lookup(&[
