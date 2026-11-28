@@ -1,6 +1,6 @@
--- Frozen Go's admin user Delete transaction (admin_users.go) on the worker
--- credential: reach (domain scope, then OU narrowing), delete protection check,
--- the user.deleted publication, then the cascade in Go's statement order.
+-- Admin user Delete transaction on the worker credential: reach (domain scope,
+-- then OU narrowing), delete protection check, the user.deleted publication,
+-- then the cascade. Missing user ids return 404 (consistent with Update; #177).
 -- Returns {status,detail|queued}; the adapter rolls back every non-204 status.
 -- admin_protection_check errors propagate (adapter audits the denial).
 CREATE OR REPLACE FUNCTION rust_admin_user_delete(
@@ -16,6 +16,9 @@ BEGIN
   END IF;
  ELSE
   PERFORM 1 FROM users WHERE id=p_id FOR UPDATE;
+  IF NOT FOUND THEN
+   RETURN jsonb_build_object('status',404,'detail','user not found');
+  END IF;
  END IF;
  IF NOT admin_can_manage(p_actor,p_id) THEN
   RETURN jsonb_build_object('status',404,'detail','user not found');

@@ -343,7 +343,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         ),
                     };
                     match result {
-                        Ok(raw) => raw_json(raw, r.headers().get("if-none-match"), &c, &id),
+                        Ok(raw) => {
+                            raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
+                        }
                         Err(e) => flat(&e, fallback, &c, &id),
                     }
                 }
@@ -365,7 +367,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         return bare(403, detail, &c, &id);
                     }
                     match up::shadow(&factory, &admin_proof, &key).await {
-                        Ok(raw) => raw_json(raw, r.headers().get("if-none-match"), &c, &id),
+                        Ok(raw) => {
+                            raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
+                        }
                         Err(e) => failed(&e, "identity shadow check failed", &go_path, &c, &id),
                     }
                 }
@@ -384,7 +388,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     let ok = secrets_ok().await;
                     let source = (!key.is_empty()).then_some(key.as_str());
                     match up::doctor(&factory, &admin_proof, &runtime, ok, source).await {
-                        Ok(raw) => raw_json(raw, r.headers().get("if-none-match"), &c, &id),
+                        Ok(raw) => {
+                            raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
+                        }
                         Err(e) => failed(&e, "identity doctor failed", &go_path, &c, &id),
                     }
                 }
@@ -415,7 +421,9 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         }
                         let ok = secrets_ok().await;
                         return match up::preflight(&factory, &admin_proof, &runtime, ok).await {
-                            Ok(raw) => raw_json(raw, r.headers().get("if-none-match"), &c, &id),
+                            Ok(raw) => {
+                                raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id)
+                            }
                             Err(e) => flat(&e, "identity backfill plan failed", &c, &id),
                         };
                     }
@@ -608,6 +616,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                         raw,
                         200,
                         Some(next),
+                        r.method(),
                         r.headers().get("if-none-match"),
                         &c,
                         &id,
@@ -642,6 +651,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     {
                         CommandOutcome::Committed(raw) => raw_json(
                             raw.unwrap_or_default(),
+                            r.method(),
                             r.headers().get("if-none-match"),
                             &c,
                             &id,
@@ -799,7 +809,8 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     if !held {
                         return bare(403, "identity job permission is no longer held", &c, &id);
                     }
-                    let mut response = raw_json(raw, r.headers().get("if-none-match"), &c, &id);
+                    let mut response =
+                        raw_json(raw, r.method(), r.headers().get("if-none-match"), &c, &id);
                     if !terminal {
                         response
                             .headers_mut()
@@ -968,7 +979,15 @@ fn accepted(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    let mut response = raw_json_as(raw, 202, None, r.headers().get("if-none-match"), c, id);
+    let mut response = raw_json_as(
+        raw,
+        202,
+        None,
+        r.method(),
+        r.headers().get("if-none-match"),
+        c,
+        id,
+    );
     let headers = response.headers_mut();
     headers.insert("location", location.parse().expect("location"));
     headers.insert("retry-after", hyper::header::HeaderValue::from_static("2"));

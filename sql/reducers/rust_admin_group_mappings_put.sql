@@ -1,12 +1,12 @@
--- Frozen Go's UpdateGroupMappings in one transaction, in Go's check order. When a
--- mapping carries an admin_role label: roles.manage held, authority fence, then per
--- label (sorted; Go iterates a map) the governed role id, the role row lock, Rule A
--- against the actor's live permissions and the scope arm via admin_scope_within; the
--- SAML row update or the OIDC config merge; and the mint-authority refresh (a
--- `||` merge of {label:{authorized_by,authorized_at,authorized_perms}}). Mappings
--- without a role label skip the fence. Returns {status,detail}: 204 on success, any
--- other status means nothing was written. Edge validation (body, bounds) stays in
--- Rust, as in Go. An unknown SAML idp still answers 204 (Go ignores the row count).
+-- UpdateGroupMappings in one transaction: when a mapping carries an admin_role
+-- label, verify roles.manage, acquire admin_authority_fence(), and check each
+-- label in deterministic sorted order (governed role id, FOR UPDATE lock, Rule A
+-- against live permissions, scope arm via admin_scope_within). Updates SAML (404
+-- when unknown idp; #180) or merges OIDC config via jsonb `||` (preserving large
+-- integers without float64 precision loss; #180), then refreshes
+-- sso_admin_role_grant_authority (replacing legacy authorized_by:null entries
+-- with p_actor on save). Mappings without a role label skip the fence.
+-- Returns {status,detail}: 204 on success, any other status leaves no writes.
 CREATE OR REPLACE FUNCTION rust_admin_group_mappings_put(
  p_actor bigint,p_type text,p_id text,p_mappings text,p_actor_perms text[]
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
@@ -61,6 +61,9 @@ BEGIN
  END IF;
  IF p_type='saml' THEN
   UPDATE saml_sp_registrations SET group_mappings=v_mappings WHERE idp_entity_id=p_id;
+  IF NOT FOUND THEN
+   RETURN jsonb_build_object('status',404,'detail','provider not found');
+  END IF;
  ELSIF p_type='oidc' THEN
   v_key := 'oidc_provider_'||p_id||'_config';
   SELECT value INTO v_config FROM system_config WHERE key=v_key;
@@ -79,7 +82,9 @@ BEGIN
   INSERT INTO system_config(key,value,updated_at)
    VALUES('sso_admin_role_grant_authority',v_authority,now())
    ON CONFLICT (key) DO UPDATE
-    SET value=system_config.value||EXCLUDED.value,updated_at=now();
+    SET value=(CASE WHEN jsonb_typeof(system_config.value)='object'
+                    THEN system_config.value ELSE '{}'::jsonb END)||EXCLUDED.value,
+        updated_at=now();
  END IF;
  RETURN jsonb_build_object('status',204);
 END;

@@ -1810,3 +1810,235 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
     }
     result
 }
+
+#[tokio::test]
+async fn wave7c_180_dry_run_key_secret_reason_and_conflict_no_304() -> Result<(), common::BoxError>
+{
+    use hyper::{Method, Request};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        admin_identity_v2::{AdminIdentityV2Route, SourceSecrets},
+        RouteTable,
+    };
+    use std::sync::Arc;
+
+    let _serial = admin_identity_v2_oracle::SERIAL.lock().await;
+    let Some(db) = Db::for_case("admin7-wave7c-180") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "w7c180-admin").await?;
+    let role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,'{users.read,identity.write}',NULL) RETURNING id",
+            &[&format!("w7c180-role-{}", a.user)],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
+            &[&a.user, &role_id],
+        )
+        .await?;
+    let source_key = format!("w7c180-src-{}", a.user);
+    let deployment: String = owner
+        .query_one(
+            "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let secret_env = |name: &str| (name == "DB_ENCRYPTION_KEY").then(|| "22".repeat(32));
+    let keyring = setjoin_config_secret::keyring_from_lookup(&deployment, secret_env)?;
+    let codec = setjoin_config_secret::ConfigSecretCodec::new(keyring)?;
+    let plaintext = serde_json::json!({
+        "document": {
+            "apiVersion": "setjoin.io/v1",
+            "kind": "IdentitySource",
+            "metadata": { "sourceKey": &source_key, "displayName": "W7C180 Source" },
+            "spec": { "type": "scim" }
+        },
+        "secrets": {}
+    })
+    .to_string();
+    let envelope = codec.encrypt(
+        &format!("identity_source.{source_key}"),
+        plaintext.as_bytes(),
+    )?;
+    let source_id: i64 = owner
+        .query_one(
+            "INSERT INTO identity_sources(source_key,display_name,kind,capabilities,state,config_envelope,config_key_version,mapping_version,generation) \
+             VALUES($1,'W7C180 Source','scim','{\"authenticate\":false,\"provision_lifecycle\":true,\"stable_immutable_subject\":true}'::jsonb,'draft',$2,1,1,1) RETURNING id",
+            &[&source_key, &envelope],
+        )
+        .await?
+        .get(0);
+    let cand_id = "957c0000-0000-4000-8000-000000000180";
+    owner
+        .execute(
+            "INSERT INTO identity_match_candidates(id,source_id,generation,external_subject,candidate_user_id,evidence_class,evidence_digest,redacted_explanation,status,expires_at) \
+             VALUES($1::text::uuid,$2,2,'w7c180-subj',$3,'composite',decode('00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff','hex'),'w7c180 explanation','pending',now()+interval '1 day')",
+            &[&cand_id, &source_id, &a.user],
+        )
+        .await?;
+    let audit_start: i64 = owner
+        .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
+        .await?
+        .get(0);
+
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let routes = RouteTable::proxy_all().with(AdminIdentityV2Route {
+        exec,
+        worker,
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+        secrets: SourceSecrets::new(secret_env),
+    });
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(599)
+            .body(common::full("unexpected forward"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", routes).await;
+    let token = common::recovery_token_with(
+        a.user,
+        serde_json::json!({"admin": true, "perms": ["forged"]}),
+    );
+
+    let result = async {
+        // 1. DryRun validates invalid path sourceKey BEFORE DB lookup -> 400 (not 404).
+        let idem1 = "957c0000-0000-4000-8000-000000000181";
+        let r1 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/identity/v2/sources/-bad/dry-run")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("x-audit-reason", "wave7c dry run check")
+                .header("idempotency-key", idem1)
+                .header("if-match", "\"1\"")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(
+                    serde_json::json!({
+                        "expectedGeneration": "1",
+                        "idempotencyKey": idem1,
+                        "reason": "wave7c dry run check"
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await;
+        let s1 = r1.status().as_u16();
+        let b1 = String::from_utf8(common::body_bytes(r1).await.to_vec())?;
+        assert_eq!(
+            s1, 400,
+            "invalid sourceKey in dry-run must return 400: {b1}"
+        );
+        assert!(b1.contains("invalid identity source key"), "{b1}");
+
+        // 2. PUT secret works with ONLY X-Audit-Reason (X-Identity-Reason omitted) and
+        //    never turns a 202 write into 304 when If-None-Match: * is sent.
+        let idem2 = "957c0000-0000-4000-8000-000000000182";
+        let r2 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!(
+                    "/api/admin/identity/v2/sources/{source_key}/secrets/bearerToken"
+                ))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/octet-stream")
+                .header("x-audit-reason", "wave7c secret set")
+                .header("idempotency-key", idem2)
+                .header("if-match", "\"1\"")
+                .header("if-none-match", "*")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full("super-secret-token"))?,
+        )
+        .await;
+        let s2 = r2.status().as_u16();
+        let etag2 = r2
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let b2 = String::from_utf8(common::body_bytes(r2).await.to_vec())?;
+        assert_eq!(
+            s2, 202,
+            "secret PUT with X-Audit-Reason and If-None-Match:* must return 202: {b2}"
+        );
+        assert_eq!(
+            etag2.as_deref(),
+            Some("\"2\""),
+            "ETag must be new generation"
+        );
+        assert!(
+            !b2.is_empty(),
+            "write response body must not be stripped by If-None-Match"
+        );
+
+        // 3. POST conflict decision runs atomically and never turns 200 into 304 on If-None-Match.
+        let idem3 = "957c0000-0000-4000-8000-000000000183";
+        let r3 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/admin/identity/v2/conflicts/{cand_id}/decision"
+                ))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("x-audit-reason", "wave7c conflict defer")
+                .header("idempotency-key", idem3)
+                .header("if-match", "\"2\"")
+                .header("if-none-match", "\"2\"")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(
+                    serde_json::json!({
+                        "decision": "defer",
+                        "expectedGeneration": "2",
+                        "reason": "wave7c conflict defer",
+                        "idempotencyKey": idem3
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await;
+        let s3 = r3.status().as_u16();
+        let b3 = String::from_utf8(common::body_bytes(r3).await.to_vec())?;
+        assert_eq!(
+            s3, 200,
+            "conflict decision POST with matching If-None-Match must return 200: {b3}"
+        );
+        assert!(b3.contains("deferred"), "{b3}");
+
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    let _ = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM identity_match_decisions WHERE candidate_id='{cand_id}'::uuid; \
+             DELETE FROM identity_match_candidates WHERE id='{cand_id}'::uuid; \
+             DELETE FROM identity_link_events WHERE source_id={source_id}; \
+             DELETE FROM identity_source_operations WHERE source_id={source_id}; \
+             DELETE FROM identity_sources WHERE id={source_id}; \
+             DELETE FROM admin_role_assignments WHERE role_group_id={role_id}; \
+             DELETE FROM admin_role_groups WHERE id={role_id}; \
+             DELETE FROM admin_audit_log WHERE id>{audit_start}; \
+             COMMIT;"
+        ))
+        .await;
+    let _ = common::remove_blob_account(&owner, &a).await;
+    result
+}

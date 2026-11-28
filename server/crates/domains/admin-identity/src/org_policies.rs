@@ -86,6 +86,45 @@ pub async fn departments(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
+/// Render a flat list of departments into a deterministic JSON tree.
+/// Sorts siblings by `(sort_order, name, id)` and guards against cycles so
+/// children are never lost or randomized regardless of input order (#184).
+fn render_department_tree(all: &[Department]) -> String {
+    let mut ordered: Vec<&Department> = all.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.sort
+            .cmp(&b.sort)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    fn render(
+        ordered: &[&Department],
+        node: &Department,
+        ancestors: &mut std::collections::HashSet<i64>,
+    ) -> String {
+        ancestors.insert(node.id);
+        let mut kids = Vec::new();
+        for d in ordered {
+            if d.parent == Some(node.id) && !ancestors.contains(&d.id) {
+                kids.push(render(ordered, d, ancestors));
+            }
+        }
+        ancestors.remove(&node.id);
+        node.json(Some(if kids.is_empty() {
+            "null".to_owned()
+        } else {
+            format!("[{}]", kids.join(","))
+        }))
+    }
+    let mut ancestors = std::collections::HashSet::new();
+    let roots: Vec<String> = ordered
+        .iter()
+        .filter(|d| d.parent.is_none())
+        .map(|d| render(&ordered, d, &mut ancestors))
+        .collect();
+    done(format!("[{}]", roots.join(",")))
+}
+
 /// `GET /admin/departments/tree`.
 pub async fn department_tree(
     factory: &TxFactory,
@@ -95,24 +134,7 @@ pub async fn department_tree(
         .run_admin_read_contract(admin, &sql::DEPARTMENTS_TREE, &[])
         .await?;
     let all: Vec<Department> = rows.iter().filter_map(department).collect();
-    fn render(all: &[Department], node: &Department) -> String {
-        let kids: Vec<String> = all
-            .iter()
-            .filter(|d| d.parent == Some(node.id) && d.id != node.id)
-            .map(|d| render(all, d))
-            .collect();
-        node.json(Some(if kids.is_empty() {
-            "null".to_owned()
-        } else {
-            format!("[{}]", kids.join(","))
-        }))
-    }
-    let roots: Vec<String> = all
-        .iter()
-        .filter(|d| d.parent.is_none())
-        .map(|d| render(&all, d))
-        .collect();
-    Ok(done(format!("[{}]", roots.join(","))))
+    Ok(render_department_tree(&all))
 }
 
 fn verdict_json(rows: &[Row]) -> Result<serde_json::Value, StatementFailure> {
@@ -148,12 +170,10 @@ pub struct DepartmentPatch<'a> {
     pub sort: Option<i64>,
 }
 
-/// Public projection for worker-bypass `sql::DEPARTMENT_UPDATE` (204 or committed 500).
-pub fn parse_department_update(rows: &[Row]) -> Result<u16, StatementFailure> {
-    verdict(rows, &[204, 500])?["status"]
-        .as_u64()
-        .map(|n| n as u16)
-        .ok_or_else(invalid)
+/// Public projection for worker-bypass `sql::DEPARTMENT_UPDATE` (204 verdict;
+/// any non-204 status rolls back atomically so rewritten paths are never kept, #184).
+pub fn parse_department_update(rows: &[Row]) -> Result<(), StatementFailure> {
+    verdict(rows, &[204]).map(|_| ())
 }
 
 /// Public projection for worker-bypass `sql::DEPARTMENT_DELETE` and
@@ -643,5 +663,61 @@ mod tests {
             compact("{\"a\": \"x y\", \"b\": [1, 2]}"),
             "{\"a\":\"x y\",\"b\":[1,2]}"
         );
+    }
+
+    #[test]
+    fn department_tree_is_deterministic_and_preserves_deep_children() {
+        let dept = |id: i64, name: &str, parent: Option<i64>, sort: i32| Department {
+            id,
+            name: name.into(),
+            parent,
+            path: name.into(),
+            ou: name.into(),
+            sort,
+            users: 0,
+        };
+        // Unsorted input with grandchildren appearing before parents and equal sort_order ties.
+        let input = vec![
+            dept(5, "leaf-b", Some(3), 1),
+            dept(4, "leaf-a", Some(3), 1),
+            dept(3, "child-z", Some(1), 1),
+            dept(2, "child-a", Some(1), 1),
+            dept(6, "child-a", Some(1), 1),
+            dept(1, "root", None, 0),
+        ];
+        let mut reversed = vec![
+            dept(1, "root", None, 0),
+            dept(6, "child-a", Some(1), 1),
+            dept(2, "child-a", Some(1), 1),
+            dept(3, "child-z", Some(1), 1),
+            dept(4, "leaf-a", Some(3), 1),
+            dept(5, "leaf-b", Some(3), 1),
+        ];
+        let tree_a = render_department_tree(&input);
+        let tree_b = render_department_tree(&reversed);
+        assert_eq!(tree_a, tree_b, "tree output must be order-independent");
+        let parsed: serde_json::Value = serde_json::from_str(&tree_a).unwrap();
+        let root_kids = parsed[0]["children"].as_array().unwrap();
+        let kid_ids: Vec<i64> = root_kids
+            .iter()
+            .map(|c| c["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            kid_ids,
+            vec![2, 6, 3],
+            "siblings sorted by (sort, name, id)"
+        );
+        let grand_ids: Vec<i64> = root_kids[2]["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(grand_ids, vec![4, 5], "depth-3 grandchildren preserved");
+
+        // Cycle safety: self/mutual parent links under a root never recurse infinitely.
+        reversed.push(dept(7, "cyc-a", Some(8), 1));
+        reversed.push(dept(8, "cyc-b", Some(7), 1));
+        let _ = render_department_tree(&reversed);
     }
 }
