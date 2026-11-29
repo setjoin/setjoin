@@ -102,9 +102,11 @@ jobs:
         run: |
           node --version
           npm --version
-      - name: Install webmail dependencies (shared TS imports)
+      - name: Install webmail dependencies & sync SvelteKit tsconfig (shared TS imports)
         working-directory: webmail
-        run: npm ci
+        run: |
+          npm ci
+          npx svelte-kit sync
       - name: Install Electron dependencies
         working-directory: clients/desktop/electron
         run: npm ci
