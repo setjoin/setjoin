@@ -39,7 +39,6 @@ struct LockKeeper {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(test)]
 impl LockKeeper {
     fn release(mut self) {
         if let Some(tx) = self.release_tx.take() {
@@ -295,6 +294,31 @@ pub fn ensure_exclusive_db_ownership(direct_dsn: &str) -> Result<(), BoxError> {
     .into())
 }
 
+/// Test-only handle for verifying cross-connection advisory-lock serialization
+/// from integration tests (which run under nextest's `lane-db` wrapper).
+#[doc(hidden)]
+pub struct TestLockKeeper(LockKeeper);
+
+impl TestLockKeeper {
+    #[doc(hidden)]
+    pub fn release(self) {
+        self.0.release();
+    }
+}
+
+/// Test-only helper that acquires a dedicated keeper session on `lock_key`
+/// without touching the process-global `EXCLUSIVE_DB_LOCK_KEY` registry.
+#[doc(hidden)]
+pub fn acquire_test_lock_keeper(
+    direct_dsn: &str,
+    lock_key: i64,
+) -> Result<TestLockKeeper, BoxError> {
+    match spawn_lock_keeper(direct_dsn, lock_key, HashSet::new())? {
+        Ok(keeper) => Ok(TestLockKeeper(keeper)),
+        Err(_) => unreachable!("already_held set is empty"),
+    }
+}
+
 /// The database a case runs against: the owner DSN (fixtures, observation),
 /// the direct DSN used only to LISTEN, the `setjoin_app` DSN (`DB_APP_DSN`)
 /// the tenant runtime runs on (so `FORCE RLS` binds it as in production), and
@@ -548,144 +572,6 @@ mod tests {
         assert!(
             ensure_exclusive_db_ownership(bogus).is_err(),
             "failed DSN must not be cached in lock registry"
-        );
-    }
-
-    #[test]
-    fn keeper_blocks_second_holder_until_first_releases() {
-        let direct = match db_gate::resolve(|k| std::env::var(k).ok()) {
-            DbGate::Run { direct, .. } => direct,
-            DbGate::Skip => return,
-            DbGate::Missing => panic!("REQUIRE_DB is set without TEST_DB_DSN/DB_DSN"),
-        };
-
-        // Use a dedicated test key distinct from EXCLUSIVE_DB_LOCK_KEY so this
-        // test can release and hand off ownership cleanly without colliding
-        // with the process-lifetime lock held for the test binary.
-        let test_key = EXCLUSIVE_DB_LOCK_KEY ^ 1;
-
-        let holder1 = spawn_lock_keeper(&direct, test_key, HashSet::new())
-            .expect("holder1 spawn")
-            .expect("holder1 acquired");
-
-        // Probe from an independent connection: try-lock must return false.
-        let probe_rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("probe runtime");
-        let try_while_held: bool = probe_rt.block_on(async {
-            let client = open(&direct).await.expect("probe connect");
-            let row = client
-                .query_typed(
-                    "SELECT pg_try_advisory_lock($1)",
-                    &[(&test_key, tokio_postgres::types::Type::INT8)],
-                )
-                .await
-                .expect("pg_try_advisory_lock");
-            row[0].get(0)
-        });
-        assert!(
-            !try_while_held,
-            "independent connection must not acquire lock while holder1 is active"
-        );
-
-        // Start holder2 on another thread; it must block waiting on holder1.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<LockKeeper>(1);
-        let direct_for_h2 = direct.clone();
-        let h2_thread = std::thread::spawn(move || {
-            let holder2 = spawn_lock_keeper(&direct_for_h2, test_key, HashSet::new())
-                .expect("holder2 spawn")
-                .expect("holder2 acquired");
-            let _ = tx.send(holder2);
-        });
-
-        // Wait until PostgreSQL visibly records holder2 waiting on test_key.
-        let waited_in_pg = probe_rt.block_on(async {
-            let client = open(&direct).await.expect("observer connect");
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let rows = client
-                    .query_typed(
-                        "SELECT EXISTS( \
-                           SELECT 1 FROM pg_locks \
-                            WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-                              AND locktype = 'advisory' \
-                              AND objsubid = 1 \
-                              AND ((classid::bigint << 32) | objid::bigint) = $1 \
-                              AND NOT granted \
-                         )",
-                        &[(&test_key, tokio_postgres::types::Type::INT8)],
-                    )
-                    .await
-                    .expect("query pg_locks");
-                if rows[0].get::<_, bool>(0) {
-                    return true;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return false;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        assert!(
-            waited_in_pg,
-            "expected holder2 to appear as a waiting advisory lock session in pg_locks"
-        );
-        assert!(
-            matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
-            "holder2 must remain blocked while holder1 still holds the lock"
-        );
-
-        // Release holder1 (closes its PG session); holder2 must acquire promptly.
-        holder1.release();
-
-        let holder2 = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("holder2 must unblock and acquire lock after holder1 closes");
-        h2_thread.join().expect("h2_thread join");
-
-        let try_while_h2_held: bool = probe_rt.block_on(async {
-            let client = open(&direct).await.expect("probe2 connect");
-            let rows = client
-                .query_typed(
-                    "SELECT pg_try_advisory_lock($1)",
-                    &[(&test_key, tokio_postgres::types::Type::INT8)],
-                )
-                .await
-                .expect("pg_try_advisory_lock");
-            rows[0].get(0)
-        });
-        assert!(
-            !try_while_h2_held,
-            "independent connection must not acquire lock while holder2 is active"
-        );
-
-        // Release holder2 and verify the lock is now free.
-        holder2.release();
-
-        let try_after_release: bool = probe_rt.block_on(async {
-            let client = open(&direct).await.expect("probe3 connect");
-            let rows = client
-                .query_typed(
-                    "SELECT pg_try_advisory_lock($1)",
-                    &[(&test_key, tokio_postgres::types::Type::INT8)],
-                )
-                .await
-                .expect("pg_try_advisory_lock");
-            let acquired: bool = rows[0].get(0);
-            if acquired {
-                let _ = client
-                    .query_typed(
-                        "SELECT pg_advisory_unlock($1)",
-                        &[(&test_key, tokio_postgres::types::Type::INT8)],
-                    )
-                    .await;
-            }
-            acquired
-        });
-        assert!(
-            try_after_release,
-            "lock must be free once both holders have closed their sessions"
         );
     }
 }
