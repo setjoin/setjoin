@@ -30,16 +30,7 @@ fn flag(rows: Vec<Row>) -> Result<bool, StatementFailure> {
 
 /// Go's `strconv.FormatFloat(f, 'f'|'e', -1, 64)` as `encoding/json` picks it.
 pub fn go_float(f: f64) -> String {
-    if f == 0.0 {
-        return "0".into();
-    }
-    let a = f.abs();
-    if !(1e-6..1e21).contains(&a) {
-        // Rust's `{:e}` is Go's 'e' form with a one-digit-minimum exponent, which is what
-        // encoding/json produces after cleaning "e-07" to "e-7".
-        return format!("{f:e}");
-    }
-    format!("{f}")
+    crate::tls::go_float(f)
 }
 
 // ---- admin: dashboard and model switches ----
@@ -566,4 +557,17 @@ pub async fn report(
             flag,
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_float_formats_large_exponents_with_plus_sign() {
+        assert_eq!(go_float(1e21), "1e+21");
+        assert_eq!(go_float(1.5e22), "1.5e+22");
+        assert_eq!(go_float(1e-7), "1e-7");
+        assert_eq!(go_float(0.0), "0");
+    }
 }

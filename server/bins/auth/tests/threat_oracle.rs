@@ -189,6 +189,7 @@ enum Check {
     BeginKeepsLockout,
     RefreshKeysVerifiedOnly,
     FailedTokenCounted,
+    IpAllowBypassesRate,
 }
 
 struct Step {
@@ -298,16 +299,20 @@ fn plan(name: &str) -> Result<Plan, Err> {
             Some("ip_blocked"),
             &[],
         ),
-        "off-login-ip-allow" => single(
-            true,
-            Setup::IpRule("allow"),
-            LOGIN,
-            P::LoginBad,
-            E::None,
-            401,
-            None,
-            &["failure"],
-        ),
+        "off-login-ip-allow" => Plan {
+            strip: &["/observation/effects/rate"],
+            check: Check::IpAllowBypassesRate,
+            ..single(
+                true,
+                Setup::IpRule("allow"),
+                LOGIN,
+                P::LoginBad,
+                E::None,
+                401,
+                None,
+                &["failure"],
+            )
+        },
         "off-login-rate-limited" => single(
             true,
             Setup::RateCounter(20),
@@ -1671,6 +1676,7 @@ fn native_check(name: &str, check: Check, effects: &Value) -> Result<(), Err> {
             len(&effects["lockouts"]) == 0 && effects["attempts"][0]["username"] == ""
         }
         Check::FailedTokenCounted => len(&effects["rate"]) == 1 && effects["rate"][0]["count"] == 1,
+        Check::IpAllowBypassesRate => len(&effects["rate"]) == 0,
     };
     if ok {
         Ok(())
@@ -1749,6 +1755,7 @@ fn go_check(name: &str, check: Check, effects: &Value) -> Result<(), Err> {
         Check::BeginKeepsLockout => len(&effects["lockouts"]) == 0,
         Check::RefreshKeysVerifiedOnly => len(&effects["lockouts"]) == 3,
         Check::FailedTokenCounted => len(&effects["rate"]) == 0,
+        Check::IpAllowBypassesRate => len(&effects["rate"]) == 1,
     };
     if ok {
         Ok(())

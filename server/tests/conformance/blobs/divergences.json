@@ -10,5 +10,22 @@
     "reviewer": "coordinator, PLAN 357 v2 (2026-11-14)",
     "reviewed": true,
     "review": "owner-approved security fix (#357f fail-closed invalid WORM retention config)"
+  },
+  {
+    "id": "D-296-8",
+    "route": "GET /blobs/{sha256}",
+    "case": "cold-if-none, cold-if-match, cached-date, and small blob Last-Modified/Accept-Ranges headers",
+    "field": "/response/status, /response/headers (last-modified, accept-ranges)",
+    "from": "Frozen Go wrote cold small non-ranged reads directly before http.ServeContent (ignoring If-None-Match/If-Match/If-Modified-Since and omitting Accept-Ranges/Last-Modified) and omitted Last-Modified from SmallBlob cache entries",
+    "to": "Rust carries S3 Last-Modified in SmallBlob and BlobDownload::Buffered and routes both cold and cached small reads through serve_ranges so If-None-Match, If-Match, If-Modified-Since, If-Unmodified-Since, and Range work consistently",
+    "reason": "Issue #296 item 8: honor conditional HTTP headers on cold and cached small blob reads.",
+    "reviewer": "wave8e (#296)",
+    "reviewed": true,
+    "tests": [
+      "blob_read_conditions::cold_small_blob_honors_if_none_match_and_if_modified_since",
+      "blob_read_conditions::blob_read_cold_if_none",
+      "blob_read_conditions::blob_read_cold_if_match",
+      "blob_read_conditions::blob_read_cached_date"
+    ]
   }
 ]

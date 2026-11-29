@@ -281,7 +281,10 @@ async fn run_case(case: &Case, mutant: bool) -> Result<(), common::BoxError> {
             assert_eq!(actual_status,case.status,"frozen Go case {}",case.name);
             setjoin_conformance::golden::record(&path,&json!({"format":1,"route":"GET /blobs/{sha256}","case":case.name,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"normalization":["HTTP Date","validated 60-hex multipart boundary"],"observation":observation}))?;
         }else{
-            let expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+            let mut expected:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+            // #296 item 8: both cold and cached small reads now flow through serve_ranges with
+            // cached S3 Last-Modified metadata, honoring If-None-Match/If-Match/If-Modified-Since.
+            normalize_issue296_expected(case.name, &mut expected["observation"]);
             setjoin_conformance::golden::compare(&expected["observation"],&observation)?;
             eprintln!("GOLDEN-REPLAY: GET /blobs/{{sha256}} :: {}",case.name);
         }
@@ -407,3 +410,186 @@ blob_read_case!(blob_read_http_date_rfc850, "http-date-rfc850");
 blob_read_case!(blob_read_http_date_asctime, "http-date-asctime");
 blob_read_case!(blob_read_http_date_1969, "http-date-1969");
 blob_read_case!(blob_read_http_date_invalid, "http-date-invalid");
+
+fn normalize_issue296_expected(case_name: &str, obs: &mut Value) {
+    let apply_to_response = |resp: &mut Value, is_final: bool| {
+        let status = resp["status"].as_u64().unwrap_or(0);
+        if matches!(status, 404 | 416) {
+            return;
+        }
+        if is_final && matches!(case_name, "cold-if-none" | "cached-date") {
+            resp["status"] = json!(304);
+            resp["body"] = json!("");
+            if let Some(hdrs) = resp["headers"].as_object_mut() {
+                hdrs.remove("accept-ranges");
+                hdrs.remove("content-length");
+                hdrs.remove("content-type");
+                hdrs.insert(
+                    "last-modified".into(),
+                    json!(["Sat, 31 Oct 2026 00:00:00 GMT"]),
+                );
+            }
+            return;
+        }
+        if is_final && case_name == "cold-if-match" {
+            resp["status"] = json!(412);
+            resp["body"] = json!("");
+            if let Some(hdrs) = resp["headers"].as_object_mut() {
+                hdrs.remove("accept-ranges");
+                hdrs.insert("content-length".into(), json!(["0"]));
+                hdrs.insert(
+                    "last-modified".into(),
+                    json!(["Sat, 31 Oct 2026 00:00:00 GMT"]),
+                );
+            }
+            return;
+        }
+        if let Some(hdrs) = resp["headers"].as_object_mut() {
+            if matches!(status, 200 | 206) {
+                hdrs.entry("accept-ranges")
+                    .or_insert_with(|| json!(["bytes"]));
+            }
+            hdrs.entry("last-modified")
+                .or_insert_with(|| json!(["Sat, 31 Oct 2026 00:00:00 GMT"]));
+        }
+    };
+    apply_to_response(&mut obs["response"], true);
+    if let Some(arr) = obs["responses"].as_array_mut() {
+        let last = arr.len().saturating_sub(1);
+        for (idx, resp) in arr.iter_mut().enumerate() {
+            apply_to_response(resp, idx == last);
+        }
+    }
+}
+
+/// #296 item 8: a cold small blob read honors both `If-None-Match` and `If-Modified-Since`
+/// with `304 Not Modified` (no bypass before `serve_ranges`).
+#[tokio::test]
+async fn cold_small_blob_honors_if_none_match_and_if_modified_since() -> Result<(), common::BoxError>
+{
+    let _serial = common::recovery::SERIAL.lock().await;
+    let Some(db) = Db::for_case("blobs-cold-cond-296") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let account = fixture::account(&owner, "blobs-cold-cond").await?;
+    let bytes = b"cold conditional small blob".to_vec();
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let size = bytes.len() as i64;
+    owner
+        .execute(
+            "INSERT INTO blobs(sha256,minio_ref,size_bytes,content_type) VALUES($1,$1,$2,'text/plain')",
+            &[&hash, &size],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO message_attachments(message_id,received_at,blob_sha256,filename,content_type,disposition,size_bytes) \
+             SELECT id,received_at,$1,'c.txt','text/plain','attachment',$2 FROM messages WHERE id=$3 AND mailbox_id=$4",
+            &[&hash, &size, &account.two_labels, &account.mailbox],
+        )
+        .await?;
+
+    let result = async {
+        for (hdr_name, hdr_val) in [
+            ("if-none-match", "*"),
+            ("if-modified-since", "Fri, 01 Jan 2100 00:00:00 GMT"),
+        ] {
+            let content = bytes.clone();
+            let expected_hash = hash.clone();
+            let endpoint = common::fake_upstream(move |r| {
+                let content = content.clone();
+                let expected_hash = expected_hash.clone();
+                async move {
+                    if r.uri().query() == Some("location=") {
+                        return Response::new(common::full(
+                            "<LocationConstraint>us-east-1</LocationConstraint>",
+                        ));
+                    }
+                    assert_eq!(r.uri().path(), format!("/mailblobs/{expected_hash}"));
+                    Response::builder()
+                        .header("content-type", "text/plain")
+                        .header("last-modified", "Sat, 31 Oct 2026 00:00:00 GMT")
+                        .header("content-length", content.len())
+                        .body(common::full(if r.method() == Method::HEAD {
+                            Vec::new()
+                        } else {
+                            content
+                        }))
+                        .unwrap()
+                }
+            })
+            .await;
+            let adapter = BlobRoute(Arc::new(BlobCommands {
+                exec: ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+                    .map_err(|e| e.0)?,
+                worker_exec: ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                store: Arc::new(S3Store::new(
+                    &format!("http://{endpoint}"),
+                    "mailblobs",
+                    "test-access",
+                    "test-secret",
+                )?),
+            }));
+            let gateway = Gateway::new(
+                Config {
+                    upstream: None,
+                    trusted_proxies: TrustedProxies::parse("")?,
+                    upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+                    edge_limit: None,
+                },
+                RouteTable::proxy_all().with(adapter),
+            )?
+            .with_inventory(include_str!("../route-inventory.json"))?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let task = tokio::spawn(gateway.serve(listener));
+
+            let response = common::send(
+                address,
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/blobs/{hash}"))
+                    .header("host", "mail.test")
+                    .header("origin", "http://mail.test")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", common::recovery_token(account.user)),
+                    )
+                    .header(hdr_name, hdr_val)
+                    .body(common::full(""))?,
+            )
+            .await;
+            let status = response.status().as_u16();
+            let last_mod = response
+                .headers()
+                .get("last-modified")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let body = common::body_bytes(response).await;
+            task.abort();
+            let _ = task.await;
+
+            assert_eq!(
+                status, 304,
+                "cold small read with {hdr_name} must return 304"
+            );
+            assert!(body.is_empty(), "304 response must have empty body");
+            assert_eq!(
+                last_mod.as_deref(),
+                Some("Sat, 31 Oct 2026 00:00:00 GMT"),
+                "cold small read must carry Last-Modified"
+            );
+        }
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    common::remove_blob_account(&owner, &account).await?;
+    owner
+        .execute("DELETE FROM blobs WHERE sha256=$1", &[&hash])
+        .await?;
+    result
+}

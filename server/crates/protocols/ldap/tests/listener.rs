@@ -286,7 +286,10 @@ async fn replay_cases(names: &[&str]) {
                 .find(|c| c["name"] == *name)
                 .expect("recorded case");
             let before_hash=session["password_hash"].as_str().unwrap_or(include_str!("../oracle/password-hash.txt"));
-            if session.get("effects").is_some(){owner.execute("UPDATE users SET password_hash=$1 WHERE id=9342011",&[&before_hash]).await.unwrap();}
+            if session.get("effects").is_some(){
+                owner.execute("UPDATE users SET password_hash=$1 WHERE id=9342011",&[&before_hash]).await.unwrap();
+                owner.execute("DELETE FROM auth_event_log WHERE user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test'",&[]).await.unwrap();
+            }
             let mut socket = tls_client(addr).await;
             let divergences:serde_json::Value=serde_json::from_str(include_str!("../oracle/divergences.json")).unwrap();
             for (step_index,step) in session["steps"].as_array().unwrap().iter().enumerate() {
@@ -309,11 +312,39 @@ async fn replay_cases(names: &[&str]) {
             if let Some(effects)=session.get("effects") {
                 let after:String=owner.query_one("SELECT password_hash FROM users WHERE id=9342011",&[]).await.unwrap().get(0);
                 assert_eq!(after!=before_hash,effects["password_rehashed"].as_bool().unwrap(),"{name} password effects");
-                // #393: LDAP simple bind now checks app passwords before account passwords
-                // (Accept::AppPasswordThenAccountPassword), so regular-password legacy Go
-                // sessions record an app_password fallback login_failed row in auth_event_log.
-                let count:i64=owner.query_one("SELECT count(*) FROM auth_event_log WHERE (user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test') AND NOT (provider = 'app_password' AND event = 'login_failed')",&[]).await.unwrap().get(0);
-                assert_eq!(count,effects["auth_events"].as_i64().unwrap(),"{name} auth effects");
+                // #296 (reviewed divergence ldap-bind-auth-event-log): Rust passes bare canonical
+                // peer IP (no port) to `setjoin_authz::basic::record_event`, so LDAP Bind success
+                // persists a `provider = 'ldap', event = 'login'` row with a valid INET address
+                // (frozen Go passed host:port and silently dropped every LDAP auth event).
+                let rows = owner
+                    .query(
+                        "SELECT event, provider, user_id, host(ip_address) FROM auth_event_log \
+                         WHERE (user_id BETWEEN 9342011 AND 9342014 OR email LIKE '%@ldap1.test') \
+                         ORDER BY id",
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                let expected_events = if matches!(*name, "rehash-bcrypt" | "rehash-sm3") {
+                    2
+                } else {
+                    1
+                };
+                assert_eq!(
+                    rows.len(),
+                    expected_events,
+                    "{name} expected {expected_events} ldap login auth_event_log row(s)"
+                );
+                for row in &rows {
+                    assert_eq!(row.get::<_, String>(0), "login", "{name} event");
+                    assert_eq!(row.get::<_, String>(1), "ldap", "{name} provider");
+                    assert_eq!(row.get::<_, Option<i64>>(2), Some(9342011), "{name} user_id");
+                    assert_eq!(
+                        row.get::<_, Option<String>>(3).as_deref(),
+                        Some("127.0.0.1"),
+                        "{name} ip"
+                    );
+                }
             }
         }
     })
@@ -1499,6 +1530,149 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
         )
         .await
         .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// #296 item 6: LDAP simple Bind persists `login` and `login_failed` rows in
+/// `auth_event_log` with `provider = 'ldap'` and a bare canonical INET peer IP.
+#[tokio::test]
+async fn ldap_bind_records_login_and_login_failed_auth_events_with_peer_ip() {
+    use futures_util::{FutureExt, SinkExt, StreamExt};
+    use ldap3_proto::{proto::*, LdapCodec};
+    use setjoin_conformance::harness::Db;
+    use tokio_util::codec::Framed;
+
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ldap-bind-auth-events") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "UPDATE users SET password_hash=$1 WHERE email LIKE '%@ldap1.test'",
+            &[&include_str!("../oracle/password-hash.txt")],
+        )
+        .await
+        .unwrap();
+
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let (stop, rx) = watch::channel(false);
+    let server = Arc::new(
+        fixture_server(
+            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+            "ldap1.test",
+        )
+        .with_auth_db(worker_exec(&db))
+        .with_tls(tls_server()),
+    );
+    let task = tokio::spawn(server.serve(l, rx));
+
+    let outcome = std::panic::AssertUnwindSafe(async {
+        let mut framed = Framed::new(tls_client(addr).await, LdapCodec::default());
+        // 1. Failed bind -> login_failed with provider='ldap' and valid INET IP.
+        framed
+            .send(LdapMsg {
+                msgid: 1,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version: 3,
+                    dn: "alice@ldap1.test".into(),
+                    cred: LdapBindCred::Simple("wrong-password".into()),
+                }),
+                ctrl: vec![],
+            })
+            .await
+            .unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(matches!(
+            reply.op,
+            LdapOp::BindResponse(LdapBindResponse {
+                res: LdapResult {
+                    code: LdapResultCode::InvalidCredentials,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        // 2. Successful bind -> login with provider='ldap', user_id, and valid INET IP.
+        framed
+            .send(LdapMsg {
+                msgid: 2,
+                op: LdapOp::BindRequest(LdapBindRequest {
+                    version: 3,
+                    dn: "alice@ldap1.test".into(),
+                    cred: LdapBindCred::Simple("LDAP1-correct-password!".into()),
+                }),
+                ctrl: vec![],
+            })
+            .await
+            .unwrap();
+        let reply = framed.next().await.unwrap().unwrap();
+        assert!(matches!(
+            reply.op,
+            LdapOp::BindResponse(LdapBindResponse {
+                res: LdapResult {
+                    code: LdapResultCode::Success,
+                    ..
+                },
+                ..
+            })
+        ));
+
+        let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = owner
+            .query(
+                "SELECT event, provider, user_id, email, host(ip_address) \
+                 FROM auth_event_log \
+                 WHERE email = 'alice@ldap1.test' AND provider = 'ldap' \
+                 ORDER BY id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "login_failed".into(),
+                    "ldap".into(),
+                    None,
+                    Some("alice@ldap1.test".into()),
+                    Some("127.0.0.1".into()),
+                ),
+                (
+                    "login".into(),
+                    "ldap".into(),
+                    Some(9342011),
+                    Some("alice@ldap1.test".into()),
+                    Some("127.0.0.1".into()),
+                ),
+            ],
+            "LDAP Bind must persist both login_failed and login auth_event_log rows with peer IP"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    stop.send(true).unwrap();
+    task.await.unwrap().unwrap();
     owner
         .batch_execute(include_str!("../oracle/cleanup.sql"))
         .await

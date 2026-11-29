@@ -447,6 +447,7 @@ impl Gate {
                 None => {}
                 Some(row) => match row.try_get::<_, String>(0) {
                     Ok(action) if action == "block" => return Decision::reject("ip_blocked"),
+                    Ok(action) if action == "allow" => return Decision::allow(),
                     Ok(_) => {}
                     Err(_) => {
                         // Divergence (#367): Go proceeds (interceptor.go:668).
@@ -504,10 +505,7 @@ impl Gate {
                 .and_then(|rows| {
                     rows.first()
                         .ok_or_else(|| "empty_row".to_owned())
-                        .and_then(|row| {
-                            row.try_get::<_, bool>(0)
-                                .map_err(|_| "decode".to_owned())
-                        })
+                        .and_then(|row| row.try_get::<_, bool>(0).map_err(|_| "decode".to_owned()))
                 });
             match detected {
                 Ok(false) => {}
@@ -554,7 +552,9 @@ impl Gate {
                 }
             }
         }
-        if step != CaptchaStep::Skip && (self.enabled("feature.captcha") || self.enabled("feature.tarpit")) {
+        if step != CaptchaStep::Skip
+            && (self.enabled("feature.captcha") || self.enabled("feature.tarpit"))
+        {
             let counts = self.exec.read("SELECT COUNT(*) FILTER (WHERE outcome='failure' AND occurred_at>now()-make_interval(mins=>$2)),COUNT(*) FILTER (WHERE outcome IN ('failure','captcha_needed') AND occurred_at>now()-make_interval(mins=>$3)) FROM auth_attempts WHERE source_ip=$1::inet",&[(&meta.source_ip,Type::TEXT),(&self.config.captcha_window_mins,Type::INT4),(&self.config.tarpit_window_mins,Type::INT4)]).await
                 .map_err(|e| sqlstate_of(&e).to_owned())
                 .and_then(|rows| {
@@ -600,7 +600,11 @@ impl Gate {
                 });
             match count {
                 Ok(count) if count > self.config.rate_limit_per_min => {
-                    return Decision::new(ThreatAction::RateLimited, "rate_limited", Duration::ZERO);
+                    return Decision::new(
+                        ThreatAction::RateLimited,
+                        "rate_limited",
+                        Duration::ZERO,
+                    );
                 }
                 Ok(_) => {}
                 Err(code) => {
@@ -815,7 +819,8 @@ impl ThreatGate for Gate {
                 Ok(None) => (ThreatAction::Allow, Duration::ZERO),
                 Ok(Some(secs)) => (ThreatAction::Reject, lockout_delay(secs)),
                 Err(code) => {
-                    LOG_ACCOUNT_LOCKOUT.emit("account lockout check unavailable; failing closed", &code);
+                    LOG_ACCOUNT_LOCKOUT
+                        .emit("account lockout check unavailable; failing closed", &code);
                     (ThreatAction::Reject, Duration::ZERO)
                 }
             }
@@ -983,9 +988,8 @@ impl Config {
             ("CAPTCHA_ENABLED", "captcha.enabled", "captcha"),
             ("TARPIT_ENABLED", "tarpit.enabled", "tarpit"),
         ] {
-            let enabled = get(env, path).is_none_or(|v| {
-                matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True")
-            });
+            let enabled = get(env, path)
+                .is_none_or(|v| matches!(v.as_str(), "1" | "t" | "T" | "true" | "TRUE" | "True"));
             c.overrides.insert(format!("feature.{key}"), enabled);
         }
         let number = |env: &str, path: &str, default: i32, max: i32| -> Result<i32, String> {
@@ -1261,7 +1265,11 @@ mod tests {
             "geo_blocked",
             "threat_blocked",
         ] {
-            assert_eq!(refusal_budget(outcome, &default), Some((60, 1)), "{outcome}");
+            assert_eq!(
+                refusal_budget(outcome, &default),
+                Some((60, 1)),
+                "{outcome}"
+            );
         }
         for outcome in [
             "tarpit_applied",
@@ -1300,9 +1308,10 @@ mod tests {
     #[tokio::test]
     async fn unavailable_request_pool_rejects_instead_of_skipping_ip_rules() {
         for user in ["", "alice@example.test"] {
-            let decision = tokio::time::timeout(Duration::from_secs(5), gate().decide(&meta(user), true))
-                .await
-                .expect("ip rule check is bounded");
+            let decision =
+                tokio::time::timeout(Duration::from_secs(5), gate().decide(&meta(user), true))
+                    .await
+                    .expect("ip rule check is bounded");
             assert_eq!(decision.action, ThreatAction::Reject);
             assert_eq!(decision.reason, "ip_rules_unavailable");
         }
@@ -1339,7 +1348,14 @@ mod tests {
         let mut gate = gate();
         gate.config.overrides.clear();
         assert!(gate.reload_flags().await.is_err());
-        for key in ["threat_feed", "geo_block", "spray_detect", "captcha", "tarpit", "rate_limit"] {
+        for key in [
+            "threat_feed",
+            "geo_block",
+            "spray_detect",
+            "captcha",
+            "tarpit",
+            "rate_limit",
+        ] {
             assert!(gate.enabled(&format!("feature.{key}")), "{key}");
         }
     }
@@ -1347,7 +1363,10 @@ mod tests {
     #[test]
     fn lockout_check_keys_fall_back_to_the_ip_key() {
         let gate = gate();
-        assert_eq!(gate.check_keys(&meta("")), vec!["ip:198.51.100.7".to_owned()]);
+        assert_eq!(
+            gate.check_keys(&meta("")),
+            vec!["ip:198.51.100.7".to_owned()]
+        );
         assert_eq!(gate.check_keys(&meta("a@example.test")).len(), 3);
     }
 

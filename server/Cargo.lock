@@ -6854,6 +6854,7 @@ dependencies = [
  "serde_json",
  "setjoin-authz",
  "setjoin-certificates",
+ "setjoin-config-secret",
  "setjoin-contracts",
  "setjoin-db",
  "setjoin-mime",

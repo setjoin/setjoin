@@ -231,11 +231,46 @@ impl Server {
         password: String,
         peer: &str,
     ) -> Option<BoundPrincipal> {
-        use setjoin_threat::{ConnectionMeta, ThreatAction};
         let email = self.normalize(email);
+        let outcome = self.authenticate_inner(&email, password, peer).await;
+        if let Some(db) = self.db.as_ref() {
+            match &outcome {
+                Ok(bp) => {
+                    setjoin_authz::basic::record_event(
+                        db,
+                        Some(bp.user.user().get()),
+                        "login",
+                        "ldap",
+                        &email,
+                        Some(peer),
+                    )
+                    .await;
+                }
+                Err(uid) => {
+                    setjoin_authz::basic::record_event(
+                        db,
+                        *uid,
+                        "login_failed",
+                        "ldap",
+                        &email,
+                        Some(peer),
+                    )
+                    .await;
+                }
+            }
+        }
+        outcome.ok()
+    }
+    async fn authenticate_inner(
+        &self,
+        email: &str,
+        password: String,
+        peer: &str,
+    ) -> Result<BoundPrincipal, Option<i64>> {
+        use setjoin_threat::{ConnectionMeta, ThreatAction};
         let mut meta = ConnectionMeta {
             source_ip: peer.into(),
-            username: email.clone(),
+            username: email.to_owned(),
             protocol: "ldap".into(),
             ..Default::default()
         };
@@ -247,10 +282,10 @@ impl Server {
                 {
                     tokio::time::sleep(delay).await;
                 }
-                return None;
+                return Err(None);
             }
         }
-        let result = self.credential(&email, password).await;
+        let result = self.credential(email, password).await;
         if let Some((_, app_password)) = result {
             meta.app_password = app_password;
         }
@@ -261,36 +296,42 @@ impl Server {
             if let Some((user, _)) = result {
                 meta.user_id = user;
                 if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
-                    return None;
+                    return Err(Some(user));
                 }
             }
         }
-        let (user, _) = result?;
-        let db = self.db.as_ref()?;
-        let tx_factory = self.tx_factory.as_ref()?;
+        let Some((user, _)) = result else {
+            return Err(None);
+        };
+        let Some(db) = self.db.as_ref() else {
+            return Err(Some(user));
+        };
+        let Some(tx_factory) = self.tx_factory.as_ref() else {
+            return Err(Some(user));
+        };
         setjoin_authz::policy_gate::check_protocol_post_auth(
             db,
             setjoin_authz::policy_gate::ProtocolSurface::Ldap,
             user,
         )
         .await
-        .ok()?;
-        let authorized = setjoin_authz::authorize_basic_member(db, user, email)
+        .map_err(|_| Some(user))?;
+        let authorized = setjoin_authz::authorize_basic_member(db, user, email.to_owned())
             .await
-            .ok()?;
+            .map_err(|_| Some(user))?;
         let user_principal = tx_factory
             .mint_user_from_authorized(&authorized, peer)
             .await
-            .ok()?;
+            .map_err(|_| Some(user))?;
         let mailbox = match tx_factory
             .mint_primary_mailbox_from_authorized(&authorized, peer)
             .await
         {
             Ok(mb) => Some(mb),
             Err(PrincipalError::Forbidden("no primary mailbox")) => None,
-            Err(_) => return None,
+            Err(_) => return Err(Some(user)),
         };
-        Some(BoundPrincipal {
+        Ok(BoundPrincipal {
             user: user_principal,
             mailbox,
         })

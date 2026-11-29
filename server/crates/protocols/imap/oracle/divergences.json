@@ -79,5 +79,17 @@
       "extra::wave5_imap_session_list_close_append_and_unselect_fixes",
       "extra::disconnect_during_idle_frees_the_connection_slot"
     ]
+  },
+  "wave8e-296-device-country-null": {
+    "issue": "#296",
+    "reviewed": true,
+    "reviewer": "Wave 8E (#296)",
+    "reason": "Fixes frozen-Go bug where scanning a NULL device_registry.country caused an existing device to be treated as new (emitting a spurious device_new audit row). rust_threat_device now sets v_new := NOT FOUND and coalesces v_country to '' so existing devices with NULL country are not re-audited as new.",
+    "review": "Wave 8E (#296) post-Go threat pipeline fix",
+    "go_source": "shared/threat/interceptor.go (upsertDevice)",
+    "goldens": "unchanged: oracle/threat/go-device-null.json remains immutable; tests/threat_recorded.rs asserts empty audit for device_country_null",
+    "tests": [
+      "threat_recorded::nullable_device_country_replays_go_new_device_audit"
+    ]
   }
 }

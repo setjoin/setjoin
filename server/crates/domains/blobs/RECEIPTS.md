@@ -37,12 +37,13 @@ adequacy/isolation/inventory/budget guards are required; full Rust and adequacy
 execution/coverage remain integration lanes.
 
 
-## WORM retry handoff qualification (#419)
+## WORM retry handoff qualification (#419, #549, #551)
 
-The existing #301 PUT producer and #411 `blob-cleanup` consumer share the bounded
-process-local retention ledger. Enable `RUST_WORKERS_ON=blob-cleanup` with
-`GO_WORKERS_OFF=blob-cleanup`; Go's ticker cannot drain Rust's ledger. Restart
-loss/arbitrary eviction remain Go parity (known #432), not a persistence redesign.
+Wave 2.2 (`#549`) and Wave 2.4 (`#551`) replaced frozen Go's volatile process-local
+retention ledger with the durable PostgreSQL `WorkQueue` (`blob.worm_arm`, enqueued
+before `blob_upload_account`, fast-pathed inline after promote, and drained durably
+across restarts by `WormArmConsumer` / `WorkerSupervisor`, with dead-letter visibility
+in `worm_arm_dead_letters`).
 `tests/blob_retention_recorded.rs` records actual frozen Go PUT plus four cleanup
 steps/ticks through `drain/blobs3_retention_tick_test.go.txt`, then replays native
 PUT with no Go upstream and real `BlobCleanup::tick`. The S3 peer independently

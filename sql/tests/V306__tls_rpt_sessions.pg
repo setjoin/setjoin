@@ -1,0 +1,82 @@
+-- V306__tls_rpt_sessions.pg — pgTAP proof for #244:
+--   1. public.tls_rpt_sessions and its 3 indexes exist in the active schema.
+--   2. ENABLE + FORCE ROW LEVEL SECURITY with zero policies denies setjoin_app (42501).
+--   3. setjoin_worker (BYPASSRLS) can INSERT, SELECT, UPDATE, and DELETE rows.
+
+BEGIN;
+SELECT plan(9);
+
+SELECT ok(
+    to_regclass('public.tls_rpt_sessions') IS NOT NULL,
+    'tls_rpt_sessions exists in active schema'
+);
+SELECT ok(
+    to_regclass('public.tls_rpt_sessions_date_idx') IS NOT NULL,
+    'tls_rpt_sessions_date_idx exists'
+);
+SELECT ok(
+    to_regclass('public.tls_rpt_sessions_domain_idx') IS NOT NULL,
+    'tls_rpt_sessions_domain_idx exists'
+);
+SELECT ok(
+    to_regclass('public.tls_rpt_sessions_uniq_idx') IS NOT NULL,
+    'tls_rpt_sessions_uniq_idx exists'
+);
+SELECT is(
+    (SELECT relrowsecurity AND relforcerowsecurity FROM pg_class WHERE oid = 'public.tls_rpt_sessions'::regclass),
+    true,
+    'tls_rpt_sessions has ENABLE and FORCE ROW LEVEL SECURITY'
+);
+
+-- setjoin_app must be denied direct SELECT and INSERT (42501).
+SELECT throws_ok(
+    $q$
+    DO $$
+    BEGIN
+        SET LOCAL ROLE setjoin_app;
+        PERFORM count(*) FROM public.tls_rpt_sessions;
+    END $$;
+    $q$,
+    '42501',
+    NULL,
+    'setjoin_app direct SELECT on tls_rpt_sessions is denied'
+);
+
+SELECT throws_ok(
+    $q$
+    DO $$
+    BEGIN
+        SET LOCAL ROLE setjoin_app;
+        INSERT INTO public.tls_rpt_sessions (policy_domain, mx_host, result, report_date)
+        VALUES ('denied.test', 'mx.denied.test', 'success', current_date);
+    END $$;
+    $q$,
+    '42501',
+    NULL,
+    'setjoin_app direct INSERT on tls_rpt_sessions is denied'
+);
+
+-- setjoin_worker can INSERT, SELECT, UPDATE, and DELETE.
+SET LOCAL ROLE setjoin_worker;
+INSERT INTO public.tls_rpt_sessions (policy_domain, mx_host, mx_ip, result, session_count, report_uri, report_date)
+VALUES ('v306.test', 'mx1.v306.test', '192.0.2.10', 'success', 2, 'https://v306.test/rpt', current_date);
+
+SELECT is(
+    (SELECT session_count FROM public.tls_rpt_sessions WHERE policy_domain = 'v306.test'),
+    2,
+    'setjoin_worker can INSERT and SELECT tls_rpt_sessions'
+);
+
+UPDATE public.tls_rpt_sessions SET session_count = 3 WHERE policy_domain = 'v306.test';
+DELETE FROM public.tls_rpt_sessions WHERE policy_domain = 'v306.test';
+
+SELECT is(
+    (SELECT count(*) FROM public.tls_rpt_sessions WHERE policy_domain = 'v306.test'),
+    0::bigint,
+    'setjoin_worker can UPDATE and DELETE tls_rpt_sessions'
+);
+
+RESET ROLE;
+
+SELECT * FROM finish();
+ROLLBACK;

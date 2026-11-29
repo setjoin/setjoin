@@ -3,11 +3,10 @@
 //!
 //! `system_config` is global, so there is no tenant filter; the gateway adapter checks the
 //! console gate (`requireMailPerm` for reads, `requireSecurityWrite` for writes) before any of
-//! this runs. Reads run via `AdminReadTx`; writes run via `UserTx` calling the receipted
+//! Reads run via `AdminReadTx`; writes run via `UserTx` calling the receipted
 //! reducers (`rust_mailsec_tls_policy_set`, `rust_mailsec_tls_config_set`) or the certificate
-//! import audit statement. Go's TLS `ConfigStore` is built without a secrets codec, so a secret
-//! (`_enc`) value can never be written through it (500); only the console's `[ENCRYPTED]` echo
-//! of a stored secret passes.
+//! import audit statement. Secret (`_enc`) values are sealed via `ConfigSecretCodec`
+//! (failing closed if no codec is configured), while `[ENCRYPTED]` preserves an existing secret.
 use super::{command, deadline, done, envelope, invalid, s, sql};
 use serde_json::{Map, Value};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
@@ -44,13 +43,19 @@ pub fn go_float(f: f64) -> String {
     format!("{f}")
 }
 
-/// `json.Marshal` of a value decoded into `interface{}`: numbers went through float64, map keys
-/// are sorted, strings are HTML-escaped.
+/// `json.Marshal` of a JSON value: exact integers keep full 64-bit precision, floats follow
+/// Go's `strconv.FormatFloat` rules, map keys are sorted, strings are HTML-escaped.
 pub fn go_marshal(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Bool(b) => b.to_string(),
-        Value::Number(n) => go_float(n.as_f64().unwrap_or(0.0)),
+        Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                n.to_string()
+            } else {
+                go_float(n.as_f64().unwrap_or(0.0))
+            }
+        }
         Value::String(text) => super::go_escape(&s(text)),
         Value::Array(items) => format!(
             "[{}]",
@@ -210,7 +215,7 @@ fn config_text(key: &str, value: &str, encrypted: bool) -> String {
     }
 }
 
-/// `GET /admin/tls/config`: `GetByPrefix("tls_")` (the `_` is a LIKE wildcard, as in Go).
+/// `GET /admin/tls/config`: `GetByPrefix("tls_")` with `_` escaped (`LIKE 'tls\_%' ESCAPE '\'`).
 pub async fn config_get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -242,14 +247,17 @@ pub enum SetError {
 }
 
 /// `PUT /admin/tls/config`: only `tls_*` keys are kept; `ConfigStore.BatchSet` preserves a
-/// secret key when the console echoes the redaction sentinel, refuses any other secret value,
-/// and upserts the rest; Go then writes the `tls_config_set` audit row, here in the same transaction.
+/// secret key when the console echoes the redaction sentinel, seals any other secret value via
+/// `codec` (failing closed if no codec is configured or encryption fails), and upserts the rest
+/// atomically alongside the `tls_config_set` audit row.
+#[allow(clippy::too_many_arguments)]
 pub async fn config_set(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     user: &UserPrincipal,
     ip: &str,
     values: &Map<String, Value>,
+    codec: Option<&setjoin_config_secret::ConfigSecretCodec>,
     operation: [u8; 16],
 ) -> Result<(), SetError> {
     let mut filtered: Vec<(&String, &Value)> = values
@@ -273,10 +281,18 @@ pub async fn config_set(
                 }
                 continue;
             }
-            // Go wires `NewConfigStore(pool, effects)` with no codec for TLS.
-            return Err(SetError::Prepare(format!(
-                "encrypt config secret {key:?}: codec is not configured"
-            )));
+            let Some(codec) = codec else {
+                return Err(SetError::Prepare(format!(
+                    "encrypt config secret {key:?}: codec is not configured"
+                )));
+            };
+            let sealed = codec
+                .encrypt(key, marshalled.as_bytes())
+                .map_err(|e| SetError::Prepare(e.to_string()))?;
+            let sealed_json = String::from_utf8(sealed)
+                .map_err(|e| SetError::Prepare(format!("encrypt config secret {key:?}: {e}")))?;
+            texts.push(sealed_json);
+            flags.push(true);
         } else {
             texts.push(marshalled);
             flags.push(false);
@@ -570,11 +586,14 @@ mod tests {
     }
 
     #[test]
-    fn marshal_sorts_keys_and_escapes_html() {
-        let v: Value = serde_json::from_str(r#"{"b":[1,"<a>"],"a":{"z":null,"y":true}}"#).unwrap();
+    fn marshal_sorts_keys_escapes_html_and_preserves_64bit_integers() {
+        let v: Value = serde_json::from_str(
+            r#"{"b":[1,"<a>"],"a":{"z":null,"y":true},"big":12345678901234567890,"neg":-9007199254740993}"#,
+        )
+        .unwrap();
         assert_eq!(
             go_marshal(&v),
-            r#"{"a":{"y":true,"z":null},"b":[1,"\u003ca\u003e"]}"#
+            r#"{"a":{"y":true,"z":null},"b":[1,"\u003ca\u003e"],"big":12345678901234567890,"neg":-9007199254740993}"#
         );
     }
 
@@ -626,6 +645,9 @@ mod tests {
         assert!(validate_cert_pem(FIXTURE.as_bytes()).is_ok());
         assert!(validate_cert_pem(b"").is_err());
         assert!(validate_cert_pem(b"not a certificate").is_err());
-        assert!(validate_cert_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----").is_err());
+        assert!(
+            validate_cert_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----")
+                .is_err()
+        );
     }
 }

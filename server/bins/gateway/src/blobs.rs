@@ -1,7 +1,7 @@
 //! Qualified blob adapter; F16 defaults ON with whole-request Go fallback.
 use std::sync::Arc;
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::ScopedExecutor;
@@ -131,57 +131,38 @@ impl<K: KeySource> BlobCommands<K> {
             "content-security-policy",
             hyper::header::HeaderValue::from_static("default-src 'none'; sandbox"),
         );
-        let (total, buffered) = match object {
+        let (total, content_type, modified, buffered) = match object {
             crate::recovery_worker::BlobDownload::Buffered {
                 bytes,
                 content_type,
-                cached,
-            } => {
-                let total = bytes.len() as u64;
-                if let Ok(value) = hyper::header::HeaderValue::from_bytes(content_type.as_bytes()) {
-                    response.headers_mut().insert("content-type", value);
-                }
-                let bytes = bytes::Bytes::from(bytes);
-                // Frozen Go's first small non-ranged read writes directly,
-                // bypassing ServeContent and all conditional headers.
-                if !cached {
-                    response
-                        .headers_mut()
-                        .insert("content-length", total.into());
-                    *response.body_mut() = Full::new(if req.method() == Method::HEAD {
-                        bytes::Bytes::new()
-                    } else {
-                        bytes
-                    })
-                    .map_err(|n| match n {})
-                    .boxed();
-                    return response;
-                }
-                (total, Some(bytes))
-            }
+                modified,
+            } => (
+                bytes.len() as u64,
+                content_type,
+                modified,
+                Some(bytes::Bytes::from(bytes)),
+            ),
             crate::recovery_worker::BlobDownload::Streaming {
                 size,
                 content_type,
                 modified,
-            } => {
-                if let Ok(value) = hyper::header::HeaderValue::from_bytes(content_type.as_bytes()) {
-                    response.headers_mut().insert("content-type", value);
-                }
-                if let Some(modified) = modified
-                    .and_then(|v| chrono::DateTime::parse_from_rfc2822(&v).ok())
-                    .filter(|v| v.timestamp() != 0)
-                {
-                    let stamp = modified
-                        .with_timezone(&chrono::Utc)
-                        .format("%a, %d %b %Y %H:%M:%S GMT")
-                        .to_string();
-                    if let Ok(value) = hyper::header::HeaderValue::from_str(&stamp) {
-                        response.headers_mut().insert("last-modified", value);
-                    }
-                }
-                (size, None)
-            }
+            } => (size, content_type, modified, None),
         };
+        if let Ok(value) = hyper::header::HeaderValue::from_bytes(content_type.as_bytes()) {
+            response.headers_mut().insert("content-type", value);
+        }
+        if let Some(modified) = modified
+            .and_then(|v| chrono::DateTime::parse_from_rfc2822(&v).ok())
+            .filter(|v| v.timestamp() != 0)
+        {
+            let stamp = modified
+                .with_timezone(&chrono::Utc)
+                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_string();
+            if let Ok(value) = hyper::header::HeaderValue::from_str(&stamp) {
+                response.headers_mut().insert("last-modified", value);
+            }
+        }
         crate::blob_content::serve_ranges(
             &req,
             response,

@@ -1382,5 +1382,19 @@
   "reason": "Wave 6A (#270 #271 #309 #325 #393): SMTP submission routes AUTH PLAIN/LOGIN through shared setjoin_authz::basic::verify_with_dummy with ProtocolSurface::SmtpSubmission.basic_policy() (Accept::AppPasswordThenAccountPassword, GuestAppPasswords::Refuse, TotpAccountPassword::Refuse) and spends a constant-time dummy hash on TOTP account-password refusal (F7/N3).",
   "review": "Wave 6A (#270 #271 #309 #325 #393)",
   "secure_test": "submission::totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password"
+ },
+ {
+  "case": "threat-device_country_null",
+  "corpus": [
+   "submission-go.json"
+  ],
+  "baseline": "submission-go.json",
+  "issue": "#296",
+  "go_replay": "normalized",
+  "reviewed": true,
+  "reason": "Wave 8E (#296): rust_threat_device sets v_new := NOT FOUND and coalesces NULL country to '' so an existing device_registry row with NULL country is no longer misclassified as a new device (audit is empty instead of emitting spurious device_new).",
+  "review": "Wave 8E (#296)",
+  "secure_test": "submission::submission_sessions_match_frozen_go",
+  "mutant": "none: PG17 reducer test covers rust_threat_device NULL country"
  }
 ]

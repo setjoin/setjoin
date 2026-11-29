@@ -477,7 +477,7 @@ DECLARE
   t     text;
   v_seq text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['work_items','work_dead_letters','notify_intents','worker_schedules','scope_revocations','sync_tombstone_floor'] LOOP
+  FOREACH t IN ARRAY ARRAY['work_items','work_dead_letters','notify_intents','worker_schedules','scope_revocations','sync_tombstone_floor','tls_rpt_sessions'] LOOP
     IF to_regclass('public.' || t) IS NOT NULL THEN
       EXECUTE format('ALTER TABLE public.%I OWNER TO setjoin_owner', t);
       EXECUTE format('REVOKE ALL ON public.%I FROM PUBLIC, setjoin_app, setjoin_worker', t);

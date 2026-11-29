@@ -268,7 +268,7 @@ pub(crate) enum BlobDownload {
     Buffered {
         bytes: Vec<u8>,
         content_type: String,
-        cached: bool,
+        modified: Option<String>,
     },
     Streaming {
         size: u64,
@@ -334,6 +334,7 @@ struct SmallCache {
 struct SmallBlob {
     bytes: Vec<u8>,
     content_type: String,
+    modified: Option<String>,
     expires: std::time::Instant,
 }
 
@@ -535,7 +536,7 @@ impl S3Store {
                 return Ok(BlobDownload::Buffered {
                     bytes: blob.bytes.clone(),
                     content_type: blob.content_type.clone(),
-                    cached: true,
+                    modified: blob.modified.clone(),
                 });
             }
         }
@@ -609,6 +610,7 @@ impl S3Store {
                 SmallBlob {
                     bytes: bytes.clone(),
                     content_type: content_type.clone(),
+                    modified: modified.clone(),
                     expires: std::time::Instant::now() + std::time::Duration::from_secs(600),
                 },
             );
@@ -618,7 +620,7 @@ impl S3Store {
         Ok(BlobDownload::Buffered {
             bytes,
             content_type,
-            cached: false,
+            modified,
         })
     }
 

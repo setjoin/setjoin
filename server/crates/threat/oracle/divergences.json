@@ -93,5 +93,29 @@
     "test": "gate::tests::lockout_keys_bound_long_names_and_keep_short_ones, gate::tests::lowering_before_bounding_keeps_check_escalate_and_clear_on_one_key, setjoin-auth threat_oracle::native_long_name_locks_and_clears_on_bounded_keys",
     "reviewed": true,
     "review_reference": "owner policy 2026-11-05 (security Go bugs fixed in Rust); Fable #433 follow-up plan review (rev 2) + #439 code review, Codex #439"
+  },
+  "ip-allow-short-circuits": {
+    "reason": "Wave 8E (#296): Frozen Go's ip_rules check ignored 'allow' and fell through to geo_block, lockout, spray_detect, rate_limit, conditional_access, and threat_feed. Rust short-circuits immediately with Decision::allow() when an 'allow' IP rule matches.",
+    "issue": "#296",
+    "go_source": "shared/threat/interceptor.go",
+    "test": "tasks::ip_allow_rule_short_circuits_geo_lockout_rate_and_feed",
+    "reviewed": true,
+    "review_reference": "Wave 8E (#296)"
+  },
+  "device-country-null-not-new": {
+    "reason": "Wave 8E (#296): Frozen Go scanned device_registry.country into a non-null Go string so stored NULL caused an existing device to be treated as new. rust_threat_device sets v_new := NOT FOUND and coalesces v_country to '' so existing devices with NULL country are not re-audited as new.",
+    "issue": "#296",
+    "go_source": "shared/threat/interceptor.go (upsertDevice)",
+    "test": "tasks::rust_threat_device_null_country_is_not_treated_as_new",
+    "reviewed": true,
+    "review_reference": "Wave 8E (#296)"
+  },
+  "feed-invalid-cidr-skipped": {
+    "reason": "Wave 8E (#296): Frozen Go passed unvalidated CIDR strings into rust_threat_feed_replace where a single malformed CIDR aborted the entire replacement transaction. Rust validates CIDRs in feed_tick and skips invalid elements inside rust_threat_feed_replace before DELETE FROM threat_feed_blocks.",
+    "issue": "#296",
+    "go_source": "shared/threat/feed.go",
+    "test": "tasks::feed_tick_and_reducer_skip_invalid_cidrs_without_aborting_or_wiping",
+    "reviewed": true,
+    "review_reference": "Wave 8E (#296)"
   }
 }

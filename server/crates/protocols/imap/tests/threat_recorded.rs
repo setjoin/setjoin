@@ -139,7 +139,18 @@ async fn replay(corpus_name: &str, mutant: bool) {
     ("lockouts","SELECT jsonb_build_object('key',lockout_key,'failed_count',failed_count,'escalation_level',escalation_level)::text FROM auth_lockouts WHERE lockout_key IN ('ip:127.0.0.1','user:alice@imap1.test','ip_user:127.0.0.1:alice@imap1.test') ORDER BY lockout_key")]{
     let rows=owner.query(sql,&[]).await.unwrap().iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0)).unwrap()).collect::<Vec<_>>();effects.insert(key.into(),serde_json::json!(rows));
    }
-            assert_eq!(Value::Object(effects), *expected, "complete effects {name}");
+            let mut expected = expected.clone();
+            if name == "device_country_null" {
+                // #296 item 5: an existing device_registry row with NULL country is no longer
+                // treated as a new device (rust_threat_device uses `v_new := NOT FOUND`).
+                assert_eq!(
+                    effects["audit"],
+                    serde_json::json!([]),
+                    "existing device with NULL country must not emit device_new audit (#296)"
+                );
+                expected["audit"] = serde_json::json!([]);
+            }
+            assert_eq!(Value::Object(effects), expected, "complete effects {name}");
         }
         // Wave 5A (#224): CAPABILITY advertises IMAP4rev1 alongside IMAP4rev2.
         let normalized_greeting = greeting.replacen("IMAP4rev1 IMAP4rev2", "IMAP4rev2", 1);

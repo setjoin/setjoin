@@ -64,7 +64,8 @@ async fn form_files(r: &mut Request<Body>) -> Result<(Option<Vec<u8>>, Option<Ve
     Ok((cert, key))
 }
 
-/// `os.Create` + copy + `os.Chmod(0600)`: the copy's error is ignored as in Go.
+/// Write TLS certificate/key files atomically with `0o600` permissions, syncing to disk and
+/// propagating every I/O or chmod error.
 fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -72,10 +73,11 @@ fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         .create(true)
         .truncate(true)
         .write(true)
-        .mode(0o666)
+        .mode(0o600)
         .open(path)?;
-    let _ = file.write_all(data);
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    file.write_all(data)?;
+    file.sync_all()?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 
@@ -90,6 +92,7 @@ pub(crate) async fn handle(
     user: &UserPrincipal,
     admin: &AdminPermissionProof,
     import_dir: Option<&str>,
+    codec: Option<&setjoin_config_secret::ConfigSecretCodec>,
 ) -> Response<Body> {
     let head = r.method() == hyper::Method::HEAD;
     let reply = |body: String, status: u16| {
@@ -143,7 +146,7 @@ pub(crate) async fn handle(
                 serde_json::Value::Object(map) => map,
                 _ => return bare(400, "invalid JSON", c, id),
             };
-            match db::config_set(factory, admin, user, &ip, &values, operation).await {
+            match db::config_set(factory, admin, user, &ip, &values, codec, operation).await {
                 Ok(()) => no_content(),
                 Err(db::SetError::Outcome(CommandOutcome::Unknown { operation })) => {
                     unknown_outcome(operation, c, id)
@@ -191,13 +194,11 @@ pub(crate) async fn handle(
                 cert_path.to_string_lossy().into_owned(),
                 key_path.to_string_lossy().into_owned(),
             );
-            // Go logs a failed audit write and still answers 200.
-            if let CommandOutcome::Unknown { operation } =
-                db::import_audit(factory, user, &ip, &cert_text, &key_text, operation).await
-            {
-                return unknown_outcome(operation, c, id);
+            match db::import_audit(factory, user, &ip, &cert_text, &key_text, operation).await {
+                CommandOutcome::Committed(()) => reply(db::import_body(&cert_text, &key_text), 200),
+                CommandOutcome::RolledBack(_) => bare(500, "database error", c, id),
+                CommandOutcome::Unknown { operation } => unknown_outcome(operation, c, id),
             }
-            reply(db::import_body(&cert_text, &key_text), 200)
         }
         Action::PolicyGet => reply(db::policy_get(factory, admin).await, 200),
         Action::PolicyPut => {

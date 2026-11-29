@@ -376,7 +376,9 @@ async fn run_inner(
         let (permissions, scope): (Vec<&str>, Option<i64>) = match label {
             "denied" => (vec!["users.read"], None),
             "scoped" | "unreachable" => (granted(slice, action), Some(b.domain)),
-            l if slice == "smime" && smime::is_scoped(l) => (granted(slice, action), Some(b.domain)),
+            l if slice == "smime" && smime::is_scoped(l) => {
+                (granted(slice, action), Some(b.domain))
+            }
             _ => (granted(slice, action), None),
         };
         owner
@@ -456,9 +458,15 @@ async fn run_inner(
         }
         Some("no-smime-notify") => {
             // Both reducers send the notification last: rewrite them without it.
-            for signature in ["rust_mailsec_smime_anchor_import(text,jsonb,bigint,bigint)", "rust_mailsec_smime_anchor_delete(bigint,bigint)"] {
+            for signature in [
+                "rust_mailsec_smime_anchor_import(text,jsonb,bigint,bigint)",
+                "rust_mailsec_smime_anchor_delete(bigint,bigint)",
+            ] {
                 let def: String = owner
-                    .query_one(&format!("SELECT pg_get_functiondef('{signature}'::regprocedure)"), &[])
+                    .query_one(
+                        &format!("SELECT pg_get_functiondef('{signature}'::regprocedure)"),
+                        &[],
+                    )
                     .await?
                     .get(0);
                 let patched = def
@@ -477,7 +485,9 @@ async fn run_inner(
                 .query_one("SELECT pg_get_functiondef('rust_mailsec_smime_anchor_delete(bigint,bigint)'::regprocedure)", &[])
                 .await?
                 .get(0);
-            owner.batch_execute(&def.replace(" AND (p_domain = 0 OR domain_id = p_domain)", "")).await?;
+            owner
+                .batch_execute(&def.replace(" AND (p_domain = 0 OR domain_id = p_domain)", ""))
+                .await?;
             undo.push(def);
         }
         Some("no-tenant-filter") => {
@@ -521,8 +531,13 @@ async fn run_inner(
             .with_audit_keys("22".repeat(32), String::new());
         let mut route = MailSecurityRoute::new(exec, worker, Arc::new(common::recovery_keys()), "mailserver".into());
         if slice == "tls" {
-            // Go's certificate directory is the case's mount.
-            route = route.with_import_dir(Some(format!("{}/imported", tls::dir(&a).display())));
+            // Go's certificate directory is the case's mount; wire the secrets codec matching
+            // `tls::codec` so `PUT /admin/tls/config` seals `tls_*_enc` keys (#244).
+            route = route
+                .with_import_dir(Some(format!("{}/imported", tls::dir(&a).display())))
+                .with_secrets(setjoin_gateway::admin_identity_v2::SourceSecrets::new(
+                    |name| (name == "DB_ENCRYPTION_KEY").then(|| "22".repeat(32)),
+                ));
         }
         if slice == "trace" {
             // Go's identity names with HOSTNAME=mail.test: mailserver and the host itself.
@@ -734,6 +749,7 @@ async fn run_inner(
             }
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
+                tls::normalize_issue244_expected(action, label, &mut expected);
             }
             if slice == "dlp" {
                 dlp::normalize_issue246_expected(action, label, &mut expected);
@@ -758,6 +774,7 @@ async fn run_inner(
             }
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
+                tls::normalize_issue244_expected(action, label, &mut expected);
             }
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");

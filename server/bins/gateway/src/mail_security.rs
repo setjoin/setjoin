@@ -23,6 +23,8 @@ pub struct MailSecurityRoute<K: KeySource + 'static> {
     pub issuer: String,
     /// Where `POST /admin/tls/import-cert` writes (`<tls.autocert_cache_dir>/imported`).
     pub import_dir: Option<String>,
+    /// Lazy retryable secrets codec for `PUT /admin/tls/config` (`tls_*_enc` keys).
+    pub secrets: crate::admin_identity_v2::SourceSecrets,
     /// The user trace's identity hostnames and loopback JMAP base.
     pub trace: crate::mail_security_trace::TraceConfig,
 }
@@ -35,6 +37,7 @@ impl<K: KeySource + 'static> MailSecurityRoute<K> {
             keys,
             issuer,
             import_dir: crate::mail_security_tls::import_dir_from_env(),
+            secrets: crate::admin_identity_v2::SourceSecrets::from_process_env(),
             trace: crate::mail_security_trace::TraceConfig::from_env(),
         }
     }
@@ -44,6 +47,10 @@ impl<K: KeySource + 'static> MailSecurityRoute<K> {
     }
     pub fn with_import_dir(mut self, import_dir: Option<String>) -> Self {
         self.import_dir = import_dir;
+        self
+    }
+    pub fn with_secrets(mut self, secrets: crate::admin_identity_v2::SourceSecrets) -> Self {
+        self.secrets = secrets;
         self
     }
 }
@@ -458,6 +465,7 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
             self.issuer.clone(),
         );
         let import_dir = self.import_dir.clone();
+        let secrets = self.secrets.clone();
         let trace = self.trace.clone();
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -571,6 +579,11 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
                 let Some(admin) = admin_proof.as_ref() else {
                     return bare(403, "Forbidden", &c, &id);
                 };
+                let codec = if what == Action::TlsConfigPut {
+                    secrets.codec(&worker).await
+                } else {
+                    None
+                };
                 return crate::mail_security_tls::handle(
                     what,
                     r,
@@ -581,6 +594,7 @@ impl<K: KeySource + 'static> Intercept for MailSecurityRoute<K> {
                     &user,
                     admin,
                     import_dir.as_deref(),
+                    codec.as_deref(),
                 )
                 .await;
             }
