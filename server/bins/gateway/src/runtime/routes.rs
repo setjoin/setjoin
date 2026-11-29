@@ -524,10 +524,24 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
     };
-    // One ok-to-error tracker for both health verdicts (Go's single `health.Handler`).
+    // One ok-to-error tracker and one verdict cache/bucket for both `/health` and `/admin/health` (#295).
     let health_alerts = webhook
         .clone()
         .map(|dispatcher| crate::health_alerts::HealthAlerts::new(dispatcher).observer());
+    let surface_config = Arc::new(crate::surface::SurfaceConfig::from_settings(settings));
+    let health_gate = Arc::new({
+        let livekit = crate::meet_livekit::LiveKit::from_env();
+        let gate = setjoin_static::health::HealthGate::new(surface_config.probes_configured)
+            .with_boot_posture(boot_posture.clone())
+            .with_probes(Arc::new(move || {
+                let livekit = livekit.clone();
+                Box::pin(async move { crate::platform::any_probe_failed(&livekit).await })
+            }));
+        match &health_alerts {
+            Some(alerts) => gate.with_alerts(alerts.clone()),
+            None => gate,
+        }
+    });
     let mut platform =
         crate::platform::PlatformRoute::new(exec.clone(), keys.clone(), issuer.clone())
             .with_worker(compliance.worker.clone())
@@ -536,7 +550,8 @@ async fn build_with_keys<K: KeySource + 'static>(
                 std::env::var(name).ok()
             }))
             .with_livekit(crate::meet_livekit::LiveKit::from_env())
-            .with_boot_posture(boot_posture.clone());
+            .with_boot_posture(boot_posture.clone())
+            .with_health_gate(health_gate.clone());
     if let Some(alerts) = &health_alerts {
         platform = platform.with_health_alerts(alerts.clone());
     }
@@ -991,7 +1006,6 @@ async fn build_with_keys<K: KeySource + 'static>(
             fallback: catchall.clone(),
         }),
     };
-    let surface_config = Arc::new(crate::surface::SurfaceConfig::from_settings(settings));
     table = table
         .with(crate::surface::ReloadingSurfaceRoute {
             configuration: configuration.clone(),
@@ -1002,22 +1016,7 @@ async fn build_with_keys<K: KeySource + 'static>(
                 worker: Some(surface_worker),
                 keys: assist_keys.clone(),
                 issuer: assist_issuer.clone(),
-                health: Arc::new({
-                    let livekit = crate::meet_livekit::LiveKit::from_env();
-                    let gate =
-                        setjoin_static::health::HealthGate::new(surface_config.probes_configured)
-                            .with_boot_posture(boot_posture.clone())
-                            .with_probes(Arc::new(move || {
-                                let livekit = livekit.clone();
-                                Box::pin(async move {
-                                    crate::platform::any_probe_failed(&livekit).await
-                                })
-                            }));
-                    match &health_alerts {
-                        Some(alerts) => gate.with_alerts(alerts.clone()),
-                        None => gate,
-                    }
-                }),
+                health: health_gate,
                 config: surface_config,
             },
         })

@@ -1,21 +1,21 @@
--- Frozen Go's admin user Create (admin_users.go), one transaction on the worker
--- credential: resolve the local domain from the RAW request address, domain-scope
--- gate, provision_account (create-only), then the user.created publication.
+-- Admin user Create transaction on the worker credential: resolve the local
+-- domain from the canonicalized address p_email (#177), domain-scope gate,
+-- provision_account (create-only), then the user.created publication.
 -- Edge validation (JSON, canonical address, display name, password policy, hash)
--- stays in Rust, in Go's order. Returns {status,detail|id,queued}; the adapter
--- rolls back every non-201 status, so refusals leave no rows or receipt.
+-- stays in Rust. Returns {status,detail|id,queued}; the adapter rolls back
+-- every non-201 status, so refusals leave no rows or receipt.
 CREATE OR REPLACE FUNCTION rust_admin_user_create(
  p_actor bigint,p_raw_email text,p_email text,p_display_name text,
  p_hash text,p_is_local_admin boolean,p_domain_scope bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_tail int; v_domain bigint; v_prov jsonb; v_user bigint; v_queued boolean;
 BEGIN
- v_tail:=strpos(reverse(p_raw_email),'@');
+ v_tail:=strpos(reverse(p_email),'@');
  IF v_tail=0 OR v_tail=1 THEN
   RETURN jsonb_build_object('status',400,'detail','email domain is not a local domain');
  END IF;
  SELECT id INTO v_domain FROM domains
-  WHERE lower(name)=lower(right(p_raw_email,v_tail-1)) AND is_local=TRUE LIMIT 1;
+  WHERE lower(name)=lower(right(p_email,v_tail-1)) AND is_local=TRUE LIMIT 1;
  IF NOT FOUND THEN
   RETURN jsonb_build_object('status',400,'detail','email domain is not a local domain');
  END IF;

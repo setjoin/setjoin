@@ -1043,7 +1043,9 @@ rust_identity_webauthn_fence.sql	rust_identity_webauthn_fence	READ_ONLY	-	pure r
 rust_identity_webauthn_finish.sql	rust_identity_webauthn_finish	EXEMPT	-	auth/MFA self-service flow mirrored from Go authserver; writes directly to admin_audit_log without audit_write()
 rust_identity_webauthn_login_claim.sql	rust_identity_webauthn_login_claim	EXEMPT	-	auth/MFA passkey login replay protection and counter update mechanics
 rust_identity_webauthn_registration_read.sql	rust_identity_webauthn_registration_read	READ_ONLY	-	pure read path (guard re-derives no DML)
+rust_identity_webauthn_replays_prune.sql	rust_identity_webauthn_replays_prune	MUST	core	worker retention prune for webauthn_login_replays emits core audit via audit_write() when rows are deleted (#299)
 rust_identity_webauthn_revoke.sql	rust_identity_webauthn_revoke	EXEMPT	-	auth/MFA self-service flow mirrored from Go authserver; writes directly to admin_audit_log without audit_write()
+rust_identity_webpush_register.sql	rust_identity_webpush_register	EXEMPT	-	idempotent WebPush delivery subscription registration; high-frequency self-service device push endpoint (#277)
 rust_mailsec_dlp.sql	rust_mailsec_dlp_patterns_replace	EXEMPT	-	mail-security DLP pattern configuration; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_mailsec_threat.sql	rust_mailsec_ip_rule_create	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_mailsec_threat.sql	rust_mailsec_ip_rule_delete	MUST	core	lifecycle/authority transition (WP3 core class)

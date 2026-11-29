@@ -602,6 +602,63 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 			});
 		});
 
+		describe('Login Page — #331 OIDC SSO provider discovery', () => {
+			it('omits bare /auth/oidc/login link when no OIDC providers are configured', async () => {
+				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+					if (String(url).includes('/auth/oidc/providers')) {
+						return { ok: true, status: 200, json: async () => ({ providers: [] }), text: async () => '' };
+					}
+					return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+				}));
+				render(LoginPage);
+				await waitFor(() => {
+					expect(document.querySelector('a[href^="/auth/saml/"]')).toBeTruthy();
+				});
+				expect(document.querySelector('a[href^="/auth/oidc/login"]')).toBeNull();
+			});
+
+			it('renders provider-qualified OIDC link for a single configured provider', async () => {
+				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+					if (String(url).includes('/auth/oidc/providers')) {
+						return { ok: true, status: 200, json: async () => ({ providers: [{ name: 'okta' }] }), text: async () => '' };
+					}
+					return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+				}));
+				render(LoginPage);
+				await waitFor(() => {
+					const link = document.querySelector('a[href="/auth/oidc/login?provider=okta"]');
+					expect(link).toBeTruthy();
+					expect(link?.textContent?.trim()).toBe('OIDC');
+				});
+			});
+
+			it('renders one labeled button per configured OIDC provider when multiple exist', async () => {
+				vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+					const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+					if (String(url).includes('/auth/oidc/providers')) {
+						return {
+							ok: true,
+							status: 200,
+							json: async () => ({ providers: [{ name: 'google' }, { name: 'okta corp' }] }),
+							text: async () => ''
+						};
+					}
+					return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+				}));
+				render(LoginPage);
+				await waitFor(() => {
+					const links = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href^="/auth/oidc/login?"]'));
+					expect(links.length).toBe(2);
+					expect(links[0].getAttribute('href')).toBe('/auth/oidc/login?provider=google');
+					expect(links[0].textContent?.trim()).toContain('google');
+					expect(links[1].getAttribute('href')).toBe('/auth/oidc/login?provider=okta+corp');
+					expect(links[1].textContent?.trim()).toContain('okta corp');
+				});
+			});
+		});
+
 
 		});
 	});

@@ -6,12 +6,13 @@
   `GET /user/cert-status` needs only a verified token. The caller's domain scope comes from the
   live governed grants (0 is deployment-wide); `smime_trust_anchors` is global (no RLS) and the
   scope is in each statement's WHERE.
-- List is `{"anchors":[...]}` newest first (`created_at DESC`, id as the tie-break Go leaves
-  undefined); a row with NULL validity bounds fails Go's `time.Time` scan and pgx closes the result set, so that row and every older one are dropped (no error); bare
-  500 "database error". Import mirrors `ParseMultipartForm(1 MiB)` (query values precede body
-  values in `r.Form`, so `?label=` wins; a bad query escape or `;` is "failed to parse form"
-  after the body parsed), `FormValue("label")` trimmed (default "imported"), `FormFile("cert")`
-  (a part without a filename is a value: "missing cert file"), then `smime.ParseAnchorChain`:
+- List is `{"anchors":[...]}` newest first (`created_at DESC`, id as the tie-break); nullable
+  `not_before`/`not_after` bounds render as JSON `null` without truncating older rows (#247);
+  bare 500 "database error". Import mirrors `ParseMultipartForm(1 MiB)` (multipart body `label`
+  takes precedence over any URL query `?label=` parameter (#247); a bad query escape or `;` is
+  "failed to parse form" after the body parsed), `label` trimmed (default "imported"),
+  `FormFile("cert")` (a part without a filename is a value: "missing cert file"), then
+  `smime.ParseAnchorChain`:
   a port of Go's `pem.Decode` plus `certificate.rs`'s audited Go parsing profile; every block must parse and only whitespace may
   follow, else "not a valid PEM certificate"; v3 extension OIDs must be unique (Go rejects duplicates, including unknown extensions); only the FIRST certificate's expiry is checked
   ("certificate is already expired"). One row per certificate (`rust_mailsec_smime_anchor_import`,

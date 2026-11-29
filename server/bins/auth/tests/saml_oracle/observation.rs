@@ -138,7 +138,11 @@ pub(super) fn expected_for(baseline: &std::path::Path, actual: &Value) -> Result
     };
     assert_eq!(entry["reviewed"], true);
     let reason = entry["reason"].as_str().unwrap();
-    assert!(reason.contains("owner-approved feature 2026-11-08 (#534)"));
+    assert!(
+        reason.contains("owner-approved feature 2026-11-08 (#534)")
+            || reason.contains("owner-approved Wave 5B fix 2026-11-29 (#315)"),
+        "{relative}: unexpected divergence reason: {reason}"
+    );
     assert_eq!(entry["sha256"], hash, "{relative}: the Go capture changed");
     Ok(serde_json::from_slice(&std::fs::read(
         family.join(entry["expectation"].as_str().unwrap()),

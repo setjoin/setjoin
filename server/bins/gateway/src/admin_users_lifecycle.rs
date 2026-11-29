@@ -553,8 +553,11 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(_) => status_only(204),
-                        // Go answers 404 for a miss and for any database failure alike.
-                        CommandOutcome::RolledBack(_) => plain(404, "not found"),
+                        // Only a miss/not-found is 404; DB failures return 500 (#177).
+                        CommandOutcome::RolledBack(e) => match db::problem_of(&e) {
+                            Some(p) => plain(p.status, &p.detail),
+                            None => plain(500, "database error"),
+                        },
                         CommandOutcome::Unknown { operation } => unknown(operation),
                     }
                 }
@@ -810,7 +813,7 @@ async fn import(
             fail(&mut failed, row, &email, "password hashing failed");
             continue;
         };
-        let Some(domain) = db::local_domain(factory, admin, &email).await else {
+        let Some(domain) = db::local_domain(factory, admin, &canonical).await else {
             fail(
                 &mut failed,
                 row,

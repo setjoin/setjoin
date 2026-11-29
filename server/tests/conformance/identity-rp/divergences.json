@@ -2,12 +2,23 @@
   {
     "behavior": "SSO completion refuses a guest account at mint time",
     "go_source": "mailserver/internal/auth/auth.go:1576-1589 (P17 refuses guests at resolution; the later mint lookup can derive acct: guest)",
-    "rust": "bins/auth/src/rp.rs GuestMint::Refuse, pinned by guest_scope N7",
     "reason": "Go refuses guests when it resolves the SSO identity, but its later mint lookup is a separate read and can derive acct: guest for an account that became a guest in between. Rust refuses at mint time, so no guest token is minted on the SSO path. Behavior predates #382; recorded here as a divergence, with no Go golden to pin.",
+    "review": "security Go bug fixed in Rust under the owner's divergence policy; Codex review of #382",
+    "review_reference": "owner policy 2026-11-05; PR #382 (guest scope, #353) Codex merge gate and Fable code review 2026-11-16",
     "reviewed": true,
     "reviewer": "owner policy 2026-11-05 (security Go bugs are fixed in Rust as approved divergences); Codex and Fable reviews of #382",
-    "review": "security Go bug fixed in Rust under the owner's divergence policy; Codex review of #382",
-    "review_reference": "owner policy 2026-11-05; PR #382 (guest scope, #353) Codex merge gate and Fable code review 2026-11-16"
+    "rust": "bins/auth/src/rp.rs GuestMint::Refuse, pinned by guest_scope N7"
+  },
+  {
+    "case": "failclosed-sso-risk-read-error",
+    "go_source": "authserver/internal/handlers/auth.go:2362; authserver/internal/handlers/auth.go:2005; authserver/internal/handlers/auth.go:2663-2683",
+    "issue": "#454",
+    "reason": "Frozen Go's SSO completion issues through issueTokensWithFactors, whose risk read is fail-open. Rust reads the verified user's risk once, right after settlement and before any token is signed or stored, and answers 500 'token issue failed' on a failed read (flag lookup included). The IdP code or assertion and the settlement sync are already spent, as in Go; the user signs in again.",
+    "review": "security Go bug fixed in Rust",
+    "review_reference": "owner security-bug policy; PR #457",
+    "reviewed": true,
+    "reviewer": "owner, 2026-11-18",
+    "secure_test": "bins/auth/tests/rp_faults.rs::failclosed_454_sso_risk_fault_issues_no_token"
   },
   {
     "baseline": "goldens/callback-address-collision.json",
@@ -76,9 +87,9 @@
   {
     "baseline": "goldens/callback-cross-tenant.json",
     "expectation": "security/callback-cross-tenant.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "28416fc5b30450df1292f1c3af6776bd4b3303d4d23989a5d8b46eefbb5296d9"
   },
   {
@@ -108,9 +119,9 @@
   {
     "baseline": "goldens/callback-groups-absent.json",
     "expectation": "security/callback-groups-absent.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "28996999172f67d9419cccc55df2cdfd7057b7f463e80fbfae67cc8b9043fc2d"
   },
   {
@@ -124,17 +135,17 @@
   {
     "baseline": "goldens/callback-groups-first.json",
     "expectation": "security/callback-groups-first.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): the first IdP group grant records provider provenance (membership and provenance are written in two statements); Go's single data-modifying CTE could not see its own insert, so the first grant had membership=true, provenance=false and a later IdP removal could not attribute or revoke it. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "1167d9e21c391e278ca55fb7029b7f556634a04769a40d750cb23c4f347519a5"
   },
   {
     "baseline": "goldens/callback-groups-remove.json",
     "expectation": "security/callback-groups-remove.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "4932c5d53c40ef0313f676281dd1e1dcbd21dd930605063c61dcbc60b694af7e"
   },
   {
@@ -148,17 +159,17 @@
   {
     "baseline": "goldens/callback-jit-create.json",
     "expectation": "security/callback-jit-create.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "7e3339f1362646a15c311e216ffa7a00c036ce014bba445e7b58ba1898a13587"
   },
   {
     "baseline": "goldens/callback-jit.json",
     "expectation": "security/callback-jit.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "4345f240ab2a42ac6e33493b30c058366536eb44892311d2938f32fcb15f8f60"
   },
   {
@@ -268,17 +279,17 @@
   {
     "baseline": "goldens/callback-normalized-stale.json",
     "expectation": "security/callback-normalized-stale.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites the account (the case's email-update trigger, which bumped the link generation mid-settle to stage a stale fence, never fires), so the login mints (200) instead of failing the stale identity fence (409). Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "cc3782086c9d155dd338e42536eec544177fdd78348461c5da1e1210990c0b35"
   },
   {
     "baseline": "goldens/callback-normalized.json",
     "expectation": "security/callback-normalized.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): a successful normalized callback keeps the four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider); Go's deferred-response buffer replaced Set-Cookie wholesale, leaving the single-use flow cookies live for up to 10 minutes. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "cd944b26b2b80c868f656d18c821d804760171685b0e14a2c6c3753edc694300"
   },
   {
@@ -292,9 +303,9 @@
   {
     "baseline": "goldens/callback-profile-conflict.json",
     "expectation": "security/callback-profile-conflict.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites a linked account's mailbox address, so an assertion carrying another user's address signs the linked user in (200) instead of failing the profile update with a unique-address conflict (409); frozen Go updated users.email on every login, letting an IdP move a mailbox identity. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "fd82ee77a1ae6d4739e8cf78220a3f685d963cfa1da77f15fe6c466e5ddfcbed"
   },
   {
@@ -316,9 +327,9 @@
   {
     "baseline": "goldens/callback-success.json",
     "expectation": "security/callback-success.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "e4cac8190e7aef12a904b76b7bd1bd207a28ae7554b9fcd7568a15ab2b27d805"
   },
   {
@@ -460,9 +471,9 @@
   {
     "baseline": "qualified/callback--callback-cross-tenant.json",
     "expectation": "security/callback--callback-cross-tenant.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "c658c756e4efead9bd5db9b445ef665c1ca14c17578ca8e071f2022700ab90a3"
   },
   {
@@ -492,9 +503,9 @@
   {
     "baseline": "qualified/callback--callback-groups-absent.json",
     "expectation": "security/callback--callback-groups-absent.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "0c805a9061875292f2dc2f80c51b07162fa72b20644231d573e9f56bd82627e7"
   },
   {
@@ -516,17 +527,17 @@
   {
     "baseline": "qualified/callback--callback-groups-first.json",
     "expectation": "security/callback--callback-groups-first.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): the first IdP group grant records provider provenance (membership and provenance are written in two statements); Go's single data-modifying CTE could not see its own insert, so the first grant had membership=true, provenance=false and a later IdP removal could not attribute or revoke it. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "a7e267c250b3467849272547cbed848da95fdb4f085a2a3deecd809731554f34"
   },
   {
     "baseline": "qualified/callback--callback-groups-remove.json",
     "expectation": "security/callback--callback-groups-remove.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "8deb03e6f39cc128cafbef48825346e4e825269e6525342b59836be8872f3797"
   },
   {
@@ -540,17 +551,17 @@
   {
     "baseline": "qualified/callback--callback-jit-create.json",
     "expectation": "security/callback--callback-jit-create.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "b3c6e5bba743a4ddc2223baef627f3b57ee3760eaf3c7af819b21b78f543a7a9"
   },
   {
     "baseline": "qualified/callback--callback-jit.json",
     "expectation": "security/callback--callback-jit.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "ae837c4981c5398ecc7bcea1d361c9ec77fcad12479b30f7bc1d0cb58305cc85"
   },
   {
@@ -668,17 +679,17 @@
   {
     "baseline": "qualified/callback--callback-normalized-stale.json",
     "expectation": "security/callback--callback-normalized-stale.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites the account (the case's email-update trigger, which bumped the link generation mid-settle to stage a stale fence, never fires), so the login mints (200) instead of failing the stale identity fence (409). Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "f55e75ee28a32c1d1e34524f89064a1d391836dc419d4dd4acf25e53a7f791c7"
   },
   {
     "baseline": "qualified/callback--callback-normalized.json",
     "expectation": "security/callback--callback-normalized.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): a successful normalized callback keeps the four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider); Go's deferred-response buffer replaced Set-Cookie wholesale, leaving the single-use flow cookies live for up to 10 minutes. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "6949b11efd85ed39d8cb3daff4ad9d82966d6e15f7e5d2e86169028e1605e3fa"
   },
   {
@@ -700,9 +711,9 @@
   {
     "baseline": "qualified/callback--callback-profile-conflict.json",
     "expectation": "security/callback--callback-profile-conflict.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites a linked account's mailbox address, so an assertion carrying another user's address signs the linked user in (200) instead of failing the profile update with a unique-address conflict (409); frozen Go updated users.email on every login, letting an IdP move a mailbox identity. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "98a1ce4723439206d1343b97b81c32cabc328a9e3b31b36cf4758236beb3f164"
   },
   {
@@ -724,9 +735,9 @@
   {
     "baseline": "qualified/callback--callback-success.json",
     "expectation": "security/callback--callback-success.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "9fc50988690da8ef863fe495dddf3e6d048fc6480977deccdcbfd0e610cd1e26"
   },
   {
@@ -820,9 +831,9 @@
   {
     "baseline": "qualified/gateway-callback--callback-cross-tenant.json",
     "expectation": "security/gateway-callback--callback-cross-tenant.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "1f4ea9807dfee3b327725252f86f206b74095c92d9ea6ce81e7bddda331a7671"
   },
   {
@@ -852,9 +863,9 @@
   {
     "baseline": "qualified/gateway-callback--callback-groups-absent.json",
     "expectation": "security/gateway-callback--callback-groups-absent.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "0beae19f38ddf1f1d6f1f4ff547efe341cb5b27ae66d60f54726850e05168f03"
   },
   {
@@ -876,17 +887,17 @@
   {
     "baseline": "qualified/gateway-callback--callback-groups-first.json",
     "expectation": "security/gateway-callback--callback-groups-first.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): the first IdP group grant records provider provenance (membership and provenance are written in two statements); Go's single data-modifying CTE could not see its own insert, so the first grant had membership=true, provenance=false and a later IdP removal could not attribute or revoke it. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "ca3363c6e86c8f67ad724731125b7811d17ed309b6ff64ebb362af537d4fdc8a"
   },
   {
     "baseline": "qualified/gateway-callback--callback-groups-remove.json",
     "expectation": "security/gateway-callback--callback-groups-remove.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "f3925f9377a54dc8b684f56c95713dc11cf49c67bc2c672e2d4d3b763ce44d63"
   },
   {
@@ -900,17 +911,17 @@
   {
     "baseline": "qualified/gateway-callback--callback-jit-create.json",
     "expectation": "security/gateway-callback--callback-jit-create.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "94b2ed94614d1853e34820a8347a5aba05512f8e7dcee208ef2d5d8b3166db43"
   },
   {
     "baseline": "qualified/gateway-callback--callback-jit.json",
     "expectation": "security/gateway-callback--callback-jit.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "4e06a419559c1170757d3bd1feda51da3e720869e51bdeac718390e45316ce9e"
   },
   {
@@ -1028,17 +1039,17 @@
   {
     "baseline": "qualified/gateway-callback--callback-normalized-stale.json",
     "expectation": "security/gateway-callback--callback-normalized-stale.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites the account (the case's email-update trigger, which bumped the link generation mid-settle to stage a stale fence, never fires), so the login mints (200) instead of failing the stale identity fence (409). Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "9079c043b947c7904a301303f0792cea95208f441802c443ee8bc78754f4e2ac"
   },
   {
     "baseline": "qualified/gateway-callback--callback-normalized.json",
     "expectation": "security/gateway-callback--callback-normalized.json",
-    "reason": "owner-approved security fix 2026-11-06 (#530): a successful normalized callback keeps the four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider); Go's deferred-response buffer replaced Set-Cookie wholesale, leaving the single-use flow cookies live for up to 10 minutes. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-06",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "2fc4d932c15fb68579c11860877a11f325816a74238630df41a2a843b2a60afd"
   },
   {
@@ -1060,9 +1071,9 @@
   {
     "baseline": "qualified/gateway-callback--callback-profile-conflict.json",
     "expectation": "security/gateway-callback--callback-profile-conflict.json",
-    "reason": "owner-approved security fix 2026-11-05 (#547): the IdP-asserted address no longer rewrites a linked account's mailbox address, so an assertion carrying another user's address signs the linked user in (200) instead of failing the profile update with a unique-address conflict (409); frozen Go updated users.email on every login, letting an IdP move a mailbox identity. Also owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #547 implementer; owner decision 2026-11-05 (#547)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "7cccfe6f3e0829776346a82b54d3df59330ea3da21871faec82b1e1ae96ba8c1"
   },
   {
@@ -1084,9 +1095,9 @@
   {
     "baseline": "qualified/gateway-callback--callback-success.json",
     "expectation": "security/gateway-callback--callback-success.json",
-    "reason": "owner-approved functional fix 2026-11-09 (#548): the callback's four flow-cookie clears (oidc_state, oidc_verifier, oidc_nonce, oidc_provider) are SameSite=Lax instead of Strict, because a browser ignores a Strict Set-Cookie on the cross-site navigation response and the single-use flow cookies would stay live.",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#331): GET /auth/oidc/callback redirects browser logins with 303 See Other to /apps (or allowlisted return_to), setting HttpOnly access_token cookie and returning no JSON tokens in body.",
     "reviewed": true,
-    "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "sha256": "07f99bf33d8f63f36625dc003a8ad38c4e5351c644f2c9001d39596ea06e9f9f"
   },
   {
@@ -1216,16 +1227,5 @@
     "reviewed": true,
     "reviewer": "diff reviewed by the #548 implementer; owner decision 2026-11-09 (#548)",
     "sha256": "8a1e9f4a12c9aa096e15f4612b6d1e69cd056268b413d1c133852a0e5cf694d3"
-  },
-  {
-    "case": "failclosed-sso-risk-read-error",
-    "issue": "#454",
-    "reviewed": true,
-    "reviewer": "owner, 2026-11-18",
-    "review": "security Go bug fixed in Rust",
-    "review_reference": "owner security-bug policy; PR #457",
-    "reason": "Frozen Go's SSO completion issues through issueTokensWithFactors, whose risk read is fail-open. Rust reads the verified user's risk once, right after settlement and before any token is signed or stored, and answers 500 'token issue failed' on a failed read (flag lookup included). The IdP code or assertion and the settlement sync are already spent, as in Go; the user signs in again.",
-    "go_source": "authserver/internal/handlers/auth.go:2362; authserver/internal/handlers/auth.go:2005; authserver/internal/handlers/auth.go:2663-2683",
-    "secure_test": "bins/auth/tests/rp_faults.rs::failclosed_454_sso_risk_fault_issues_no_token"
   }
 ]

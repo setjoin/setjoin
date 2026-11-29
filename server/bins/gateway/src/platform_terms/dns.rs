@@ -25,5 +25,8 @@ pub(super) async fn run(what: Action, r: Request<Body>, e: &Env<'_>) -> Response
     } else {
         dns::verify(e.factory, e.admin, e.resolver, &domain).await
     };
-    e.reply(body, 200)
+    match body {
+        Ok(body) => e.reply(body, 200),
+        Err(_) => e.bare(500, "database error"),
+    }
 }

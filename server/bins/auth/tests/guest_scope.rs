@@ -529,7 +529,7 @@ impl Case {
                 .await?;
                 c.execute("INSERT INTO passkey_credentials(id,user_id,public_key,attestation_type,sign_count,device_name,created_at,uv_capable) VALUES($1,$2,$3,'none',7,'My key','2026-10-01T02:03:04Z',true)",&[&id,&a.user,&unhex(v["key"].as_str().unwrap())]).await?;
                 let std = base64::engine::general_purpose::STANDARD;
-                let session = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":std.encode(&handle),"allowed_credentials":[std.encode(&id)],"expires":"0001-01-01T00:00:00Z"});
+                let session = json!({"challenge":v["challenge"],"rpId":"localhost","user_id":std.encode(&handle),"allowed_credentials":[std.encode(&id)],"expires":"2099-01-01T00:00:00Z"});
                 let codec = setjoin_identity::webauthn::CookieCipher::new(secret.as_bytes());
                 headers.push((
                     "cookie",

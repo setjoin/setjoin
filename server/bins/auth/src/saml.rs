@@ -64,6 +64,23 @@ impl AuthServer {
         if parts[4] == "acs" && req.method() == Method::POST {
             return boxed(|| self.saml_acs(req, reg)).await;
         }
+        if parts[4] == "metadata" {
+            let xml = reg.metadata_xml();
+            let mut reply = Response::builder()
+                .status(200)
+                .header("content-type", "application/samlmetadata+xml")
+                .header("cache-control", "no-store");
+            if req.method() == Method::HEAD {
+                reply = reply.header("content-length", xml.len());
+            }
+            return reply
+                .body(body(if req.method() == Method::HEAD {
+                    String::new()
+                } else {
+                    xml
+                }))
+                .unwrap();
+        }
         if parts[4] == "login" {
             self.saml_login_reply(&req, &reg, "login", None)
         } else {

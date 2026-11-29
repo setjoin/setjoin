@@ -39,14 +39,28 @@ pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec
         .map(Arc::new)
 }
 
-/// Go `GetDecryptedByPrefix` as a string map: every JSON-string value of the
-/// keys matching `pattern` (a `LIKE` pattern with `\` escape so literal `_`
-/// does not over-match, #159), secrets opened with `codec`. `None` means no rows at all.
+/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) so `prefix` matches literally (#159, #183).
+pub(crate) fn escape_like_prefix(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 4);
+    for ch in prefix.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
+/// Read every JSON-string `system_config` row whose key starts with literal `prefix`
+/// (escaping `_` and `%` with `ESCAPE '\'` so `ad_sync_` / `ldap_sync_` never over-match,
+/// #159, #183), opening secrets with `codec`. `None` means no rows at all.
 pub(crate) async fn read_prefixed(
     db: &WorkerDatabase,
     codec: &Option<Arc<ConfigSecretCodec>>,
-    pattern: &str,
+    prefix: &str,
 ) -> Res<Option<std::collections::HashMap<String, String>>> {
+    let pattern = escape_like_prefix(prefix);
     let conn = db.connect().await.map_err(|e| e.to_string())?;
     let rows = conn
         .query(
@@ -140,7 +154,7 @@ impl LdapRuntime {
     /// Go `ReloadConfig`: `Ok(None)` is "no worker" (no rows or no host).
     pub async fn reload(&self) -> Res<Option<Loaded>> {
         let codec = self.codec().await;
-        let Some(cfg) = read_prefixed(&self.db, &codec, "ldap\\_sync\\_%").await? else {
+        let Some(cfg) = read_prefixed(&self.db, &codec, "ldap_sync_").await? else {
             return Ok(None);
         };
         let get = |k: &str| cfg.get(k).cloned().unwrap_or_default();
@@ -221,5 +235,17 @@ impl LdapRuntime {
                 _ = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape_like_prefix;
+
+    #[test]
+    fn escape_like_prefix_escapes_wildcards_183() {
+        assert_eq!(escape_like_prefix("ad_sync_"), r"ad\_sync\_%");
+        assert_eq!(escape_like_prefix("ldap_sync_"), r"ldap\_sync\_%");
+        assert_eq!(escape_like_prefix(r"a%b_c\d"), r"a\%b\_c\\d%");
     }
 }
