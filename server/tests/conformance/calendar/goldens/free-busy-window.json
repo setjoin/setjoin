@@ -451,7 +451,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "{\"user_ids\":[1],\"start\":\"2030-01-01T00:00:00Z\",\"end\":\"2031-06-01T00:00:00Z\"}",
+      "body": "{\"user_ids\":[1],\"start\":\"2100-01-01T00:00:00Z\",\"end\":\"2101-06-01T00:00:00Z\"}",
       "external_path": "/api/calendar/free-busy",
       "method": "POST",
       "path": "/calendar/free-busy"

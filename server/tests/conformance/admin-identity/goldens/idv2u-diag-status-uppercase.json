@@ -280,7 +280,7 @@
       "path": "/admin/identity/v2/diagnostics/{id}"
     },
     "response": {
-      "body": "{\"kind\": \"diagnostics\", \"jobId\": \"96100000-0000-4000-8000-000000000001\", \"state\": \"completed\", \"sha256\": \"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\", \"progress\": {\"failed\": 0, \"processed\": 7}, \"terminal\": true, \"byteCount\": 16, \"createdAt\": \"2031-01-01T00:00:00+00:00\", \"expiresAt\": \"2031-01-05T00:00:00+00:00\", \"sourceKey\": \"admin9-alpha\", \"nextAction\": \"wait\", \"snapshotId\": \"96100000-0000-4000-8000-000000000001\", \"cancelRequested\": false, \"manifestVersion\": \"7\"}",
+      "body": "{\"kind\": \"diagnostics\", \"jobId\": \"96100000-0000-4000-8000-000000000001\", \"state\": \"completed\", \"sha256\": \"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\", \"progress\": {\"failed\": 0, \"processed\": 7}, \"terminal\": true, \"byteCount\": 16, \"createdAt\": \"2100-01-01T00:00:00+00:00\", \"expiresAt\": \"2100-01-05T00:00:00+00:00\", \"sourceKey\": \"admin9-alpha\", \"nextAction\": \"wait\", \"snapshotId\": \"96100000-0000-4000-8000-000000000001\", \"cancelRequested\": false, \"manifestVersion\": \"7\"}",
       "headers": {
         "cache-control": [
           "no-store"

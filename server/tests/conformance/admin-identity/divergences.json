@@ -217,7 +217,7 @@
   },
   {
     "baseline": "goldens/sod-policy-get-foreign.json",
-    "sha256": "b11e5690bf0e63352ac45f3dd7e2af13772bb2eef3c118bad41c0a53631f51ed",
+    "sha256": "f8aa1e0f94478ce62aac7819058d64c7061a0e9b1bd97b88beb6bd94c7078cd6",
     "expectation": "security/sod-policy-get-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#393: a domain-scoped roles.manage holder reads and writes the activation policy only of roles owned by its domain (404 otherwise))",
     "issue": "#393",
@@ -229,7 +229,7 @@
   },
   {
     "baseline": "goldens/sod-policy-get-foreign-row-effects.json",
-    "sha256": "b3161035f4eb5d0c09dcd7eba3e794410d22eecd139a5cce8972525e82d22f3c",
+    "sha256": "afe565147c166050056e79eac279293d113f73ac181cbdfb9d89c5e63f2b977e",
     "expectation": "security/sod-policy-get-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#393: a domain-scoped roles.manage holder reads and writes the activation policy only of roles owned by its domain (404 otherwise))",
     "issue": "#393",
@@ -241,7 +241,7 @@
   },
   {
     "baseline": "goldens/sod-policy-put-foreign.json",
-    "sha256": "308e488aa6e2eac6dd4858f7ee6879acc1ed239b652a58515950e72dfe09c837",
+    "sha256": "b702d562eabadfc270246a3f3f743d6c9ca581628f6887d39590a23fed05ef6d",
     "expectation": "security/sod-policy-put-foreign.json",
     "reason": "owner-approved security fix 2026-11-05 (#393: a domain-scoped roles.manage holder reads and writes the activation policy only of roles owned by its domain (404 otherwise))",
     "issue": "#393",
@@ -253,7 +253,7 @@
   },
   {
     "baseline": "goldens/sod-policy-put-foreign-row-effects.json",
-    "sha256": "7dafd04aefe1f84d61f7352c27959798903f8a5fc1c170fc0bf285e64ba52838",
+    "sha256": "b6fb3235474e9343a1b266bc1b4c23092b1630ded8b9f25a490840a43b1d12dd",
     "expectation": "security/sod-policy-put-foreign-row-effects.json",
     "reason": "owner-approved security fix 2026-11-05 (#393: a domain-scoped roles.manage holder reads and writes the activation policy only of roles owned by its domain (404 otherwise))",
     "issue": "#393",
@@ -525,7 +525,7 @@
   },
   {
     "baseline": "goldens/bulk-assign-foreign.json",
-    "sha256": "4991f1a673cc24ef5a1014c4e8d3caa0579a380bc02c9ad4753ce8fe7d4dae13",
+    "sha256": "78618990aada2453c7080ee564f20779d9c28ed715a887d645caec43f0c455d0",
     "expectation": "security/bulk-assign-foreign.json",
     "reason": "owner-approved post-parity fix 2026-11-28 (#165: bulk role assign now enforces domain scope before enqueuing jobs, rejecting out-of-domain roles/users with 403 instead of 202)",
     "issue": "#165",
@@ -663,7 +663,7 @@
   },
   {
     "baseline": "goldens/sod-activate-approval.json",
-    "sha256": "b32c49dfa784c72025593e8b7a5d288341457d7fdc5f6bac4b1d6e092174b240",
+    "sha256": "f88abe9ecb707cdec7975aa2d533b679112df5641582d7313ec676e99ac706a5",
     "expectation": "security/sod-activate-approval.json",
     "reason": "post-Go fix 2026-11-28 (#175: approval-gated JIT activation commits the parked approval_requests row under app.current_user_id and responds 202 Accepted instead of rolling back with 500)",
     "issue": "#175",
@@ -673,7 +673,7 @@
   },
   {
     "baseline": "goldens/sod-activate-approval-row-effects.json",
-    "sha256": "aad6bd2de2221c29eaff3a4a34642b3a52179c41c108992362d727edccc08755",
+    "sha256": "c57c558a8a762f60af3b71c6003ed250c0869e575b36c5cca2489a7e295b001c",
     "expectation": "security/sod-activate-approval-row-effects.json",
     "reason": "post-Go fix 2026-11-28 (#175: approval-gated JIT activation commits the parked approval_requests row under app.current_user_id and responds 202 Accepted instead of rolling back with 500)",
     "issue": "#175",

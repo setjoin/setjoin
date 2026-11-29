@@ -146,7 +146,7 @@
       "path": "/carddav/"
     },
     "response": {
-      "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\n  <response>\n    <href>/carddav/gal/u<user-a>.vcf</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;u<user-a>-1925089445000000&#34;</getetag>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n  <response>\n    <href>/carddav/gal/u<user-b>.vcf</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;u<user-b>-1925089446000000&#34;</getetag>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n  <sync-token>https://setjoin.invalid/ns/sync/gal/1925089446000000-2</sync-token>\n</multistatus>",
+      "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\n  <response>\n    <href>/carddav/gal/u<user-a>.vcf</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;u<user-a>-4102542245000000&#34;</getetag>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n  <response>\n    <href>/carddav/gal/u<user-b>.vcf</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;u<user-b>-4102542246000000&#34;</getetag>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n  <sync-token>https://setjoin.invalid/ns/sync/gal/4102542246000000-2</sync-token>\n</multistatus>",
       "headers": {
         "cache-control": [
           "no-store"

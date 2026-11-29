@@ -145,7 +145,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       "concrete_method": "PUT",
       "external_path": "/caldav/994261/",
       "method": "*",

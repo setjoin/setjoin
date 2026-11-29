@@ -10,9 +10,9 @@
           "approval_requests": [],
           "assignments": [
             {
-              "activated_until": "2031-01-01T00:00:00.500000Z",
+              "activated_until": "2100-01-01T00:00:00.500000Z",
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"
@@ -105,9 +105,9 @@
           "approval_requests": [],
           "assignments": [
             {
-              "activated_until": "2031-01-01T00:00:00.500000Z",
+              "activated_until": "2100-01-01T00:00:00.500000Z",
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"

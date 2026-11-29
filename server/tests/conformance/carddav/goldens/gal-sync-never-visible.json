@@ -123,7 +123,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "<r:sync-collection xmlns:r=\"DAV:\" xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:getetag/><c:address-data/></d:prop><d:sync-token>1925089445000000-2</d:sync-token></r:sync-collection>",
+      "body": "<r:sync-collection xmlns:r=\"DAV:\" xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:carddav\"><d:prop><d:getetag/><c:address-data/></d:prop><d:sync-token>4102542245000000-2</d:sync-token></r:sync-collection>",
       "concrete_method": "REPORT",
       "method": "*",
       "path": "/carddav/"

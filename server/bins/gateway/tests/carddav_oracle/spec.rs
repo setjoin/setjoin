@@ -43,7 +43,7 @@ pub fn spec(route: &str, label: &str, user: i64, other: i64) -> Spec {
             "depth0"=>s.headers.push(("depth","0".into())),
             "alias-filter"=>s.body=s.body.replace("</r:addressbook-query>","<c:filter><c:prop-filter name=\"FN\"><c:text-match>alias@</c:text-match></c:prop-filter></c:filter></r:addressbook-query>"),
             "current"|"removed"|"never-visible"|"count-mismatch"|"future" if kind=="sync"=>{
-                let token=match label {"removed"|"never-visible"=>"1925089445000000-2","count-mismatch"=>"1925089446000000-3","future"=>"999999999999999999-2",_=>"1925089446000000-2"};
+                let token=match label {"removed"|"never-visible"=>"4102542245000000-2","count-mismatch"=>"4102542246000000-3","future"=>"999999999999999999-2",_=>"4102542246000000-2"};
                 s.body=s.body.replace("</r:sync-collection>",&format!("<d:sync-token>{token}</d:sync-token></r:sync-collection>"));
                 if matches!(label,"count-mismatch"|"never-visible"|"future"){s.wanted=403;}
             }

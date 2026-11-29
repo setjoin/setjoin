@@ -10,9 +10,9 @@
           "approval_requests": [],
           "assignments": [
             {
-              "activated_until": "2031-01-01T00:00:00.500000Z",
+              "activated_until": "2100-01-01T00:00:00.500000Z",
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"
@@ -105,9 +105,9 @@
           "approval_requests": [],
           "assignments": [
             {
-              "activated_until": "2031-01-01T00:00:00.500000Z",
+              "activated_until": "2100-01-01T00:00:00.500000Z",
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"
@@ -206,7 +206,7 @@
       "path": "/admin/me/roles"
     },
     "response": {
-      "body": "[{\"roleGroupId\":940001,\"name\":\"admin5-alpha\",\"eligible\":true,\"activatedUntil\":\"2031-01-01T00:00:00.5Z\",\"expiresAt\":\"2031-06-01T00:00:00Z\",\"policy\":{\"maxDurationMinutes\":45,\"requireJustification\":true}},{\"roleGroupId\":940008,\"name\":\"admin5-bare\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940002,\"name\":\"admin5-beta\",\"eligible\":false,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940003,\"name\":\"admin5-gamma\",\"eligible\":true,\"expiresAt\":\"2026-10-01T00:00:00Z\",\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940005,\"name\":\"admin5-jit\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":60,\"requireJustification\":false}},{\"roleGroupId\":940006,\"name\":\"admin5-just\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":120,\"requireJustification\":true}},{\"roleGroupId\":940010,\"name\":\"admin5-perm\",\"eligible\":false,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}}]\n",
+      "body": "[{\"roleGroupId\":940001,\"name\":\"admin5-alpha\",\"eligible\":true,\"activatedUntil\":\"2100-01-01T00:00:00.5Z\",\"expiresAt\":\"2100-06-01T00:00:00Z\",\"policy\":{\"maxDurationMinutes\":45,\"requireJustification\":true}},{\"roleGroupId\":940008,\"name\":\"admin5-bare\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940002,\"name\":\"admin5-beta\",\"eligible\":false,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940003,\"name\":\"admin5-gamma\",\"eligible\":true,\"expiresAt\":\"2026-10-01T00:00:00Z\",\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}},{\"roleGroupId\":940005,\"name\":\"admin5-jit\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":60,\"requireJustification\":false}},{\"roleGroupId\":940006,\"name\":\"admin5-just\",\"eligible\":true,\"policy\":{\"maxDurationMinutes\":120,\"requireJustification\":true}},{\"roleGroupId\":940010,\"name\":\"admin5-perm\",\"eligible\":false,\"policy\":{\"maxDurationMinutes\":480,\"requireJustification\":false}}]\n",
       "headers": {
         "cache-control": [
           "no-store"

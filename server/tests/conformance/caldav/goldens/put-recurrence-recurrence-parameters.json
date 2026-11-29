@@ -48,9 +48,9 @@
               "component_type": "VEVENT",
               "description": "",
               "due_at": null,
-              "end_at": "2031-01-02T11:00:00+00:00",
+              "end_at": "2100-01-02T11:00:00+00:00",
               "exdate": [
-                "2031-01-03T10:00:00+00:00"
+                "2100-01-03T10:00:00+00:00"
               ],
               "is_meeting": false,
               "jmap_state": 1,
@@ -66,7 +66,7 @@
               "recurrence_override": null,
               "rrule": "FREQ=DAILY;COUNT=3",
               "sequence": 0,
-              "start_at": "2031-01-02T10:00:00+00:00",
+              "start_at": "2100-01-02T10:00:00+00:00",
               "status": "confirmed",
               "timezone": "",
               "title": "CAL4 write",
@@ -84,7 +84,7 @@
               "component_type": "VEVENT",
               "description": "",
               "due_at": null,
-              "end_at": "2031-01-03T13:00:00+00:00",
+              "end_at": "2100-01-03T13:00:00+00:00",
               "exdate": null,
               "is_meeting": false,
               "jmap_state": 1,
@@ -97,10 +97,10 @@
               "priority": null,
               "rdate": null,
               "recurrence_id": null,
-              "recurrence_override": "2031-01-03T10:00:00+00:00",
+              "recurrence_override": "2100-01-03T10:00:00+00:00",
               "rrule": null,
               "sequence": 0,
-              "start_at": "2031-01-03T12:00:00+00:00",
+              "start_at": "2100-01-03T12:00:00+00:00",
               "status": "confirmed",
               "timezone": "",
               "title": "Changed occurrence",
@@ -228,12 +228,12 @@
         "payload": {
           "calendar_id": 994261,
           "event": "event_updated",
-          "event_id": "<event:cal4-write@2031-01-03 10:00:00+00>"
+          "event_id": "<event:cal4-write@2100-01-03 10:00:00+00>"
         }
       }
     ],
     "request": {
-      "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nRECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:20310103T100000Z\r\nDTSTART:20310103T120000Z\r\nDTEND:20310103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+      "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nRECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:21000103T100000Z\r\nDTSTART:21000103T120000Z\r\nDTEND:21000103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
       "concrete_method": "PUT",
       "external_path": "/caldav/994261/cal4-write.ics",
       "method": "*",

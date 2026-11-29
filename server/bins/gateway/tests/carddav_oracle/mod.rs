@@ -135,7 +135,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         if matches!(route,"get"|"query"|"multiget"|"sync"|"put-update"|"delete") || (route=="propfind" && !matches!(label,"success"|"cross-tenant"|"invalid-input"|"gal-off")) || (route=="put" && matches!(label,"if-none"|"if-match-good")) {
             let uid=if matches!(route,"put"|"put-update"|"delete") {"cal5-write"}else{"cal5-contact"};
             let foreign_uid=if route=="multiget" && label=="cross-tenant" {"cal5-foreign"}else{uid};
-            owner.batch_execute(&format!("INSERT INTO contacts(id,addressbook_id,vcard_uid,display_name,first_name,last_name,company,job_title,department,notes,emails,phones,addresses,urls,categories,birthday,anniversary,etag,updated_at) VALUES(2,{BOOK},'{uid}','CAL5 café, planning','Alice','Owner','Setjoin','Engineer','Platform','first\nsecond','[{{\"Type\":\"WORK\",\"Value\":\"alice@example.test\"}}]','[{{\"Type\":\"WORK\",\"Value\":\"+15550100\"}}]','[{{\"Type\":\"HOME\",\"Street\":\"One; Street\",\"City\":\"Paris\",\"Code\":\"75001\"}}]','[{{\"Type\":\"WORK\",\"Value\":\"https://example.test\"}}]',ARRAY['Friends','Work'],'2000-02-29','2020-03-04','cal5-etag','2031-01-02T03:04:05Z'),(3,{OTHER},'{foreign_uid}','Foreign private contact','','','','','','','[]','[]','[]','[]','{{}}',NULL,NULL,'other-etag','2031-01-02T03:04:05Z')")).await?;
+            owner.batch_execute(&format!("INSERT INTO contacts(id,addressbook_id,vcard_uid,display_name,first_name,last_name,company,job_title,department,notes,emails,phones,addresses,urls,categories,birthday,anniversary,etag,updated_at) VALUES(2,{BOOK},'{uid}','CAL5 café, planning','Alice','Owner','Setjoin','Engineer','Platform','first\nsecond','[{{\"Type\":\"WORK\",\"Value\":\"alice@example.test\"}}]','[{{\"Type\":\"WORK\",\"Value\":\"+15550100\"}}]','[{{\"Type\":\"HOME\",\"Street\":\"One; Street\",\"City\":\"Paris\",\"Code\":\"75001\"}}]','[{{\"Type\":\"WORK\",\"Value\":\"https://example.test\"}}]',ARRAY['Friends','Work'],'2000-02-29','2020-03-04','cal5-etag','2100-01-02T03:04:05Z'),(3,{OTHER},'{foreign_uid}','Foreign private contact','','','','','','','[]','[]','[]','[]','{{}}',NULL,NULL,'other-etag','2100-01-02T03:04:05Z')")).await?;
         }
         if label=="bad-json" {owner.batch_execute("UPDATE contacts SET emails='[1]'::jsonb WHERE id=2").await?;}
         if label=="photo" || label=="full-profile" {
@@ -154,11 +154,11 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             owner.batch_execute("UPDATE audit_policy SET level='full' WHERE id=1").await?;
         }
         if route.starts_with("gal-") || matches!(route,"client-session"|"client-executable") {
-            owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET first_name='Alice',last_name='Owner',phone='+15550100',job_title='Engineer',manager_id={},ad_upn='alice@upn.example.test',updated_at='2031-01-02T03:04:05Z' WHERE id={}; UPDATE users SET first_name='Bob',last_name='Other',phone='+15550101',job_title='Manager',updated_at='2031-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user,a.user,b.user)).await?;
+            owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET first_name='Alice',last_name='Owner',phone='+15550100',job_title='Engineer',manager_id={},ad_upn='alice@upn.example.test',updated_at='2100-01-02T03:04:05Z' WHERE id={}; UPDATE users SET first_name='Bob',last_name='Other',phone='+15550101',job_title='Manager',updated_at='2100-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user,a.user,b.user)).await?;
             if label=="removed" {owner.execute("SELECT gal_visibility_record($1,ARRAY[$2]::bigint[])",&[&a.mailbox,&b.user]).await?;}
             if matches!(label,"cross-tenant"|"hidden"|"hidden-manager"|"removed"|"never-visible") {owner.execute("UPDATE mailboxes SET hidden_from_gal=true WHERE id=$1",&[&b.mailbox]).await?;}
             if label=="disabled" {owner.execute("UPDATE users SET enabled=false WHERE id=$1",&[&b.user]).await?;}
-            if matches!(label,"removed"|"never-visible") {owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET updated_at='2031-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user)).await?;}
+            if matches!(label,"removed"|"never-visible") {owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET updated_at='2100-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user)).await?;}
             if label=="guest" {
                 let email:String=owner.query_one("SELECT 'cal5-guest-'||gen_random_uuid()::text||'@outside.test'",&[]).await?.get(0);
                 let user:i64=owner.query_one("INSERT INTO users(username,email,display_name,domain_id,password_hash) VALUES($1,$1,'CAL5 hidden guest',(SELECT id FROM domains WHERE name='guest.invalid'),'x') RETURNING id",&[&email]).await?.get(0);guest_user=Some(user);
@@ -167,7 +167,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             if label=="full-profile" {
                 let id:i64=owner.query_one("INSERT INTO departments(name,path,ldap_ou) VALUES('CAL5 Platform','gofree_cal5_platform','OU=CAL5 Platform') RETURNING id",&[]).await?.get(0);department=Some(id);
                 owner.execute("UPDATE users SET department_id=$2,avatar_sha256=$3 WHERE id=$1",&[&b.user,&id,&"c5".repeat(32)]).await?;
-                owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET updated_at='2031-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user)).await?;
+                owner.batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; UPDATE users SET updated_at='2100-01-02T03:04:06Z' WHERE id={}; COMMIT",b.user)).await?;
             }
             owner.execute("INSERT INTO aliases(mailbox_id,domain_id,email) SELECT $1,$2,'alias@'||name FROM domains WHERE id=$2",&[&b.mailbox,&b.domain]).await?;
         }
