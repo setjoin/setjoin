@@ -198,6 +198,7 @@ pub enum Page {
     All(i64, i64),
 }
 
+#[derive(Debug)]
 pub enum ListError {
     Http(patch::HttpError),
     /// Go's `500 Query failed`.
@@ -227,8 +228,39 @@ pub fn resolve_filter(node: &filter::Node) -> Result<FilterParams, ListError> {
         ))
     })?;
     let value = match node.operator.as_str() {
-        "eq" => node.value.clone(),
-        "co" | "sw" if kind != filter::Kind::Text => return Err(ListError::Query),
+        "eq" => match kind {
+            filter::Kind::Text => node.value.clone(),
+            filter::Kind::Bool => {
+                if node.value.eq_ignore_ascii_case("true") {
+                    "true".to_owned()
+                } else if node.value.eq_ignore_ascii_case("false") {
+                    "false".to_owned()
+                } else {
+                    return Err(ListError::Http(patch::http(
+                        400,
+                        "Invalid boolean filter value",
+                        "invalidFilter",
+                    )));
+                }
+            }
+            filter::Kind::Int => {
+                let parsed = go_parse_int(&node.value).ok_or_else(|| {
+                    ListError::Http(patch::http(
+                        400,
+                        "Invalid integer filter value",
+                        "invalidFilter",
+                    ))
+                })?;
+                parsed.to_string()
+            }
+        },
+        "co" | "sw" if kind != filter::Kind::Text => {
+            return Err(ListError::Http(patch::http(
+                400,
+                "Operator not supported for filter attribute",
+                "invalidFilter",
+            )))
+        }
         "co" => format!("%{}%", node.value),
         "sw" => format!("{}%", node.value),
         "pr" => String::new(),
@@ -410,6 +442,7 @@ pub fn extract_user_fields(req: &User) -> UserFields {
     }
 }
 
+#[derive(Debug)]
 pub enum ApplyError {
     Http(patch::HttpError),
     /// Go's classified reducer status (500 for anything unrecognized).
@@ -438,7 +471,9 @@ pub fn build_apply_user_payload(
     }
     let payload: Value = match touched {
         None => json!({
-            "operation": if fields.active { "upsert" } else { "disable" },
+            // #172: CreateUser (expected == 0) with active:false must upsert a new
+            // disabled account instead of sending "disable" for an unknown subject.
+            "operation": if fields.active || expected == 0 { "upsert" } else { "disable" },
             "email": fields.primary_email, "displayName": fields.display_name,
             "firstName": fields.first_name, "lastName": fields.last_name,
             "jobTitle": title, "phone": fields.phone, "department": fields.department,
@@ -656,7 +691,92 @@ mod tests {
         assert!(resolve_filter(&filter::parse("password_hash pr").unwrap()).is_err());
         assert!(matches!(
             resolve_filter(&filter::parse("active co t").unwrap()),
-            Err(ListError::Query)
+            Err(ListError::Http(e)) if e.status == 400 && e.scim_type == "invalidFilter"
         ));
+        assert!(matches!(
+            resolve_filter(&filter::parse("id sw 1").unwrap()),
+            Err(ListError::Http(e)) if e.status == 400 && e.scim_type == "invalidFilter"
+        ));
+        assert!(matches!(
+            resolve_filter(&filter::parse("active eq maybe").unwrap()),
+            Err(ListError::Http(e)) if e.status == 400 && e.scim_type == "invalidFilter"
+        ));
+        assert!(matches!(
+            resolve_filter(&filter::parse("id eq notanint").unwrap()),
+            Err(ListError::Http(e)) if e.status == 400 && e.scim_type == "invalidFilter"
+        ));
+        assert_eq!(
+            resolve_filter(&filter::parse("active eq TRUE").unwrap())
+                .unwrap()
+                .value,
+            "true"
+        );
+    }
+
+    #[test]
+    fn scim_post_parity_172_unit_invariants() {
+        // Null replace on active/root is rejected with 400 invalidValue (never deactivates).
+        let mut user = User {
+            active: Some(true),
+            ..Default::default()
+        };
+        let err = patch::apply_user(
+            &mut user,
+            &[wire::Op {
+                op: "replace".into(),
+                path: String::new(),
+                value: Some(serde_json::Value::Null),
+            }],
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.scim_type, "invalidValue");
+        assert_eq!(user.active, Some(true));
+
+        // Empty list_json emits [] rather than null.
+        let empty = wire::list_json(0, 1, &[]);
+        assert!(empty.contains("\"Resources\":[]"), "{empty}");
+
+        // CreateUser (expected == 0) with active:false sends upsert + enabled:false.
+        let fields = UserFields {
+            primary_email: "off@example.test".into(),
+            active: false,
+            ..Default::default()
+        };
+        let create_payload: serde_json::Value = serde_json::from_str(
+            &build_apply_user_payload(
+                Fence {
+                    source_id: 1,
+                    generation: 1,
+                },
+                "ext-off",
+                &fields,
+                "",
+                0,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(create_payload["operation"], "upsert");
+        assert_eq!(create_payload["enabled"], false);
+
+        // ReplaceUser (expected > 0) with active:false still sends disable.
+        let replace_payload: serde_json::Value = serde_json::from_str(
+            &build_apply_user_payload(
+                Fence {
+                    source_id: 1,
+                    generation: 1,
+                },
+                "ext-off",
+                &fields,
+                "",
+                42,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replace_payload["operation"], "disable");
     }
 }

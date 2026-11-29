@@ -183,6 +183,23 @@ Tests verify signatures with a fixed KDF result captured from Go, validate live
 binding/TTL/freshness, then normalize generated token fields. Common admission
 shapes not yet handled by authz remain owned by #331; no new rollback switch.
 
+Identity/get and Identity/changes are JMAP2 (#316) submission-capability reads,
+not EmailSubmission (#317). Go ignores their account selectors; queries still
+bind the verified actor, with the same request/worker credentials as Go. Get
+lists primary, owned aliases and send-as/full-access delegates; changes uses
+the same users.updated_at Unix-seconds token. Identity/set uses the shared
+SetRequest adapter and `jmap_identity_set_batch` receipt (`jmap` / `identity.set`)
+for atomic create/update/destroy order. Existing reducers own alias ownership,
+user state and per-item failures. No new mailbox audit. SQL cancellation/fault
+answers are native serverFail for these JMAP2 methods, never a Go retry.
+EmailSubmission (#317, post-parity #259): `src/submission.rs` calls the submission
+reducers. `get`/`query` use authenticated `read_scoped` reads (nil/empty IDs mean
+all; missing or malformed IDs go to `notFound`; `query` enforces RFC 8621 §7.4
+filters `before`/`after`/`undoStatus`/`emailIds`/`identityIds`/`threadIds` and
+computes `total` over all matching rows before pagination). `cancel` calls
+`message_cancel` with the authenticated mailbox; `set` merges top-level
+`onSuccessUpdateEmail` patches onto matching creation entries and calls
+
 Identity/get and Identity/changes are JMAP2 (#316, #261) submission-capability reads,
 not EmailSubmission (#317). Both validate `accountId` (personal gate) and argument
 types (`invalidArguments`), and `Identity/get` honors `ids` (`notFound`) and
@@ -216,9 +233,12 @@ sender/alias and five-minute gates, then `recall` calls `recall_message` on the
 worker pool. The selected recall mailbox comes from that owner-filtered lookup,
 including a secondary owned mailbox. Receipt names are `submission.undo` and
 `submission.recall`. Recipient writes, recall audit and pushes stay in the
-existing reducer transaction. Go's Message-ID-wide undo queue deletion, missing
-undo expiry check and recall's absent Sent predicate remain frozen parity;
-the HTTP/effect cases explicitly capture them.
+existing reducer transaction. Post-parity (#259/#476): `undo_send` scopes queue
+deletions to `p_mailbox_id` and enforces undo window expiry (`410 undo_expired`);
+`recall_message` requires a `Sent` source message (`404 notFound` otherwise),
+serializes per `Message-ID`, and rejects repeated recalls (`alreadyRecalled`)
+before inserting stubs. Unsubscribe (#310): returns `500` on failed writes,
+sets `Content-Type: application/json`, and writes `core`-tier audit rows.
 
 The REST adapter is `src/jmap/submission_actions.rs` in the gateway, mounted at
 `/api/messages/{id}/undo|recall`; inventory/golden paths retain Go's registration

@@ -980,7 +980,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         if uploading {
             let stored=upload_store.lock().unwrap();
             after["storage"]=stored.snapshot()?;
-            if status==200 || mutant {
+            if status==200 || mutant || (status==500 && matches!(label,"store-error"|"store-vcf-error")) {
                 let files:Vec<_>=[("ics",UPLOAD_ICS),("vcf",UPLOAD_VCF)].into_iter().filter(|(name,_)|label!="empty-file" && !(label=="ics-only" && *name=="vcf") && !(label=="vcf-only" && *name=="ics")).collect();
                 let mut expected=std::collections::BTreeMap::new();
                 let attempts=if label=="store-error" {1}else{files.len()*if label=="repeat" {2}else{1}};

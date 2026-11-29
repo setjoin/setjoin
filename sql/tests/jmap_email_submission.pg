@@ -1,6 +1,6 @@
 -- pgTAP: jmap_email_submission.sql — submission set + get/query (B2)
 BEGIN;
-SELECT plan(35);
+SELECT plan(40);
 
 INSERT INTO domains (name, is_local) VALUES ('sub.test', TRUE)
 ON CONFLICT (name) DO NOTHING;
@@ -529,6 +529,40 @@ SELECT is(
    ->'notCreated'->'kx'->>'type'),
   'notFound',
   'non-quota failures keep their existing classification (only BZ004 remapped)');
+
+-- ── #259: EmailSubmission/get notFound and EmailSubmission/query filters + total ──
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, thread_id, raw_ref, received_at, is_read)
+VALUES
+  (5591, 5501, get_tag_id('Drafts', 5501), '<sub-f1@sub.test>', 'F1', 'u@sub.test', 10, 'thr-f1', 'raw-f1', now(), TRUE),
+  (5592, 5501, get_tag_id('Drafts', 5501), '<sub-f2@sub.test>', 'F2', 'u@sub.test', 10, 'thr-f2', 'raw-f2', now(), TRUE);
+SELECT enqueue_scheduled_action('send', '2098-01-01T00:00:00Z'::TIMESTAMPTZ, jsonb_build_object('message_id', 5591), 5501);
+SELECT enqueue_scheduled_action('send', '2099-06-01T00:00:00Z'::TIMESTAMPTZ, jsonb_build_object('message_id', 5592), 5501);
+
+SELECT is(
+  (jmap_email_submission_get(5501, ARRAY[5591::BIGINT, 9999991::BIGINT])->'notFound'),
+  '["9999991"]'::JSONB,
+  'jmap_email_submission_get reports missing requested IDs in notFound (#259)');
+
+SELECT is(
+  (jmap_email_submission_query(5501, '{"before":"2099-01-01T00:00:00Z","after":"2097-01-01T00:00:00Z"}'::JSONB, 0, 50)->'ids'),
+  '["5591"]'::JSONB,
+  'jmap_email_submission_query filters by before/after (#259)');
+
+SELECT is(
+  (jmap_email_submission_query(5501, '{"emailIds":["5592"]}'::JSONB, 0, 50)->'ids'),
+  '["5592"]'::JSONB,
+  'jmap_email_submission_query filters by emailIds (#259)');
+
+SELECT is(
+  (jmap_email_submission_query(5501, '{"undoStatus":"final"}'::JSONB, 0, 50)->'ids'),
+  '[]'::JSONB,
+  'jmap_email_submission_query filters by undoStatus (#259)');
+
+SELECT cmp_ok(
+  (jmap_email_submission_query(5501, '{"emailIds":["5591","5592"]}'::JSONB, 0, 1)->>'total')::INT,
+  '=',
+  2,
+  'jmap_email_submission_query computes total before LIMIT pagination (#259)');
 
 SELECT * FROM finish();
 ROLLBACK;

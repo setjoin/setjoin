@@ -58,10 +58,15 @@ impl server::Handler for Handler {
         ));
         session.channel_success(channel)?;
         if !self.hold {
-            session.data(
-                channel,
-                self.output.clone().unwrap_or_else(|| b"ok\n".to_vec()),
-            )?;
+            let cmd = String::from_utf8_lossy(data);
+            let default_output = if cmd.contains("pg_stat_replication") {
+                b" replicator | streaming \n(1 row)\n".to_vec()
+            } else if cmd.contains("pg_is_in_recovery") {
+                b" t \n(1 row)\n".to_vec()
+            } else {
+                b"ok\n".to_vec()
+            };
+            session.data(channel, self.output.clone().unwrap_or(default_output))?;
             if self.signal {
                 session.exit_signal_request(
                     channel,

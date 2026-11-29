@@ -216,11 +216,14 @@ pub(crate) async fn handle(
         let Some(runner) = runner else {
             return crate::mailboxes::bare(503, "service unavailable", c, &id);
         };
-        // Frozen Go ignores StoreUpload errors and acknowledges the input sizes.
-        let _ = runner
+        if runner
             .orchestrator
             .store_upload(job, ics.as_deref(), vcf.as_deref())
-            .await;
+            .await
+            .is_err()
+        {
+            return crate::mailboxes::bare(500, "failed to store upload", c, &id);
+        }
         return crate::jmap::reply::response(
             format!(
                 "{{\"ics_size\":{},\"vcf_size\":{}}}\n",
@@ -361,27 +364,31 @@ pub(crate) async fn handle(
             };
             mailbox = owned;
         } else if source == "m365" {
-            let has_m365 = setjoin_mailboxes::migration::has_global(factory, "m365").await;
-            if !has_m365 {
-                return fail(
-                    400,
-                    "M365 global config not found — admin must configure it first",
-                );
-            }
-            // Nonempty targets were already refused at ingress. Frozen Go's
-            // self-service M365 branch cannot reach job creation.
+            // M365 tenant migration is an admin-only operation (#327): refuse directly
+            // rather than rejecting targets at ingress and then demanding targets here.
             return fail(
-                400,
-                "targets[] is required for M365 migration (at least one source email)",
+                403,
+                "M365 migration is an admin operation; use the admin migration API",
             );
         } else {
+            let parts: Vec<&str> = source.split('|').map(str::trim).collect();
+            if parts.is_empty()
+                || parts
+                    .iter()
+                    .any(|kind| !matches!(*kind, "imap" | "ics" | "vcf"))
+            {
+                return fail(
+                    400,
+                    "unsupported sourceType; must be ews or a combination of imap, ics, vcf",
+                );
+            }
             let Some(owned) =
                 setjoin_identity::self_service::migration_mailbox(factory, principal).await
             else {
                 return fail(400, "no mailbox found for user");
             };
             mailbox = owned;
-            if source.split('|').map(str::trim).any(|kind| kind == "imap") {
+            if parts.contains(&"imap") {
                 if input.imap.host.is_empty() {
                     return fail(400, "imapConfig.host is required for IMAP migration");
                 }
@@ -458,8 +465,9 @@ pub(crate) async fn handle(
             _ => crate::mailboxes::bare(500, "delete failed", c, &id),
         };
     }
-    let value = setjoin_identity::self_service::migration_status(factory, principal)
-        .await
-        .unwrap_or_else(|| "{\"status\":\"none\"}\n".into());
-    crate::jmap::reply::response(value, c.identity.proto, id)
+    match setjoin_identity::self_service::migration_status(factory, principal).await {
+        Ok(Some(value)) => crate::jmap::reply::response(value, c.identity.proto, id),
+        Ok(None) => crate::jmap::reply::response("{\"status\":\"none\"}\n".into(), c.identity.proto, id),
+        Err(_) => crate::mailboxes::bare(500, "database error", c, &id),
+    }
 }

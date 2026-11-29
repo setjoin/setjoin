@@ -28,17 +28,19 @@ validated before normalization. Tests use the assigned disposable database,
 `REQUIRE_DB=1`, and a single test thread. Recording files are exclusively created;
 replay cannot rewrite expectations.
 
-Go compatibility facts identified during source audit:
+Post-Go fixes (#327, pinned in `identity-self-service/divergences.json`):
 
-- Self-service M365 start rejects nonempty `targets` at ingress, then requires
-  nonempty `targets` in its M365 branch. No successful self-service M365 job is
-  reachable; preserve the refusal rather than enabling an admin operation here.
-- Own-certificate delete returns 500 when the ID is missing or foreign; recipient
-  certificate delete returns 404. These are distinct frozen projections.
-- S/MIME upload parses the certificate and key independently and does not check
-  their correspondence or certificate validity. Preserve this acceptance.
-- Webhook delete ignores a parse/database error and projects no affected row as
-  404. App-password revoke instead checks parsing and SQL errors.
+- Self-service M365 start refuses directly with `403` (admin-only operation) instead
+  of rejecting targets at ingress and then demanding `targets[]`; unsupported
+  `sourceType` values outside `ews` or `imap|ics|vcf` combinations return `400`.
+- Own-certificate delete returns `404` (`not-found`) for missing, foreign, or repeated
+  IDs, matching recipient certificate delete.
+- Own S/MIME upload verifies cryptographic key-pair correspondence (`smime_cert_matches_key`)
+  and rejects mismatched cert/key pairs with `400`.
+- Self-service webhook list/delete, S/MIME own/recipient list, migration status, and
+  migration upload propagate SQL/storage failures as `500` rather than masking them
+  as `200`/`404`.
+- The shared `mailboxes::body!` decoder clears `Vec<T>` and `Option<T>` on duplicate `null`.
 
 App-password creation generates its token with ring, hashes it with RustCrypto
 SHA-256 and binds the INSERT owner to the verified context. The user-command

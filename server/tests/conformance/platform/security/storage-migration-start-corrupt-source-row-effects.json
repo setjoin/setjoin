@@ -1,0 +1,24 @@
+{
+  "case": "corrupt-source-row-effects",
+  "effects": [
+    {
+      "after": [
+        {
+          "completed": true,
+          "error": null,
+          "id": 9700,
+          "last": null,
+          "migrated": 0,
+          "source": "s3",
+          "started": true,
+          "status": "failed",
+          "target": "posix",
+          "total": 1
+        }
+      ],
+      "before": [],
+      "table": "storage_migrations"
+    }
+  ],
+  "format": 1
+}

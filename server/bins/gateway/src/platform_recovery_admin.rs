@@ -383,11 +383,8 @@ fn refused(
     let refusal = match error.sqlstate.as_deref() {
         Some("BZ002" | "BZ003") => Some(setjoin_platform::upgrades::Refusal {
             status: 403,
-            detail: if error.sqlstate.as_deref() == Some("BZ002") {
-                "access denied"
-            } else {
-                "not authorized to send from this address"
-            },
+            // #323: recovery denials must not display mail send-as text.
+            detail: "access denied",
             code: error.sqlstate.clone().expect("matched SQLSTATE"),
             remediation:
                 "Complete the required authorization, approval, or recovery step before retrying."
@@ -489,18 +486,6 @@ fn positive(value: &str) -> Option<i64> {
     (id > 0 && id.to_string() == value).then_some(id)
 }
 
-// Go exactIdempotency writes its problem, then AdminOpen appends the scope
-// problem. Preserve those two wire documents; each uses the shared encoder.
-fn idempotency_problems(detail: &str, c: &RequestContext, id: &str) -> hyper::Response<Body> {
-    let body = crate::problem::Problem::new(400, detail).body()
-        + &crate::problem::Problem::new(400, "invalid recovery incident scope").body();
-    let mut response = crate::jmap::reply::response(body, c.identity.proto, id.to_owned());
-    *response.status_mut() = hyper::StatusCode::BAD_REQUEST;
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
-    response
-}
 async fn open(
     service: &RecoveryAdmin,
     r: &mut hyper::Request<Body>,
@@ -522,15 +507,17 @@ async fn open(
         .headers()
         .get("idempotency-key")
         .and_then(|v| std::str::from_utf8(v.as_bytes()).ok());
+    // #323: invalid idempotency must produce a single RFC 7807 problem document.
     if body.key.is_empty() || header.map(str::trim) != Some(body.key.as_str()) {
-        return idempotency_problems(
+        return problem(
+            400,
             "body idempotencyKey must exactly match Idempotency-Key",
             c,
             id,
         );
     }
     let Some(key) = identifier(&body.key) else {
-        return idempotency_problems("invalid recovery idempotency key", c, id);
+        return problem(400, "invalid recovery idempotency key", c, id);
     };
     let (Some(incident), Some(minimum), Some(maximum)) =
         (incident, positive(&body.minimum), positive(&body.maximum))
