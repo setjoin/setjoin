@@ -128,6 +128,14 @@ async fn replay_fixture(
         .await
         .unwrap();
     owner
+        .batch_execute(
+            "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; \
+             DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE; \
+             DELETE FROM tls_rpt_sessions;",
+        )
+        .await
+        .unwrap();
+    owner
         .batch_execute(include_str!("../../oracle/seed.sql"))
         .await
         .unwrap();
@@ -322,6 +330,14 @@ async fn replay_fixture(
     }
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
+        .await
+        .unwrap();
+    owner
+        .batch_execute(
+            "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; \
+             DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE; \
+             DELETE FROM tls_rpt_sessions;",
+        )
         .await
         .unwrap();
     fn normalize(value: &mut Value) {

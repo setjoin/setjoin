@@ -38,15 +38,17 @@ impl Drop for RegenGuard {
 }
 const SECURITY_REASON: &str = "owner-approved security fix 2026-11-05";
 const WAVE6A_REVIEW: &str = "Wave 6A (#270 #271 #309 #325 #393)";
+const WAVE8E_REVIEW: &str = "Wave 8E (#296)";
 fn allowed_review(r: &serde_json::Value) -> bool {
     matches!(
         r.as_str(),
-        Some(SECURITY_REASON | WAVE6A_REVIEW | "Wave 1.4 PLAN-542 Rev 2")
+        Some(SECURITY_REASON | WAVE6A_REVIEW | WAVE8E_REVIEW | "Wave 1.4 PLAN-542 Rev 2")
     )
 }
 fn allowed_reason(r: &serde_json::Value) -> bool {
-    r.as_str()
-        .is_some_and(|s| s.contains(SECURITY_REASON) || s.contains(WAVE6A_REVIEW))
+    r.as_str().is_some_and(|s| {
+        s.contains(SECURITY_REASON) || s.contains(WAVE6A_REVIEW) || s.contains(WAVE8E_REVIEW)
+    })
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
