@@ -89,8 +89,11 @@ describe('MirrorWatcher', () => {
 
 	it('events under an excluded subdir are still emitted (exclusion is the engine\'s job)', async () => {
 		await mkdir(path.join(dir, 'big'));
+		// On Linux inotify, @parcel/watcher must observe the new directory and
+		// attach a child watch before writes inside it are captured reliably.
+		await waitFor(() => changes.some((c) => c.relPath === 'big'));
 		await writeFile(path.join(dir, 'big', 'movie.mp4'), 'x');
 		await waitFor(() => changes.some((c) => c.relPath === 'big/movie.mp4'));
 		expect(changes.some((c) => c.relPath === 'big/movie.mp4')).toBe(true);
-	});
+	}, 10_000);
 });
