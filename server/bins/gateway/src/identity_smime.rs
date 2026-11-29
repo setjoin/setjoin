@@ -274,6 +274,11 @@ pub(crate) async fn handle(
                 bare(500, "commit failed", c, &id)
             }
             CommandOutcome::RolledBack(Rejection::Statement(error) | Rejection::Body(error))
+                if error.sqlstate.is_none() && error.message == "not-found" =>
+            {
+                bare(404, "certificate not found", c, &id)
+            }
+            CommandOutcome::RolledBack(Rejection::Statement(error) | Rejection::Body(error))
                 if error.message == "promote" =>
             {
                 bare(500, "failed to promote survivor cert", c, &id)
@@ -300,15 +305,32 @@ pub(crate) async fn handle(
                 &id,
             );
         };
-        if !setjoin_mail_security::smime::first_pem_bytes(&key)
-            .is_some_and(|der| db::smime_private_key_parses(&der))
-        {
+        let Some(cert_der) = setjoin_mail_security::smime::first_pem_bytes(&cert) else {
+            return bare(
+                400,
+                "Invalid certificate format. Ensure the certificate is PEM-encoded.",
+                c,
+                &id,
+            );
+        };
+        let Some(key_der) = setjoin_mail_security::smime::first_pem_bytes(&key) else {
             return bare(
                 400,
                 "Invalid private key format. Ensure the key is PEM-encoded and not encrypted.",
                 c,
                 &id,
             );
+        };
+        if !db::smime_private_key_parses(&key_der) {
+            return bare(
+                400,
+                "Invalid private key format. Ensure the key is PEM-encoded and not encrypted.",
+                c,
+                &id,
+            );
+        }
+        if !db::smime_cert_matches_key(&cert_der, &key_der) {
+            return bare(400, "Certificate and private key do not match.", c, &id);
         }
         let (Ok(cert), Ok(key), Ok(label)) = (
             String::from_utf8(cert),

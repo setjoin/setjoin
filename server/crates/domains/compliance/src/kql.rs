@@ -111,7 +111,7 @@ impl Parser {
                 break;
             }
             let word = self.word();
-            match word.to_ascii_uppercase().as_str() {
+            let explicit_op = match word.to_ascii_uppercase().as_str() {
                 "AND" => {
                     if or {
                         return Err(
@@ -119,6 +119,7 @@ impl Parser {
                         );
                     }
                     self.consume(&word);
+                    Some("AND")
                 }
                 "OR" => {
                     if !or && terms.len() > 1 {
@@ -128,6 +129,7 @@ impl Parser {
                     }
                     or = true;
                     self.consume(&word);
+                    Some("OR")
                 }
                 _ => {
                     if or {
@@ -135,10 +137,14 @@ impl Parser {
                             "cannot mix AND and OR at the same level; use parentheses".into()
                         );
                     }
+                    None
                 }
-            }
+            };
             self.space();
             if self.pos == self.input.len() || self.peek() == ')' {
+                if let Some(op) = explicit_op {
+                    return Err(format!("expected term after {op}"));
+                }
                 break;
             }
             terms.push(self.term()?);
@@ -183,7 +189,7 @@ impl Parser {
             return Ok(term);
         }
         if self.peek() == '"' {
-            term.text = self.quoted();
+            term.text = self.quoted()?;
             return Ok(term);
         }
         let word = self.word();
@@ -194,7 +200,7 @@ impl Parser {
             term.field = word.to_ascii_lowercase();
             self.space();
             term.text = if self.peek() == '"' {
-                self.quoted()
+                self.quoted()?
             } else {
                 let value = self.bare();
                 if value.is_empty() {
@@ -213,21 +219,24 @@ impl Parser {
         }
         Ok(term)
     }
-    fn quoted(&mut self) -> String {
+    fn quoted(&mut self) -> Result<String, String> {
         self.advance();
         let mut out = String::new();
         while self.pos < self.input.len() {
             let c = self.advance();
             if c == '"' {
-                break;
+                return Ok(out);
             }
-            if c == '\\' && self.pos < self.input.len() {
+            if c == '\\' {
+                if self.pos >= self.input.len() {
+                    return Err("unterminated quoted string".into());
+                }
                 out.push(self.advance());
             } else {
                 out.push(c);
             }
         }
-        out
+        Err("unterminated quoted string".into())
     }
     fn bare(&mut self) -> String {
         self.space();
@@ -311,11 +320,12 @@ fn compile(expr: &Expr, values: &mut Vec<String>) -> String {
                     } else {
                         "m.body_tsv"
                     };
-                    let op = if t.negate { "NOT @@" } else { "@@" };
-                    format!(
-                        "{column} {op} plainto_tsquery('simple',{})",
-                        parameter(values, &t.text)
-                    )
+                    let arg = parameter(values, &t.text);
+                    if t.negate {
+                        format!("NOT ({column} @@ plainto_tsquery('simple',{arg}))")
+                    } else {
+                        format!("{column} @@ plainto_tsquery('simple',{arg})")
+                    }
                 }
                 "date" => {
                     let mut clauses = Vec::new();
@@ -398,4 +408,61 @@ fn go_quote(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negated_subject_and_body_emit_valid_sql() {
+        let p = parse("NOT subject:oracle").unwrap();
+        assert_eq!(
+            p.sql,
+            "(NOT (m.subject_tsv @@ plainto_tsquery('simple',($1::text[])[1])))"
+        );
+        assert_eq!(p.values, vec!["oracle"]);
+
+        let p = parse("NOT body:secret").unwrap();
+        assert_eq!(
+            p.sql,
+            "(NOT (m.body_tsv @@ plainto_tsquery('simple',($1::text[])[1])))"
+        );
+        assert_eq!(p.values, vec!["secret"]);
+    }
+
+    #[test]
+    fn rejects_trailing_operators_and_unclosed_quotes() {
+        assert_eq!(
+            parse("oracle AND").unwrap_err(),
+            "expected term after AND"
+        );
+        assert_eq!(
+            parse("oracle OR").unwrap_err(),
+            "expected term after OR"
+        );
+        assert_eq!(
+            parse("(oracle AND)").unwrap_err(),
+            "expected term after AND"
+        );
+        assert_eq!(
+            parse("\"oracle").unwrap_err(),
+            "unterminated quoted string"
+        );
+        assert_eq!(
+            parse("\"oracle\\").unwrap_err(),
+            "unterminated quoted string"
+        );
+        assert_eq!(
+            parse("subject:\"unclosed").unwrap_err(),
+            "unterminated quoted string"
+        );
+    }
+
+    #[test]
+    fn mailbox_field_targets_mb_email() {
+        let p = parse("mailbox:alice@example.test").unwrap();
+        assert_eq!(p.sql, "(mb.email ILIKE '%' || ($1::text[])[1] || '%')");
+        assert_eq!(p.values, vec!["alice@example.test"]);
+    }
 }

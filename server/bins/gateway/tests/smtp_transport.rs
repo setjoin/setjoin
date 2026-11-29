@@ -162,8 +162,8 @@ async fn production_worker_rejects_a_missing_authoritative_feature_registry() {
             if let Some(status) = child.0.try_wait().unwrap() {
                 assert_eq!(
                     status.code(),
-                    Some(0),
-                    "frozen Go returns normally on toggle init failure"
+                    Some(1),
+                    "#226: setjoin-server exits non-zero on toggle init failure"
                 );
                 let mut stderr = String::new();
                 std::io::Read::read_to_string(child.0.stderr.as_mut().unwrap(), &mut stderr)

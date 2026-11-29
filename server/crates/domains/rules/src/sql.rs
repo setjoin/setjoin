@@ -508,7 +508,7 @@ pub const TEMPLATE_INSTANTIATE: SqlContract = SqlContract {
     audit: SqlAuditPosture::ReducerWritesCoreAudit,
 };
 
-// All rules and template contracts are verified against the active schema (V301, #267).
+// All rules and template contracts are verified against the active schema (V304, #267).
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     LOCK_MAILBOX,
     PERSONAL_LIST,

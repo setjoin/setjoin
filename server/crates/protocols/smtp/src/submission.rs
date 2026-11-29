@@ -68,6 +68,7 @@ const CONTINUATION_CAP: usize = 8192;
 
 pub struct Submission {
     db: WorkerDatabase,
+    auth_exec: Option<ScopedExecutor>,
     app_exec: Option<ScopedExecutor>,
     tx_factory: Option<TxFactory>,
     gate: Option<Arc<dyn ThreatGate>>,
@@ -87,8 +88,10 @@ impl Submission {
     /// gateway refuses to activate a listener without the shared gate and
     /// `TxFactory` (`with_app_executor` / `with_tx_factory`).
     pub fn new(db: WorkerDatabase) -> Self {
+        let auth_exec = db.to_scoped_executor(8).ok();
         Self {
             db,
+            auth_exec,
             app_exec: None,
             tx_factory: None,
             gate: None,
@@ -359,9 +362,11 @@ impl Submission {
         let Some(mech) = fields.next() else {
             return c.reply(501, "Syntax error").await;
         };
-        match mech.to_uppercase().as_str() {
+        match mech.to_ascii_uppercase().as_str() {
             "PLAIN" => {
-                let b64 = arg.strip_prefix("PLAIN ").unwrap_or(&arg).to_string();
+                // #309 item 4: accept `AUTH PLAIN` without trailing space (triggers 334
+                // continuation) and case-insensitive `auth plain <b64>`.
+                let b64 = fields.next().unwrap_or("").to_string();
                 self.auth_plain(c, b64).await
             }
             "LOGIN" => self.auth_login(c).await,
@@ -522,70 +527,97 @@ impl Submission {
                 return c.reply(421, TOO_MANY).await;
             }
         }
-        if let Some(user) = self.check_app_password(c, email, password).await {
-            c.clear_auth();
-            c.authed = true;
-            if let Some(gate) = self.gate.clone() {
-                meta.app_password = true;
-                gate.record_result(&meta, true, user).await;
-                meta.user_id = user;
-                let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
-                if action == ThreatAction::Reject {
-                    self.log_event(
-                        c,
-                        Some(user),
-                        "login_failed",
-                        "conditional_access",
-                        email,
-                        &ip,
-                        true,
-                    )
-                    .await;
-                    c.clear_auth();
-                    return c
-                        .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
-                        .await;
-                }
-            }
-            self.webhook(true, email, "app_password", &ip).await;
-            return self.admit(c, user, email, authenticated_at).await;
-        }
-        let Some(user) = self.check_user_password(c, email, password).await else {
-            self.log_event(c, None, "login_failed", "bcrypt", email, &ip, true)
-                .await;
-            self.webhook(false, email, "bcrypt", &ip).await;
-            if let Some(gate) = &self.gate {
-                gate.record_result(&meta, false, 0).await;
-            }
-            return c.reply(535, "Authentication failed").await;
-        };
-        self.log_event(c, Some(user), "login", "bcrypt", email, &ip, true)
-            .await;
-        self.webhook(true, email, "bcrypt", &ip).await;
-        c.clear_auth();
-        c.authed = true;
-        if let Some(gate) = self.gate.clone() {
-            gate.record_result(&meta, true, user).await;
-            meta.user_id = user;
-            let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
-            if action == ThreatAction::Reject {
-                self.log_event(
-                    c,
-                    Some(user),
-                    "login_failed",
-                    "conditional_access",
+        // #393 item 1: route credential verification through the shared
+        // `setjoin_authz::basic::verify_with_dummy` check with TOTP refusal
+        // and constant-time dummy hashing (F7/N3).
+        let policy = ProtocolSurface::SmtpSubmission
+            .basic_policy()
+            .expect("smtp submission basic policy");
+        let run_dummy = !crate::mutants::on("smtp-no-dummy-hash");
+        let verdict = match self.auth_exec.as_ref().or(self.app_exec.as_ref()) {
+            Some(exec) => {
+                setjoin_authz::basic::verify_with_dummy(
+                    exec,
+                    &self.passwords,
                     email,
-                    &ip,
-                    true,
+                    password,
+                    policy,
+                    run_dummy,
                 )
-                .await;
+                .await
+            }
+            None => setjoin_authz::basic::Verdict::Refused,
+        };
+        match verdict {
+            setjoin_authz::basic::Verdict::AppPassword(verified) => {
+                let user = verified.user_id;
                 c.clear_auth();
-                return c
-                    .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
+                c.authed = true;
+                if let Some(gate) = self.gate.clone() {
+                    meta.app_password = true;
+                    gate.record_result(&meta, true, user).await;
+                    meta.user_id = user;
+                    let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
+                    if action == ThreatAction::Reject {
+                        self.log_event(
+                            c,
+                            Some(user),
+                            "login_failed",
+                            "conditional_access",
+                            email,
+                            &ip,
+                            true,
+                        )
+                        .await;
+                        c.clear_auth();
+                        return c
+                            .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
+                            .await;
+                    }
+                }
+                self.webhook(true, email, "app_password", &ip).await;
+                self.admit(c, user, email, authenticated_at).await
+            }
+            setjoin_authz::basic::Verdict::AccountPassword(verified) => {
+                let user = verified.user_id;
+                self.log_event(c, Some(user), "login", "bcrypt", email, &ip, true)
                     .await;
+                self.webhook(true, email, "bcrypt", &ip).await;
+                c.clear_auth();
+                c.authed = true;
+                if let Some(gate) = self.gate.clone() {
+                    gate.record_result(&meta, true, user).await;
+                    meta.user_id = user;
+                    let (action, reason) = gate.evaluate_post_auth(&mut meta).await;
+                    if action == ThreatAction::Reject {
+                        self.log_event(
+                            c,
+                            Some(user),
+                            "login_failed",
+                            "conditional_access",
+                            email,
+                            &ip,
+                            true,
+                        )
+                        .await;
+                        c.clear_auth();
+                        return c
+                            .reply(535, &format!("5.7.0 Access blocked by policy: {reason}"))
+                            .await;
+                    }
+                }
+                self.admit(c, user, email, authenticated_at).await
+            }
+            setjoin_authz::basic::Verdict::Refused => {
+                self.log_event(c, None, "login_failed", "bcrypt", email, &ip, true)
+                    .await;
+                self.webhook(false, email, "bcrypt", &ip).await;
+                if let Some(gate) = &self.gate {
+                    gate.record_result(&meta, false, 0).await;
+                }
+                c.reply(535, "Authentication failed").await
             }
         }
-        self.admit(c, user, email, authenticated_at).await
     }
 
     /// Unified PolicyGate post-auth checks, sealed `UserPrincipal` /
@@ -690,140 +722,6 @@ impl Submission {
         Ok((authorized, user_principal))
     }
 
-    /// `pwhash.CheckAppPassword` + fail-closed guest refusal (#542).
-    async fn check_app_password(&self, c: &mut State, email: &str, token: &str) -> Option<i64> {
-        let digest = Sha256::digest(token.as_bytes());
-        let hash: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-        let found = c
-            .query(
-                &self.db,
-                "SELECT u.id FROM users u JOIN app_passwords ap ON ap.user_id = u.id \
-                 WHERE lower(u.email) = lower($1) AND u.enabled = TRUE AND ap.token_hash = $2 \
-                 AND ap.revoked_at IS NULL AND (ap.expires_at IS NULL OR ap.expires_at > now())",
-                &[(&email, Type::TEXT), (&hash, Type::TEXT)],
-            )
-            .await
-            .ok()
-            .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()));
-        let Some(user) = found else {
-            self.log_event(c, None, "login_failed", "app_password", email, "", false)
-                .await;
-            return None;
-        };
-        let is_guest = c
-            .query(
-                &self.db,
-                "SELECT is_guest_account($1)",
-                &[(&user, Type::INT8)],
-            )
-            .await
-            .ok()
-            .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()));
-        if is_guest != Some(false) {
-            self.log_event(c, None, "login_failed", "app_password", email, "", false)
-                .await;
-            return None;
-        }
-        let _ = c
-            .query(
-                &self.db,
-                "UPDATE app_passwords SET last_used_at = now() \
-                 WHERE user_id = $1 AND token_hash = $2 AND revoked_at IS NULL",
-                &[(&user, Type::INT8), (&hash, Type::TEXT)],
-            )
-            .await;
-        let _ = c
-            .query(
-                &self.db,
-                "UPDATE users SET last_login_at = now() WHERE id = $1",
-                &[(&user, Type::INT8)],
-            )
-            .await;
-        self.log_event(c, Some(user), "login", "app_password", email, "", false)
-            .await;
-        let rows = c
-            .query(
-                &self.db,
-                "SELECT id FROM users WHERE id = $1 AND enabled = TRUE",
-                &[(&user, Type::INT8)],
-            )
-            .await
-            .ok()?;
-        rows.first()?;
-        Some(user)
-    }
-
-    /// `auth.CheckPassword`: constant-time dummy hash via `PasswordCache`,
-    /// TOTP account-password refusal (#542), bcrypt/SM3 verification,
-    /// best-effort below-floor self-heal, then fail-closed guest check.
-    async fn check_user_password(&self, c: &mut State, email: &str, password: &str) -> Option<i64> {
-        let rows = c
-            .query(
-                &self.db,
-                "SELECT u.id, u.password_hash, u.totp_enabled FROM users u \
-                 JOIN domains d ON d.id = u.domain_id \
-                 WHERE u.email = $1 AND u.enabled = TRUE",
-                &[(&email, Type::TEXT)],
-            )
-            .await
-            .ok();
-        // Security fix (SECFIX3 pattern, #501, #542): unknown/disabled/hash-less
-        // accounts spend one constant-time dummy hash verification.
-        let known = rows.as_ref().and_then(|rows| rows.first()).and_then(|row| {
-            let hash = row.try_get::<_, String>(1).ok().filter(|h| !h.is_empty())?;
-            let totp_enabled: bool = row.try_get(2).ok()?;
-            Some((row.get::<_, i64>(0), hash, totp_enabled))
-        });
-        let Some((id, hash, totp_enabled)) = known else {
-            if !crate::mutants::on("smtp-no-dummy-hash") {
-                self.passwords.spend_dummy_hash(password).await;
-            }
-            return None;
-        };
-        if totp_enabled {
-            return None;
-        }
-        let verified = hash.clone();
-        let pw = password.to_string();
-        let (valid, upgrade) = tokio::task::spawn_blocking(move || {
-            let valid = setjoin_authz::password::verify(&hash, &pw);
-            let upgrade = valid
-                .then(|| setjoin_authz::password::standard_upgrade(&hash, &pw))
-                .flatten();
-            (valid, upgrade)
-        })
-        .await
-        .ok()?;
-        if !valid {
-            return None;
-        }
-        if let Some(new) = upgrade {
-            let _ = c
-                .query(
-                    &self.db,
-                    "UPDATE users SET password_hash = $1 WHERE email = $2 AND password_hash = $3",
-                    &[
-                        (&new, Type::TEXT),
-                        (&email, Type::TEXT),
-                        (&verified, Type::TEXT),
-                    ],
-                )
-                .await;
-        }
-        let guest = c
-            .query(
-                &self.db,
-                "SELECT is_guest_account($1)",
-                &[(&id, Type::INT8)],
-            )
-            .await
-            .ok()?;
-        if guest.first()?.try_get::<_, bool>(0).ok()? {
-            return None;
-        }
-        Some(id)
-    }
-
     // ---- envelope ------------------------------------------------------
 
     async fn mail(&self, c: &mut State, arg: &[u8]) -> io::Result<()> {
@@ -833,7 +731,9 @@ impl Submission {
         if !has_prefix(arg, b"FROM:") {
             return c.reply(501, "Syntax error").await;
         }
-        c.submit_cap = None;
+        // #309 item 5: RFC 5321 §4.1.1.2 — MAIL starts a fresh transaction,
+        // clearing any previously accumulated recipients.
+        c.reset();
         c.from = mime::extract_addr(&arg[5..]);
         let from = String::from_utf8(c.from.clone()).ok();
         let (Some(tx_factory), Some(authorized), Some(user_principal)) = (

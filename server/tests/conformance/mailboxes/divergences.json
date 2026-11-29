@@ -242,5 +242,149 @@
     "review": "owner-approved security fix 2026-11-05",
     "secure_test": "bins/gateway/tests/mailboxes.rs::execute_foreign",
     "mutant": "sql:purge-execute-no-reach"
+  },
+  {
+    "baseline": "goldens/create-no-quota.json",
+    "sha256": "b4e7c3cc517dc0b920f3be68a75322900eeb1f034527d023fb5d9226789d6d9e",
+    "expectation": "reviewed/create-no-quota.json",
+    "reason": "Wave 4A bug fix (#206): admin mailbox create without quotaBytes applies the 50 GiB column default via COALESCE and returns 201 instead of 500 NOT NULL violation",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/create-no-quota-row-effects.json",
+    "sha256": "876c1b0011461bd5805e885ac6a913b0695b6f05f79f6cbda2b29a041b294a76",
+    "expectation": "reviewed/create-no-quota-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): admin mailbox create without quotaBytes applies the 50 GiB column default via COALESCE and returns 201 instead of 500 NOT NULL violation",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/create-zero-quota.json",
+    "sha256": "94b6d6a519624447609e679cb6f4cff7ee2ea0ab85503e18af2e7a4bd3e4acde",
+    "expectation": "reviewed/create-zero-quota.json",
+    "reason": "Wave 4A bug fix (#206): admin mailbox create with non-positive quotaBytes applies the 50 GiB column default via COALESCE and returns 201 instead of 500 NOT NULL violation",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/create-zero-quota-row-effects.json",
+    "sha256": "69c1fb87bc86966bd575e0841300c6bf21d3860e8abdee8eebc0ac9b74a5186d",
+    "expectation": "reviewed/create-zero-quota-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): admin mailbox create with non-positive quotaBytes applies the 50 GiB column default via COALESCE and returns 201 instead of 500 NOT NULL violation",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folders-success.json",
+    "sha256": "e7380fdd273fd56a19a9dbc9f37d229d0f3c522e45946d5a4bfe02a7af105966",
+    "expectation": "reviewed/folders-success.json",
+    "reason": "Wave 4A bug fix (#206): admin folder listing reads nullable role cleanly (serializing NULL role as empty string) so user-created folders appear in the list instead of being dropped",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folders-success-row-effects.json",
+    "sha256": "ac87fc94dc0ef7b5925766e9ffff93d1a6afb233e767a6eb38b57f3d8b88edc7",
+    "expectation": "reviewed/folders-success-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): admin folder listing reads nullable role cleanly (serializing NULL role as empty string) so user-created folders appear in the list instead of being dropped",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folder-create-parent-zero.json",
+    "sha256": "0d53935c468d7749b91293682efe6e5eb88d8b21534f82140950baee346ba59f",
+    "expectation": "reviewed/folder-create-parent-zero.json",
+    "reason": "Wave 4A bug fix (#206): CreateFolder rejects parentId <= 0 with 400 parent folder not found instead of skipping lookup and hitting the FK constraint (500)",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folder-create-parent-zero-row-effects.json",
+    "sha256": "67740f02ff0b7b864ff8e46cebfe18f021d6379841bc68f4c55deec5e6dec9ac",
+    "expectation": "reviewed/folder-create-parent-zero-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): CreateFolder rejects parentId <= 0 with 400 parent folder not found instead of skipping lookup and hitting the FK constraint (500)",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folder-create-parent-negative.json",
+    "sha256": "b4d5426b8736c4b085193143ad8992d7e72315c94271e2ac8ab6dad47ada6ada",
+    "expectation": "reviewed/folder-create-parent-negative.json",
+    "reason": "Wave 4A bug fix (#206): CreateFolder rejects parentId <= 0 with 400 parent folder not found instead of skipping lookup and hitting the FK constraint (500)",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/folder-create-parent-negative-row-effects.json",
+    "sha256": "7389af3b01aaf34887034ddf5545fba1f9dabf51a55a9456161a466d76355fb6",
+    "expectation": "reviewed/folder-create-parent-negative-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): CreateFolder rejects parentId <= 0 with 400 parent folder not found instead of skipping lookup and hitting the FK constraint (500)",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/approval-bad-json.json",
+    "sha256": "fa2c840902fa42aa2c747c73ea41ee1280a2ade9bde4739aa44908023126e075",
+    "expectation": "reviewed/approval-bad-json.json",
+    "reason": "Wave 4A bug fix (#206): MailboxPurgeApproval returns one RFC 7807 400 problem document on decode failure instead of concatenating two problem documents",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/approval-bad-json-row-effects.json",
+    "sha256": "53e461f4c3817a5d6f33e4a2ad9e8de7e91da7f6494fb4f5b1b31c7b27af1fa8",
+    "expectation": "reviewed/approval-bad-json-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): MailboxPurgeApproval returns one RFC 7807 400 problem document on decode failure instead of concatenating two problem documents",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/approval-unknown-field.json",
+    "sha256": "ee88f558fbc80eb62ee74ec94a35ad3f6e40ad4b17e0238462ad23bda9032e2e",
+    "expectation": "reviewed/approval-unknown-field.json",
+    "reason": "Wave 4A bug fix (#206): MailboxPurgeApproval returns one RFC 7807 400 problem document on decode failure instead of concatenating two problem documents",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/approval-unknown-field-row-effects.json",
+    "sha256": "6000f4eba6543d52998112cf01e558654d1a46632c2998890e023286d88c28e8",
+    "expectation": "reviewed/approval-unknown-field-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): MailboxPurgeApproval returns one RFC 7807 400 problem document on decode failure instead of concatenating two problem documents",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/delete-missing-global.json",
+    "sha256": "9f68031c03f3acc9b028a8260856d4bfbd1f7da2ca67f8bbd83021c71b1655b4",
+    "expectation": "reviewed/delete-missing-global.json",
+    "reason": "Wave 4A bug fix (#206): DELETE /admin/mailboxes/{id} on a missing mailbox returns 404 mailbox not found for both global and scoped admins instead of 204 for global admins",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/delete-missing-global-row-effects.json",
+    "sha256": "8c8341c4735470d6a5b19bb43854c783b982525b04cda5625fdfb56a8170045f",
+    "expectation": "reviewed/delete-missing-global-row-effects.json",
+    "reason": "Wave 4A bug fix (#206): DELETE /admin/mailboxes/{id} on a missing mailbox returns 404 mailbox not found for both global and scoped admins instead of 204 for global admins",
+    "issue": "#206",
+    "reviewer": "wave4a bug-fix divergence 2026-11-28",
+    "reviewed": true
   }
 ]

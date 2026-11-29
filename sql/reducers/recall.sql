@@ -57,25 +57,46 @@ BEGIN
     )
     ORDER BY id FOR KEY SHARE;
 
-    -- Get original message metadata from the sender's Sent folder
+    -- Serialize concurrent recalls for the same Message-ID after parent locks.
+    PERFORM pg_advisory_xact_lock(hashtextextended('recall:' || p_message_id, 0));
+
+    -- #259: Original message MUST be in the sender's Sent folder (Sent folder_id or Sent tag).
     SELECT m.id, m.subject, m.from_addr, m.from_name, m.sent_at, m.body_text, m.body_html
     INTO v_orig_msg
     FROM messages m
     WHERE m.message_id = p_message_id
       AND m.mailbox_id = p_recaller_mailbox_id
+      AND (
+          m.folder_id = (
+              SELECT t.id FROM tags t
+              WHERE t.mailbox_id = p_recaller_mailbox_id AND t.name = 'Sent'
+              LIMIT 1
+          )
+          OR EXISTS (
+              SELECT 1
+              FROM message_tags mt
+              JOIN tags t ON t.id = mt.tag_id
+              WHERE mt.message_id = m.id
+                AND mt.received_at = m.received_at
+                AND t.mailbox_id = p_recaller_mailbox_id
+                AND t.name = 'Sent'
+          )
+      )
     LIMIT 1;
 
     IF v_orig_msg.id IS NULL THEN
-        -- Check if already recalled
-        IF EXISTS (SELECT 1 FROM message_recalls WHERE message_id = p_message_id) THEN
-            RETURN jsonb_build_object(
-                'type', 'alreadyRecalled',
-                'description', 'This message has already been recalled'
-            );
-        END IF;
         RETURN jsonb_build_object(
             'type', 'notFound',
             'description', 'Original message not found in your Sent folder'
+        );
+    END IF;
+
+    -- #259: Refuse repeated recall before modifying recipient copies or inserting duplicate stubs.
+    IF EXISTS (SELECT 1 FROM message_recalls WHERE message_id = p_message_id) THEN
+        RETURN jsonb_build_object(
+            'type', 'alreadyRecalled',
+            'recalled', FALSE,
+            'description', 'This message has already been recalled'
         );
     END IF;
 

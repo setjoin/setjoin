@@ -132,7 +132,7 @@
     {
       "file": "server/crates/domains/rules/src/sql.rs",
       "table": "rule_template_visibility",
-      "reason": "Admin template visibility read/write on SqlScope::UserScoped (setjoin_app) governed by V301 FORCE RLS policies (drive_has_admin_perm)."
+      "reason": "Admin template visibility read/write on SqlScope::UserScoped (setjoin_app) governed by V304 FORCE RLS policies (drive_has_admin_perm)."
     },
     {
       "file": "server/crates/domains/static/src/sql.rs",
@@ -510,6 +510,11 @@
           "consumer": "mail-security",
           "mode": "read_only",
           "reason": "Auth event log lookup in mail-security threat analytics."
+        },
+        {
+          "consumer": "platform",
+          "mode": "read_only",
+          "reason": "Admin platform health monitor 24h failed-authentication count (#243)."
         }
       ]
     },

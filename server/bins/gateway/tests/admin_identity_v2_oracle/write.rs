@@ -624,7 +624,7 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
             &json!({"format":1,"route":route_name,"case":format!("{}-row-effects", c.label),"go_source":source,"effects":observation["effects"]}),
         )?;
     } else {
-        let expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+        let expected: Value = common::golden_doc(&file, "observation", &observation);
         let compared = golden::compare(&expected["observation"], &observation);
         if c.mutant {
             let error = compared.err().ok_or("planted status mutant survived")?;
@@ -640,7 +640,7 @@ async fn case_inner(c: Ctx<'_>) -> Result<(), BoxError> {
             return Ok(());
         }
         compared?;
-        let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+        let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
         golden::compare(&expected["effects"], &observation["effects"])?;
         eprintln!("GOLDEN-REPLAY: {route_name} :: {}", c.label);
     }

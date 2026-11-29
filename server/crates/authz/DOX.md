@@ -105,18 +105,17 @@ only after verification; nonstandard profile selection belongs to production
 shared protocol admission. The LDAP corpus compares repeated login and committed
 upgrade effects. `tests/password_formats.rs` also replays frozen format vectors.
 
-## Shared protocol password check (#355-0, #542)
+## Shared protocol password check (#355-0, #542, #393)
 
-`basic::verify` ports `pwhash.CheckAppPassword` and `auth.CheckPassword` once
-for every protocol, upgraded in `#542` with constant-time dummy-hash
+`basic::verify` / `basic::verify_with_dummy` ports `pwhash.CheckAppPassword` and `auth.CheckPassword` once
+for every protocol, upgraded in `#542` and `#393` with constant-time dummy-hash
 verification (`PasswordCache::spend_dummy_hash` / `dummy_verifications()`) on
-unknown, disabled, and hash-less accounts (SECFIX3). Each caller passes an
-explicit `Policy` (derived from `ProtocolSurface::basic_policy()`): IMAP and
-SMTP submission use `Accept::AppPasswordThenAccountPassword` with
+unknown, disabled, hash-less, and TOTP-refused accounts (SECFIX3 / `#393` F7/N3). Each caller passes an
+explicit `Policy` (derived from `ProtocolSurface::basic_policy()`): IMAP,
+SMTP submission, and LDAP use `Accept::AppPasswordThenAccountPassword` with
 `GuestAppPasswords::Refuse` and `TotpAccountPassword::Refuse`; DAV/Drive Basic
 uses `DAV_POLICY` (`Accept::AppPassword`, `GuestAppPasswords::Refuse`,
-`TotpAccountPassword::Refuse`); LDAP uses `Accept::AccountPassword` with
-`GuestAppPasswords::Refuse` and `TotpAccountPassword::Refuse`.
+`TotpAccountPassword::Refuse`).
 
 ## Wave 1.4: Shared `GroupResolver`, Sealed Principals, and Unified `PolicyGate` (#542)
 

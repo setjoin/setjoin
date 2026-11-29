@@ -195,6 +195,28 @@ pub const LOCKDOWN_TRANSITION_MUTANT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const LOCKDOWN_TRANSITION_ADMIN: SqlContract = SqlContract {
+    id: "devices.lockdown_transition_admin",
+    domain: "devices",
+    sql: "SELECT rust_device_enroll_transition_admin($1::bigint, $2::bigint, $3::text, $4::text)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const LOCKDOWN_TRANSITION_ADMIN_MUTANT: SqlContract = SqlContract {
+    id: "devices.lockdown_transition_admin_mutant",
+    domain: "devices",
+    sql: "SELECT rust_device_enroll_transition($1::bigint, $2::bigint, $3::text, $4::text, true)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
 pub const MAM_LIST_POLICIES: SqlContract = SqlContract {
     id: "devices.mam_list_policies",
     domain: "devices",
@@ -357,9 +379,13 @@ pub const MDM_LIST_DEVICES: SqlContract = SqlContract {
     domain: "devices",
     sql: concat!(
         mdm_device_select!(),
-        " WHERE ($1::bigint <= 0 OR user_id IN (SELECT id FROM users WHERE domain_id = $1)) ORDER BY last_checkin_at DESC LIMIT 100"
+        " WHERE ($1::bigint <= 0 OR user_id IN (SELECT id FROM users WHERE domain_id = $1))",
+        " AND ($2::text = '' OR compliance_status = $2::text)",
+        " AND ($3::text = '' OR platform = $3::text)",
+        " AND ($4::bigint <= 0 OR user_id = $4::bigint)",
+        " ORDER BY last_checkin_at DESC LIMIT 100"
     ),
-    params: &[Type::INT8],
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8],
     columns: MDM_DEVICE_COLUMNS,
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -476,7 +502,7 @@ pub const MDM_UPDATE_POLICY: SqlContract = SqlContract {
     sql: "WITH u AS (UPDATE mdm_policies SET \
          name = COALESCE($2::text, name), description = COALESCE($3::text, description), \
          priority = COALESCE($4::bigint::int4, priority), scope_type = COALESCE($5::text, scope_type), \
-         scope_id = $6::bigint, enabled = COALESCE($7::boolean, enabled), \
+         scope_id = COALESCE($6::bigint, scope_id), enabled = COALESCE($7::boolean, enabled), \
          passcode_min_length = COALESCE($8::bigint::int4, passcode_min_length), \
          passcode_complexity = COALESCE($9::text, passcode_complexity), \
          passcode_max_age_days = COALESCE($10::bigint::int4, passcode_max_age_days), \
@@ -623,6 +649,28 @@ pub const OFFLINE_COMMAND_MUTANT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const OFFLINE_COMMAND_ADMIN: SqlContract = SqlContract {
+    id: "devices.offline_command_admin",
+    domain: "devices",
+    sql: "SELECT rust_offline_command_admin($1,$2,$3,$4::text::jsonb)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const OFFLINE_COMMAND_ADMIN_MUTANT: SqlContract = SqlContract {
+    id: "devices.offline_command_admin_mutant",
+    domain: "devices",
+    sql: "SELECT rust_offline_command($1,$2,$3,$4::text::jsonb,true)",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
 pub const OFFLINE_PREVIEW: SqlContract = SqlContract {
     id: "devices.offline_preview",
     domain: "devices",
@@ -680,6 +728,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     LOCKDOWN_DEVICES_OF_MUTANT,
     LOCKDOWN_TRANSITION,
     LOCKDOWN_TRANSITION_MUTANT,
+    LOCKDOWN_TRANSITION_ADMIN,
+    LOCKDOWN_TRANSITION_ADMIN_MUTANT,
     MAM_LIST_POLICIES,
     MAM_SET_GLOBAL,
     MAM_NOTIFY,
@@ -706,6 +756,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     OFFLINE_PENDING_MUTANT,
     OFFLINE_COMMAND,
     OFFLINE_COMMAND_MUTANT,
+    OFFLINE_COMMAND_ADMIN,
+    OFFLINE_COMMAND_ADMIN_MUTANT,
     OFFLINE_PREVIEW,
     OFFLINE_SIZE,
 ];

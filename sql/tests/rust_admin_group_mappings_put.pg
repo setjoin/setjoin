@@ -1,0 +1,228 @@
+-- pgTAP tests for rust_admin_group_mappings_put (#180 follow-up):
+-- SAML 204/404, OIDC jsonb merge preserving >2^53 integers without float64 loss,
+-- deterministic sorted label validation, Rule A & scope enforcement, and
+-- sso_admin_role_grant_authority refresh (replacing legacy authorized_by:null).
+BEGIN;
+SELECT plan(16);
+
+CREATE TEMP TABLE gmp_acc(kind text, mailbox_id bigint, user_id bigint, domain_id bigint);
+INSERT INTO gmp_acc(kind, mailbox_id) VALUES
+  ('global', mk_account('gmp-global')),
+  ('scoped', mk_account('gmp-scoped'));
+UPDATE gmp_acc a SET user_id = m.user_id, domain_id = m.domain_id
+  FROM mailboxes m WHERE m.id = a.mailbox_id;
+
+-- Give global admin an org-wide role with roles.manage + auditor permissions.
+CREATE TEMP TABLE gmp_global_role AS
+  WITH r AS (
+    INSERT INTO admin_role_groups(name, permissions)
+    VALUES ('gmp-global-role', ARRAY['roles.manage','audit.read','reports.read','identity.write'])
+    RETURNING id
+  ) SELECT id FROM r;
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by)
+  SELECT user_id, (SELECT id FROM gmp_global_role), user_id FROM gmp_acc WHERE kind = 'global';
+
+-- Give scoped admin a domain-scoped role with the same permissions.
+CREATE TEMP TABLE gmp_scoped_role AS
+  WITH r AS (
+    INSERT INTO admin_role_groups(name, permissions, domain_scope)
+    SELECT 'gmp-scoped-role', ARRAY['roles.manage','audit.read','reports.read','identity.write'], domain_id
+      FROM gmp_acc WHERE kind = 'scoped'
+    RETURNING id
+  ) SELECT id FROM r;
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by)
+  SELECT user_id, (SELECT id FROM gmp_scoped_role), user_id FROM gmp_acc WHERE kind = 'scoped';
+
+-- Seed one SAML SP registration and one OIDC provider config with a large (>2^53) integer.
+INSERT INTO saml_sp_registrations(
+  idp_entity_id, idp_sso_url, idp_cert_enc, sp_entity_id, sp_acs_url, group_mappings, enabled
+) VALUES (
+  'https://idp.gmp.test/meta', 'https://idp.gmp.test/sso', 'cert', 'https://sp.gmp.test',
+  'https://sp.gmp.test/acs', '[]'::jsonb, TRUE
+);
+INSERT INTO system_config(key, value, encrypted, description)
+VALUES (
+  'oidc_provider_gmptest_config',
+  '{"name":"gmptest","tenant_numeric_id":9007199254740993,"group_mappings":[]}'::jsonb,
+  FALSE,
+  'test oidc provider'
+);
+
+-- 1. Unknown SAML IdP answers 404 (not 204) and does not update grant authority.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/unknown',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '404',
+  'unknown SAML IdP returns 404 instead of 204 (#180)'
+);
+
+SELECT is(
+  (SELECT (value->'auditor'->>'authorized_by') FROM system_config WHERE key = 'sso_admin_role_grant_authority'),
+  NULL,
+  'failed unknown SAML IdP update leaves seeded legacy authorized_by unchanged'
+);
+
+-- 2. Valid SAML update with non-role mapping succeeds without roles.manage.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"eng","distribution_group_id":5}]',
+    ARRAY['identity.write']
+  )->>'status',
+  '204',
+  'SAML non-role mapping succeeds without roles.manage'
+);
+
+SELECT is(
+  (SELECT group_mappings->0->>'idp_group' FROM saml_sp_registrations WHERE idp_entity_id = 'https://idp.gmp.test/meta'),
+  'eng',
+  'SAML group_mappings persisted'
+);
+
+-- 3. Role mapping without roles.manage is 403.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['audit.read','reports.read','identity.write']
+  )->>'status',
+  '403',
+  'mapping an admin_role without roles.manage is 403'
+);
+
+-- 4. Multiple unknown role labels report the lexicographically first label deterministically.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"z","admin_role":"z_unknown"},{"idp_group":"a","admin_role":"a_unknown"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'detail',
+  'unknown admin role label: a_unknown',
+  'unknown role labels are validated in deterministic sorted order (#180)'
+);
+
+-- 5. Rule A: cannot map a role granting permissions actor does not hold (read_only needs users.read etc.).
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"ro","admin_role":"read_only"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '403',
+  'Rule A refuses mapping a role with unheld permissions'
+);
+
+-- 6. Scope confinement: domain-scoped admin cannot map org-wide auditor role.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'scoped'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '403',
+  'domain-scoped admin cannot map org-wide admin_role'
+);
+
+-- 7. Authorized SAML role mapping succeeds and replaces legacy authorized_by:null with actor id.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '204',
+  'authorized SAML role mapping returns 204'
+);
+
+SELECT is(
+  (SELECT (value->'auditor'->>'authorized_by')::bigint FROM system_config WHERE key = 'sso_admin_role_grant_authority'),
+  (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+  'sso_admin_role_grant_authority refreshes auditor entry with actor id (replacing legacy null)'
+);
+
+-- 8. OIDC update preserves existing config fields including >2^53 integers without float64 precision loss.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'oidc',
+    'gmptest',
+    '[{"idp_group":"ops","department_id":9007199254740995}]',
+    ARRAY['identity.write']
+  )->>'status',
+  '204',
+  'OIDC update returns 204'
+);
+
+SELECT is(
+  (SELECT (value->>'tenant_numeric_id') || ':' || (value->'group_mappings'->0->>'department_id')
+     FROM system_config WHERE key = 'oidc_provider_gmptest_config'),
+  '9007199254740993:9007199254740995',
+  'OIDC jsonb merge preserves >2^53 integers without float64 precision loss (#180)'
+);
+
+-- 9. Missing OIDC provider returns 404.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'oidc',
+    'does-not-exist',
+    '[{"idp_group":"ops"}]',
+    ARRAY['identity.write']
+  )->>'status',
+  '404',
+  'unknown OIDC provider returns 404'
+);
+
+-- 10. Invalid provider type returns 400.
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'ldap',
+    'x',
+    '[{"idp_group":"ops"}]',
+    ARRAY['identity.write']
+  )->>'status',
+  '400',
+  'invalid provider type returns 400'
+);
+
+-- 11. Defensive non-object ('null'::jsonb) sso_admin_role_grant_authority recovers cleanly.
+UPDATE system_config SET value = 'null'::jsonb WHERE key = 'sso_admin_role_grant_authority';
+SELECT is(
+  rust_admin_group_mappings_put(
+    (SELECT user_id FROM gmp_acc WHERE kind = 'global'),
+    'saml',
+    'https://idp.gmp.test/meta',
+    '[{"idp_group":"auditors","admin_role":"auditor"}]',
+    ARRAY['roles.manage','audit.read','reports.read','identity.write']
+  )->>'status',
+  '204',
+  'authorized SAML role mapping recovers when sso_admin_role_grant_authority holds JSON null (#180)'
+);
+
+SELECT is(
+  (SELECT jsonb_typeof(value) || ':' || (value->'auditor'->>'authorized_by')
+     FROM system_config WHERE key = 'sso_admin_role_grant_authority'),
+  'object:' || (SELECT user_id::text FROM gmp_acc WHERE kind = 'global'),
+  'non-object sso_admin_role_grant_authority is coerced to an object with actor id (#180)'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

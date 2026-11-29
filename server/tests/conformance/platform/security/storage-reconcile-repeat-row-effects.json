@@ -1,0 +1,47 @@
+{
+  "case": "repeat-row-effects",
+  "effects": [
+    {
+      "after": [
+        {
+          "blobs": [
+            {
+              "ref": "mailblobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 4,
+              "type": "text/plain"
+            }
+          ],
+          "scans": [
+            {
+              "id": 9601,
+              "reimported": 0,
+              "status": "completed"
+            }
+          ]
+        }
+      ],
+      "before": [
+        {
+          "blobs": [
+            {
+              "ref": "mailblobs/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "size": 4,
+              "type": "text/plain"
+            }
+          ],
+          "scans": [
+            {
+              "id": 9601,
+              "reimported": 1,
+              "status": "completed"
+            }
+          ]
+        }
+      ],
+      "table": "storage-reconcile"
+    }
+  ],
+  "format": 1
+}

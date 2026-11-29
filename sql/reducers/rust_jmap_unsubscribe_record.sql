@@ -19,6 +19,7 @@ BEGIN
     END IF;
   END IF;
 
+  -- #310: core tier so unsubscribe audit rows are not dropped at default lean audit level.
   PERFORM public.audit_write(
     p_user_id,
     'unsubscribe_newsletter',
@@ -28,7 +29,7 @@ BEGIN
     NULL,
     NULL,
     'List-Unsubscribe POST',
-    'routine'
+    'core'
   );
   v_count := 1;
 

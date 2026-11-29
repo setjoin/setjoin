@@ -31,7 +31,7 @@ pub mod monitor;
 pub mod setup;
 pub mod terms;
 
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct Probe {
     inner: PlatformRoute<setjoin_gateway::jmap::jwks::Jwks>,
@@ -761,7 +761,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
             if let Some(body) = expected["observation"]["response"]["body"].as_str() {
                 let body = if matches!(action, "sod-get" | "sod-set") {
                     b::sod_canonical(body)
@@ -792,7 +792,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
             normalize_storage_v289_effects(action, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");

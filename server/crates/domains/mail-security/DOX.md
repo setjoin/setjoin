@@ -44,10 +44,9 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `quarantine`
 
-- Both list handlers scan `timestamptz` into Go strings, which pgx cannot do in binary
-  format, so every row fails its `Scan` and is skipped: Go always answers `{"items":null}`
-  when the query runs. Rust still runs the query (`read_iterated`, Go's `Rows.Err`
-  blindness) so a database error keeps its 500; the response is the constant document.
+- Both list handlers format timestamps and nullable columns in SQL and return populated
+  `{"items":[...]}` arrays ordered by `quarantined_at DESC, id DESC` (#230; frozen Go's
+  pgx scan failure returned `{"items":null}`; negative user `offset` is clamped to 0).
 - `GET /quarantine/count` and `/admin/quarantine/stats` ignore scan errors (a failed read
   counts 0); stats renders sorted keys. Preview renders `fromAddr,html,quarantinedAt,subject`
   (UTC, seconds) and answers 404 for no row or any read error.
@@ -55,10 +54,11 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   receipted, ownership in the reducer's UPDATE WHERE): one transaction where Go commits the
   UPDATE and its follow-up separately (reviewed divergence record, fault-only). User release
   and admin release are identical in effect (`release_quarantine_tags`, one `tag:{mailbox}`
-  push). User reject soft-deletes; admin reject hard-deletes with the error swallowed, and
-  the quarantine row stays. Reject of an already-rejected row succeeds again (Go's WHERE only
-  excludes released rows). Statuses: user 403 "not found or already released|processed",
-  admin 404 "not found or already processed", bad id 400 "invalid id".
+  push). User reject enforces `rejected_at IS NULL` (already-rejected rows answer 403, #230)
+  and soft-deletes; admin reject hard-deletes and propagates DB errors (#230; a missing
+  message is a 0-row no-op, and the quarantine row stays). Statuses: user 403 "not found or
+  already released|processed", admin 404 "not found or already processed", bad id 400
+  "invalid id".
 - The planted `no-tenant-filter` family mutant is observational, as Platform's: it seeds an
   extra foreign row that an unfiltered query would surface and requires the golden to fail.
 
@@ -102,10 +102,11 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   BZ006/300/301/302/303/304 through the reducer problem projection (`WriteProblem`
   instance, `Content-Language`); reducer jsonb is written verbatim (no newline) with
   `ETag: "<generation>"`.
-- Go quirks mirrored: `WriteHeader(200)` before `Encode` leaves the type sniffed
-  (`text/plain; charset=utf-8`) for senders PUT, never-block and external PUT; the dashboard
-  scans several aggregates with ignored errors; `warn_color` NULL fails the whole domain
-  scan; `user_spam_model` disable of a missing user is Go's 500 (FK).
+- Post-Go fixes (#234): `PUT /settings/senders` (flag OFF), `POST /settings/senders/never-block`,
+  and `PUT /settings/external-sender` now serve `application/json` instead of sniffed `text/plain`;
+  `POST /report` runs in a mailbox-scoped transaction so it succeeds under `setjoin_app` FORCE RLS.
+  Remaining mirrored dashboard quirks: aggregates ignore errors; `warn_color` NULL fails the domain
+  scan; `user_spam_model` disable of a missing user is 500 (FK).
 - Divergences (`divergences.json`): a spam report emits `spam_train` where Go
   enqueues in process (the oracle asserts the notification and removes it from the golden);
   never-block and the report audit+lookup are atomic.
@@ -176,16 +177,19 @@ Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #32
   audited `console.denied`). Failed reads mirror Go's ignored errors: live counts zero, a missing
   scoped domain answers the empty document, empty lists are `null` (`byDomain`, `failures`, `days`)
   except the auth log (`[]`) and trend for a vanished scoped domain (`{"days":[]}`).
-- `live` counts rows whose `end_time` equals today's UTC midnight, but Go's recorder writes
-  `end_time` = tomorrow's midnight, so only rows that closed at midnight are seen (frozen-Go bug,
-  mirrored). Per-domain `policy` is `domains.dmarc_policy`, `""` for an unknown domain.
+- `live` filters today's active UTC window (`begin_time < tomorrow 00:00Z AND end_time > today 00:00Z`, #245),
+  so rows written by `RecordDMARCResult` (`end_time` = tomorrow's midnight) are counted. Per-domain `policy` is `domains.dmarc_policy`, `""` for an unknown domain.
 - `failures`: `ParseLimitOffset(100,200)`; a scoped admin adds `mb.domain_id`; any read or scan
   error is `WriteProblemStatus` 500 "database error". `trend`: 30 days, scoped by domain name.
-- `auth-log`: filters bind as Go's (provider/event `all` = none, `since` is an interval text, email
-  `ILIKE`); `limit` and `since` bind as text, so a bad value fails at Bind; pgx surfaces that through
-  `Rows.Err`, which Go ignores, so the answer is `[]` 200 (a pool failure is Go's 500 "query
-  failed"). A NULL email fails Go's `Scan` into a string; pgx then closes the rows, so the list ends before that row.
+- `auth-log`: validates `limit` (`1..=10000`) and `since` (PostgreSQL interval) returning `400`
+  on bad input, handles NULL `email` safely (`""`) without truncating rows, and propagates
+  DB/scan errors as `500` instead of silently returning `200 []` (#245).
+- `dmarc-report` (`bins/gateway/src/dmarc_report.rs`): gzip-compresses and base64-encodes the
+  `dmarc.xml.gz` attachment, resolves real `source_ip` from `message_trace` when present, emits
+  per-row/per-outcome `<record>` blocks with accurate `dkim`/`spf` results, and orders org-name
+  lookup deterministically (`ORDER BY end_time DESC, id DESC LIMIT 1`, #245).
 - Oracle dates are run-relative: `mailsec_oracle::dmarc::mask_days` renders `"<today-N>"`.
+  Post-parity fixes (#245) are SHA-256-pinned in `tests/conformance/{mail-security,drain}/divergences.json`.
 
 ## Security fix: quarantine domain scope (#448, #511)
 

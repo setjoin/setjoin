@@ -729,6 +729,9 @@ async fn run_inner(
             if slice == "quarantine" {
                 quarantine::normalize_wave27_expected(action, label, &mut expected);
             }
+            if slice == "spam" {
+                spam::normalize_wave3c_expected(action, &mut expected);
+            }
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
             }

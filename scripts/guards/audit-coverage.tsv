@@ -127,6 +127,8 @@ calendar_import_ics.sql	calendar_import_ics	EXEMPT	-	calendar user-content flow;
 calendar_itip.sql	calendar_process_itip_cancel	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 calendar_itip.sql	calendar_process_itip_reply	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 calendar_itip.sql	calendar_send_invite	READ_ONLY	-	pure read path (guard re-derives no DML)
+calendar_subscriptions.sql	calendar_subscription_create	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
+calendar_subscriptions.sql	calendar_subscription_delete	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 calendar_subscription_refresh.sql	calendar_subscription_refresh	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 scheduled_action_enqueue.sql	cancel_scheduled_action	EXEMPT	-	user-content mutation outside the frozen WP3 MUST classes; ownership-scoped, not an authority transition
 chat_access_audit.sql	chat_access_audit	EXEMPT	-	chat content/session flow; membership/role authority lives in the extracted audited member/channel reducers
@@ -917,6 +919,7 @@ rules_apply_retroactive.sql	rules_apply_retroactive	EXEMPT	-	user-content mutati
 scheduled_actions_dispatch.sql	run_scheduled_action	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_device_checkin.sql	rust_device_checkin	EXEMPT	-	device telemetry and heartbeat; frozen Go writes no admin audit or notification
 rust_device_enroll_transition.sql	rust_device_enroll_transition	EXEMPT	-	delegates to device_enroll_transition (MUST/core), which writes the lifecycle audit and notifies on revocation
+rust_device_enroll_transition.sql	rust_device_enroll_transition_admin	EXEMPT	-	callee-backed admin wrapper delegating to rust_device_enroll_transition -> device_enroll_transition (MUST/core)
 rust_device_secret_reseal.sql	rust_device_secret_reseal	EXEMPT	-	credential storage maintenance; re-seals the same device secret without a lifecycle transition or notification
 rust_admin_app_password_revoke.sql	rust_admin_app_password_revoke	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_admin_department_assign_user.sql	rust_admin_department_assign_user	EXEMPT	-	admin directory/department assignment; outside the frozen WP3 MUST classes (frozen Go parity)
@@ -956,8 +959,6 @@ rust_ca_policy.sql	rust_ca_policy_save	EXEMPT	-	callee-backed wrapper delegating
 rust_ca_policy_reach.sql	rust_ca_policy_scope_reach	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_ca_policy_reach.sql	rust_ca_priority_floor	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_ca_policy_reach.sql	rust_ca_priority_ok	READ_ONLY	-	pure read path (guard re-derives no DML)
-rust_calendar_subscribe.sql	rust_calendar_subscribe	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
-rust_calendar_unsubscribe.sql	rust_calendar_unsubscribe	EXEMPT	-	calendar user-content flow; outside the frozen WP3 authority classes
 rust_compliance_audit_policy_set.sql	rust_compliance_audit_policy_set	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_compliance_case_close.sql	rust_compliance_case_close	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_compliance_chat_command.sql	rust_compliance_chat_command	MUST	core	lifecycle/authority transition (WP3 core class)
@@ -1044,7 +1045,9 @@ rust_identity_webauthn_fence.sql	rust_identity_webauthn_fence	READ_ONLY	-	pure r
 rust_identity_webauthn_finish.sql	rust_identity_webauthn_finish	EXEMPT	-	auth/MFA self-service flow mirrored from Go authserver; writes directly to admin_audit_log without audit_write()
 rust_identity_webauthn_login_claim.sql	rust_identity_webauthn_login_claim	EXEMPT	-	auth/MFA passkey login replay protection and counter update mechanics
 rust_identity_webauthn_registration_read.sql	rust_identity_webauthn_registration_read	READ_ONLY	-	pure read path (guard re-derives no DML)
+rust_identity_webauthn_replays_prune.sql	rust_identity_webauthn_replays_prune	MUST	core	worker retention prune for webauthn_login_replays emits core audit via audit_write() when rows are deleted (#299)
 rust_identity_webauthn_revoke.sql	rust_identity_webauthn_revoke	EXEMPT	-	auth/MFA self-service flow mirrored from Go authserver; writes directly to admin_audit_log without audit_write()
+rust_identity_webpush_register.sql	rust_identity_webpush_register	EXEMPT	-	idempotent WebPush delivery subscription registration; high-frequency self-service device push endpoint (#277)
 rust_mailsec_dlp.sql	rust_mailsec_dlp_patterns_replace	EXEMPT	-	mail-security DLP pattern configuration; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_mailsec_threat.sql	rust_mailsec_ip_rule_create	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_mailsec_threat.sql	rust_mailsec_ip_rule_delete	MUST	core	lifecycle/authority transition (WP3 core class)
@@ -1066,6 +1069,7 @@ rust_mdm_policy_delete.sql	rust_mdm_policy_delete	EXEMPT	-	MDM policy configurat
 rust_mdm_policy_reorder.sql	rust_mdm_policy_reorder	EXEMPT	-	MDM policy priority reorder; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_migration_apply_aux_object.sql	rust_migration_apply_aux_object	EXEMPT	-	upgrade-program mechanics delegating to migration_aux_object_begin/complete and jmap/calendar importers (EXEMPT)
 rust_offline_command.sql	rust_offline_command	MUST	core	lifecycle/authority transition (WP3 core class)
+rust_offline_command.sql	rust_offline_command_admin	EXEMPT	-	callee-backed admin wrapper delegating to rust_offline_command (MUST/core)
 rust_offline_device_prefs.sql	rust_offline_device_set_preferences	EXEMPT	-	callee-backed wrapper delegating to offline_device_set_preferences (MUST/routine, audited there)
 rust_offline_devices_pending.sql	rust_offline_devices_pending	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_platform_sod_mode_set.sql	rust_platform_sod_mode_set	MUST	core	lifecycle/authority transition (WP3 core class)

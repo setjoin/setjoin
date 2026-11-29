@@ -406,9 +406,13 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         let recording = oracle.is_some();
         if recording && mutant{return Err("cannot record mutant".into())}
         let routes = if recording { RouteTable::proxy_all() } else {
-            let commands = Arc::new(JmapCommands { services: None, worker: None,
+            let commands = Arc::new(JmapCommands {
+                services: None,
+                worker: Some(common::patient_exec(db.worker_dsn(), 4)?),
                 exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-                keys: common::recovery_keys(), issuer: "mailserver".into(), denylist: None,
+                keys: common::recovery_keys(),
+                issuer: "mailserver".into(),
+                denylist: None,
             });
             let ws = WebSocketRoute::new(commands.clone(), db.direct.clone());
             let registry = ws.registry.clone();
@@ -624,11 +628,14 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
                     let patch=if index==2 {json!({"keywords/$seen":false})} else {json!({"keywords":{"$seen":true}})};
                     let script=json!({"@type":"Request","id":format!("write-{index}"),"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/set",{"accountId":account.mailbox.to_string(),"update":{account.two_labels.to_string():patch}},"set"]]});
                     socket.send(Message::Text(script.to_string().into())).await?;
-                    let (mut response,mut pushed)=(false,index!=0);
+                    let (mut response,mut pushed)=(false,index==1);
                     while !response||!pushed {
-                        let mut frame=tokio::time::timeout(Duration::from_secs(10),socket.next()).await?.ok_or("write response/push missing")??.into_text()?.to_string();
-                        let v:Value=serde_json::from_str(&frame)?;
+                        let msg=tokio::time::timeout(Duration::from_secs(10),socket.next()).await?.ok_or("write response/push missing")??;
+                        if matches!(msg, Message::Ping(_)) { let _ = socket.flush().await; continue; }
+                        let mut frame=msg.into_text()?.to_string();
+                        let v:Value=serde_json::from_str(&frame).map_err(|e| format!("write-repeat index={index} non-JSON frame={frame:?}: {e}"))?;
                         frame=frame.replace(&format!("\"updated\":[{}]",account.two_labels),"\"updated\":[\"<two-labels>\"]");
+                        frame=frame.replace(&format!("\"updated\":{{\"{}\":null}}",account.two_labels),"\"updated\":{\"<two-labels>\":null}");
                         response|=v["@type"]=="Response";pushed|=v["@type"]=="StateChange";
                         for (id,name) in [(account.mailbox,"<mailbox>"),(account.two_labels,"<two-labels>")] {frame=frame.replace(&format!("\"{id}\""),&format!("\"{name}\""));}
                         if let Some(start)=frame.find("\"sessionState\":\"").map(|at|at+16) {let end=start+frame[start..].find('"').ok_or("session end")?;if let Some(dash)=frame[start..end].rfind('-') {frame.replace_range(start+dash+1..end,"<timestamp>");}}

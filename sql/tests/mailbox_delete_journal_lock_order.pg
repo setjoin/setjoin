@@ -179,22 +179,22 @@ ROLLBACK TO SAVEPOINT lock_email_upd;
 RELEASE SAVEPOINT lock_email_upd;
 SELECT ok(:'locked_email_upd'::boolean, 'jmap_email_set_update holds RowShareLock on mailboxes under setjoin_app');
 
--- (f) rust_calendar_subscribe + rust_calendar_unsubscribe under setjoin_app hold RowShareLock on mailboxes
+-- (f) calendar_subscription_create + calendar_subscription_delete under setjoin_app hold RowShareLock on mailboxes
 SAVEPOINT lock_cal_sub;
 SELECT set_config('app.current_mailbox_id', '9483', true);
 SELECT set_config('app.current_user_id', '8483', true);
 SET LOCAL ROLE setjoin_app;
-SELECT sub_id AS new_sub_id FROM rust_calendar_subscribe(9483, 8483, 'Feed 481', 'https://example.test/feed.ics') \gset
+SELECT sub_id AS new_sub_id FROM calendar_subscription_create(9483, 8483, 'Feed 481', 'https://example.test/feed.ics') \gset
 SELECT EXISTS (
   SELECT 1 FROM pg_locks WHERE pid = pg_backend_pid() AND granted
     AND locktype = 'relation' AND relation = 'mailboxes'::regclass AND mode = 'RowShareLock'
 ) AS locked_sub \gset
-SELECT rust_calendar_unsubscribe(9483, 8483, :new_sub_id::bigint) AS unsub_rows \gset
+SELECT calendar_subscription_delete(9483, 8483, :new_sub_id::bigint) AS unsub_rows \gset
 RESET ROLE;
 ROLLBACK TO SAVEPOINT lock_cal_sub;
 RELEASE SAVEPOINT lock_cal_sub;
-SELECT ok(:'locked_sub'::boolean, 'rust_calendar_subscribe holds RowShareLock on mailboxes under setjoin_app');
-SELECT is(:unsub_rows::bigint, 1::bigint, 'rust_calendar_unsubscribe deletes owned subscription calendar under setjoin_app');
+SELECT ok(:'locked_sub'::boolean, 'calendar_subscription_create holds RowShareLock on mailboxes under setjoin_app');
+SELECT is(:unsub_rows::bigint, 1::bigint, 'calendar_subscription_delete deletes owned subscription calendar under setjoin_app');
 
 -- (g) Non-owner task_lists FORCE RLS 0-row tolerance under setjoin_app:
 --     User B (8483, mailbox 9483) updates AND destroys their task living in A's shared task list.
@@ -332,11 +332,11 @@ SELECT ok(
 );
 
 SELECT ok(
-  position('ORDER BY id FOR KEY SHARE' IN pg_get_functiondef('rust_calendar_unsubscribe(bigint,bigint,bigint)'::regprocedure))
-  < position('FOR UPDATE' IN pg_get_functiondef('rust_calendar_unsubscribe(bigint,bigint,bigint)'::regprocedure))
-  AND position('FOR UPDATE' IN pg_get_functiondef('rust_calendar_unsubscribe(bigint,bigint,bigint)'::regprocedure))
-  < position('DELETE FROM calendars' IN pg_get_functiondef('rust_calendar_unsubscribe(bigint,bigint,bigint)'::regprocedure)),
-  'rust_calendar_unsubscribe orders mailboxes -> calendars FOR UPDATE -> DELETE'
+  position('ORDER BY id FOR KEY SHARE' IN pg_get_functiondef('calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure))
+  < position('FOR UPDATE' IN pg_get_functiondef('calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure))
+  AND position('FOR UPDATE' IN pg_get_functiondef('calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure))
+  < position('DELETE FROM calendars' IN pg_get_functiondef('calendar_subscription_delete(bigint,bigint,bigint)'::regprocedure)),
+  'calendar_subscription_delete orders mailboxes -> calendars FOR UPDATE -> DELETE'
 );
 
 SELECT ok(

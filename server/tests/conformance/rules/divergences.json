@@ -35,7 +35,7 @@
     "issue": "#267",
     "reviewed": true,
     "reviewer": "wave4c (#267)",
-    "reason": "Issue #267: rule_templates and rule_template_visibility are now part of the active schema (V301__rule_templates.sql with expression UNIQUE INDEX and FORCE RLS), so template routes succeed instead of failing with missing-relation errors."
+    "reason": "Issue #267: rule_templates and rule_template_visibility are now part of the active schema (V304__rule_templates.sql with expression UNIQUE INDEX and FORCE RLS), so template routes succeed instead of failing with missing-relation errors."
   },
   {
     "id": "D-267-2",

@@ -265,3 +265,8 @@ fault!(
     "foreign",
     "no-tenant-filter"
 );
+
+#[tokio::test]
+async fn mdm_devices_filters_status_platform_and_user() -> Result<(), common::BoxError> {
+    devices_oracle::mdm_devices_filters_query().await
+}

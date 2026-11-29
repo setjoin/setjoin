@@ -33,6 +33,7 @@ pub(super) struct Input {
     pub email: String,
     pub ids: Option<Vec<String>>,
     pub create: Option<String>,
+    pub on_success_update_email: Option<String>,
     pub filter: Option<String>,
     pub position: i64,
     pub limit: i64,
@@ -117,6 +118,9 @@ pub(super) fn decode(method: &str, raw: &str) -> Result<Input, Failure> {
                 }
             }
             "create" if method == "EmailSubmission/set" => input.create = Some(raw.into()),
+            "onsuccessupdateemail" if method == "EmailSubmission/set" => {
+                input.on_success_update_email = (raw != "null").then(|| raw.to_owned())
+            }
             "filter" if method == "EmailSubmission/query" => {
                 input.filter = (raw != "null").then(|| raw.to_owned())
             }

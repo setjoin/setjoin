@@ -46,7 +46,7 @@ exceeded the caps); `personal_create`/`apply` answer `Committed("cap")` when ful
 
 Both template tables (`rule_templates` and `rule_template_visibility`, with
 expression unique index and `FORCE RLS` on `rule_template_visibility`) are part
-of the active schema (`V301__rule_templates.sql`, #267) and all template SQL
+of the active schema (`V304__rule_templates.sql`, #267) and all template SQL
 contracts are verified in `SQL_CONTRACTS`.
 
 Template reads and writes use the request credential after live console/pipeline

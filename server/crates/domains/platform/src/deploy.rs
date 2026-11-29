@@ -213,6 +213,49 @@ pub fn validate(nodes: &[Node]) -> Result<(), &'static str> {
     }
     Ok(())
 }
+/// Strip optional SSH `:port` (and IPv6 brackets) to yield a valid PostgreSQL host (#323).
+pub fn host_only(host: &str) -> &str {
+    let bare = match host.rsplit_once(':') {
+        Some((name, _)) if name.ends_with(']') || !name.contains(':') => name,
+        _ => host,
+    };
+    bare.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(bare)
+}
+
+/// Sanitize arbitrary SSH output bytes to valid UTF-8 without NULs so PostgreSQL
+/// `convert_from(..., 'UTF8')` persists failed steps reliably (#323).
+fn sanitize_pg_utf8(bytes: &[u8]) -> Vec<u8> {
+    String::from_utf8_lossy(bytes).replace('\0', "").into_bytes()
+}
+
+/// Validate `psql` replication/recovery verification output (#323).
+fn verify_output(kind: commands::VerifyKind, output: &[u8]) -> Result<(), String> {
+    let text = String::from_utf8_lossy(output);
+    let stdout = text.split("\n[stderr]\n").next().unwrap_or("");
+    match kind {
+        commands::VerifyKind::None => Ok(()),
+        commands::VerifyKind::PrimaryReplication => {
+            if stdout.contains("(0 rows)") || !stdout.to_ascii_lowercase().contains("streaming") {
+                Err("no active streaming replicas reported by pg_stat_replication".into())
+            } else {
+                Ok(())
+            }
+        }
+        commands::VerifyKind::StandbyRecovery => {
+            let in_recovery = stdout
+                .lines()
+                .any(|line| matches!(line.trim(), "t" | "true"));
+            if in_recovery {
+                Ok(())
+            } else {
+                Err("standby node is not in recovery (pg_is_in_recovery != true)".into())
+            }
+        }
+    }
+}
+
 /// POSIX shell single-quoting. Strings made only of shell-safe characters stay as they are, so
 /// every ordinary command keeps its reviewed bytes.
 pub(crate) fn sh_quote(text: &str) -> String {
@@ -545,8 +588,14 @@ impl Inner {
     }
     async fn persist(&self, step: &Step, user: &UserPrincipal, nodes: &[Node]) {
         let secret = secrets(nodes);
-        let output = redact(step.output.as_bytes(), &secret);
-        let error = redact(&step.error.0, &secret);
+        let output = sanitize_pg_utf8(&redact(step.output.as_bytes(), &secret));
+        let error = sanitize_pg_utf8(&redact(&step.error.0, &secret));
+        // #323: deployment_steps CHECK permits ('pending','running','done','failed'); map "ok" -> "done".
+        let db_status = if step.status == "ok" {
+            "done"
+        } else {
+            step.status.as_str()
+        };
         let mut operation = [0; 16];
         if getrandom::getrandom(&mut operation).is_err() {
             return;
@@ -564,7 +613,7 @@ impl Inner {
                 &env,
                 crate::deadline(),
                 &crate::sql::DEPLOY_STEP_UPSERT,
-                &[&step.name, &step.status, &output, &error],
+                &[&step.name, &db_status, &output, &error],
                 Some(crate::command("deployment_step_upsert")),
                 |_| Ok(()),
             )
@@ -597,7 +646,20 @@ impl Inner {
                     )
                     .await
                     {
-                        Ok(_) => {}
+                        Ok(output) => {
+                            if let Err(error) = verify_output(job.verify, &output) {
+                                let mut extra = secrets(&nodes);
+                                extra.extend(job.secrets);
+                                let error = redact(error.as_bytes(), &extra);
+                                let output = redact(&output, &extra);
+                                let mut detail = job.prefix.into_bytes();
+                                detail.extend(error);
+                                detail.extend_from_slice(job.divider.as_bytes());
+                                detail.extend(output);
+                                detail.extend_from_slice(job.suffix.as_bytes());
+                                return Err(detail);
+                            }
+                        }
                         Err((error, output)) => {
                             let mut extra = secrets(&nodes);
                             extra.extend(job.secrets);
@@ -713,16 +775,42 @@ mod secfix11_tests {
         assert!(commands::build(2, &hostile, &config).is_err());
         let nodes = vec![
             node("[::1]:2222", "primary"),
-            node("10.0.0.2", "standby"),
-            node("10.0.0.3", "standby"),
+            node("10.0.0.2:2222", "standby"),
+            node("10.0.0.3:2222", "standby"),
         ];
         let jobs = commands::build(2, &nodes, &config).expect("replication commands");
         assert!(
             jobs.iter()
-                .any(|j| j.command.contains("pg_basebackup -h '[::1]:2222' ")),
+                .any(|j| j.command.contains("pg_basebackup -h ::1 ")),
+            "SSH port and IPv6 brackets must be stripped for PostgreSQL -h"
+        );
+        assert!(
+            jobs.iter()
+                .any(|j| j.command.contains("primary_conninfo = host=::1 port=5432")),
+            "SSH port and IPv6 brackets must be stripped for primary_conninfo"
+        );
+        assert!(
+            jobs.iter().all(|j| j.credentials == j.node),
+            "standby commands must use each standby node's own credentials"
+        );
+        let stage4 = commands::build(4, &nodes, &config).expect("seaweedfs commands");
+        assert!(
+            stage4
+                .iter()
+                .any(|j| j.command.contains("'-master=[::1]:2222:9333'")),
             "the primary host must be one quoted shell word"
         );
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
         assert_eq!(sh_quote("10.0.0.1:22"), "10.0.0.1:22");
+        assert_eq!(host_only("10.0.0.1:2222"), "10.0.0.1");
+        assert_eq!(host_only("[::1]:2222"), "::1");
+        assert_eq!(host_only("[2001:db8::1]"), "2001:db8::1");
+        assert!(verify_output(commands::VerifyKind::PrimaryReplication, b"(0 rows)\n").is_err());
+        assert!(
+            verify_output(commands::VerifyKind::PrimaryReplication, b" replicator | streaming \n")
+                .is_ok()
+        );
+        assert!(verify_output(commands::VerifyKind::StandbyRecovery, b" f \n(1 row)\n").is_err());
+        assert!(verify_output(commands::VerifyKind::StandbyRecovery, b" t \n(1 row)\n").is_ok());
     }
 }

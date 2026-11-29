@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Third-party IMAP client (CPython imaplib) for the folder, copy/move, APPEND and
 IDLE commands (#345), run inside the owned interop image against the plaintext
-Rust socket. Prints one JSON object. argv: plain_port. Same Go-parity client
-patches as interop_client.py (the server advertises only IMAP4rev2)."""
+Rust socket. Prints one JSON object. argv: plain_port."""
 import imaplib
 import json
 import sys
 
-imaplib.AllowedVersions = ("IMAP4REV2", "IMAP4REV1", "IMAP4")
 imaplib.Commands["MOVE"] = ("SELECTED",)
 c = imaplib.IMAP4("127.0.0.1", int(sys.argv[1]))
 out = {}

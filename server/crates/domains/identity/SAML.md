@@ -21,15 +21,14 @@ Metadata may be inline XML or fetched from an HTTPS URL through the shared
 `rp::Http` external-I/O seam. Production transport retains the shared literal
 and post-DNS SSRF guard, ten-second bound, and disabled proxy/redirect behavior.
 Metadata selects the first Redirect endpoint, otherwise the first POST endpoint.
-The stored `idp_sso_url` and `sp_acs_url` are scanned but do not override the
-middleware, as in Go.
+Non-empty stored `idp_sso_url` and `sp_acs_url` are validated and honored over
+the metadata/default URLs (#315).
 
-Frozen Go's middleware paths do not match its registrations, so its ACS answered
-every POST with a 404 and never verified anything; its metadata route is still 404 here.
-The ACS is the one deliberate departure: since 2026-11-08 (#546, owner decision on
-#534) Rust implements a verified ACS, specified in [ACS.md](ACS.md). It is a new
-feature, not parity: nothing from the old 404 goldens is protection of any kind, and
-those goldens are pinned as divergences.
+Frozen Go's middleware paths did not match its registrations, so its ACS and
+metadata routes answered 404. Rust implements both a verified ACS (#546,
+[ACS.md](ACS.md)) and `GET/HEAD /auth/saml/{idp}/metadata` serving SAML 2.0
+`SPSSODescriptor` XML (`application/samlmetadata+xml`, `Cache-Control: no-store`,
+#315). Both divergences are hash-pinned in `identity-saml/divergences.json`.
 
 New XML dependencies are pinned to unmodified `bergshamra-dsig`/keys 0.11.1
 and `kryptering` 0.7.0, with default features disabled. The complete dependency
@@ -71,8 +70,8 @@ link). Issuer and the other request fields are unchanged.
 Shared link management: `identity_links::list` retains the verified session's
 `user_id` predicate, Go's authenticate-purpose filter/order/limit and timestamp
 encoding. It uses the explicit worker credential, as Go does, without accepting
-an HTTP-owned user. A scan failure returns 503; late row-iteration failure keeps
-Go's existing read semantics. Responses retain no-store and Go's map ordering.
+an HTTP-owned user. Any scan or row-iteration failure fails closed with 503 (#315).
+Responses retain no-store and Go's map ordering.
 
 SAML link begin reuses the RP's sealed `LinkFlow` with a separate `saml` kind
 and registration-derived provider key. Fresh AAL2, the exact access cookie,

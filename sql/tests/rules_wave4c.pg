@@ -12,7 +12,7 @@ SELECT user_id AS u_admin FROM mailboxes WHERE id = :mb_admin \gset
 SELECT user_id AS u_scoped, domain_id AS d_scoped FROM mailboxes WHERE id = :mb_scoped \gset
 SELECT user_id AS u_user FROM mailboxes WHERE id = :mb_user \gset
 
--- 1. V301 schema & expression unique index on (template_id, COALESCE(user_id, -1))
+-- 1. V304 schema & expression unique index on (template_id, COALESCE(user_id, -1))
 SELECT ok(to_regclass('public.rule_templates') IS NOT NULL, 'rule_templates exists in active schema');
 SELECT ok(to_regclass('public.rule_template_visibility') IS NOT NULL, 'rule_template_visibility exists in active schema');
 SELECT is((SELECT relforcerowsecurity FROM pg_class WHERE oid = 'public.rule_template_visibility'::regclass), true, 'rule_template_visibility has FORCE RLS');

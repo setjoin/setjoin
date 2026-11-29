@@ -20,6 +20,7 @@ const CRON_TASK_LOCK_PREFIX: &str = "cron-task:";
 #[derive(Clone)]
 pub struct WorkerDatabase {
     config: Config,
+    dsn: Option<Arc<str>>,
     audit_keys: Option<Arc<AuditKeys>>,
 }
 
@@ -50,8 +51,26 @@ impl WorkerDatabase {
     pub fn new(dsn: &str) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
             config: dsn.parse()?,
+            dsn: Some(Arc::from(dsn)),
             audit_keys: None,
         })
+    }
+
+    /// Build a [`crate::ScopedExecutor`] backed by this worker DSN so protocol
+    /// listeners can share `setjoin_authz::basic::verify` on the worker credential.
+    pub fn to_scoped_executor(
+        &self,
+        max_size: usize,
+    ) -> Result<crate::ScopedExecutor, crate::ConfigError> {
+        let dsn = self
+            .dsn
+            .as_deref()
+            .ok_or_else(|| crate::ConfigError("worker DSN unavailable".into()))?;
+        let mut exec = crate::ScopedExecutor::from_dsn(dsn, max_size)?;
+        if let Some(keys) = &self.audit_keys {
+            exec = exec.with_audit_keys(keys.encryption.clone(), keys.audit_hmac.clone());
+        }
+        Ok(exec)
     }
 
     /// Use the worker DSN when configured; otherwise retain Go's fallback.

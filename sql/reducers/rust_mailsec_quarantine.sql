@@ -49,6 +49,7 @@ BEGIN
  SELECT mailbox_id INTO v_lock_mb
    FROM quarantined_messages
   WHERE id = p_id AND released_at IS NULL
+    AND (p_admin OR rejected_at IS NULL)
     AND (CASE WHEN p_admin
          THEN admin_can_reach_perm(p_actor, (SELECT mb.user_id FROM mailboxes mb WHERE mb.id = quarantined_messages.mailbox_id), ARRAY['security.write'])
          ELSE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = p_actor) END);
@@ -57,6 +58,7 @@ BEGIN
  PERFORM 1 FROM mailboxes WHERE id = v_lock_mb FOR UPDATE;
  UPDATE quarantined_messages SET rejected_at = now(), rejected_by = p_actor
   WHERE id = p_id AND released_at IS NULL
+    AND (p_admin OR rejected_at IS NULL)
     AND (CASE WHEN p_admin
          THEN admin_can_reach_perm(p_actor, (SELECT mb.user_id FROM mailboxes mb WHERE mb.id = quarantined_messages.mailbox_id), ARRAY['security.write'])
          ELSE mailbox_id IN (SELECT id FROM mailboxes WHERE user_id = p_actor) END)
@@ -68,18 +70,15 @@ BEGIN
   WHERE m.id = v_message AND m.mailbox_id = v_mailbox AND mt.is_primary = TRUE
   LIMIT 1;
  IF p_admin THEN
-  -- Go's admin Reject ignores the DELETE's error and still answers "rejected".
-  BEGIN
-   DELETE FROM messages WHERE id = v_message AND mailbox_id = v_mailbox
-    RETURNING imap_uid, folder_id INTO v_imap_uid, v_folder_id;
-   IF FOUND THEN
-    v_state := notify_state_change(v_mailbox, NULL, v_message, 'destroyed');
-    IF v_state IS NOT NULL AND (v_imap_uid IS NOT NULL OR COALESCE(v_primary_tag, v_folder_id) IS NOT NULL) THEN
-     PERFORM append_email_change(v_mailbox, v_state, v_message, 'destroyed', COALESCE(v_primary_tag, v_folder_id), v_imap_uid);
-    END IF;
+  -- Missing message row is already a 0-row no-op; let real database errors propagate (#230).
+  DELETE FROM messages WHERE id = v_message AND mailbox_id = v_mailbox
+   RETURNING imap_uid, folder_id INTO v_imap_uid, v_folder_id;
+  IF FOUND THEN
+   v_state := notify_state_change(v_mailbox, NULL, v_message, 'destroyed');
+   IF v_state IS NOT NULL AND (v_imap_uid IS NOT NULL OR COALESCE(v_primary_tag, v_folder_id) IS NOT NULL) THEN
+    PERFORM append_email_change(v_mailbox, v_state, v_message, 'destroyed', COALESCE(v_primary_tag, v_folder_id), v_imap_uid);
    END IF;
-  EXCEPTION WHEN OTHERS THEN NULL;
-  END;
+  END IF;
  ELSE
   UPDATE messages SET is_deleted = TRUE WHERE id = v_message AND mailbox_id = v_mailbox
    RETURNING imap_uid, folder_id INTO v_imap_uid, v_folder_id;

@@ -54,14 +54,25 @@ pub enum DataError {
 }
 #[derive(Clone, Copy)]
 enum DotState {
+    /// Start of message or immediately after strict `<CRLF>`.
     Begin,
+    /// Immediately after a bare `<LF>` (not preceded by `<CR>`).
+    BeginBareLf,
+    /// Leading `.` after strict `<CRLF>` (or start of message).
     Dot,
+    /// Leading `.<CR>` after strict `<CRLF>` (or start of message).
     DotCr,
+    /// Leading `.` after a bare `<LF>`: cannot terminate DATA or dot-unstuff;
+    /// `<LF>.<LF>` and `<LF>.<CR><LF>` both reject with `DataError::BareLf`.
+    DotBareLf,
+    /// Leading `.<CR>` after a bare `<LF>`: rejects with `DataError::BareLf` on `<LF>`.
+    DotBareLfCr,
     Cr,
     Data,
 }
-/// Frozen Go strictDotReader + spooledRead. Notably a short unexpected EOF is
-/// accepted by Go's initial io.ReadFull branch; a spilled message tempfails.
+/// Strict RFC 5321 DATA dot-reader + spooled read. Only strict `<CRLF>.<CRLF>`
+/// (or leading `.<CRLF>`) terminates DATA; `<LF>.<LF>` and `<LF>.<CR><LF>`
+/// reject with `DataError::BareLf` to prevent SMTP smuggling (#271).
 pub async fn data<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     large: std::sync::Arc<tokio::sync::Semaphore>,
@@ -94,6 +105,21 @@ pub async fn data<R: AsyncBufRead + Unpin>(
                 DotState::Begin => match c {
                     b'.' => state = DotState::Dot,
                     b'\r' => state = DotState::Cr,
+                    // Bare LF never satisfies strict <CRLF> begin-of-line: enter BeginBareLf
+                    // so neither <LF>.<LF> nor <LF>.<CRLF> can smuggle a terminator.
+                    b'\n' => {
+                        state = DotState::BeginBareLf;
+                        emit(c);
+                    }
+                    _ => {
+                        state = DotState::Data;
+                        emit(c)
+                    }
+                },
+                DotState::BeginBareLf => match c {
+                    b'.' => state = DotState::DotBareLf,
+                    b'\r' => state = DotState::Cr,
+                    b'\n' => emit(c),
                     _ => {
                         state = DotState::Data;
                         emit(c)
@@ -108,6 +134,36 @@ pub async fn data<R: AsyncBufRead + Unpin>(
                     _ => {
                         state = DotState::Data;
                         emit(c)
+                    }
+                },
+                DotState::DotBareLf => match c {
+                    b'\r' => state = DotState::DotBareLfCr,
+                    b'\n' => {
+                        error = true;
+                        break;
+                    }
+                    // No dot-unstuffing after a bare LF: emit the literal '.' and next byte.
+                    _ => {
+                        emit(b'.');
+                        emit(c);
+                        state = DotState::Data;
+                    }
+                },
+                DotState::DotBareLfCr => match c {
+                    b'\n' => {
+                        error = true;
+                        break;
+                    }
+                    b'\r' => {
+                        emit(b'.');
+                        emit(b'\r');
+                        state = DotState::Cr;
+                    }
+                    _ => {
+                        emit(b'.');
+                        emit(b'\r');
+                        emit(c);
+                        state = DotState::Data;
                     }
                 },
                 DotState::DotCr | DotState::Cr => {
@@ -131,7 +187,7 @@ pub async fn data<R: AsyncBufRead + Unpin>(
                 DotState::Data => match c {
                     b'\r' => state = DotState::Cr,
                     b'\n' => {
-                        state = DotState::Begin;
+                        state = DotState::BeginBareLf;
                         emit(c)
                     }
                     _ => emit(c),

@@ -2,7 +2,10 @@ use crate::files::*;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use setjoin_release_format::{sha256, verify_artifact, Artifact, Manifest};
+use setjoin_release_format::{
+    sha256, validate_manifest_freshness, verify_artifact, Artifact, InstalledRelease, Manifest,
+    ReleaseTransition,
+};
 use std::{
     collections::BTreeSet,
     fs,
@@ -12,35 +15,87 @@ use std::{
 };
 
 pub fn verify_tree(store: &Path, id: &str, digest_value: &str) -> Result<Manifest> {
+    verify_tree_at(
+        store,
+        id,
+        digest_value,
+        Utc::now(),
+        None,
+        ReleaseTransition::Upgrade,
+    )
+}
+
+/// Verifies a staged release tree against both freshness (`published_at`/`expires_at`/`not_after`)
+/// and the currently installed managed release's version and `published_at` (anti-replay).
+/// Rollback paths (`stage::previous`, `recovery::activate`) do not go through this upgrade gate.
+pub fn verify_tree_for_upgrade(
+    store: &Path,
+    install_root: &Path,
+    id: &str,
+    digest_value: &str,
+) -> Result<Manifest> {
+    let installed_manifest = installed_current_manifest(install_root)?;
+    let installed = installed_manifest.as_ref().map(|m| InstalledRelease {
+        version: Some(m.version.as_str()),
+        published_at: Some(m.published_at.as_str()),
+    });
+    verify_tree_at(
+        store,
+        id,
+        digest_value,
+        Utc::now(),
+        installed.as_ref(),
+        ReleaseTransition::Upgrade,
+    )
+}
+
+fn installed_current_manifest(install_root: &Path) -> Result<Option<Manifest>> {
+    match fs::symlink_metadata(install_root.join("current")) {
+        Ok(_) => crate::migration::installed_manifest(install_root, "current"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn store_owner_ok(uid: u32) -> bool {
+    uid == 0 || (cfg!(test) && uid == unsafe { libc::geteuid() })
+}
+
+pub(crate) fn verify_tree_at(
+    store: &Path,
+    id: &str,
+    digest_value: &str,
+    now: DateTime<Utc>,
+    installed: Option<&InstalledRelease<'_>>,
+    transition: ReleaseTransition,
+) -> Result<Manifest> {
     ensure!(
         identifier(id) && digest(digest_value),
         "invalid release identity"
     );
     existing_dir(store)?;
     ensure!(
-        fs::symlink_metadata(store)?.uid() == 0,
+        store_owner_ok(fs::symlink_metadata(store)?.uid()),
         "release store owner must be root"
     );
     let dir = store.join(id);
     existing_dir(&dir)?;
     ensure!(
-        fs::symlink_metadata(&dir)?.uid() == 0,
+        store_owner_ok(fs::symlink_metadata(&dir)?.uid()),
         "release tree owner must be root"
     );
     let path = dir.join("manifest.json");
     let file = open(&path, false)?;
-    ensure!(file.metadata()?.uid() == 0, "manifest owner must be root");
+    ensure!(
+        store_owner_ok(file.metadata()?.uid()),
+        "manifest owner must be root"
+    );
     let m = Manifest::parse(&read(&path, 1 << 20, false)?)?;
     ensure!(
         m.release_id == id && sha256(&m.canonical()?) == digest_value,
         "canonical manifest identity differs"
     );
-    let now = Utc::now();
-    ensure!(
-        now >= DateTime::parse_from_rfc3339(&m.published_at)?
-            && now < DateTime::parse_from_rfc3339(&m.expires_at)?,
-        "release metadata is expired or not yet valid"
-    );
+    validate_manifest_freshness(&m, now, installed, transition)?;
     Ok(m)
 }
 fn target(a: &Artifact) -> Result<PathBuf> {
@@ -77,7 +132,7 @@ fn target(a: &Artifact) -> Result<PathBuf> {
     })
 }
 pub fn stage(store: &Path, root: &Path, id: &str, digest_value: &str) -> Result<PathBuf> {
-    let m = verify_tree(store, id, digest_value)?;
+    let m = verify_tree_for_upgrade(store, root, id, digest_value)?;
     let arch = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -977,5 +1032,145 @@ mod tests {
             );
             verify_installed(&mdir, managed_id, &dig).expect("setjoind verify_installed passes");
         }
+    }
+
+    #[test]
+    fn verify_tree_for_upgrade_enforces_not_after_and_anti_replay_while_rollback_stays_allowed() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let store = tmp.path().join("store");
+        let root = tmp.path().join("install");
+        fs::create_dir_all(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let doc: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../crates/release-format/tests/goldens/updater-fixtures.json"
+        ))
+        .unwrap();
+        let base_mv = &doc["samples"][0]["manifest"];
+
+        let now = Utc::now();
+        let fmt_ts = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        // Install a managed current release v2.2.0 and an older previous release v2.1.0.
+        let write_managed =
+            |id: &str, ver: &str, pub_at: DateTime<Utc>, not_after: DateTime<Utc>| {
+                let dir = root.join("releases").join(id);
+                write_file(&dir.join("mailserverd"), b"mailserverd", 0o500);
+                write_file(&dir.join("authserverd"), b"authserverd", 0o500);
+                write_file(&dir.join("mailctl"), b"mailctl", 0o500);
+                write_file(&dir.join("webmail/index.html"), b"webmail", 0o400);
+                write_file(&dir.join("share/docs/UPGRADE_RECOVERY.md"), b"guide", 0o400);
+                let mut mv = base_mv.clone();
+                mv["release_id"] = id.into();
+                mv["version"] = ver.into();
+                mv["published_at"] = fmt_ts(pub_at).into();
+                mv["expires_at"] = fmt_ts(now + chrono::Duration::days(30)).into();
+                mv["not_after"] = fmt_ts(not_after).into();
+                let raw = serde_json::to_vec(&mv).unwrap();
+                let parsed = Manifest::parse(&raw).unwrap();
+                let dig = sha256(&parsed.canonical().unwrap());
+                write_file(&dir.join("manifest.json"), &raw, 0o444);
+                write_file(
+                    &dir.join("manifest.digest"),
+                    format!("{dig}\n").as_bytes(),
+                    0o400,
+                );
+                let evidence = json!({
+                    "schema_version": 1,
+                    "release_id": id,
+                    "manifest_sha256": dig,
+                    "content_sha256": tree_digest(&dir, "installed.evidence.json").unwrap(),
+                });
+                write_file(
+                    &dir.join("installed.evidence.json"),
+                    &serde_json::to_vec(&evidence).unwrap(),
+                    0o400,
+                );
+                (raw, dig)
+            };
+
+        write_managed(
+            "rel-2.1.0",
+            "2.1.0",
+            now - chrono::Duration::days(5),
+            now - chrono::Duration::days(1), // even expired previous cohort stays rollback-able!
+        );
+        write_managed(
+            "rel-2.2.0",
+            "2.2.0",
+            now - chrono::Duration::days(2),
+            now + chrono::Duration::days(10),
+        );
+        std::os::unix::fs::symlink("releases/rel-2.2.0", root.join("current")).unwrap();
+        std::os::unix::fs::symlink("releases/rel-2.1.0", root.join("previous")).unwrap();
+
+        let stage_store_manifest =
+            |id: &str, ver: &str, pub_at: DateTime<Utc>, not_after: DateTime<Utc>| {
+                let mut mv = base_mv.clone();
+                mv["release_id"] = id.into();
+                mv["version"] = ver.into();
+                mv["published_at"] = fmt_ts(pub_at).into();
+                mv["expires_at"] = fmt_ts(now + chrono::Duration::days(30)).into();
+                mv["not_after"] = fmt_ts(not_after).into();
+                let raw = serde_json::to_vec(&mv).unwrap();
+                let parsed = Manifest::parse(&raw).unwrap();
+                let dig = sha256(&parsed.canonical().unwrap());
+                let rel_dir = store.join(id);
+                fs::create_dir_all(&rel_dir).unwrap();
+                fs::set_permissions(&rel_dir, fs::Permissions::from_mode(0o755)).unwrap();
+                write_file(&rel_dir.join("manifest.json"), &raw, 0o444);
+                dig
+            };
+
+        // 1. Expired not_after (even while expires_at is in the future) is refused.
+        let exp_dig = stage_store_manifest(
+            "rel-expired",
+            "2.3.0",
+            now - chrono::Duration::days(3),
+            now - chrono::Duration::seconds(10),
+        );
+        let err = verify_tree_for_upgrade(&store, &root, "rel-expired", &exp_dig)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not_after"), "{err}");
+
+        // 2. Older version than installed current (2.1.5 < 2.2.0) is refused.
+        let old_ver_dig = stage_store_manifest(
+            "rel-old-ver",
+            "2.1.5",
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::days(5),
+        );
+        let err = verify_tree_for_upgrade(&store, &root, "rel-old-ver", &old_ver_dig)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("older than installed version"), "{err}");
+
+        // 3. Same version with older published_at than installed current is refused.
+        let old_pub_dig = stage_store_manifest(
+            "rel-old-pub",
+            "2.2.0",
+            now - chrono::Duration::days(4),
+            now + chrono::Duration::days(5),
+        );
+        let err = verify_tree_for_upgrade(&store, &root, "rel-old-pub", &old_pub_dig)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("older than installed release"), "{err}");
+
+        // 4. Newer version with fresh not_after succeeds.
+        let new_dig = stage_store_manifest(
+            "rel-2.3.0",
+            "2.3.0",
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::days(7),
+        );
+        verify_tree_for_upgrade(&store, &root, "rel-2.3.0", &new_dig)
+            .expect("newer fresh manifest must succeed");
+
+        // 5. Rollback path (`stage::previous`) to older/expired previous cohort remains allowed!
+        previous(&root, "rel-2.2.0").expect("rollback to previous release must stay unaffected");
+        assert_eq!(active(&root, "current").unwrap(), "rel-2.1.0");
     }
 }

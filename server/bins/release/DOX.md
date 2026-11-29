@@ -39,3 +39,5 @@ The pipeline process oracle uses two real Ed25519 helper keys and proves a
 failed verification leaves the previous output intact. `tests/goldens/go-built.json`
 was recorded from the frozen Go publisher at db12f37ffe98dae62a06c60050dce0ae90a6b983
 with every artifact containing `abc` and sizes/hashes empty in the draft.
+
+Issue #147: `manifest build` accepts optional `--not-after <RFC3339>` or `--expiry-days <1..=3650>` (mutually exclusive; omitted by default to keep draft/golden output byte-identical), and `manifest inspect` displays `notAfter` when present.

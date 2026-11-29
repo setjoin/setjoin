@@ -91,7 +91,7 @@ pub const ALERTS_LIST: SqlContract = SqlContract {
 pub const ALERTS_CONFIG_GET: SqlContract = SqlContract {
     id: "platform.alerts_config_get",
     domain: "platform",
-    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'hc_%' OR key LIKE 'alert_%' ORDER BY key",
+    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'hc\\_%' ESCAPE '\\' OR key LIKE 'alert\\_%' ESCAPE '\\' ORDER BY key",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -413,7 +413,10 @@ pub const DNS_SCOPE_NAME: SqlContract = SqlContract {
 pub const DNS_SELECTORS_ONE: SqlContract = SqlContract {
     id: "platform.dns_selectors_one",
     domain: "platform",
-    sql: "SELECT selector FROM domain_signing_keys WHERE false AND $1::text <> '' LIMIT 1",
+    sql: "SELECT k.selector FROM domain_signing_keys k \
+          JOIN domains d ON d.id = k.domain_id \
+          WHERE lower(d.name) = lower($1::text) AND k.active = true \
+          ORDER BY k.created_at DESC, k.id DESC LIMIT 1",
     params: &[Type::TEXT],
     columns: &[ColumnSpec::named("selector", Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -424,7 +427,10 @@ pub const DNS_SELECTORS_ONE: SqlContract = SqlContract {
 pub const DNS_SELECTORS_ALL: SqlContract = SqlContract {
     id: "platform.dns_selectors_all",
     domain: "platform",
-    sql: "SELECT selector FROM domain_signing_keys WHERE false AND $1::text <> ''",
+    sql: "SELECT k.selector FROM domain_signing_keys k \
+          JOIN domains d ON d.id = k.domain_id \
+          WHERE lower(d.name) = lower($1::text) AND k.active = true \
+          ORDER BY k.selector ASC, k.id ASC",
     params: &[Type::TEXT],
     columns: &[ColumnSpec::named("selector", Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -947,7 +953,7 @@ pub const MONITOR_VOLUME_BYTES: SqlContract = SqlContract {
 pub const MONITOR_THREATS_AUTH: SqlContract = SqlContract {
     id: "platform.monitor_threats_auth",
     domain: "platform",
-    sql: "SELECT COUNT(*) FROM message_trace WHERE event = 'auth_failure' AND occurred_at >= now() - interval '24 hours'",
+    sql: "SELECT COUNT(*) FROM auth_event_log WHERE event = 'login_failed' AND occurred_at >= now() - interval '24 hours'",
     params: &[],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,
@@ -958,7 +964,12 @@ pub const MONITOR_THREATS_AUTH: SqlContract = SqlContract {
 pub const MONITOR_THREATS_RBL: SqlContract = SqlContract {
     id: "platform.monitor_threats_rbl",
     domain: "platform",
-    sql: "SELECT COUNT(*) FROM message_trace WHERE event = 'rbl_block' AND occurred_at >= now() - interval '24 hours'",
+    sql: "SELECT (\
+          (SELECT COUNT(*) FROM message_trace WHERE event = 'spam_filtered' AND occurred_at >= now() - interval '24 hours') + \
+          (SELECT COUNT(*) FROM messages WHERE received_at >= now() - interval '24 hours' \
+            AND spam_headers IS NOT NULL AND jsonb_typeof(spam_headers) = 'array' \
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(spam_headers) s WHERE s LIKE 'RBL\\_%' ESCAPE '\\'))\
+          )::bigint",
     params: &[],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,
@@ -1470,7 +1481,7 @@ pub const UPDATES_DEVICES_BY_VERSION: SqlContract = SqlContract {
     domain: "platform",
     sql: "SELECT COALESCE(app_version, 'unknown'), COUNT(*)::bigint FROM devices d \
           WHERE ($1::bigint = 0 OR admin_can_reach_perm($1, d.user_id, $2::text[])) \
-          GROUP BY app_version ORDER BY COUNT(*) DESC LIMIT 10",
+          GROUP BY COALESCE(app_version, 'unknown') ORDER BY COUNT(*) DESC, 1 ASC LIMIT 10",
     params: &[Type::INT8, Type::TEXT_ARRAY],
     columns: &[
         ColumnSpec::unnamed(Type::TEXT),
@@ -1484,12 +1495,12 @@ pub const UPDATES_DEVICES_BY_VERSION: SqlContract = SqlContract {
 pub const UPDATES_DEVICES_BY_PLATFORM: SqlContract = SqlContract {
     id: "platform.updates_devices_by_platform",
     domain: "platform",
-    sql: "SELECT platform, COUNT(*)::bigint FROM devices d \
+    sql: "SELECT COALESCE(platform, 'unknown'), COUNT(*)::bigint FROM devices d \
           WHERE ($1::bigint = 0 OR admin_can_reach_perm($1, d.user_id, $2::text[])) \
-          GROUP BY platform ORDER BY COUNT(*) DESC",
+          GROUP BY COALESCE(platform, 'unknown') ORDER BY COUNT(*) DESC, 1 ASC",
     params: &[Type::INT8, Type::TEXT_ARRAY],
     columns: &[
-        ColumnSpec::named("platform", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::unnamed(Type::INT8),
     ],
     scope: SqlScope::AdminRead,
@@ -1500,9 +1511,13 @@ pub const UPDATES_DEVICES_BY_PLATFORM: SqlContract = SqlContract {
 pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
     id: "platform.updates_devices_list",
     domain: "platform",
-    sql: "SELECT d.id, d.device_name, d.platform, d.os_version, d.app_version FROM devices d \
+    sql: concat!(
+        "SELECT d.id, d.device_name, d.platform, d.os_version, d.app_version, ",
+        pg_rfc3339!("d.last_seen"),
+        " FROM devices d \
           WHERE ($3::bigint = 0 OR admin_can_reach_perm($3, d.user_id, $4::text[])) \
-          ORDER BY d.last_seen DESC NULLS LAST LIMIT $1 OFFSET $2",
+          ORDER BY d.last_seen DESC NULLS LAST, d.id ASC LIMIT $1 OFFSET $2"
+    ),
     params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT_ARRAY],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
@@ -1510,6 +1525,7 @@ pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
         ColumnSpec::named("platform", Type::TEXT),
         ColumnSpec::named("os_version", Type::TEXT),
         ColumnSpec::named("app_version", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
     ],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -1519,10 +1535,36 @@ pub const UPDATES_DEVICES_LIST: SqlContract = SqlContract {
 pub const UPDATES_PUSH_NOTIFY: SqlContract = SqlContract {
     id: "platform.updates_push_notify",
     domain: "platform",
-    sql: "SELECT pg_notify('update_available', $1::text)",
-    params: &[Type::TEXT],
-    columns: &[ColumnSpec::unnamed(Type::VOID)],
-    scope: SqlScope::UserScoped,
+    sql: "WITH queued AS ( \
+            SELECT work_item_id \
+              FROM public.work_enqueue( \
+                'updates.push_notify', \
+                jsonb_build_object( \
+                  'actor_id', $1::bigint, \
+                  'device_ids', to_jsonb($2::bigint[]), \
+                  'version', $3::text, \
+                  'message', $4::text, \
+                  'count', cardinality($2::bigint[]) \
+                ), \
+                NULL, \
+                now(), \
+                0::smallint, \
+                5 \
+              ) \
+          ) \
+          SELECT (SELECT work_item_id FROM queued), pg_notify('update_available', $5::text)",
+    params: &[
+        Type::INT8,
+        Type::INT8_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[
+        ColumnSpec::unnamed(Type::INT8),
+        ColumnSpec::unnamed(Type::VOID),
+    ],
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -1699,9 +1741,9 @@ pub const WEBHOOKS_LIST: SqlContract = SqlContract {
         pg_rfc3339!("created_at"),
         ", ",
         pg_rfc3339!("updated_at"),
-        " FROM webhook_subscriptions ORDER BY created_at DESC"
+        " FROM webhook_subscriptions WHERE scope = 'organization' OR user_id = $1 ORDER BY created_at DESC"
     ),
-    params: &[],
+    params: &[Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("user_id", Type::INT8),
@@ -1721,11 +1763,13 @@ pub const WEBHOOKS_DELIVERIES: SqlContract = SqlContract {
     id: "platform.webhooks_deliveries",
     domain: "platform",
     sql: concat!(
-        "SELECT id, event_id, event_type, response_code, latency_ms, attempt, status, error_message, ",
-        pg_rfc3339!("created_at"),
-        " FROM webhook_deliveries WHERE subscription_id = $1 ORDER BY created_at DESC LIMIT 200"
+        "SELECT d.id, d.event_id, d.event_type, d.response_code, d.latency_ms, d.attempt, d.status, d.error_message, ",
+        pg_rfc3339!("d.created_at"),
+        " FROM webhook_deliveries d JOIN webhook_subscriptions s ON s.id = d.subscription_id \
+          WHERE d.subscription_id = $1 AND (s.scope = 'organization' OR s.user_id = $2) \
+          ORDER BY d.created_at DESC LIMIT 200"
     ),
-    params: &[Type::INT8],
+    params: &[Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("event_id", Type::TEXT),
@@ -1844,7 +1888,7 @@ pub const WELCOME_TEST_SEND: SqlContract = SqlContract {
     sql: "SELECT public.rust_platform_welcome_test_send($1::bigint, $2::text, $3::text, $4::text)",
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };

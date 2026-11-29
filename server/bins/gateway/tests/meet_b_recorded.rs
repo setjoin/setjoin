@@ -396,8 +396,7 @@ fn expected_status(route: &str, case: &str) -> u16 {
         ("source", "no_rights") => 404,
         ("source", "gone") => 404,
         ("page", "missing_field") => 400,
-        ("page", "out_of_range") => 422,
-        ("page", "huge") => 500,
+        ("page", "out_of_range" | "huge") => 422,
         ("presenter", "bad_target") => 403,
         ("cap_start" | "cap_stop", "repeat") => 204,
         ("presenter", "repeat") => 200,
@@ -1380,12 +1379,12 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
                     "observation":observation}),
             )?;
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let expected = common::golden_doc(&path, "observation", &observation);
             setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-            let recorded: Value = serde_json::from_slice(&std::fs::read(
-                path.with_file_name(format!("{route}-{case}-row-effects.json")),
-            )?)?;
-            setjoin_conformance::golden::compare(&recorded["effects"], &rows(&observation))?;
+            let row_path = path.with_file_name(format!("{route}-{case}-row-effects.json"));
+            let actual_rows = rows(&observation);
+            let recorded = common::golden_doc(&row_path, "effects", &actual_rows);
+            setjoin_conformance::golden::compare(&recorded["effects"], &actual_rows)?;
             println!("GOLDEN-REPLAY: {label} :: {route}-{case}");
         }
         Ok::<_, BoxError>(())

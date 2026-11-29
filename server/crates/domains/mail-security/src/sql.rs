@@ -155,7 +155,8 @@ pub const DMARC_LIVE_TOTALS: SqlContract = SqlContract {
           COALESCE(SUM(count_none),0)::bigint, COALESCE(SUM(count_temperror),0)::bigint \
           FROM dmarc_reports \
           WHERE ($1::text = '' OR domain = $1::text) \
-            AND end_time = date_trunc('day', now() AT TIME ZONE 'UTC')",
+            AND begin_time < ((date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') AT TIME ZONE 'UTC') \
+            AND end_time > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
     params: &[Type::TEXT],
     columns: &[
         ColumnSpec::unnamed(Type::INT8),
@@ -177,7 +178,8 @@ pub const DMARC_LIVE_BY_DOMAIN: SqlContract = SqlContract {
           COALESCE(SUM(count_pass),0)::bigint as pass, COALESCE(SUM(count_fail),0)::bigint as fail \
           FROM dmarc_reports \
           WHERE ($1::text = '' OR domain = $1::text) \
-            AND end_time = date_trunc('day', now() AT TIME ZONE 'UTC') \
+            AND begin_time < ((date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') AT TIME ZONE 'UTC') \
+            AND end_time > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') \
           GROUP BY domain ORDER BY domain LIMIT 20) q ORDER BY q.domain",
     params: &[Type::TEXT],
     columns: &[
@@ -270,27 +272,34 @@ pub const DMARC_AUTH_LOG: SqlContract = SqlContract {
 pub const QUARANTINE_USER_LIST: SqlContract = SqlContract {
     id: "mail_security.quarantine_user_list",
     domain: "mail-security",
-    sql: "SELECT qm.id, qm.message_id, m.subject, m.from_addr, \
-          qm.reason, qm.virus_name, qm.preview_token, qm.quarantined_at, \
-          qm.released_at, qm.rejected_at, m.size_bytes \
-          FROM quarantined_messages qm \
-          JOIN messages m ON m.id = qm.message_id \
-          JOIN mailboxes mb ON mb.id = qm.mailbox_id \
-          WHERE mb.user_id = $1 \
-          ORDER BY qm.quarantined_at DESC LIMIT $2 OFFSET $3",
+    sql: concat!(
+        "SELECT qm.id, qm.message_id, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), ",
+        "qm.reason, qm.virus_name, qm.preview_token, ",
+        pg_rfc3339!("qm.quarantined_at"),
+        ", ",
+        pg_rfc3339!("qm.released_at"),
+        ", ",
+        pg_rfc3339!("qm.rejected_at"),
+        ", COALESCE(m.size_bytes, 0) ",
+        "FROM quarantined_messages qm ",
+        "JOIN messages m ON m.id = qm.message_id ",
+        "JOIN mailboxes mb ON mb.id = qm.mailbox_id ",
+        "WHERE mb.user_id = $1 ",
+        "ORDER BY qm.quarantined_at DESC, qm.id DESC LIMIT $2 OFFSET $3"
+    ),
     params: &[Type::INT8, Type::INT8, Type::INT8],
     columns: &[
         ColumnSpec::named("id", Type::INT8),
         ColumnSpec::named("message_id", Type::INT8),
-        ColumnSpec::named("subject", Type::TEXT),
-        ColumnSpec::named("from_addr", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
         ColumnSpec::named("reason", Type::TEXT),
         ColumnSpec::named("virus_name", Type::TEXT),
         ColumnSpec::named("preview_token", Type::TEXT),
-        ColumnSpec::named("quarantined_at", Type::TIMESTAMPTZ),
-        ColumnSpec::named("released_at", Type::TIMESTAMPTZ),
-        ColumnSpec::named("rejected_at", Type::TIMESTAMPTZ),
-        ColumnSpec::named("size_bytes", Type::INT8),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::INT8),
     ],
     scope: SqlScope::MailboxReadOnly,
     rls_check: RlsCheck::PrepareAndExplain,
@@ -358,39 +367,46 @@ const QUARANTINE_ADMIN_LIST_COLUMNS: &[ColumnSpec] = &[
     ColumnSpec::named("id", Type::INT8),
     ColumnSpec::named("message_id", Type::INT8),
     ColumnSpec::named("mailbox_id", Type::INT8),
-    ColumnSpec::named("subject", Type::TEXT),
-    ColumnSpec::named("from_addr", Type::TEXT),
+    ColumnSpec::unnamed(Type::TEXT),
+    ColumnSpec::unnamed(Type::TEXT),
     ColumnSpec::named("original_tag", Type::TEXT),
     ColumnSpec::named("reason", Type::TEXT),
     ColumnSpec::named("reason_type", Type::TEXT),
     ColumnSpec::named("virus_name", Type::TEXT),
     ColumnSpec::named("preview_token", Type::TEXT),
-    ColumnSpec::named("quarantined_at", Type::TIMESTAMPTZ),
-    ColumnSpec::named("released_at", Type::TIMESTAMPTZ),
+    ColumnSpec::unnamed(Type::TEXT),
+    ColumnSpec::unnamed(Type::TEXT),
     ColumnSpec::named("released_by", Type::INT8),
-    ColumnSpec::named("rejected_at", Type::TIMESTAMPTZ),
+    ColumnSpec::unnamed(Type::TEXT),
     ColumnSpec::named("rejected_by", Type::INT8),
-    ColumnSpec::named("size_bytes", Type::INT8),
+    ColumnSpec::unnamed(Type::INT8),
     ColumnSpec::named("recipient", Type::TEXT),
 ];
 
 pub const QUARANTINE_ADMIN_LIST: SqlContract = SqlContract {
     id: "mail_security.quarantine_admin_list",
     domain: "mail-security",
-    sql: "SELECT qm.id, qm.message_id, qm.mailbox_id, m.subject, m.from_addr, \
-          qm.original_tag, qm.reason, qm.reason_type, qm.virus_name, qm.preview_token, \
-          qm.quarantined_at, qm.released_at, qm.released_by, qm.rejected_at, qm.rejected_by, \
-          m.size_bytes, mb.email as recipient \
-          FROM quarantined_messages qm \
-          JOIN messages m ON m.id = qm.message_id \
-          JOIN mailboxes mb ON mb.id = qm.mailbox_id \
-          WHERE (($2::text = 'released' AND qm.released_at IS NOT NULL) \
-                 OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL) \
-                 OR ($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) \
-                 OR ($2::text NOT IN ('released', 'rejected', 'active'))) \
-            AND admin_can_reach_perm($1::bigint, (SELECT mb2.user_id FROM mailboxes mb2 WHERE mb2.id = qm.mailbox_id), ARRAY['domains.read','queue.read','reports.read','mail.pipeline','mail.security']) \
-            AND ($3::text = '' OR m.from_addr ILIKE '%' || $3::text || '%' OR m.subject ILIKE '%' || $3::text || '%') \
-          ORDER BY qm.quarantined_at DESC LIMIT $4 OFFSET $5",
+    sql: concat!(
+        "SELECT qm.id, qm.message_id, qm.mailbox_id, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), ",
+        "qm.original_tag, qm.reason, qm.reason_type, qm.virus_name, qm.preview_token, ",
+        pg_rfc3339!("qm.quarantined_at"),
+        ", ",
+        pg_rfc3339!("qm.released_at"),
+        ", qm.released_by, ",
+        pg_rfc3339!("qm.rejected_at"),
+        ", qm.rejected_by, ",
+        "COALESCE(m.size_bytes, 0), COALESCE(mb.email, '') as recipient ",
+        "FROM quarantined_messages qm ",
+        "JOIN messages m ON m.id = qm.message_id ",
+        "JOIN mailboxes mb ON mb.id = qm.mailbox_id ",
+        "WHERE (($2::text = 'released' AND qm.released_at IS NOT NULL) ",
+        "       OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL) ",
+        "       OR ($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) ",
+        "       OR ($2::text NOT IN ('released', 'rejected', 'active'))) ",
+        "  AND admin_can_reach_perm($1::bigint, (SELECT mb2.user_id FROM mailboxes mb2 WHERE mb2.id = qm.mailbox_id), ARRAY['domains.read','queue.read','reports.read','mail.pipeline','mail.security']) ",
+        "  AND ($3::text = '' OR m.from_addr ILIKE '%' || $3::text || '%' OR m.subject ILIKE '%' || $3::text || '%') ",
+        "ORDER BY qm.quarantined_at DESC, qm.id DESC LIMIT $4 OFFSET $5"
+    ),
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
     columns: QUARANTINE_ADMIN_LIST_COLUMNS,
     scope: SqlScope::AdminRead,
@@ -401,20 +417,27 @@ pub const QUARANTINE_ADMIN_LIST: SqlContract = SqlContract {
 pub const QUARANTINE_ADMIN_LIST_MUTANT: SqlContract = SqlContract {
     id: "mail_security.quarantine_admin_list_mutant",
     domain: "mail-security",
-    sql: "SELECT qm.id, qm.message_id, qm.mailbox_id, m.subject, m.from_addr, \
-          qm.original_tag, qm.reason, qm.reason_type, qm.virus_name, qm.preview_token, \
-          qm.quarantined_at, qm.released_at, qm.released_by, qm.rejected_at, qm.rejected_by, \
-          m.size_bytes, mb.email as recipient \
-          FROM quarantined_messages qm \
-          JOIN messages m ON m.id = qm.message_id \
-          JOIN mailboxes mb ON mb.id = qm.mailbox_id \
-          WHERE (($2::text = 'released' AND qm.released_at IS NOT NULL) \
-                 OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL) \
-                 OR ($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) \
-                 OR ($2::text NOT IN ('released', 'rejected', 'active'))) \
-            AND ($1::bigint IS NOT NULL) \
-            AND ($3::text = '' OR m.from_addr ILIKE '%' || $3::text || '%' OR m.subject ILIKE '%' || $3::text || '%') \
-          ORDER BY qm.quarantined_at DESC LIMIT $4 OFFSET $5",
+    sql: concat!(
+        "SELECT qm.id, qm.message_id, qm.mailbox_id, COALESCE(m.subject, ''), COALESCE(m.from_addr, ''), ",
+        "qm.original_tag, qm.reason, qm.reason_type, qm.virus_name, qm.preview_token, ",
+        pg_rfc3339!("qm.quarantined_at"),
+        ", ",
+        pg_rfc3339!("qm.released_at"),
+        ", qm.released_by, ",
+        pg_rfc3339!("qm.rejected_at"),
+        ", qm.rejected_by, ",
+        "COALESCE(m.size_bytes, 0), COALESCE(mb.email, '') as recipient ",
+        "FROM quarantined_messages qm ",
+        "JOIN messages m ON m.id = qm.message_id ",
+        "JOIN mailboxes mb ON mb.id = qm.mailbox_id ",
+        "WHERE (($2::text = 'released' AND qm.released_at IS NOT NULL) ",
+        "       OR ($2::text = 'rejected' AND qm.rejected_at IS NOT NULL) ",
+        "       OR ($2::text = 'active' AND qm.released_at IS NULL AND qm.rejected_at IS NULL) ",
+        "       OR ($2::text NOT IN ('released', 'rejected', 'active'))) ",
+        "  AND ($1::bigint IS NOT NULL) ",
+        "  AND ($3::text = '' OR m.from_addr ILIKE '%' || $3::text || '%' OR m.subject ILIKE '%' || $3::text || '%') ",
+        "ORDER BY qm.quarantined_at DESC, qm.id DESC LIMIT $4 OFFSET $5"
+    ),
     params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8],
     columns: QUARANTINE_ADMIN_LIST_COLUMNS,
     scope: SqlScope::AdminRead,

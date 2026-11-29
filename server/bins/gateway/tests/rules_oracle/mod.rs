@@ -241,18 +241,18 @@ async fn run_at(
             std::fs::create_dir_all(path.parent().unwrap())?;
             golden::record(&path,&json!({"format":1,"route":format!("{method} {pattern}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;
         } else {
-            // #267 item 1 (D-267-1): template tables now exist in the active schema (V301),
+            // #267 item 1 (D-267-1): template tables now exist in the active schema (V304),
             // so the legacy `schema-missing` cases verify tables are present and return 2xx
             // while still emitting the GOLDEN-REPLAY receipt required by oracle adequacy.
             if is_schema_missing && fault.is_none() {
                 assert_eq!(
                     observation["effects"][0]["after"]["template_tables_present"],
                     json!(true),
-                    "V301 must provide rule_templates in the active schema"
+                    "V304 must provide rule_templates in the active schema"
                 );
                 assert!(
                     (200..300).contains(&status),
-                    "{action}/{label}: template route must succeed with V301 active schema, got {status}: {raw}"
+                    "{action}/{label}: template route must succeed with V304 active schema, got {status}: {raw}"
                 );
                 eprintln!("DIVERGENCE-VERIFIED (#267): {method} {pattern} :: {label}");
                 eprintln!("GOLDEN-REPLAY: {method} {pattern} :: {label}");

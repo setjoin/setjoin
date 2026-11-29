@@ -43,5 +43,13 @@
     "go_source": "mailserver/internal/ldap/server.go:255-295",
     "rust_source": "server-rust/crates/protocols/ldap/src/lib.rs",
     "test": "policy_gate_db::surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifecycle"
+  },
+  "totp-app-password-and-dummy-hash-ldap": {
+    "issue": "#393",
+    "reviewed": true,
+    "reason": "Wave 6A (#393): LDAP simple Bind uses Accept::AppPasswordThenAccountPassword + GuestAppPasswords::Refuse + TotpAccountPassword::Refuse via setjoin_authz::basic::verify_with_dummy so TOTP users can bind with app passwords while account-password refusal spends a constant-time dummy hash (F7/N3). Because app-password lookup runs before account-password verification (matching IMAP/CalDAV/SMTP), legacy Go edges-go-sessions auth_events counts exclude provider='app_password' fallback misses.",
+    "review": "Wave 6A (#270 #271 #309 #325 #393)",
+    "rust_source": "server/crates/protocols/ldap/src/lib.rs",
+    "test": "listener::totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password"
   }
 }

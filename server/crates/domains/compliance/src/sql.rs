@@ -573,7 +573,8 @@ pub const CONTENT_SEARCH_FILTERED: SqlContract = SqlContract {
     domain: "compliance",
     sql: "SELECT m.id,m.subject,m.from_addr,to_char(m.received_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'),mb.email \
           FROM messages m JOIN mailboxes mb ON mb.id=m.mailbox_id \
-          WHERE (m.body_tsv @@ websearch_to_tsquery('simple',$1) \
+          WHERE ($1::text = '' \
+                 OR m.body_tsv @@ websearch_to_tsquery('simple',$1) \
                  OR m.subject_tsv @@ websearch_to_tsquery('simple',$1) \
                  OR m.from_tsv @@ websearch_to_tsquery('simple',$1)) \
             AND ($2::text = '' OR m.from_addr ILIKE '%' || $2 || '%') \

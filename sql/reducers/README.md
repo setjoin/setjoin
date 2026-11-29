@@ -131,7 +131,7 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | `send_read_receipt` | send.sql | Queue an MDN (RFC 3798) read receipt for display notification. **ADR-003 mailbox-keyed**: `p_mailbox_id` is the account **mailbox id**; ownership scopes by `mb.id = p_mailbox_id` (BZ002 forbidden otherwise); the sender user (for the `read_receipt_policy` gate) is resolved via `account_scope()`. Track A privacy gate honors never/ask/always. **DB backstop (V090):** a `BEFORE INSERT ON read_receipts` trigger (`read_receipt_never_guard`) re-derives the policy via the same `message → account_scope() → get_read_receipt_policy()` chain and RAISEs **BZ073** on a DIRECT insert when policy = `never` (fail-open otherwise); the reducer's own inserts (never `never`) always pass. Any new writer of `read_receipts` MUST go through this reducer. | p_mailbox_id (mailbox id), p_message_id, p_recipient_email, p_consent | Inserts into outbound_queue |
 | `message_snooze` | message_snooze.sql | B1: snooze a message until a future time — applies the exclusive Snoozed tag AND enqueues a `snooze` scheduled_action (A6 two-facts); the dispatcher + snooze handler wake it | p_mailbox_id, p_message_id, p_until | `notify_state_change(mailbox_id, Snoozed_tag_id, message_id, 'updated')` |
 | `import_message` | import_export.sql | Import a message into a target mailbox (migration/ICS/VCF import) | p_user_id, p_mailbox_id, p_tag_id, p_message_id, p_subject, p_from_addr, p_raw_ref, p_date | `pg_notify('tag:{mailbox_id}', ...)` |
-| `undo_send` | message_lifecycle.sql | "Undo send" window action (owner-scoped R3): cancel the pending deferred `send` scheduled_action + remove Sent + restore Drafts + delete the outbound rows from BOTH `outbound_queue` (deferred, future) and `outbound_queue_hot` (pending). BZ021 not-found/not-owned; BZ022 not-sent. | p_mailbox_id, p_message_id | via `cancel_scheduled_action`; mutates message_tags + outbound queues |
+| `undo_send` | message_lifecycle.sql | "Undo send" window action (owner-scoped R3): enforces unexpired undo window (pending/enqueued future `send` action or future deferred `outbound_queue` row; BZ022 `undo_expired`), cancels pending `send` action, swaps Sent→Drafts, and deletes owner-scoped outbound rows from `outbound_queue` and `outbound_queue_hot`. BZ021 not-found/not-owned; BZ022 not-sent/undo-expired. | p_mailbox_id, p_message_id | via `cancel_scheduled_action`; mutates message_tags + outbound queues |
 | `classify_focus` | classify_focus.sql | Deterministic (NOT ML) Focused/Other inbox classifier. Returns TRUE = "Other". First match wins: (1) per-sender `focus_sender_overrides` → NOT its `focused`; (2) sender in the owner's contacts → Focused; (3) internal sender (local mailbox/domain) → Focused; (4) List-Id present → Other; (5) first-time external → Other; (6) else Focused. Called from `deliver()` in the Inbox arm. STABLE, read-only. | p_mailbox_id, p_from_addr, p_is_external, p_is_first_time, p_list_id | none (read-only) |
 | `set_message_focus` | set_message_focus.sql | Move a message between Focused and Other and remember the per-sender preference. `p_focused=TRUE` removes the `Other` tag; `FALSE` adds it. Sender read server-side (R1-scoped to `p_mailbox_id`, never client-supplied); user resolved via `account_scope()`; upserts `focus_sender_overrides`. BZ019 if the mailbox has no Other tag; BZ006 if the message is not in the mailbox. | p_message_id, p_received_at, p_focused, p_mailbox_id | `notify_state_change(mailbox_id, Other_tag_id, message_id, 'updated')` |
 
@@ -174,8 +174,8 @@ All business logic for the mail server lives in these PostgreSQL stored procedur
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `jmap_email_submission_set` | jmap_email_submission.sql | Submit a draft for sending: loads draft, optionally swaps raw_ref to a processed (signed and/or encrypted) blob, nulls body cols + stamps crypto_type when encrypted (SP1), calls send(), removes draft message | p_mailbox_id, p_user_id, p_submissions, p_processed_raw_ref (DEFAULT NULL: creationId→processed-blob-ref map; renamed from p_signed_raw_ref in V027), p_is_encrypted (DEFAULT NULL: creationId→bool, V027/SP1) | per-submission `notify_state_change` (via send() / scheduled branch); reads authoritative newState — no open-coded bump |
-| `jmap_email_submission_get` | jmap_email_submission.sql | B2: list pending/deferred submissions (Scheduled-tagged messages) with sendAt/undoSendBefore, filtered by p_mailbox_id | p_mailbox_id, p_ids | Reads jmap_email_state |
-| `jmap_email_submission_query` | jmap_email_submission.sql | B2: return ids of pending/deferred submissions ordered by sendAt, filtered by p_mailbox_id | p_mailbox_id, p_filter, p_position, p_limit | Reads jmap_email_state |
+| `jmap_email_submission_get` | jmap_email_submission.sql | B2: list pending/deferred submissions (`scheduled_actions` send rows) with sendAt/undoSendBefore and `notFound` for missing requested IDs, filtered by p_mailbox_id (#259) | p_mailbox_id, p_ids | Reads jmap_email_state |
+| `jmap_email_submission_query` | jmap_email_submission.sql | B2: return ids and pre-pagination `total` of pending/deferred submissions ordered by sendAt, enforcing `before`/`after`/`undoStatus`/`emailIds`/`identityIds`/`threadIds` filters (#259) | p_mailbox_id, p_filter, p_position, p_limit | Reads jmap_email_state |
 
 ### JMAP Mailbox (RFC 8621 §2)
 
@@ -834,8 +834,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 | `rust_guest_status` | rust_guest_status.sql | Frozen-Go authority fence + scoped target prelock + canonical lifecycle call; false requests rollback before a receipt. | authenticated actor, guest, action, expiry | canonical lifecycle audits and session revoke |
 | `rust_guest_invite_disclosure` | rust_guest_invite_disclosure.sql | Frozen-Go guest-invite GET (#342): token+guest-bound live read, conditional `v1` stamp, org/locality/addendum/channel projection; `reject` rolls back before the caller's constant delay. | token-discovered guest, SHA-256 token hash | disclosure stamp only; no audit/notify/receipt |
 | `rust_guest_invite_accept_read` / `rust_guest_invite_accept_finish` | rust_guest_invite_accept.sql | Frozen-Go guest-invite POST (#342): guest→user→invite locks, token-bound `expired` settlement, too-long and invalid-text flags (only ≤72-byte, NUL-free passwords are ever bound) and `validate_password`; finish consumes the token-bound invite, activates satellite and local identity with the Rust hash and audits in one commit. | guest, token hash, password or too-long flag; hash, client IP | invite/guest/user rows + `guest.invite_accept` audit; no notify (frozen Go emits none) |
-| `rust_calendar_subscribe` | rust_calendar_subscribe.sql | Frozen-Go webcal subscribe transaction: mirrored calendar then subscription row (last_fetch_at = now, status pending). | caller mailbox, user, name, url | calendar and subscription rows |
-| `rust_calendar_unsubscribe` | rust_calendar_unsubscribe.sql | Frozen-Go webcal unsubscribe transaction: locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
+| `calendar_subscription_create` | calendar_subscriptions.sql | Webcal subscribe transaction (#205, folded from `rust_calendar_subscribe`): mirrored calendar then subscription row (`last_fetch_at = now`, `status = pending`). | caller mailbox, user, name, url | calendar and subscription rows |
+| `calendar_subscription_delete` | calendar_subscriptions.sql | Webcal unsubscribe transaction (#205, folded from `rust_calendar_unsubscribe`): locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Frozen-Go contacts import row (`contactStore.insert`/`upsert`): one INSERT..SELECT with the owner-mailbox book check in its WHERE; upsert regenerates the etag. Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag | contacts row (journal best-effort as Go) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
@@ -866,33 +866,34 @@ Workers use the established worker credential; these wrappers add no grants.
 | `admin_org_wide_grant` / `admin_domain_restriction` / `admin_perm_unconfined` / `admin_can_reach_perm` | admin_org_wide_grant.sql | STABLE, permission-aware: live org-wide grant; the 0/domain/-1 restriction; any unconfined grant; `admin_can_reach` through grants carrying the permissions (#510). | actor, permissions (, target) | none |
 | `rust_ca_priority_floor` / `rust_ca_priority_ok` / `rust_ca_audit_priority_ok` / `rust_ca_policy_reorder` | rust_ca_policy_reach.sql | STABLE floor (highest priority outside the actor's reach, NULL for org-wide admins) and checks; reorder restacks a scoped admin's policies from the floor, org-wide admins get `ca_policy_reorder` unchanged (#467, owner decision 2026-11-06). | actor, priority/ids | audit, ca notify |
 | `rust_ca_policy_scope_reach` / `rust_ca_policy_row_reach` / `rust_ca_policy_audit_reach` | rust_ca_policy_reach.sql | STABLE: is a conditional-access policy (scope pair, stored row or audit snapshot) in a domain-scoped admin's reach: org-wide grant or a `user`-scoped policy of a reachable user (#467). | actor, scope or id, permissions | none |
-| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | Frozen-Go UpdateGroupMappings in Go's order: roles.manage, authority fence, per-label role lock, Rule A and scope arm, SAML update or OIDC merge, mint-authority refresh. Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
+| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | UpdateGroupMappings in one transaction: roles.manage, authority fence, per-label sorted role lock, Rule A and scope arm, SAML update (404 when unknown idp; #180) or OIDC jsonb merge (preserving >2^53 integers without float64 precision loss; #180), mint-authority refresh (replacing legacy `authorized_by: null` seed entries on save). Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
 
 ### Rust admin organization-policy transactions (#372)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_department_create` | rust_admin_department_create.sql | Frozen-Go department create: OU scope check, parent path lookup, INSERT (no audit, as in Go). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
-| `rust_admin_department_update` | rust_admin_department_update.sql | Frozen-Go department update: scope checks, subtree path rewrite, dynamic field UPDATE; the 500 verdict commits (Go keeps the rewrite). | actor, id, name, parent, ldap OU, sort, grant domain | none |
+| `rust_admin_department_create` | rust_admin_department_create.sql | Department create: OU scope check, SECFIX4 org-wide guard, up-front `parentId <= 0` → 400 validation (#184), parent path lookup, INSERT (no audit). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
+| `rust_admin_department_update` | rust_admin_department_update.sql | Department update: scope checks, SECFIX4 org-wide guard, up-front validation (`parentId <= 0`, self/descendant parent, out-of-range `sortOrder`, empty field set → 400 before mutation; #184), and atomic subtree path rewrite + dynamic field UPDATE (any error rolls back completely). | actor, id, name, parent, ldap OU, sort, grant domain | none |
 | `rust_admin_department_delete` | rust_admin_department_delete.sql | Frozen-Go department delete: scope check, child/user counts (409), DELETE. | actor, id, grant domain | none |
 | `rust_admin_department_assign_user` | rust_admin_department_assign_user.sql | Frozen-Go assign-user: reach check, department existence and OU scope, users UPDATE. | actor, user, department, grant domain | none |
-| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Frozen-Go policy reorder: one UPDATE per id in list order (priority (i+1)*10). | order | none |
+| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Policy reorder: two-phase priority swap inside one transaction so swapping two enabled policies never collides on `eap_priority_unique_idx` (#184). | order | none |
 
 ### Rust MDM policy transactions (#310)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_mdm_policy_delete` | rust_mdm_policy_delete.sql | Frozen-Go MDM policy delete: enabled-global count and target scope probes, last-global refusal (409), DELETE (404 when absent), one transaction. Returns `{status}`. | policy id | none |
-| `rust_mdm_policy_reorder` | rust_mdm_policy_reorder.sql | Frozen-Go MDM policy reorder: one UPDATE per id in list order, first id highest priority. | ids | none |
-| `rust_device_enroll_transition` | rust_device_enroll_transition.sql | Invoker-rights wrapper over `device_enroll_transition` matching frozen Go's missing user GUC; function-local empty scope preserves RLS refusals even for the actor's own device. | actor, device, to state, reason | existing lifecycle audit and revoke notify, only on success |
+| `rust_mdm_policy_delete` | rust_mdm_policy_delete.sql | MDM policy delete (#217): advisory-locked enabled-global count, target scope/enabled lock, refuses deleting the last enabled global policy (409) while allowing disabled global deletes, DELETE (404 when absent). Returns `{status}`. | policy id | none |
+| `rust_mdm_policy_reorder` | rust_mdm_policy_reorder.sql | MDM policy reorder: one UPDATE per id in list order, first id highest priority. | ids | none |
+| `rust_device_enroll_transition` | rust_device_enroll_transition.sql | Invoker-rights wrapper over `device_enroll_transition` preserving the caller's user GUC under FORCE RLS and enforcing `p_in_scope` (BZ095 on false/NULL, #217/#435). | actor, device, to state, reason, in_scope | existing lifecycle audit and revoke notify |
+| `rust_device_enroll_transition_admin` | rust_device_enroll_transition.sql | Admin-write wrapper (`AdminWriteTx`) computing `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer before delegating to `rust_device_enroll_transition` (#217/#435). | actor, device, to state, reason | existing lifecycle audit and revoke notify |
 
 ### Rust admin user-lifecycle transactions (#282)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_user_create` | rust_admin_user_create.sql | Frozen-Go admin create: local-domain resolution from the raw address, domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
+| `rust_admin_user_create` | rust_admin_user_create.sql | Admin create: local-domain resolution from the canonicalized address (#177), domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
 | `rust_admin_user_update` | rust_admin_user_update.sql | Frozen-Go admin update: suspend protection check, UPDATE naming only supplied columns with the scope in its WHERE, `user.updated` publication. | actor, user, domain scope, display name, enabled, admin flag | outbox |
-| `rust_admin_user_delete` | rust_admin_user_delete.sql | Frozen-Go admin delete: reach, protection check, `user.deleted` publication, cascade in Go's order. | actor, user, domain scope | outbox |
+| `rust_admin_user_delete` | rust_admin_user_delete.sql | Admin delete: existence/reach check (404 on missing user id even for global admins; #177), protection check, `user.deleted` publication, cascade. | actor, user, domain scope | outbox |
 | `rust_admin_user_secure` | rust_admin_user_secure.sql | Frozen-Go admin secure-account: revoke OAuth families, delete sessions, `secure_account`. | actor, target, IP, domain scope (repeats Go's gate; BZ084 outside it) | audit, `admin:alert` |
 | `rust_admin_app_password_revoke` | rust_admin_app_password_revoke.sql | Frozen-Go revocation UPDATE plus `app_password_revoke` audit; false when nothing matched. | actor, user, app password, domain scope, IP, actor email | audit |
 | `rust_admin_user_sign_ins` | rust_admin_user_sign_ins.sql | Sign-in history read with `app.current_user_id` set to the target (forced RLS on `login_events`), domain scope repeated. | target, domain scope | none |
@@ -901,7 +902,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Frozen-Go admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; false when a scoped actor cannot reach the mailbox. | mailbox, domain scope | cascade |
+| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; returns false when the mailbox does not exist (both global and scoped admins, #206) or when a scoped actor cannot reach it. | mailbox, domain scope | cascade |
 | `rust_admin_folder_create` | rust_admin_folder_create.sql | Frozen-Go CreateFolder: scope check, parent path lookup, folder INSERT, best-effort paired tag INSERT (failure swallowed as Go's warn). Returns `{status,detail|id}`. | mailbox, domain scope, parent, name | tag |
 | `rust_admin_folder_update` | rust_admin_folder_update.sql | Frozen-Go UpdateFolder: paired tag rename first (best effort), folder rename plus last-segment path rewrite. Returns `{status}`. | mailbox, domain scope, folder, name | tag |
 | `rust_admin_folder_delete` | rust_admin_folder_delete.sql | Frozen-Go DeleteFolder: paired tag delete (errors ignored) then folder delete. Returns `{status}`. | mailbox, domain scope, folder | tag |
@@ -930,9 +931,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_settings_signature_put` | rust_settings_signature.sql | Frozen-Go PUT /settings/signatures: cap check, default clear, upsert, role flip. Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
+| `rust_settings_signature_put` | rust_settings_signature.sql | PUT /settings/signatures: `FOR UPDATE` user lock, 100-row cap check, default clear, upsert, role flip (#232). Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
 | `rust_settings_undo_delay_put` | rust_settings_undo_delay.sql | Frozen-Go PUT /settings/undo-send: merge `undoSendDelay` into `users.view_prefs` (non-object replaced). | actor, delay | none |
-| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers over `vip_sender_set`/`vip_senders_list` matching frozen Go's missing user GUC (FORCE-RLS: Go lists nothing and add is refused under setjoin_app). | actor, email, on / actor | existing reducer effects, none under the app role |
+| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers delegating to `vip_sender_set`/`vip_senders_list` under the caller's user GUC (#235). | actor, email, on / actor | existing reducer effects |
 | `rust_session_revoke_one`, `rust_sessions_revoke_all`, `rust_secure_account_self` | rust_settings_sessions.sql | Frozen-Go DELETE /user/sessions/{id}, POST /user/sessions/revoke-all and POST /user/sign-ins/secure-account as one transaction each, composing `revoke_user_sessions` / `secure_account`. | actor, session id / actor / actor, client ip | `session_revocations`, audit, `session_revoke` / `admin:alert` notify |
 
 ### Rust platform system transactions (#443)
@@ -940,13 +941,13 @@ Workers use the established worker credential; these wrappers add no grants.
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `rust_platform_sod_mode_set` | rust_platform_sod_mode_set.sql | Frozen-Go PUT /admin/dengbao/sod-mode: precheck + flip + core audit in one transaction. Returns `{enabled}` or `{violations}` (nothing written). | actor, enabled, ip | `config_changed` (toggle trigger) |
-| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Frozen-Go welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()`. Mirrors Go's RLS refusal (500). | actor, subject, text, html | none under Go's scope |
+| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()` into caller's inbox (#236). | actor, subject, text, html | `deliver()` message/state/notify |
 
 ### Rust MAM data transactions (#311)
 
 | Function | File | Contract | Parameters | Effects |
 |---|---|---|---|---|
-| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Frozen-Go global policy map writes plus global row count; NULL-distinct duplicate keys preserved. | policy map | data only; checked notify is a later transaction |
+| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Global policy map upsert plus deduplicated global row count; serializes per key with advisory xact locks (`ORDER BY hashtext(key), key`) and UPDATE-then-INSERT so `device_id IS NULL` keys never duplicate (#217). | policy map | data only; checked notify is a later transaction |
 | `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Frozen-Go group map upserts in one transaction under the authenticated admin GUC. | group type/id, policy map | data only; checked notify is a later transaction |
 | `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Frozen-Go per-device map transaction; same-statement domain reach, atomic scope refusal (BZ081). Evidence and notification remain later transactions. | resolved device id, live domain scope, policy map | policy data only |
 
@@ -954,17 +955,18 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_compliance_case_close` | rust_compliance_case_close.sql | Frozen-Go active-case close and best-effort `ediscovery_case_close` audit in one call; false for missing/already-closed cases. | verified actor, case, reason, IP | audit; none |
-| `rust_compliance_message_hold` | rust_compliance_message_hold.sql | Frozen-Go message hold/release and unconditional best-effort audit; query errors become an empty result. 4-arg (`bigint[]`) and 5-arg (`p_with_refs boolean -> jsonb` `(id, received_at)` refs, also shipped in `V283__compliance_message_hold_refs.sql`) overloads. Worker credential, admitted org-wide actor only. | verified actor, IDs, hold flag, IP[, with_refs] | audit; no bump/notify (Go parity) |
-| `rust_compliance_search_complete` | rust_compliance_search_complete.sql | Frozen-Go executeSearch count, result rebind (latest 500), complete status atomically. Predicate uses fixed templates/allowlisted AST columns; all values bound in a text array. Worker credential; search metadata repeats verified creator. | verified actor, search, generated predicate, bound values | none |
-- `rust_compliance_export_authorize.sql` — active case/binding authorization and
+| `rust_compliance_case_close` | rust_compliance_case_close.sql | Active-case close and mandatory `ediscovery_case_close` audit in one transaction (audit errors roll back, #218); false for missing/already-closed cases. | verified actor, case, reason, IP | audit; none |
+| `rust_compliance_message_hold` | rust_compliance_message_hold.sql | Message hold/release and mandatory audit in one transaction (UPDATE/audit errors roll back, #218). 4-arg (`bigint[]`) and 5-arg (`p_with_refs boolean -> jsonb` `(id, received_at)` refs, also shipped in `V283__compliance_message_hold_refs.sql`) overloads. Worker credential, admitted org-wide actor only. | verified actor, IDs, hold flag, IP[, with_refs] | audit; no bump/notify |
+| `rust_compliance_search_complete` | rust_compliance_search_complete.sql | Execute search count, result rebind (latest 500, joining `mailboxes mb` for KQL `mailbox:` predicates, #218), and complete status atomically. Predicate uses fixed templates/allowlisted AST columns; all values bound in a text array. Worker credential; search metadata repeats verified creator. | verified actor, search, generated predicate, bound values | none |
+- `rust_compliance_export_authorize.sql` — active case/binding authorization (rejecting empty ID sets, #218) and
   mandatory pre-stream export audit, using the verified organization-wide actor.
 
 ### Rust offline governance (#312)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_offline_command` | rust_offline_command.sql | Invoker adapter to existing offline authority; preserves frozen Go's absent user GUC and restores caller scope. | verified actor, mailbox, literal operation, validated fields | existing policy audit and capability notification |
+| `rust_offline_command` | rust_offline_command.sql | Invoker adapter to existing offline authority; preserves the caller's user GUC under FORCE RLS and enforces `p_reach` on device transitions (#222/#440). | verified actor, mailbox, literal operation, validated fields, reach | existing policy audit and capability notification |
+| `rust_offline_command_admin` | rust_offline_command.sql | Admin-write wrapper (`AdminWriteTx`) restricting actions to `approve/deny/revoke/wipe` and computing `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer before delegating to `rust_offline_command` (#222/#440). | verified actor, mailbox, device action, validated fields | existing device audit and capability/wipe notification |
 
 ### Rust Chat compliance (#291)
 
@@ -981,8 +983,8 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_compliance_retention_update` | rust_compliance_retention_update.sql | Scoped locked pre-image, patch and mandatory before/after audit; false if not found. | verified actor/scope, ID, patch, IP | policy, audit |
 | `rust_compliance_retention_delete` | rust_compliance_retention_delete.sql | Scoped DELETE with mandatory returning-row audit; false if not found. | verified actor/scope, ID, IP | policy, audit |
 | `rust_compliance_log_retention_set` | rust_compliance_log_retention_set.sql | Four ordered global log-retention config upserts in one transaction, mirroring Go. | verified actor, four day values | config, trigger-owned config_changed |
-| `rust_compliance_log_prune` | rust_compliance_log_prune.sql | Existing prune reducer with Go's ignored Rows.Err execution-failure behavior (rollback and empty result). | verified actor | prune deletes; none on execution failure |
-| `rust_compliance_audit_policy_set` | rust_compliance_audit_policy_set.sql | Verified-actor audit policy change with Go's best-effort core audit. False on missing policy. | verified actor, level, areas, reason, IP | policy, best-effort audit |
+| `rust_compliance_log_prune` | rust_compliance_log_prune.sql | Invokes `prune_log_tables` and propagates execution failures (rolling back and returning 500, #219). | verified actor | prune deletes |
+| `rust_compliance_audit_policy_set` | rust_compliance_audit_policy_set.sql | Verified-actor audit policy change with mandatory atomic core audit (#437). False on missing policy. | verified actor, level, areas, reason, IP | policy, mandatory audit |
 
 ### Rust platform terms-of-use transactions (#303)
 
@@ -1002,7 +1004,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter preserving Go CallScoped's mailbox-only GUC; app-role RLS failure falls back to base capabilities. Function-local user GUC restores on return. | authenticated mailbox, signed device fingerprint, native platform | existing offline_device_register effects on the pre-flip owner credential |
+| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter delegating to `offline_device_register` under the caller's authenticated `app.current_user_id` and `app.current_mailbox_id` GUCs (`#260`). | authenticated mailbox, signed device fingerprint, native platform | existing `offline_device_register` effects under `setjoin_app` RLS |
 
 ### JMAP atomic Identity edits (#316)
 
@@ -1060,6 +1062,8 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_identity_possession_webauthn_begin` | rust_identity_possession_webauthn_begin.sql | Fenced C1/lock/target checks and owned management assertion replacement. | verified session or pending principal | one hash-only ceremony; no grant/audit/generation/notify |
 | `rust_identity_possession_webauthn_read` / `rust_identity_possession_webauthn_finish` | rust_identity_possession_webauthn_finish.sql | Retained owned UV assertion snapshot and atomic management proof issuance. | verified user/scope/JTI plus server ceremony hash | failure budget or ceremony consume + owned hash-only grant; no factor/audit/notify changes |
 | `rust_identity_webauthn_login_claim` | rust_identity_webauthn_login_claim.sql | Owner-approved security fix 2026-11-05: fenced live key/counter check and single-use login challenge claim. | cryptographically verified key owner and challenge hash | owned replay marker + counter; independent login tail unchanged |
+| `rust_identity_webauthn_replays_prune` | rust_identity_webauthn_replays_prune.sql | Worker-owned retention prune for `webauthn_login_replays` rows older than challenge lifetime plus margin (#299); refuses `< 600s` (BZ040). | `setjoin_worker` only (`SECURITY DEFINER`) | deletes expired replay rows + emits `webauthn_login_replays_pruned` core audit via `audit_write()` |
+| `rust_identity_webpush_register` | rust_identity_webpush_register.sql | Idempotent WebPush subscription insert serialized per user (#277); deduplicates identical encrypted subscriptions without duplicate rows. | verified session user (`app.current_user_id` check) | inserts one owned `push_devices` row when no active matching subscription exists |
 
 ### Server boot config-secret upgrade (#415)
 
@@ -1073,7 +1077,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | --- | --- | --- | --- | --- |
 | `rust_identity_oidc_consume` | rust_identity_oidc_consume.sql | Frozen OP code SELECT FOR UPDATE + DELETE transaction; repeats hash, verified candidate owner and (#523) the presenting client, so another client cannot burn a code. PKCE/redirect checks stay after the committed consume. | credential-derived user, presented SHA-256 code hash | none |
 | `rust_identity_oidc_rotate` | rust_identity_oidc_rotate.sql | #120/#523 OP owned refresh lock, successor mint/hash and predecessor revocation in one transaction; successor inherits the refresh family and its 90-day absolute cap; takes the per-family advisory lock shared with reuse revocation | credential user/client/hash | none |
-| `rust_identity_oidc_refresh_anchor` | rust_identity_oidc_lookup.sql | #525 DEFINER (worker-owned) refresh-grant anchor: the oidc_tokens row a presented refresh hash names, with spent/live flags; the credential-keyed read (oidc_tokens FORCE RLS is staged for the Go-deletion ticket, see sql/staged/) | presented SHA-256 refresh hash (derives user) | none |
+| `rust_identity_oidc_refresh_anchor` | rust_identity_oidc_lookup.sql | #525/#306 DEFINER (worker-owned) refresh-grant anchor: the oidc_tokens row a presented refresh hash names, with spent/live flags plus preserved `auth_time`, `acr`, and `amr` claims; the credential-keyed read (oidc_tokens FORCE RLS is staged for the Go-deletion ticket, see sql/staged/) | presented SHA-256 refresh hash (derives user) | none |
 | `rust_identity_oidc_token_owner` | rust_identity_oidc_lookup.sql | #525 DEFINER owner of an access-token row (UserInfo, introspection); caller verifies the subject equals it | verified token id (derives user) | none |
 | `rust_identity_oidc_revoke_target` | rust_identity_oidc_lookup.sql | #525 DEFINER owner of an unrevoked token (refresh hash or id) of the authenticated client, for the revocation UPDATE | presented credential + client (derives user) | none |
 | `rust_identity_oidc_reuse` | rust_identity_oidc_reuse.sql | #523 reuse of a rotated/revoked refresh hash revokes every live token of its family in one transaction under the per-family advisory lock | credential user/client/hash | none |
@@ -1114,7 +1118,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_identity_smime_cert_delete` | rust_identity_smime_cert_delete.sql | Frozen-Go owned deletion + newest-survivor promotion; opaque phase verdicts, exception rollback of the whole pair. | verified user id, certificate id | none (Go parity) |
+| `rust_identity_smime_cert_delete` | rust_identity_smime_cert_delete.sql | Owned S/MIME cert deletion + newest-survivor promotion; returns `'not-found'` for missing/foreign rows (#327), `'ok'` on success, or failed phase verdict with full rollback. | verified user id, certificate id | none |
 | `rust_identity_smime_cert_default` | rust_identity_smime_cert_default.sql | Frozen-Go owned default switch with whole-function rollback and opaque phase verdicts. | verified user id, certificate id | none (Go parity) |
 
 ### Wave 1.8A `FORCE RLS` ARCH-018 helpers & cross-user boundaries (`V286`, `#546b`)
@@ -1131,7 +1135,7 @@ Workers use the established worker credential; these wrappers add no grants.
 |----------|------|---------|----------------|----------------------|
 | `rls_task_list_member`, `rls_task_in_scope`, `rls_message_in_scope`, `rls_mailbox_delegate_for_current_user` | dbschema/V287__wave18b_mail_child_force_rls.sql | Worker-owned (`setjoin_worker`, `SECURITY DEFINER`, `search_path = pg_catalog, public`) pure-boolean RLS predicates for V112 shared `task_lists`/`task_activity`, parent `messages` children (`message_attachments`, `read_receipts`, `vote_responses`), and read-only `send_as`/`full_access` delegate alias discovery under `setjoin_app`. | list/task/message/mailbox id (+ permissions) | none (pure STABLE predicates) |
 | `chat_schedule_message`, `chat_scheduled_list`, `chat_scheduled_cancel`, `directory_visible_users` | chat_schedule.sql, directory_browse.sql | Hardened to worker-owned `SECURITY DEFINER` (`SET search_path = pg_catalog, public` + `apply_worker_ownership`) with fail-closed `app.current_user_id`/`app.current_mailbox_id` GUC binding when `NOT rls_caller_is_privileged()`, allowing NULL-mailbox chat scheduled sends and ADR-004 org-wide GAL alias projection while `scheduled_actions` and `aliases` stay fail-closed under `setjoin_app` `V287` `FORCE RLS`. | existing reducer signatures unchanged | existing notify/state behavior unchanged |
-| `rust_jmap_unsubscribe_record`, `rust_blob_register_metadata`, `rust_outbound_queue_enqueue`, `rust_system_config_upsert_batch`, `rust_system_config_upsert`, `rust_system_config_delete`, `rust_user_external_sender_warning_set` | rust_jmap_unsubscribe_record.sql, rust_blob_register_metadata.sql, rust_outbound_queue_enqueue.sql, rust_system_config_ops.sql, rust_user_external_sender_warning_set.sql | Owning PL/pgSQL reducers retiring Phase `546c` cross-domain `legacy_write_migration_pending` direct writes (`jmap`→`user_sender_list`, `chat`→`blobs`, `guests`→`outbound_queue`, `mail-security`/`mailboxes`→`system_config`, `mail-security`→`users`). | `p_user_id`, `p_sha256`, `p_message_id`, `p_key`/`p_keys`, `p_enabled` | routine audit on unsubscribe; none on metadata/config/pref |
+| `rust_jmap_unsubscribe_record`, `rust_blob_register_metadata`, `rust_outbound_queue_enqueue`, `rust_system_config_upsert_batch`, `rust_system_config_upsert`, `rust_system_config_delete`, `rust_user_external_sender_warning_set` | rust_jmap_unsubscribe_record.sql, rust_blob_register_metadata.sql, rust_outbound_queue_enqueue.sql, rust_system_config_ops.sql, rust_user_external_sender_warning_set.sql | Owning PL/pgSQL reducers retiring Phase `546c` cross-domain `legacy_write_migration_pending` direct writes (`jmap`→`user_sender_list`, `chat`→`blobs`, `guests`→`outbound_queue`, `mail-security`/`mailboxes`→`system_config`, `mail-security`→`users`). | `p_user_id`, `p_sha256`, `p_message_id`, `p_key`/`p_keys`, `p_enabled` | core audit on unsubscribe (#310); none on metadata/config/pref |
 
 ### Wave 1.8C `FORCE RLS` root/auth cutover & final cross-domain reducers (`V288`, `#546d`)
 

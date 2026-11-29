@@ -336,3 +336,167 @@ fault!(
     "foreign",
     "reach-bypass"
 );
+
+#[tokio::test]
+async fn wave7c_184_match_count_validation_and_deep_tree_order() -> Result<(), common::BoxError> {
+    use hyper::{Method, Request};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{admin_org_policies::AdminOrgPoliciesRoute, RouteTable};
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("admin10-wave7c-184") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "w7c184-admin").await?;
+    let role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,'{domains.read,users.create}',NULL) RETURNING id",
+            &[&format!("w7c184-role-{}", a.user)],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
+            &[&a.user, &role_id],
+        )
+        .await?;
+
+    let prefix = format!("w7c184-{}", a.user);
+    let d_root: i64 = owner
+        .query_one(
+            "INSERT INTO departments(name,parent_id,path,ldap_ou,sort_order) VALUES($1,NULL,$1,'ou=r',999) RETURNING id",
+            &[&format!("{prefix}-root")],
+        )
+        .await?
+        .get(0);
+    let d_c2: i64 = owner
+        .query_one(
+            "INSERT INTO departments(name,parent_id,path,ldap_ou,sort_order) VALUES($1,$2,$3,'ou=c2',1) RETURNING id",
+            &[&format!("{prefix}-c-b"), &d_root, &format!("{prefix}-root/{prefix}-c-b")],
+        )
+        .await?
+        .get(0);
+    let d_c1: i64 = owner
+        .query_one(
+            "INSERT INTO departments(name,parent_id,path,ldap_ou,sort_order) VALUES($1,$2,$3,'ou=c1',1) RETURNING id",
+            &[&format!("{prefix}-c-a"), &d_root, &format!("{prefix}-root/{prefix}-c-a")],
+        )
+        .await?
+        .get(0);
+    let d_g1: i64 = owner
+        .query_one(
+            "INSERT INTO departments(name,parent_id,path,ldap_ou,sort_order) VALUES($1,$2,$3,'ou=g1',1) RETURNING id",
+            &[&format!("{prefix}-grand"), &d_c2, &format!("{prefix}-root/{prefix}-c-b/{prefix}-grand")],
+        )
+        .await?
+        .get(0);
+
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let routes = RouteTable::proxy_all().with(AdminOrgPoliciesRoute {
+        exec,
+        worker: Some(worker),
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+    });
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(599)
+            .body(common::full("unexpected forward"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", routes).await;
+    let token = common::recovery_token_with(
+        a.user,
+        serde_json::json!({"admin": true, "perms": ["forged"]}),
+    );
+
+    let result = async {
+        // 1. match-count with non-positive domain ID -> 400 (not 500).
+        let r1 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/email-address-policies/match-count")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(r#"{"condDomainIds":[0]}"#))?,
+        )
+        .await;
+        assert_eq!(
+            r1.status().as_u16(),
+            400,
+            "non-positive condDomainIds must return 400"
+        );
+
+        // 2. match-count with invalid mailbox type -> 400 (not 500).
+        let r2 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/email-address-policies/match-count")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(r#"{"condMailboxType":["not-a-type"]}"#))?,
+        )
+        .await;
+        assert_eq!(
+            r2.status().as_u16(),
+            400,
+            "unknown condMailboxType must return 400"
+        );
+
+        // 3. GET /admin/departments/tree preserves depth-3 grandchildren and deterministic sibling order.
+        let r3 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/admin/departments/tree")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+        )
+        .await;
+        assert_eq!(r3.status().as_u16(), 200);
+        let b3 = String::from_utf8(common::body_bytes(r3).await.to_vec())?;
+        let tree: serde_json::Value = serde_json::from_str(&b3)?;
+        let root_node = tree
+            .as_array()
+            .ok_or("tree array")?
+            .iter()
+            .find(|n| n["id"] == d_root)
+            .ok_or("test root missing from tree")?;
+        let kids = root_node["children"].as_array().ok_or("root children")?;
+        assert_eq!(kids.len(), 2);
+        assert_eq!(
+            kids[0]["id"], d_c1,
+            "c-a must sort before c-b deterministically"
+        );
+        assert_eq!(kids[1]["id"], d_c2);
+        let grands = kids[1]["children"].as_array().ok_or("grandchildren")?;
+        assert_eq!(grands.len(), 1);
+        assert_eq!(grands[0]["id"], d_g1, "depth-3 grandchild must not be lost");
+
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    let _ = owner
+        .batch_execute(&format!(
+            "DELETE FROM departments WHERE id IN ({d_g1},{d_c1},{d_c2},{d_root}); \
+             DELETE FROM admin_role_assignments WHERE role_group_id={role_id}; \
+             DELETE FROM admin_role_groups WHERE id={role_id};"
+        ))
+        .await;
+    let _ = common::remove_blob_account(&owner, &a).await;
+    result
+}

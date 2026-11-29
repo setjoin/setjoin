@@ -198,6 +198,27 @@ BEGIN
             USING ERRCODE = 'BZ022', HINT = jsonb_build_object('type', 'not_sent', 'message_id', p_message_id)::TEXT;
     END IF;
 
+    -- #259: enforce undo window expiry. The message must have either an unexpired
+    -- pending/enqueued deferred `send` action or an unexpired deferred outbound_queue
+    -- row belonging to this mailbox.
+    IF NOT EXISTS (
+        SELECT 1 FROM scheduled_actions sa
+        WHERE sa.mailbox_id = p_mailbox_id
+          AND sa.action_kind = 'send'
+          AND sa.status IN ('pending', 'enqueued')
+          AND sa.payload @> jsonb_build_object('message_id', p_message_id)
+          AND sa.fire_at > now()
+    ) AND NOT EXISTS (
+        SELECT 1 FROM outbound_queue oq
+        WHERE oq.mailbox_id = p_mailbox_id
+          AND oq.message_id = v_msg.message_id
+          AND oq.status = 'deferred'
+          AND oq.next_attempt_at > now()
+    ) THEN
+        RAISE EXCEPTION 'Undo window has expired'
+            USING ERRCODE = 'BZ022', HINT = jsonb_build_object('type', 'undo_expired', 'message_id', p_message_id)::TEXT;
+    END IF;
+
     -- Cancel any still-pending deferred send action for this message.
     PERFORM cancel_scheduled_action(p_mailbox_id, 'send',
         jsonb_build_object('message_id', p_message_id));

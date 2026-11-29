@@ -59,14 +59,22 @@ fn device_json(row: &Row) -> Result<String, StatementFailure> {
     Ok(out)
 }
 
-/// `GET /admin/mdm/devices`: up to 100 devices, newest check-in first.
+/// `GET /admin/mdm/devices`: up to 100 devices, newest check-in first,
+/// honoring optional `status`, `platform`, and `user_id` filters (#217).
 pub async fn list_devices(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
     domain_scope: i64,
+    status: &str,
+    platform: &str,
+    user_id: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(proof, &sql::MDM_LIST_DEVICES, &[&domain_scope])
+        .run_admin_read_contract(
+            proof,
+            &sql::MDM_LIST_DEVICES,
+            &[&domain_scope, &status, &platform, &user_id],
+        )
         .await?;
     let devices = rows
         .iter()
@@ -264,9 +272,10 @@ const SCHEMA: [(&str, Kind); 20] = [
 
 impl PolicyFields {
     /// Go's `Decode(&policyRequest)`: `Err` is the decoder's error text.
+    /// Every field in `policyRequest` is a pointer, so `null` resets it to `None`.
     pub fn decode(body: &[u8]) -> Result<PolicyFields, String> {
         let value = gojson::first(body)?;
-        let mut v = gojson::fields(&value, &SCHEMA, "policyRequest", "admin.")?;
+        let mut v = gojson::pointer_fields(&value, &SCHEMA, "policyRequest", "admin.")?;
         let mut take = |i: usize| std::mem::take(&mut v[i]);
         let str_of = |x: Option<V>| match x {
             Some(V::Str(s)) => Some(s),

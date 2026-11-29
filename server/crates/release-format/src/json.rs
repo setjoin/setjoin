@@ -90,6 +90,7 @@ fn merge_field(values: &mut Map<String, Value>, key: String, value: Value) {
             | "platforms"
             | "architectures"
             | "artifacts"
+            | "images"
             | "migrations"
             | "signatures"
             | "rotation_key_ids"

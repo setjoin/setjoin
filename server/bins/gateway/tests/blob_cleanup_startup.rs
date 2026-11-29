@@ -101,7 +101,7 @@ async fn boot_refuses_invalid_object_store_before_workers() -> Result<(), BoxErr
     let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        out.status.code() == Some(0)
+        out.status.code() == Some(1)
             && err.contains("object storage client init failed")
             && !err.contains("server boot checks completed"),
         "expected object-store refusal, got {:?}: {err}",

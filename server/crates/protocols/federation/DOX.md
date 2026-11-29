@@ -17,16 +17,19 @@ last-wins member matching, including Unicode folding to ASCII names, invalid UTF
 HTML-escaping string encoder, whitespace-compacting raw-message encoder). A
 peer's stanzaId is echoed in acks through that encoder. Mirrored Go behaviour
 that looks odd: unrecognised content types are stored only as a redacted
-`{"redacted":true,...}` envelope; a literal NUL/`\u0000` payload takes the redacted stand-in path; Go’s malformed
-surrogate regex misses lowercase lone surrogates, which abort the jsonb cast
-and close the stream. A NUL stanzaId/contentType also closes the stream because
-the fallback still passes the NUL text to PostgreSQL; the ingress check is advisory-logged and never
+`{"redacted":true,...}` envelope; a literal NUL/`\u0000` payload takes the redacted stand-in path; the ingress check is advisory-logged and never
 enforced; poison and duplicates are still acked; a gap (BZ202) answers
 `replay_req` naming `last_applied_seq+1`; a forged future ack or replay request
 halts the stream; honoured rewinds are token-bucketed (burst 5, 1/s) and clamped
 to the durable ack; the in-flight window is 256; the accept scope is the `dm`
-floor; `Dial` has no deadline on the hello exchange (Go bug, mirrored but
-cancellable).
+floor.
+
+Post-Go bug fixes (`#257`, recorded in `oracle/divergences.json` while keeping
+`v2-go-sessions.json` immutable):
+- `Sender::drain` advances `sent` before writing the frame (rolling back on write error) so a prompt valid ack/receipt is never rejected as a forged future ack.
+- `spam::payload_safe_for_jsonb` uses an exact JSON escape scanner that rejects both lowercase and uppercase lone surrogates and NUL escapes while accepting valid surrogate pairs in any hex case.
+- `Receiver::apply_redacted_applied` sanitizes NUL bytes in `stanzaId`/`contentType` to U+FFFD before binding to PostgreSQL `TEXT`/`JSONB`, so NUL frames consume their sequence via the redacted stand-in and ack without closing the stream.
+- `stream::dial` shares a single `connect_timeout` deadline across TCP+TLS connect and the hello write/read exchange.
 
 ## Layout
 

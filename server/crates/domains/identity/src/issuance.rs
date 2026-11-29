@@ -60,25 +60,26 @@ fn semver(raw: &str) -> [i64; 3] {
     }
     out
 }
-pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> String {
+pub async fn version(
+    exec: &AuthDb,
+    raw: &str,
+    host: &str,
+) -> Result<String, StatementFailure> {
     let query = query(raw);
     let get = |k| query.get(k).map(String::as_str).unwrap_or("");
     let (client, platform, app) = (get("client"), get("platform"), get("app"));
     let default = "{\"server_version\":\"2.5.0\",\"update_type\":\"up_to_date\"}\n";
     if client.is_empty() || platform.is_empty() || app.is_empty() {
-        return default.into();
+        return Ok(default.into());
     }
     let rows = exec
         .read_contract(
             &crate::sql::ISSUANCE_CLIENT_VERSION_LATEST,
             &[(&platform, Type::TEXT), (&app, Type::TEXT)],
         )
-        .await;
-    let Ok(rows) = rows else {
-        return default.into();
-    };
+        .await?;
     let Some(r) = rows.first() else {
-        return default.into();
+        return Ok(default.into());
     };
     let (Ok(latest), Ok(hash), Ok(notes), Ok(file), Ok(date)) = (
         r.try_get::<_, String>(0),
@@ -87,7 +88,7 @@ pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> String {
         r.try_get::<_, String>(3),
         r.try_get::<_, std::time::SystemTime>(4),
     ) else {
-        return default.into();
+        return Err(invalid_row("invalid client version row"));
     };
     let date: chrono::DateTime<chrono::Utc> = date.into();
     let c = semver(client);
@@ -122,7 +123,7 @@ pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> String {
         "release_date",
         json!(date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
     ));
-    object(&fields) + "\n"
+    Ok(object(&fields) + "\n")
 }
 
 /// Sealed service/client authority. The caller cannot supply an owning user.

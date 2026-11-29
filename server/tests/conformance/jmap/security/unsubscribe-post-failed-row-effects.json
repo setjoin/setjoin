@@ -1,0 +1,49 @@
+{
+  "case": "unsubscribe-post-failed-row-effects",
+  "effects": [
+    {
+      "after": {
+        "action": "unsubscribe_newsletter",
+        "after_state": null,
+        "before_state": null,
+        "ip": null,
+        "notes": "List-Unsubscribe POST",
+        "occurred_at": "<timestamp>",
+        "target_id": "<inbox-only>",
+        "target_type": "message",
+        "user_id": "<user>"
+      },
+      "change": "insert",
+      "row": "1",
+      "table": "admin_audit_log"
+    },
+    {
+      "after": {
+        "action": "unsubscribe_newsletter",
+        "after_state": null,
+        "before_state": null,
+        "ip": null,
+        "notes": "List-Unsubscribe POST",
+        "occurred_at": "<timestamp>",
+        "target_id": "<inbox-only>",
+        "target_type": "message",
+        "user_id": "<user>"
+      },
+      "change": "insert",
+      "row": "2",
+      "table": "admin_audit_log"
+    },
+    {
+      "after": {
+        "added_at": "<timestamp>",
+        "list_type": "blocked",
+        "sender": "news@news.example",
+        "user_id": "<user>"
+      },
+      "change": "insert",
+      "row": "news@news.example:blocked",
+      "table": "user_sender_list"
+    }
+  ],
+  "format": 1
+}

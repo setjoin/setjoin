@@ -125,7 +125,50 @@ pub fn transition_refusal(error: &Rejection<StatementFailure>) -> (u16, String) 
     }
 }
 
-/// `POST /admin/devices/{id}/{action}` with `to` one of enrolled|approved|revoked.
+/// `POST /admin/devices/{id}/{action}` with `to` one of enrolled|approved|revoked,
+/// executed via `AdminWriteTx` (`ReducerWritesCoreAudit`) so cross-user admin
+/// transitions succeed under Release N+1 `FORCE RLS` while remaining confined to
+/// the caller's `mam.write` reach (#217 / #435).
+pub async fn transition_admin(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    device: i64,
+    to: &str,
+    reason: &str,
+    operation: [u8; 16],
+) -> CommandOutcome<(), StatementFailure> {
+    let contract = if mutants::on("lockdown-foreign-target") {
+        &sql::LOCKDOWN_TRANSITION_ADMIN_MUTANT
+    } else {
+        &sql::LOCKDOWN_TRANSITION_ADMIN
+    };
+    let env = envelope(
+        proof.actor(),
+        proof.generation(),
+        operation,
+        &format!("{device}\n{to}\n{reason}"),
+    );
+    factory
+        .run_admin_audited_reducer_contract(
+            proof,
+            &env,
+            deadline(),
+            contract,
+            &[&device, &to, &reason],
+            Some(command("device_enroll_transition")),
+            |rows, audited| {
+                if audited && rows.len() == 1 {
+                    Ok(())
+                } else {
+                    Err(invalid())
+                }
+            },
+        )
+        .await
+}
+
+/// `POST /admin/devices/{id}/{action}` with `to` one of enrolled|approved|revoked
+/// on the caller's user-scoped connection.
 pub async fn transition(
     factory: &TxFactory,
     user: &UserPrincipal,

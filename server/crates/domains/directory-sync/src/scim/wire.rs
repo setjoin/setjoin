@@ -205,13 +205,9 @@ impl Group {
     }
 }
 
-/// `ListResponse`; an empty page marshals its nil slice as `null`.
+/// `ListResponse`; an empty page marshals `"Resources":[]` (RFC 7644, #172).
 pub fn list_json(total: i64, start: i64, resources: &[String]) -> String {
-    let items = if resources.is_empty() {
-        "null".to_owned()
-    } else {
-        format!("[{}]", resources.join(","))
-    };
+    let items = format!("[{}]", resources.join(","));
     let mut o = Obj::default();
     o.raw("schemas", schemas(&[SCHEMA_LIST]))
         .raw("totalResults", total.to_string())
@@ -375,13 +371,11 @@ pub fn raw_string(value: Option<&Value>) -> Decoded<String> {
         Some(_) => Err(()),
     }
 }
-/// `json.Unmarshal(raw, &bool)`: absent and non-bool fail, `null` leaves `false`.
+/// Boolean PATCH value: absent, `null`, and non-bool fail (#172: null must not deactivate users).
 pub fn raw_bool(value: Option<&Value>) -> Decoded<bool> {
     match value {
-        None => Err(()),
-        Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(()),
+        _ => Err(()),
     }
 }
 

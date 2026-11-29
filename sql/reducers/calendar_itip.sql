@@ -207,6 +207,15 @@ BEGIN
   WHERE ce.uid = p_uid
     AND ce.is_meeting = TRUE
     AND (p_mailbox_id IS NULL OR c.mailbox_id = p_mailbox_id)
+  ORDER BY
+    CASE
+      WHEN p_mailbox_id IS NULL AND EXISTS (
+        SELECT 1 FROM resolve_identity(p_attendee_email) ri
+        WHERE ri.primary_mailbox = c.mailbox_id
+      ) THEN 0
+      ELSE 1
+    END,
+    ce.id ASC
   LIMIT 1;
 
   IF NOT FOUND THEN

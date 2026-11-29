@@ -77,12 +77,12 @@ fn decode(
     pointers: &[&str],
 ) -> Result<serde_json::Map<String, serde_json::Value>, String> {
     use super::gojson::{self, J, V};
-    let mut value = if one {
+    let value = if one {
         gojson::one(body)?
     } else {
         gojson::first(body)?
     };
-    if let J::Obj(ref mut fields) = value {
+    if let J::Obj(ref fields) = value {
         if strict
             && fields.iter().any(|(k, _)| {
                 !schema
@@ -92,11 +92,8 @@ fn decode(
         {
             return Err("invalid JSON".into());
         }
-        fields.retain(|(k, v)| {
-            !matches!(v, J::Null) || pointers.iter().any(|p| gojson::fold(k) == *p)
-        });
     }
-    let fields = gojson::fields(&value, schema, "", "")?;
+    let fields = gojson::fields_with_pointers(&value, schema, pointers, "", "")?;
     let mut out = serde_json::Map::new();
     for ((name, _), v) in schema.iter().zip(fields) {
         if let Some(v) = v {
@@ -186,6 +183,51 @@ pub fn policy_input(body: &[u8]) -> Result<serde_json::Value, String> {
         out.entry(k).or_insert(0.into());
     }
     Ok(serde_json::Value::Object(out))
+}
+
+/// Execute an admin-authorized offline device command (`approve`, `deny`,
+/// `revoke`, `wipe`) via `AdminWriteTx` (`ReducerWritesCoreAudit`) so admin
+/// transitions on another user's device succeed under Release N+1 `FORCE RLS`
+/// while remaining strictly confined by `admin_can_reach_perm` (#222 / #440).
+pub async fn admin_command(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    mailbox_id: i64,
+    action: &str,
+    payload: serde_json::Value,
+    operation: [u8; 16],
+) -> CommandOutcome<String, StatementFailure> {
+    let payload = payload.to_string();
+    let contract = if setjoin_contracts::mutants::on("offline-foreign-device") {
+        &sql::OFFLINE_COMMAND_ADMIN_MUTANT
+    } else {
+        &sql::OFFLINE_COMMAND_ADMIN
+    };
+    let env = super::envelope(
+        proof.actor(),
+        proof.generation(),
+        operation,
+        &format!("{action}:{payload}"),
+    );
+    factory
+        .run_admin_audited_reducer_contract(
+            proof,
+            &env,
+            super::deadline(),
+            contract,
+            &[&mailbox_id, &action, &payload],
+            Some(super::command("offline.command")),
+            |rows, audited| {
+                if !audited {
+                    return Err(invalid());
+                }
+                rows.first()
+                    .ok_or_else(invalid)?
+                    .try_get(0)
+                    .map_err(|_| invalid())
+            },
+        )
+        .await
 }
 
 pub async fn command(

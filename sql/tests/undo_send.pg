@@ -10,7 +10,7 @@
 -- statement in undo_send is owner-scoped by p_mailbox_id (the mailbox id); a
 -- foreign mailbox finds no message and raises BZ021 — kept observable by divergent ids.
 BEGIN;
-SELECT plan(12);
+SELECT plan(14);
 
 CREATE TEMP TABLE _us AS
   SELECT mk_account('usA') AS mbA, mk_account('usB') AS mbB;
@@ -133,6 +133,9 @@ INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr,
 VALUES (8605, (SELECT mbA FROM _us), get_tag_id('Sent', (SELECT mbA FROM _us)),
         '<us5@mk.test>', 'Oops5', 'usA@mk.test', 100, 'thr-8605', 'raw-8605', now(), TRUE);
 SELECT tag_message(8605, (SELECT received_at FROM messages WHERE id = 8605), 'Sent', (SELECT mbA FROM _us), 'user', TRUE);
+INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id)
+VALUES ('<us5@mk.test>', 'usA@mk.test', ARRAY['ext@remote.test'], 'raw-8605',
+        'deferred', now() + interval '20 seconds', (SELECT mbA FROM _us));
 CREATE TEMP TABLE _es AS SELECT jmap_email_state AS e0 FROM mailboxes WHERE id = (SELECT mbA FROM _us);
 SELECT undo_send((SELECT mbA FROM _us), 8605);
 
@@ -143,6 +146,30 @@ SELECT cmp_ok(
   '>',
   (SELECT e0 FROM _es),
   'undo_send advances mailboxes.jmap_email_state (visibility change pushed)');
+
+-- ── #259: undo_send enforces undo window expiry ──
+INSERT INTO messages (id, mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, thread_id, raw_ref, received_at, is_read)
+VALUES (8606, (SELECT mbA FROM _us), get_tag_id('Sent', (SELECT mbA FROM _us)),
+        '<us6@mk.test>', 'Expired', 'usA@mk.test', 100, 'thr-8606', 'raw-8606', now(), TRUE);
+SELECT tag_message(8606, (SELECT received_at FROM messages WHERE id = 8606), 'Sent', (SELECT mbA FROM _us), 'user', TRUE);
+SELECT enqueue_scheduled_action('send', now() - interval '1 minute',
+         jsonb_build_object('message_id', 8606), (SELECT mbA FROM _us));
+INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status, next_attempt_at, mailbox_id)
+VALUES ('<us6@mk.test>', 'usA@mk.test', ARRAY['ext@remote.test'], 'raw-8606',
+        'deferred', now() - interval '1 minute', (SELECT mbA FROM _us));
+
+-- Test 13: expired undo window raises BZ022
+SELECT throws_ok(
+  $$ SELECT undo_send((SELECT mbA FROM _us), 8606) $$,
+  'BZ022', NULL,
+  'undo_send rejects an expired undo window with BZ022 (#259)');
+
+-- Test 14: rejected expired undo leaves Sent tag intact
+SELECT is(
+  (SELECT count(*)::INT FROM message_tags mt JOIN tags t ON t.id = mt.tag_id
+     WHERE mt.message_id = 8606 AND t.name = 'Sent'),
+  1,
+  'expired undo rejection leaves Sent tag intact (#259)');
 
 SELECT * FROM finish();
 ROLLBACK;

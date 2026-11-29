@@ -123,15 +123,15 @@ impl Batch {
     }
     fn reset(&mut self) {
         if !self.models.is_empty() {
-            let released = self.models.len() as i64;
+            let count = self.models.len() as i64;
             self.store
                 .stats
                 .resident_models
-                .fetch_sub(released, Ordering::Relaxed);
+                .fetch_sub(count, Ordering::Relaxed);
             self.store
                 .stats
                 .resident_bytes
-                .fetch_sub(released * RESIDENT_BYTES, Ordering::Relaxed);
+                .fetch_sub(count * RESIDENT_BYTES, Ordering::Relaxed);
         }
         self.models.clear();
         self.calls = 0;
@@ -146,52 +146,60 @@ impl Drop for Batch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
 
     #[test]
-    fn batch_release_decrements_all_resident_models_and_tracks_hits() {
+    fn batch_stats_tracks_hits_and_multi_model_release() {
+        let db = WorkerDatabase::new("postgres://postgres@127.0.0.1:1/unused").unwrap();
         let stats = Arc::new(Stats::default());
-        let db = WorkerDatabase::new("postgres://127.0.0.1:1/unused").unwrap();
         let store = Arc::new(Store::new(db).with_stats(stats.clone()));
         let mut batch = store.batch();
-        // Seed two resident models directly to test hit + multi-release accounting without DB I/O.
-        for user in [101_i64, 102_i64] {
-            batch.models.insert(user, Model::new(user));
-            store.stats.loads.fetch_add(1, Ordering::Relaxed);
-            store.stats.resident_models.fetch_add(1, Ordering::Relaxed);
-            store
+
+        // Simulate loading 3 distinct models into the batch.
+        for uid in [101_i64, 102, 103] {
+            batch.models.insert(uid, Model::new(uid));
+            batch.store.stats.loads.fetch_add(1, Ordering::Relaxed);
+            batch
+                .store
+                .stats
+                .resident_models
+                .fetch_add(1, Ordering::Relaxed);
+            batch
+                .store
                 .stats
                 .resident_bytes
                 .fetch_add(RESIDENT_BYTES, Ordering::Relaxed);
         }
-        fn block_ready<F: std::future::Future>(fut: F) -> F::Output {
+        // Cache hits on already-loaded models increment `hits` without extra loads.
+        // Because models 101 and 102 are resident, `score()` completes immediately without I/O.
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        for uid in [101_i64, 102] {
+            let fut = batch.score(uid, b"From: a@b\r\n\r\nhi", true);
             let mut fut = std::pin::pin!(fut);
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
             match fut.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(out) => out,
-                std::task::Poll::Pending => panic!("cached batch score must not suspend"),
+                std::task::Poll::Ready(Ok(_)) => {}
+                other => panic!("expected immediate cache-hit score, got {other:?}"),
             }
         }
-        let _ = block_ready(batch.score(101, b"Subject: hi\r\n\r\nhello", true)).unwrap();
-        let _ = block_ready(batch.score(102, b"Subject: hi\r\n\r\nhello", true)).unwrap();
+        let mid = stats.snapshot();
+        assert_eq!(mid.loads, 3);
         assert_eq!(
-            stats.snapshot(),
-            BatchStats {
-                loads: 2,
-                hits: 2,
-                resident_models: 2,
-                resident_bytes: 2 * RESIDENT_BYTES,
-            }
+            mid.hits, 2,
+            "#322/#325: batch hits gauge must increment on reuse"
         );
+        assert_eq!(mid.resident_models, 3);
+        assert_eq!(mid.resident_bytes, 3 * RESIDENT_BYTES);
+
+        // Releasing a batch with 3 models must decrement resident_models by 3, not 1.
         drop(batch);
+        let after = stats.snapshot();
+        assert_eq!(after.loads, 3);
+        assert_eq!(after.hits, 2);
         assert_eq!(
-            stats.snapshot(),
-            BatchStats {
-                loads: 2,
-                hits: 2,
-                resident_models: 0,
-                resident_bytes: 0,
-            }
+            after.resident_models, 0,
+            "#322/#325: dropping 3 models must decrement resident_models by 3"
         );
+        assert_eq!(after.resident_bytes, 0);
     }
 }

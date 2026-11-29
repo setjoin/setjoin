@@ -1698,7 +1698,7 @@ case as well as sequential deduplication. This composes existing authority, with
 ### Rust Drive content-view audit transaction (#275)
 
 `drive_access_audit_view` (in `sql/reducers/drive_access_audit.sql`, consolidated
-from retired `rust_drive_audit_view` in #144 / V302) preserves the post-admission
+from retired `rust_drive_audit_view` in #144 / V305) preserves the post-admission
 transaction: query the actor/space/version view in the preceding 15 minutes, then
 append via `drive_access_audit` only when absent. The gateway supplies an authenticated
 actor and admitted metadata; the reducer also checks the current-user GUC.
@@ -1715,7 +1715,7 @@ manifest RLS visibility. The admitted metadata still drives the later view
 audit. `drive_b_recorded::content_revoked` compares the empty,
 truncated stream, retained audit and absence of storage I/O against frozen Go.
 `drive_file_restore_version_with_manifest` (in `sql/reducers/drive_file_restore_version.sql`,
-consolidated from retired `rust_drive_restore_version` in #144 / V302) wraps the
+consolidated from retired `rust_drive_restore_version` in #144 / V305) wraps the
 canonical restore and fresh source-manifest read; any read failure rolls the whole
 save back. The public app-role contracts are `tests/rust_drive_transfer_snapshots.pg`.
 
@@ -1766,52 +1766,53 @@ conditional-access policy is in a domain-scoped admin's reach (org-wide grant, o
 
 ### Rust admin organization-policy transactions (#372)
 
-`rust_admin_department_create|update|delete|assign_user` and `rust_admin_eap_reorder` mirror frozen Go's
-`admin_departments.go` handlers and `EmailAddressPolicyHandler.Reorder` in Go's check order. Department reducers
-return `{status,detail[,id]}`; the Rust adapter rolls back every refusal, except update's 500 verdict, which
-commits because Go keeps the subtree path rewrite when its later field UPDATE fails. Reorder loops per id so the
-enabled-priority unique index behaves as in Go. Go audits none of these writes. No table, grant or seed changes;
-Go keeps its calls (follow-up: retire them). Server contract:
+`rust_admin_department_create|update|delete|assign_user` and `rust_admin_eap_reorder` own
+department and email-address-policy mutations in one transaction each. Department reducers
+return `{status,detail[,id]}` and every non-success status rolls back cleanly: `create` and
+`update` validate `parentId <= 0` up front (400), and `update` also validates empty field sets,
+self/descendant parent moves, and int4 `sortOrder` bounds before any subtree path rewrite so a
+refusal or SQL error never leaves rewritten paths behind (#184). `rust_admin_eap_reorder` uses a
+two-phase priority update inside one transaction so swapping two enabled policies succeeds without
+colliding on `eap_priority_unique_idx` (#184). No table, grant or seed changes. Server contract:
 [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-org-policies-372-all-16-on).
-`tests/rust_admin_org_policies.pg` covers paths, refusals, the kept rewrite and reorder collisions.
+`tests/rust_admin_org_policies.pg` covers paths, refusals, atomic rollback and enabled-policy swaps.
 
 ### Rust MDM policy transactions (#310)
 
-`rust_mdm_policy_delete` and `rust_mdm_policy_reorder` mirror frozen Go's `MDMHandler.DeletePolicy` (probes, last-global
-refusal, DELETE) and `ReorderPolicies` (per-id UPDATE loop). Both are invoker-rights, so the caller's actor GUC admits the
-`mdm_policies` Posture C arms exactly as Go's `RunUserScoped` did; neither audits or notifies, as Go does not. The
-wipe arm reuses `mdm_device_wipe_arm`; `rust_device_enroll_transition` invokes the existing lifecycle reducer with
-function-local empty `app.current_user_id`, matching Go's unscoped pool call and its RLS failure even for an admin's
-own device. It is invoker-rights and restores the caller scope on return. `tests/rust_device_enroll_transition.pg`
-checks both credential postures and rollback. No table, grant or seed changes; Go keeps its calls (follow-up: retire
-them). Server contract: [Devices DOX](../../server/crates/domains/devices/DOX.md). `tests/rust_mdm_policy.pg`
-covers the refusals, the delete and the reorder order.
+`rust_mdm_policy_delete` and `rust_mdm_policy_reorder` own MDM policy delete (advisory-locked enabled-global count,
+refuses deleting the last enabled global policy with 409 while permitting disabled global deletes, DELETE, #217) and
+reorder (per-id UPDATE loop). Both are invoker-rights with the caller's actor GUC. The wipe arm reuses
+`mdm_device_wipe_arm`; `rust_device_enroll_transition` preserves the caller's `app.current_user_id` GUC under FORCE RLS
+so own-device transitions succeed under `setjoin_app`, while `rust_device_enroll_transition_admin` computes
+`admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer for `AdminWriteTx` admin transitions (#217/#435).
+`tests/rust_device_enroll_transition.pg` and `tests/rust_mdm_policy.pg` cover both wrappers, refusals, delete, and
+reorder. Server contract: [Devices DOX](../../server/crates/domains/devices/DOX.md).
 
 ### Rust admin group-mapping update (#369)
 
-`rust_admin_group_mappings_put` mirrors frozen Go's `UpdateGroupMappings` (`admin_identity.go`)
-as one transaction in Go's check order; see the reducer header. It returns `{status,detail}` (204
-on success) and writes nothing on any other status. No table, grant or seed changes; Go keeps its
-calls (follow-up: retire them). Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-idv2-sources-369-all-26-on).
+`rust_admin_group_mappings_put` runs `UpdateGroupMappings` in one transaction: sorted `admin_role`
+label validation, `roles.manage`, `admin_authority_fence()`, per-label Rule A and scope checks,
+SAML update (404 when unknown idp; #180) or OIDC `jsonb ||` merge (preserving >2^53 integers without
+float64 loss; #180), and `sso_admin_role_grant_authority` refresh (replacing legacy V244
+`authorized_by: null` entries with `p_actor` on save). Returns `{status,detail}` (204 on success)
+and writes nothing on any other status. Covered by `tests/rust_admin_group_mappings_put.pg`.
+Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-idv2-sources-369-all-26-on).
 ### Rust admin user-lifecycle transactions (#282)
 
-`rust_admin_user_create|update|delete` mirror frozen Go's worker-pool user
-transactions (`admin_users.go`) and run on the worker credential: the webhook
-publication reducers are worker-only and the delete cascade is cross-tenant. Create
-resolves the local domain from the raw address, applies the domain-scope gate,
-calls `provision_account` create-only and then `webhook_user_changed_publish`;
-update names only the supplied columns (an `UPDATE OF` trigger fires on SET
-membership) with the domain scope in the same WHERE; delete repeats Go's reach,
-protection check, publication and cascade order. Each answers `{status,...}` and the
-Rust adapter rolls back every non-success status. `admin_protection_check` errors
-propagate for the adapter's autonomous denial audit. `rust_admin_user_secure` revokes
-OAuth families and sessions then calls `secure_account`; `rust_admin_app_password_revoke`
-adds Go's `app_password_revoke` audit to the revoking UPDATE (one transaction, Go audits
-in a second autocommit); `rust_admin_user_sign_ins` sets `app.current_user_id` to the
-target for the forced-RLS `login_events` read, as Go's `RunUserScoped`; both repeat Go's earlier
-domain gate inside the statement (R1/R3, so a domain move between the two cannot widen reach). Password reset
-and CSV rows call the existing `admin_reset_password` and `provision_account`. No table,
-grant or seed changes; Go keeps its calls (follow-up: retire them). Server contract:
+`rust_admin_user_create|update|delete` own worker-pool user lifecycle transactions
+and run on the worker credential: the webhook publication reducers are worker-only and the delete
+cascade is cross-tenant. Create resolves the local domain from the canonicalized address (`p_email`,
+#177), applies the domain-scope gate, calls `provision_account` create-only and then
+`webhook_user_changed_publish`; update names only the supplied columns (an `UPDATE OF` trigger fires
+on SET membership) with the domain scope in the same WHERE; delete checks existence for both
+global and domain-scoped admins (404 on missing user id; #177), then reach, protection check,
+publication and cascade. Each answers `{status,...}` and the Rust adapter rolls back every
+non-success status. `admin_protection_check` errors propagate for the adapter's autonomous denial
+audit. `rust_admin_user_secure` revokes OAuth families and sessions then calls `secure_account`;
+`rust_admin_app_password_revoke` adds `app_password_revoke` audit to the revoking UPDATE (one
+transaction); `rust_admin_user_sign_ins` sets `app.current_user_id` to the target for the forced-RLS
+`login_events` read; both repeat the domain gate inside the statement (R1/R3). Password reset and
+CSV rows call the existing `admin_reset_password` and `provision_account`. Server contract:
 [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-user-lifecycle-282).
 `tests/rust_admin_user_lifecycle.pg` covers statuses, rollback and the RLS read.
 
@@ -1894,27 +1895,25 @@ the verified token's user; `ip_rules` is global. Worker credential. No table, gr
 
 ### Rust user settings transactions (#306)
 
-`rust_settings_signature_put` mirrors frozen Go's PUT /settings/signatures (100-row admission,
-`is_default` clear, upsert, `set_signature_default` role flip) as one transaction keyed by the
-verified actor; `rust_settings_undo_delay_put` mirrors PUT /settings/undo-send's read-merge-write
+`rust_settings_signature_put` implements PUT /settings/signatures (locks the user row `FOR UPDATE`,
+100-row admission, `is_default` clear, upsert, `set_signature_default` role flip, #232) as one
+transaction keyed by the verified actor; `rust_settings_undo_delay_put` mirrors PUT /settings/undo-send's read-merge-write
 of `users.view_prefs`. Caller-owned validation stays in Rust as in Go. No table, grant or seed
-changes; Go keeps its inline SQL. Server contract: `server/crates/domains/user-settings/DOX.md`.
+changes. Server contract: `server/crates/domains/user-settings/DOX.md`.
 
 ### Rust platform system transactions (#443)
 
 `rust_platform_sod_mode_set` mirrors frozen Go's PUT /admin/dengbao/sod-mode: turning ON runs
-`admin_sod_precheck()` and the `dengbao.sod_mode` flip in one transaction (any violation
+`admin_sod_precheck()` (deterministically ordered, #236) and the `dengbao.sod_mode` flip in one transaction (any violation
 returns `{"violations":[..]}` and writes nothing), turning OFF is unconditional, and both write
-the core audit row. `rust_platform_welcome_test_send` mirrors the welcome-email test send:
+the core audit row. `rust_platform_welcome_test_send` implements the welcome-email test send:
 primary mailbox, personalization, `{{Placeholder}}` substitution and `deliver()` into the
-caller's own inbox. Frozen Go calls `deliver()` with no mailbox scope, so FORCE RLS refuses it
-and Go answers 500; the reducer clears `app.current_mailbox_id` to mirror that (one statement
-to delete when the parity rule lifts). Server contract:
+caller's own inbox (#236; worker credential). Server contract:
 `server/crates/domains/platform/DOX.md`.
 
-`rust_vip_sender_set`/`rust_vip_senders_list` (#307) wrap the existing VIP reducers with a function-local empty
-`app.current_user_id`, because frozen Go calls them on the request pool without the user GUC (FORCE-RLS: empty list,
-refused add). Reported Go bug, mirrored; `tests/rust_vip_senders.pg`.
+`rust_vip_sender_set`/`rust_vip_senders_list` (#307, #235) and `rust_offline_device_set_preferences`
+(#235) delegate directly to `vip_sender_set`/`vip_senders_list`/`offline_device_set_preferences`
+preserving the caller's `app.current_user_id` GUC (`tests/rust_vip_senders.pg`).
 
 `rust_session_revoke_one`, `rust_sessions_revoke_all` and `rust_secure_account_self` (#308) mirror frozen Go's
 self-service session revocation and "this wasn't me" securing as one transaction keyed by the verified
@@ -1933,69 +1932,60 @@ inline SQL (follow-up: retire it). Server contract:
 [Mailboxes DOX](../../server/crates/domains/mailboxes/DOX.md).
 `tests/rust_admin_mailbox.pg` covers scope fences, the swallowed tag failure and cascade order.
 
-`rust_calendar_subscribe` / `rust_calendar_unsubscribe` (#296, #481) own Go's webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete for the Rust gateway; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
+`calendar_subscription_create` / `calendar_subscription_delete` (`reducers/calendar_subscriptions.sql`, folded from `rust_calendar_subscribe`/`rust_calendar_unsubscribe` in #205) own the webcal subscribe transaction (mirrored calendar, then its `calendar_subscriptions` row) and canonical-lock-order unsubscribe delete; pgTAP: `tests/rust_calendar_subscribe.pg`, `tests/mailbox_delete_journal_lock_order.pg`.
 
 `rust_contacts_import_write`/`_remove` (#297) are Go's per-row contacts import statements (owner-mailbox book check in the same WHERE; upsert regenerates the etag) called one autocommit statement per row, with no tenant GUC and no receipt, as Go's pool does; pgTAP: `tests/rust_contacts_import.pg`.
 
 ## Rust MAM data transactions (#311)
 
-`rust_mam_global_policy_set` and `rust_mam_group_policy_set` mirror the frozen
-MAM handler's multi-statement map transactions, with invoker rights and the
-verified admin actor GUC. Global keys retain Go's NULL-distinct duplicate-row
-behavior. Go's checked notification is a separate transaction; a failed push
-leaves the policy data committed. Contract and oracle: [Devices DOX](../../server/crates/domains/devices/DOX.md).
+`rust_mam_global_policy_set` and `rust_mam_group_policy_set` own MAM policy map
+transactions with invoker rights and the verified admin actor GUC.
+`rust_mam_global_policy_set` serializes per key in `ORDER BY hashtext(key), key`
+order with `pg_advisory_xact_lock` and UPDATE-then-INSERT so `device_id IS NULL`
+global keys update in place without duplicating rows (#217). Checked
+notification remains a separate transaction. Contract and oracle: [Devices DOX](../../server/crates/domains/devices/DOX.md).
 
 `rust_mam_device_policy_set` mirrors the per-device map transaction with the live
 domain reach in each UPSERT. BZ081 rolls the entire map back when the device has
-left scope. Evidence insertion and notification follow in separate transactions,
-so an evidence failure leaves policies committed, as frozen Go does.
+left scope. Evidence insertion and notification follow in separate transactions.
 
 ### Rust Compliance eDiscovery (#289)
 
-`rust_compliance_case_close` combines frozen Go's active-case update and its
-best-effort audit. Organization-wide permission admission happens at the gateway;
-case identity is a target, the actor comes only from verified auth and appears in
-the update predicate. No mailbox state or notification is added. The audit-error
-subtransaction preserves Go's successful close when audit writing fails.
-Public HTTP/effect oracle: `server/bins/gateway/tests/compliance_recorded.rs`;
-SQL authority checks: `tests/rust_compliance.pg`.
+`rust_compliance_case_close` combines active-case close and mandatory audit in
+one transaction: audit failures roll back the close and return 500 (#218).
+Organization-wide permission admission happens at the gateway; the actor comes
+only from verified auth. Public HTTP/effect oracle:
+`server/bins/gateway/tests/compliance_recorded.rs`; SQL checks: `tests/rust_compliance.pg`.
 
-`rust_compliance_message_hold` combines Go's held-flag update and unconditional
-best-effort hold/release audit. It uses the worker credential for the explicitly
-organization-wide surface, includes the verified actor in the UPDATE predicate,
-and preserves Go's swallowed query/audit errors and lack of state/journal/notify.
-S3 Object Lock legal-hold writes execute natively in the gateway via
-`S3Store::legal_hold_with_retries` when `WORM_MODE` and `WORM_LEGAL_HOLD_ENABLED`
-are enabled (or count attached blobs as a no-op when `WORM_LEGAL_HOLD_ENABLED` is false).
+`rust_compliance_message_hold` combines the held-flag UPDATE and mandatory
+hold/release audit on the explicit worker credential; UPDATE or audit failures
+roll back the transaction and return 500 (#218). S3 Object Lock legal-hold
+writes execute natively in the gateway via `S3Store::legal_hold_with_retries`
+when `WORM_MODE` and `WORM_LEGAL_HOLD_ENABLED` are enabled.
 
-`rust_compliance_search_complete` owns count + result rebind + completion in one
-transaction, matching Go's executeSearch. The family builds the predicate from
-fixed templates/allowlisted operators and columns only; user terms are bound in
-`p_values`, never concatenated into SQL. Invoker privileges remain the explicit
-worker credential. Every search/result metadata write repeats the verified
-creator predicate. Running/failed transitions are Go's separate one-statement
-writes; no audit, state bump or notify is added. The request starts a bounded
-2-hour background job only after its initial search INSERT commits.
+`rust_compliance_search_complete` owns count + result rebind (joining `mailboxes mb`
+for KQL `mailbox:` predicates, #218) + completion in one transaction. Predicates
+use fixed templates/allowlisted operators and columns only; user terms are bound
+in `p_values`, never concatenated into SQL. Invoker privileges remain the explicit
+worker credential, and search metadata writes repeat the verified creator predicate.
 
-`rust_compliance_export_authorize` checks the active case/completed persisted
-bindings and commits the mandatory export audit before streaming. It uses the
-verified actor and explicit worker credential; a refusal never streams bytes.
-Go's empty numeric ID set and audited PST 501 are preserved. HTTP storage copying
-retains successful prefixes on S3 errors, without mutating message/blob state.
+`rust_compliance_export_authorize` rejects empty ID sets (#218), checks active
+case/completed persisted bindings, and commits mandatory export audit before
+streaming. It uses the verified actor and explicit worker credential; a refusal
+never streams bytes. Blob read errors fail with 500 before headers flush (or
+abort streaming after flush), while PST remains an audited 501.
 
 ## Rust offline governance (#312)
 
-`rust_offline_command` calls the existing offline policy reducers as invoker,
-with function-local empty `app.current_user_id`, matching frozen Go's unscoped
-request pool. The scope restores on return; no privilege elevation or pooled
-role switch. The actor/mailbox parameters come from sealed authentication,
-while JSON carries validated operation fields. SQL boundary verification:
-`tests/rust_offline_command.pg`; HTTP/effect oracle: gateway `tests/offline.rs`.
-
-The adapter includes policy CRUD, device approve/deny/revoke/wipe and canonical
-wipe acknowledgement. Device authority stays in the existing reducers, including
-Go's RLS-filtered missing-GUC behavior. Toggle mutation copies Go's atomic data,
-core audit and capability notify transaction; a notify SQL error aborts all three.
+`rust_offline_command` calls the existing offline policy and device reducers as
+invoker while preserving the caller's `app.current_user_id` GUC under FORCE RLS
+(so `/api/offline/wipe-ack` and own-device commands succeed under `setjoin_app`,
+#222). `rust_offline_command_admin` restricts actions to `approve/deny/revoke/wipe`
+and computes `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer
+for `AdminWriteTx` admin transitions (#222/#440). Actor/mailbox come from sealed
+auth. SQL boundary verification: `tests/rust_offline_command.pg`; HTTP/effect
+oracle: gateway `tests/offline.rs`. Toggle mutation commits data, core audit,
+and `caps:offline` notify atomically; a notify SQL error aborts all three.
 
 ### Rust Chat compliance (#291)
 
@@ -2033,14 +2023,11 @@ is `server/bins/gateway/tests/retention_audit_recorded.rs`.
 upserts atomically; existing system_config triggers own their config_changed
 notifications. The verified actor admits the global admin mutation. No audit,
 state bump or additional notification is invented. Prune reuses prune_log_tables.
-`rust_compliance_log_prune` catches existing prune reducer execution failures in
-a subtransaction: Go ignores Rows.Err and returns an empty successful result;
-the failed prune's data changes and notifications still roll back completely.
+`rust_compliance_log_prune` invokes `prune_log_tables` and propagates execution
+failures so failed prunes roll back and return 500 (#219).
 
-`rust_compliance_audit_policy_set` (#290) owns the global policy update and
-verified-actor core audit. Audit errors are caught after the data update because
-frozen Go ignores them. Retention policy audits remain mandatory and atomic;
-this distinct policy-write behavior is deliberately preserved for parity.
+`rust_compliance_audit_policy_set` (#290/#437) owns the global policy update and
+verified-actor core audit atomically; audit failure rolls back the policy change.
 
 Ownership and transaction checks for these six #290 reducers are
 `tests/rust_retention_audit.pg` (20 pgTAP checks), alongside the recorded front-door
@@ -2069,10 +2056,10 @@ the Rust HTTP oracle checks recorded committed rows and tag-channel notification
 ## Rust JMAP native discovery (#316)
 
 `reducers/jmap_session_device_register.sql` is an invoker
-adapter around `offline_device_register`, with a function-local empty user GUC
-to match Go's mailbox-only CallScoped. PostgreSQL restores the incoming GUC on
-exit. It preserves Go's app-role RLS fallback, while the pre-flip owner pool can
-register a device. Gateway Go-byte/effect coverage is in `tests/jmap_other.rs`.
+adapter around `offline_device_register` that preserves the caller's
+authenticated `app.current_user_id` and `app.current_mailbox_id` GUCs (`#260`)
+so native discovery device registration succeeds under `setjoin_app` RLS.
+Gateway coverage is in `tests/jmap_other.rs`.
 
 ## Rust JMAP Identity batch (#316)
 
@@ -2585,3 +2572,14 @@ notes containing `"` or `\` (escaped by `audit_canon` as `\"` / `\\`) no longer 
 with `22P02` (`invalid input syntax for type bytea`), while plain ASCII without
 backslashes hashes byte-identically to the legacy formula so existing chains verify
 unchanged. Proof: `tests/audit_row_hash_escape.pg` and `tests/audit_chain_v2.pg`.
+
+## Auth event log security providers (`V303__auth_event_log_providers.sql`, #224)
+
+`V303__auth_event_log_providers.sql` expands `auth_event_log_provider_check` to include
+`'threat'`, `'rate_limit'`, and `'conditional_access'` so IMAP/protocol security denial
+audit rows persist instead of failing check-constraint validation. Proof:
+`setjoin-imap::hooks::threat_decisions_gate_login_in_gos_order`.
+
+## Exchange assessment runs generation uniqueness (`V301__exchange_runs_drop_project_generation_unique.sql`, #216)
+
+`V301__exchange_runs_drop_project_generation_unique.sql` drops `exchange_assessment_runs_project_id_generation_key` (`UNIQUE (project_id, generation)`). `generation` is a per-run optimistic-concurrency counter incremented on every `exchange_assessment_run_transition`, so a project-wide uniqueness constraint caused a `23505` collision whenever an earlier run transitioned past a newer run's initial generation. Proof: `tests/exchange_assessment_reducers.pg` and `exchange::transition_generation_clash`.

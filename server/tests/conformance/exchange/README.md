@@ -31,18 +31,20 @@ collections normalize identities independently, preserving Go's JSON key order.
 
 Go parity: registry is installation-wide, and registry/project lists ignore unused
 query parameters. Scoped run lists hide foreign rows with `[]`. All are still
-permission gated. No accepted divergences are used.
+permission gated. Post-parity security/bug fixes (`#216`, SECFIX5) are pinned in
+`divergences.json` with `security/` and `reviewed/` expectations while immutable
+Go goldens stay unchanged.
 
-Known Go/SQL bugs preserved:
+Historical Go/SQL bugs recorded in immutable `goldens/` (now fixed in Rust/SQL):
 
-- `exchange_assessment_domain_authorized` checks assignment `domain_override` but
-  ignores role-group `domain_scope`; `create-project-group-scope` records creation
-  in domain B by an actor whose group is scoped to A (201).
-- The unique `(project_id,generation)` clashes with per-run generation increments.
-  `transition-generation-clash` seeds a second run at generation 2; the first run's
-  1→2 transition gets 23505 and HTTP 500.
-- Audit reads of foreign/missing runs route no-row through `WriteDBErr`, returning
-  500 `database error`; `audit-foreign` records that response.
+- `exchange_assessment_domain_authorized` previously ignored role-group
+  `domain_scope` (fixed by SECFIX5, pinned to `security/`).
+- `V301__exchange_runs_drop_project_generation_unique.sql` drops the broken
+  `(project_id, generation)` unique constraint so `transition-generation-clash`
+  succeeds 200 (pinned to `reviewed/`).
+- `GET /admin/exchange-replacement/runs/{runId}/audit` now returns 404
+  `assessment run not found` for foreign/missing runs (`audit-foreign`, pinned
+  to `reviewed/`).
 
 Artifact cases decrypt the stored EK01 envelope independently, verify the
 installation/tenant/project/kind/SHA binding, compare the plaintext and every

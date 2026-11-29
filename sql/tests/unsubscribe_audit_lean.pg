@@ -1,0 +1,30 @@
+-- #310: rust_jmap_unsubscribe_record must emit an admin_audit_log entry at
+-- default 'lean' audit level (core tier, never dropped as routine).
+BEGIN;
+SELECT plan(2);
+
+SELECT mk_account('unsub-lean') AS mb \gset
+SELECT user_id AS uid FROM account_scope(:mb) \gset
+
+INSERT INTO system_config(key, value)
+VALUES ('audit.level', '"lean"'::jsonb)
+ON CONFLICT (key) DO UPDATE SET value = '"lean"'::jsonb;
+
+SELECT rust_jmap_unsubscribe_record(:uid, 4242, 'news@lean.example');
+
+SELECT is(
+  (SELECT count(*)::INT FROM user_sender_list
+    WHERE user_id = :uid AND sender = 'news@lean.example' AND list_type = 'blocked'),
+  1,
+  'unsubscribe blocks the sender for the verified user'
+);
+
+SELECT is(
+  (SELECT count(*)::INT FROM admin_audit_log
+    WHERE user_id = :uid AND action = 'unsubscribe_newsletter' AND target_id = '4242'),
+  1,
+  'unsubscribe writes core-tier audit row even at lean audit.level (#310)'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

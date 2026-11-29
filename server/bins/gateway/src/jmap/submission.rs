@@ -93,19 +93,18 @@ pub(crate) fn classify_call(
     let raw_account_id = input.account;
     let args = match method {
         "EmailSubmission/get" => {
-            let raw = input.ids.unwrap_or_default();
-            let mut ids = Vec::new();
             let mut bad = Vec::new();
-            for id in &raw {
-                match parse_id(id) {
-                    Some(id) => ids.push(id),
-                    None => bad.push(id.clone()),
+            let ids = input.ids.map(|raw| {
+                let mut valid = Vec::with_capacity(raw.len());
+                for id in raw {
+                    match parse_id(&id) {
+                        Some(id) => valid.push(id),
+                        None => bad.push(id),
+                    }
                 }
-            }
-            Arguments::Get {
-                ids: (!raw.is_empty()).then_some(ids),
-                bad,
-            }
+                valid
+            });
+            Arguments::Get { ids, bad }
         }
         "EmailSubmission/query" => match i32::try_from(input.position) {
             Ok(position) => Arguments::Query {
@@ -137,7 +136,59 @@ pub(crate) fn classify_call(
                 None => Ok(None),
                 Some(raw) if raw == "null" => Ok(Some("{}".into())),
                 Some(raw) => match serde_json::from_str::<Value>(&raw).ok()? {
-                    Value::Object(_) => Ok(Some(raw)),
+                    Value::Object(mut map) => {
+                        // #259: RFC 8621 §7.5 top-level `onSuccessUpdateEmail` maps
+                        // `#<creationId>` (or matching emailId) to an Email patch object.
+                        // Forward each matching patch onto the per-submission object so
+                        // `jmap_email_submission_set` applies it atomically on success.
+                        if let Some(raw_update) = input.on_success_update_email {
+                            match serde_json::from_str::<Value>(&raw_update) {
+                                Ok(Value::Object(updates)) => {
+                                    for (patch_key, patch_val) in updates {
+                                        let target_cid = patch_key
+                                            .strip_prefix('#')
+                                            .filter(|cid| map.contains_key(*cid))
+                                            .map(str::to_owned)
+                                            .or_else(|| {
+                                                map.contains_key(&patch_key)
+                                                    .then(|| patch_key.clone())
+                                            })
+                                            .or_else(|| {
+                                                map.iter()
+                                                    .find(|(_, v)| {
+                                                        v.get("emailId").and_then(Value::as_str)
+                                                            == Some(patch_key.as_str())
+                                                    })
+                                                    .map(|(cid, _)| cid.clone())
+                                            });
+                                        if let Some(cid) = target_cid {
+                                            if let Some(Value::Object(sub_obj)) = map.get_mut(&cid)
+                                            {
+                                                let entry = sub_obj
+                                                    .entry("onSuccessUpdateEmail")
+                                                    .or_insert_with(|| {
+                                                        Value::Object(serde_json::Map::new())
+                                                    });
+                                                if let Value::Object(existing) = entry {
+                                                    existing
+                                                        .entry(patch_key)
+                                                        .or_insert(patch_val);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    serde_json::to_string(&Value::Object(map))
+                                        .map(Some)
+                                        .map_err(|_| "invalid create arguments".to_owned())
+                                }
+                                Ok(_) | Err(_) => Err(
+                                    "onSuccessUpdateEmail must be a JSON object".to_owned(),
+                                ),
+                            }
+                        } else {
+                            Ok(Some(raw))
+                        }
+                    }
                     value => {
                         let kind = match value {
                             Value::Array(_) => "array",
@@ -459,5 +510,54 @@ async fn worker_submission_create(
             let _ = tx.rollback().await;
             setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_call_merges_top_level_on_success_update_email() {
+        let req = classify_call(
+            "EmailSubmission/set",
+            r##"{
+                "accountId": "10",
+                "create": {
+                    "s1": { "emailId": "42" }
+                },
+                "onSuccessUpdateEmail": {
+                    "#s1": { "keywords/$draft": null, "keywords/$seen": true }
+                }
+            }"##,
+            "c1",
+        )
+        .expect("EmailSubmission/set parsed");
+        match req.args {
+            Arguments::Set(Ok(Some(raw))) => {
+                let parsed: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    parsed["s1"]["onSuccessUpdateEmail"]["#s1"]["keywords/$draft"],
+                    Value::Null
+                );
+                assert_eq!(
+                    parsed["s1"]["onSuccessUpdateEmail"]["#s1"]["keywords/$seen"],
+                    serde_json::json!(true)
+                );
+            }
+            _ => panic!("expected Arguments::Set(Ok(Some(_))) with create map"),
+        }
+
+        let bad_req = classify_call(
+            "EmailSubmission/set",
+            r#"{
+                "accountId": "10",
+                "create": { "s1": { "emailId": "42" } },
+                "onSuccessUpdateEmail": "not-an-object"
+            }"#,
+            "c2",
+        )
+        .expect("bad call returns Arguments::Set(Err(_))");
+        assert!(matches!(bad_req.args, Arguments::Set(Err(_)) | Arguments::Rejected { .. }));
     }
 }

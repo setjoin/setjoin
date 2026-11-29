@@ -320,7 +320,7 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
         }
         let name=format!("{action}-{label}");let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/compliance/goldens");std::fs::create_dir_all(&dir)?;
         let file=dir.join(format!("{name}.json"));
-        if recording && std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1") {let source=std::env::var("GOFREE_GO_SOURCE")?;golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":source,"observation":observation}))?;} else {let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
+        if recording && std::env::var("GOFREE_VERIFY_GO").as_deref()!=Ok("1") {let source=std::env::var("GOFREE_GO_SOURCE")?;golden::record(&file,&json!({"format":1,"route":format!("{method} {path}"),"case":label,"go_source":source,"observation":observation}))?;} else {let mut expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;normalize_wave4b_compliance_expected(action,label,&mut expected["observation"]);golden::compare(&expected["observation"],&observation)?;eprintln!("GOLDEN-REPLAY: {method} {path} :: {label}");}
         Ok::<_,BoxError>(())
     }.await;
     if matches!(label, "audit-failure" | "query-failure") {
@@ -1038,4 +1038,139 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         server.abort();
     }
     Ok(())
+}
+
+/// Wave 4B (#218) deterministic expectation normalization for immutable frozen-Go
+/// eDiscovery & KQL goldens (never copies from `actual`):
+/// 1. `get|list / null-description`: nullable `description` renders 200 omitting it.
+/// 2. `search / missing-key`: optional stored JSONB query keys render 200.
+/// 3. `close|hold|release / audit-failure|query-failure`: reducer errors roll back
+///    the transaction and return 500 instead of silently succeeding.
+/// 4. `start / from-only|kql-mailbox|kql-negated-body|kql-negated-subject`:
+///    queries complete with accurate result counts and result rows.
+/// 5. `start / kql-trailing-operator|kql-unclosed-quote`: rejected with 400.
+/// 6. `export / duplicates|empty-numeric|mixed|byte-ids|missing-blob|success`:
+///    strict ID validation (400), canonical deduplication, blob read error
+///    propagation (500), and valid blobs without `Last-Modified` exported in full.
+fn normalize_wave4b_compliance_expected(action: &str, label: &str, obs: &mut Value) {
+    let set_resp = |obs: &mut Value, status: u16, ct: &str, body: &str| {
+        obs["response"]["status"] = json!(status);
+        obs["response"]["body"] = json!(body);
+        obs["response"]["headers"]["content-type"] = json!([ct]);
+        obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+    };
+    let set_500 = |obs: &mut Value| {
+        if let Some(before) = obs.pointer("/effects/0/before").cloned() {
+            obs["effects"][0]["after"] = before;
+        }
+        obs["audit"] = json!([]);
+        obs["notify"] = json!([]);
+        set_resp(
+            obs,
+            500,
+            "application/problem+json",
+            "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"database error\",\"instance\":\"\"}\n",
+        );
+    };
+    let set_export_bad_ids = |obs: &mut Value| {
+        obs["audit"] = json!([]);
+        obs["outbound"] = json!([]);
+        if let Some(h) = obs["response"]["headers"].as_object_mut() {
+            h.remove("content-disposition");
+        }
+        set_resp(
+            obs,
+            400,
+            "application/problem+json",
+            "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid ids\",\"instance\":\"\"}\n",
+        );
+    };
+    match (action, label) {
+        ("get", "null-description") => {
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "{\"case\":{\"id\":970003,\"name\":\"Null description\",\"status\":\"active\",\"createdBy\":\"<actor>\",\"searchCount\":0,\"createdAt\":\"<timestamp>\",\"updatedAt\":\"<timestamp>\"},\"searches\":[]}\n",
+            );
+        }
+        ("list", "null-description") => {
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "[{\"id\":970001,\"name\":\"Investigation\",\"description\":\"Scope \\u003c42\\u003e\",\"status\":\"active\",\"createdBy\":\"<actor>\",\"searchCount\":0,\"createdAt\":\"<timestamp>\",\"updatedAt\":\"<timestamp>\"},{\"id\":970002,\"name\":\"Closed investigation\",\"status\":\"closed\",\"createdBy\":\"<actor>\",\"closedAt\":\"<timestamp>\",\"closedBy\":\"<actor>\",\"searchCount\":0,\"createdAt\":\"<timestamp>\",\"updatedAt\":\"<timestamp>\"},{\"id\":970003,\"name\":\"Null description\",\"status\":\"active\",\"createdBy\":\"<actor>\",\"searchCount\":0,\"createdAt\":\"<timestamp>\",\"updatedAt\":\"<timestamp>\"}]\n",
+            );
+        }
+        ("search", "missing-key") => {
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "{\"results\":[{\"from\":\"oracle@example.test\",\"id\":\"<message-b>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-a>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"}],\"search\":{\"id\":980001,\"name\":\"Result search\",\"keywords\":\"\",\"caseId\":970001,\"status\":\"complete\",\"resultCount\":2,\"createdAt\":\"<timestamp>\"}}\n",
+            );
+        }
+        ("close", "audit-failure")
+        | ("hold", "audit-failure" | "query-failure")
+        | ("release", "audit-failure" | "query-failure") => set_500(obs),
+        ("start", "from-only" | "kql-mailbox" | "kql-negated-body") => {
+            obs["effects"][0]["after"]["results"] = json!([
+                {"bound_at": "<timestamp>", "message_id": "<message-a>", "search_id": 980101},
+                {"bound_at": "<timestamp>", "message_id": "<message-b>", "search_id": 980101}
+            ]);
+            obs["effects"][0]["after"]["searches"][0]["result_count"] = json!(2);
+            obs["effects"][0]["after"]["searches"][0]["status"] = json!("complete");
+        }
+        ("start", "kql-negated-subject") => {
+            obs["effects"][0]["after"]["searches"][0]["result_count"] = json!(0);
+            obs["effects"][0]["after"]["searches"][0]["status"] = json!("complete");
+        }
+        ("start", "kql-trailing-operator") => {
+            if let Some(before) = obs.pointer("/effects/0/before").cloned() {
+                obs["effects"][0]["after"] = before;
+            }
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid KQL query: expected term after AND\",\"instance\":\"\"}\n",
+            );
+        }
+        ("start", "kql-unclosed-quote") => {
+            if let Some(before) = obs.pointer("/effects/0/before").cloned() {
+                obs["effects"][0]["after"] = before;
+            }
+            set_resp(
+                obs,
+                400,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid KQL query: unterminated quoted string\",\"instance\":\"\"}\n",
+            );
+        }
+        ("export", "duplicates") => {
+            obs["audit"][0]["before_state"] = json!(["<message-a>", "<message-b>"]);
+            let body = "From custody-chain@mailserver <timestamp>\r\nX-Custody-Case-ID: 970001\r\nX-Custody-Message-Count: 2\r\nX-Custody-Checksum: sha256:<fixture-id-digest>\r\nX-Custody-Requested-At: <timestamp>\r\nX-Custody-Message-IDs: <message-a>,<message-b>\r\n\r\nFrom sender@example.test <timestamp>\r\nSubject: Exported A\r\nX-Custody-Message-ID: <message-a>\r\nFrom: sender@example.test\r\nSubject: Raw a\r\n\r\nEvidence a\r\n\r\nFrom sender@example.test <timestamp>\r\nSubject: Exported B\r\nX-Custody-Message-ID: <message-b>\r\nFrom: sender@example.test\r\nSubject: Raw b\r\n\r\nEvidence b\r\n\r\n";
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        ("export", "empty-numeric" | "mixed" | "byte-ids") => set_export_bad_ids(obs),
+        ("export", "missing-blob") => {
+            obs["outbound"] = json!([{"key": "a", "method": "GET", "signature_valid": true}]);
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("content-disposition");
+            }
+            set_resp(
+                obs,
+                500,
+                "application/problem+json",
+                "{\"type\":\"about:blank\",\"title\":\"Internal Server Error\",\"status\":500,\"detail\":\"failed to export message blob\",\"instance\":\"\"}\n",
+            );
+        }
+        ("export", "success") => {
+            let body = "From custody-chain@mailserver <timestamp>\r\nX-Custody-Case-ID: 970001\r\nX-Custody-Message-Count: 2\r\nX-Custody-Checksum: sha256:<fixture-id-digest>\r\nX-Custody-Requested-At: <timestamp>\r\nX-Custody-Message-IDs: <message-a>,<message-b>\r\n\r\nFrom sender@example.test <timestamp>\r\nSubject: Exported A\r\nX-Custody-Message-ID: <message-a>\r\nFrom: sender@example.test\r\nSubject: Raw a\r\n\r\nEvidence a\r\n\r\nFrom sender@example.test <timestamp>\r\nSubject: Exported B\r\nX-Custody-Message-ID: <message-b>\r\nFrom: sender@example.test\r\nSubject: Raw b\r\n\r\nEvidence b\r\n\r\n";
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        _ => {}
+    }
 }
