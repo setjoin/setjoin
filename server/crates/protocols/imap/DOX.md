@@ -9,17 +9,23 @@ LSUB, SUBSCRIBE/UNSUBSCRIBE), FETCH/SEARCH/STORE and `UID FETCH|SEARCH|STORE|COP
 COPY, MOVE, APPEND and IDLE (#345: `src/folders.rs`, `src/transfer.rs`,
 `src/append.rs`). The listener is built and proven, but its activation in the gateway uses the shared threat gate (#420); see "Activation".
 
-## Why not imap-codec/imap-next
+## Why not imap-codec/imap-next (#460 decision)
 
-The ticket names `imap-codec`/`imap-next`; ARCH-029 makes frozen Go's bytes the
-target, and Go parses with `strings.Fields`, a 64 KiB `readLineLimited` and
-`splitIMAPArgs`: tabs and Unicode spaces separate fields, a quoted password with
-repeated spaces is collapsed, `{11+}` is an ordinary atom, a continuation line
-over the cap resumes command parsing behind it, and replies carry quirks such as
-`* 3 EXISTS ` with a trailing space. A strict codec rejects or reshapes those, so
-the recorded transcripts could not replay identically. The framing is therefore a
-port of Go's (`conn.rs`, `session.rs`). The #344 FETCH/SEARCH slice may adopt
-`imap-codec` for the response side where Go's output is standard; decide there.
+Finalized decision (#460): **do not adopt `imap-codec`/`imap-types`/`imap-next`**;
+keep the in-tree hand-written parser (`conn.rs`, `session.rs`, `messages.rs`,
+hardened for RFC 3501/9051/4731/7162 by `#554` and Wave 5A `#224`/`#227`/`#231`,
+merged in `#646`):
+
+1. `imap-codec` (`2.0.0-alpha.10` and `1.0.0`) and `imap-types` (`2.0.0-alpha.8`)
+   carry a non-optional normal dependency on unmaintained `chrono ^0.4`
+   (`RUSTSEC-2026-0543`), directly conflicting with `#449` and `server/deny.toml`
+   (`unmaintained = "all"` across `Cargo.lock`).
+2. `imap-codec` v2 remains in alpha (`2.0.0-alpha.10`) with breaking API churn
+   and extra dependency drift (`base64 ^0.23`, `nom`, `bounded-static-derive`).
+3. Frozen-Go IMAP oracle transcripts rely on lenient framing (e.g. tabs/Unicode
+   spaces separating fields, `{11+}` treated as an ordinary atom, and legacy reply
+   quirks such as `* 3 EXISTS `) that strict ABNF rejects or reshapes without a
+   dual-path fallback.
 
 ## Oracle
 

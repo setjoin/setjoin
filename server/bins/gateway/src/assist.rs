@@ -21,8 +21,8 @@ pub struct AssistRoute<K: KeySource + 'static> {
     pub issuer: String,
 }
 
-/// `toggle.FeatureFlags.IsEnabled` for a default-OFF key; `None` when the
-/// read failed (the caller then defers to Go).
+/// Feature toggle lookup for a default-OFF key; `None` when the read failed
+/// so the caller fails closed.
 pub(crate) async fn feature_on(exec: &ScopedExecutor, key: &str) -> Option<bool> {
     let rows = exec
         .read(

@@ -99,6 +99,46 @@ async fn write(
         _ => Err(reply(500, "internal error")),
     }
 }
+/// Resolve the authenticated user's AD `objectGUID` when synced from AD (#301).
+/// Scoped strictly to `proof.user()` under `AppPool` (`SqlScope::UserScoped`, R1).
+pub async fn ad_writeback_target(
+    exec: &AuthDb,
+    proof: &Session,
+) -> Result<Option<String>, setjoin_pg::StatementFailure> {
+    let actor = setjoin_contracts::ids::ActorId::new(proof.user()).map_err(|_| {
+        setjoin_pg::StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid actor id".into(),
+        }
+    })?;
+    let rows = exec
+        .read_user_scoped_contract(
+            actor,
+            &crate::sql::PASSWORD_AD_TARGET,
+            &[(&proof.user(), Type::INT8)],
+        )
+        .await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let source: String = row.try_get(0).map_err(|_| setjoin_pg::StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "password ad target source".into(),
+    })?;
+    let guid: String = row.try_get(1).map_err(|_| setjoin_pg::StatementFailure {
+        sqlstate: None,
+        hint: None,
+        message: "password ad target guid".into(),
+    })?;
+    if source == "ad" && !guid.trim().is_empty() {
+        Ok(Some(guid))
+    } else {
+        Ok(None)
+    }
+}
+
 pub async fn change(
     exec: &AuthDb,
     proof: &Session,

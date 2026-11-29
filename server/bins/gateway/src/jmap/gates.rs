@@ -1,10 +1,9 @@
 //! Business feature toggles for native JMAP Email extensions.
 
-/// Go's `toggle.FeatureFlags.IsEnabled` for a key whose registry default is
-/// OFF, from the database row Go's cache mirrors: `Some(true)` when the row is
-/// enabled, `Some(false)` when it is absent or off, `None` (forward to Go) on a
-/// read error or an unusable registry state. Process-environment overrides are
-/// Go's alone and are not visible here.
+/// Feature toggle lookup for a key whose registry default is OFF:
+/// `Some(true)` when the row is enabled, `Some(false)` when it is absent or
+/// off, `None` on a read error or an unusable registry state so callers fail
+/// closed.
 pub async fn toggle_state(exec: &setjoin_pg::ScopedExecutor, key: &str) -> Option<bool> {
     let rows = tokio::time::timeout(
         super::PRECHECK_TIMEOUT,

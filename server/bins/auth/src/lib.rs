@@ -128,6 +128,8 @@ pub struct AuthServer {
     unified: bool,
     /// Startup RLS/PG-version posture (#545). Defaults to `None` in constructors.
     boot_posture: Option<Arc<setjoin_pg::rls_preflight::BootPosture>>,
+    /// Post-commit AD password write-back connector (#301), enabled when `AD_SYNC_ENABLED=true`.
+    ad_writeback: Option<Arc<dyn setjoin_directory_sync::ad::AdPasswordWriteback>>,
 }
 impl AuthServer {
     fn oidc_cors(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
@@ -253,6 +255,7 @@ impl AuthServer {
             captcha_used: Default::default(),
             unified: false,
             boot_posture: None,
+            ad_writeback: None,
         }
     }
     /// Contract-gated dual-pool database authority for `setjoin-identity`.
@@ -355,9 +358,19 @@ impl AuthServer {
         .with_worker(auth_worker.clone());
         let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), auth_worker);
         let app_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
+        // #458: fail closed at boot if `feature.forgot_password` cannot be read.
         let forgot_password = login::enabled(&auth_db, "feature.forgot_password")
             .await
-            .unwrap_or(false);
+            .map_err(|e| format!("load feature.forgot_password: {}", e.message))?;
+        let ad_writeback: Option<Arc<dyn setjoin_directory_sync::ad::AdPasswordWriteback>> =
+            if config.ad_sync_enabled {
+                Some(Arc::new(setjoin_directory_sync::ad::AdWriteback::new(
+                    auth_db.clone(),
+                    config.ad_env.clone(),
+                )))
+            } else {
+                None
+            };
         let revocations =
             revocations::Revocations::load(&config.dsn, config.worker_dsn.as_deref()).await;
         let native_push = if config.vapid_private_key.is_empty() {
@@ -498,6 +511,7 @@ impl AuthServer {
             ca_engine,
             captcha_used: Default::default(),
             boot_posture: None,
+            ad_writeback,
             exec,
             auth_db,
             app_db,
@@ -538,6 +552,14 @@ impl AuthServer {
         boot_posture: Arc<setjoin_pg::rls_preflight::BootPosture>,
     ) -> Self {
         self.boot_posture = Some(boot_posture);
+        self
+    }
+    /// Attach or override the AD password write-back connector (#301).
+    pub fn with_ad_writeback(
+        mut self,
+        ad_writeback: Arc<dyn setjoin_directory_sync::ad::AdPasswordWriteback>,
+    ) -> Self {
+        self.ad_writeback = Some(ad_writeback);
         self
     }
     /// Embedding/test seam (#349): build and attach a gate from this server's
@@ -1542,8 +1564,9 @@ impl AuthServer {
                     )))
                     .unwrap();
             }
-            // Frozen authserver warms only its local connector. Its post-commit
-            // AD write-back cache is empty, including for AD-marked users (#337).
+            // #301: local credential/history/revocation transaction commits first;
+            // when AD write-back is enabled, best-effort post-commit write-back runs
+            // for AD-synced users (`sync_source = 'ad'` with non-empty `ad_object_guid`).
             let path = path.to_owned();
             let raw = match Limited::new(req.into_body(), body_cap()).collect().await {
                 Ok(b) => b.to_bytes(),
@@ -1566,7 +1589,48 @@ impl AuthServer {
             )
             .await
             {
-                Ok(()) => Response::builder().status(204).body(body("")).unwrap(),
+                Ok(()) => {
+                    if let Some(ad) = &self.ad_writeback {
+                        match setjoin_identity::password::ad_writeback_target(
+                            &self.auth_db,
+                            &session,
+                        )
+                        .await
+                        {
+                            Ok(Some(guid)) => {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(30),
+                                    ad.change_password(&guid, old, new),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => {
+                                        eprintln!(
+                                            "setjoin-auth: AD password write-back failed user_id={}: {err}",
+                                            session.user()
+                                        );
+                                    }
+                                    Err(_) => {
+                                        eprintln!(
+                                            "setjoin-auth: AD password write-back timed out user_id={}",
+                                            session.user()
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                eprintln!(
+                                    "setjoin-auth: AD write-back target lookup failed user_id={}: {}",
+                                    session.user(),
+                                    err.message
+                                );
+                            }
+                        }
+                    }
+                    Response::builder().status(204).body(body("")).unwrap()
+                }
                 Err(setjoin_identity::password::Failure::Reply(status, detail)) => {
                     Self::failure(status, &detail, &path)
                 }
