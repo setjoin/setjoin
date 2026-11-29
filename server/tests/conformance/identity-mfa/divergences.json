@@ -49,14 +49,14 @@
   },
   {
     "case": "failclosed-empty-totp-key",
-    "issue": "#455",
+    "issue": "#455/#458",
     "reviewed": true,
     "reviewer": "owner, 2026-11-18",
     "review": "security Go bug fixed in Rust",
-    "review_reference": "owner security-bug policy; PR #457",
-    "reason": "Frozen Go's TOTP generator accepts an empty decoded secret (totp-secret-vectors.json records '' -> 812658), so a stored secret that decrypts to empty or blank verifies against an HMAC key anyone can compute. Rust's counter_proof refuses an empty key on every verifier (login cycle, confirm, bootstrap confirm, possession grant): the attempt is an evaluated wrong code. A ready reducer row without a string secret is a statement failure (500, rollback), as Go's failed Scan.",
+    "review_reference": "owner security-bug policy; PR #457; Wave 8B #458",
+    "reason": "Frozen Go's TOTP generator accepts an empty decoded secret (totp-secret-vectors.json records '' -> 812658), so a stored secret that decrypts to empty or blank verifies against an HMAC key anyone can compute. Rust's secret_key refuses an empty decoded key (#458), hardening totp::code, totp::validate, and counter_proof across every verifier (login cycle, confirm, bootstrap confirm, possession grant): the attempt is an evaluated wrong code. A ready reducer row without a string secret is a statement failure (500, rollback), as Go's failed Scan.",
     "go_source": "authserver/internal/authn/totp.go:42-58; authserver/internal/authn/totp.go:104-122; server-rust/tests/conformance/identity-mfa/totp_secret_vectors.go.txt",
-    "secure_test": "crates/domains/identity/src/totp.rs::fail_closed::empty_key_proves_nothing, bins/auth/tests/fail_closed.rs::empty_totp_secret_proves_no_possession"
+    "secure_test": "crates/domains/identity/src/totp.rs::fail_closed::empty_key_proves_nothing, crates/domains/identity/tests/totp.rs::replays_go_stored_secret_encoding_vectors, bins/auth/tests/fail_closed.rs::empty_totp_secret_proves_no_possession"
   },
   {
     "case": "failclosed-completion-risk-read-error",

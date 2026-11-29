@@ -761,18 +761,23 @@ pub async fn app_password_revoke(
         .await
 }
 
-/// Registered default-enabled compose switches. Go caches these shared rows;
-/// a missing row uses its compiled default, and a failed advisory read is OFF.
-pub async fn advisory_enabled(factory: &TxFactory, key: &str) -> bool {
-    factory
+/// Registered default-enabled compose switches (`feature.dlp`,
+/// `feature.external_sender_warn`). Returns `Ok(true)` when the override row
+/// is absent (compiled default) or enabled, `Ok(false)` when explicitly
+/// disabled, and `Err` on query/decode fault so security-sensitive callers fail
+/// closed (#458).
+pub async fn advisory_enabled(factory: &TxFactory, key: &str) -> Result<bool, StatementFailure> {
+    let rows = factory
         .run_public_read_contract(&sql::SELF_SERVICE_L465, &[&key])
-        .await
-        .ok()
-        .map(|rows| {
-            rows.first()
-                .is_none_or(|row| row.try_get(0).unwrap_or(false))
-        })
-        .unwrap_or(false)
+        .await?;
+    match rows.first() {
+        None => Ok(true),
+        Some(row) => row.try_get::<_, bool>(0).map_err(|_| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "invalid feature toggle row".into(),
+        }),
+    }
 }
 
 /// Resolve the account slot from the verified actor, never a body mailbox ID.
@@ -874,7 +879,9 @@ pub async fn mailtips(
     }
     if !clean.is_empty() {
         let user = principal.user().get();
-        let external = advisory_enabled(factory, "feature.external_sender_warn").await
+        let external = advisory_enabled(factory, "feature.external_sender_warn")
+            .await
+            .unwrap_or(false)
             && factory
                 .run_user_read_contract(principal, &sql::SELF_SERVICE_L609, &[&user])
                 .await

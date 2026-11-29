@@ -1231,13 +1231,8 @@ async fn exercise(
         return phase1(name, method, kind, reply.status, &body, mutant);
     }
     if native_fault {
-        // The rollback leaves guests and audit untouched; threat_tail then records
-        // one failure attempt outside the failed transaction.
-        let attempts = |v: &Value, outcome: &str| {
-            v["attempts"]
-                .as_array()
-                .map_or(0, |a| a.iter().filter(|x| x["outcome"] == outcome).count())
-        };
+        // The rollback leaves guests and audit untouched; #458 excludes 5xx
+        // server faults from `threat_tail` failed-attempt counters.
         let total = |v: &Value| v["attempts"].as_array().map_or(0, Vec::len);
         let has_history: bool = c
             .query_one(
@@ -1249,9 +1244,8 @@ async fn exercise(
         let rolled_back = before["guests"] == after["guests"]
             && before["audit"] == after["audit"]
             && !has_history;
-        let one_failure = total(&after) == total(&before) + 1
-            && attempts(&after, "failure") == attempts(&before, "failure") + 1;
-        if !rolled_back || !receipts_unchanged || !one_failure {
+        let no_attempt = total(&after) == total(&before);
+        if !rolled_back || !receipts_unchanged || !no_attempt {
             return Err(format!("{name}: injected fault effects: {before} -> {after}").into());
         }
         return phase1(name, method, kind, reply.status, &body, mutant);

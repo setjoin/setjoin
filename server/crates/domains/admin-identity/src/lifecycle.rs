@@ -141,22 +141,17 @@ fn go_lower(text: &str) -> String {
         .collect()
 }
 
-/// `pwhash.CheckCommonPassword`; a failed lookup is "not common", as in Go.
+/// `pwhash.CheckCommonPassword`; fails closed on DB or decode error (#458).
 pub async fn is_common_password(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     password: &str,
-) -> bool {
+) -> Result<bool, StatementFailure> {
     let digest: Vec<u8> = Sha256::digest(go_lower(password.trim()).as_bytes()).to_vec();
-    let Ok(rows) = factory
+    let rows = factory
         .run_admin_read_contract(admin, &sql::COMMON_PASSWORD_EXISTS, &[&digest])
-        .await
-    else {
-        return false;
-    };
-    rows.first()
-        .and_then(|r| r.try_get::<_, bool>(0).ok())
-        .unwrap_or(false)
+        .await?;
+    flag(&rows)
 }
 
 pub const COMMON_PASSWORD: &str =

@@ -324,6 +324,11 @@ impl AuthServer {
         if outcome.verified_no_outcome {
             return reply;
         }
+        // #458: server errors (5xx) are transient faults, not failed authentication
+        // attempts, so they must not increment lockout or tarpit counters.
+        if reply.status().is_server_error() {
+            return reply;
+        }
         let success = matches!(reply.status().as_u16(), 200 | 204);
         if success && outcome.unproven {
             gate.attempt(&meta, "success").await;

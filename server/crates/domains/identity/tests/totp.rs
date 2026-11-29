@@ -47,13 +47,28 @@ fn replays_go_stored_secret_encoding_vectors() {
     ))
     .unwrap();
     for case in doc["cases"].as_array().unwrap() {
+        let secret = case["secret"].as_str().unwrap();
+        let unix = case["unix"].as_i64().unwrap();
+        let expected = case["code"].as_str();
+        // #458 (identity-mfa/divergences.json `failclosed-empty-totp-key`):
+        // frozen Go accepted an empty decoded key ("" -> 812658); Rust refuses
+        // empty keys in `secret_key`, so both `code` and `validate` reject it.
+        if secret.trim().is_empty() {
+            assert!(
+                setjoin_identity::totp::code(secret, unix).is_none(),
+                "{case}"
+            );
+            if let Some(go_code) = expected {
+                assert!(
+                    !setjoin_identity::totp::validate(go_code, secret, unix),
+                    "{case}"
+                );
+            }
+            continue;
+        }
         assert_eq!(
-            setjoin_identity::totp::code(
-                case["secret"].as_str().unwrap(),
-                case["unix"].as_i64().unwrap()
-            )
-            .as_deref(),
-            case["code"].as_str(),
+            setjoin_identity::totp::code(secret, unix).as_deref(),
+            expected,
             "{case}"
         );
     }

@@ -10,47 +10,18 @@ use super::ldap_engine::Res;
 use super::ldap_normalized::{sync_with, Connector, FetchError, Object};
 use super::ldap_runtime::{load_env_codec, read_prefixed};
 use super::log_warn_ad as log_warn;
-use setjoin_config_secret::{is_config_secret_envelope, ConfigSecretCodec};
+use setjoin_config_secret::ConfigSecretCodec;
 use setjoin_directory_sync::ad::client::{AdClient, AdUser, SrvResolver, SystemResolver};
-use setjoin_directory_sync::ldap::{atoi_lenient, new_uuid, SyncResult};
+pub use setjoin_directory_sync::ad::config::{
+    decrypt_env_password, enabled_from_env, resolve_ad_config, EnvConfig,
+};
+use setjoin_directory_sync::ldap::{new_uuid, SyncResult};
 use setjoin_pg::workers::WorkerDatabase;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
 
 pub const SOURCE_KEY: &str = "legacy:ad";
-
-/// `AD_SYNC_*` settings Go builds its startup worker from (`NewADHandler`).
-#[derive(Clone, Debug, Default)]
-pub struct EnvConfig {
-    pub domain: String,
-    pub bind_dn: String,
-    pub password_enc: String,
-    pub ldap_host: String,
-    pub interval_min: i64,
-}
-
-impl EnvConfig {
-    pub fn from_env() -> Self {
-        let get = |k: &str| std::env::var(k).unwrap_or_default();
-        let interval = atoi_lenient(&get("AD_SYNC_INTERVAL_MIN"));
-        Self {
-            domain: get("AD_SYNC_DOMAIN"),
-            bind_dn: get("AD_SYNC_BIND_DN"),
-            password_enc: get("AD_SYNC_PASSWORD_ENC"),
-            ldap_host: get("AD_SYNC_LDAP_HOST"),
-            interval_min: if interval == 0 { 15 } else { interval },
-        }
-    }
-}
-
-/// Go `strconv.ParseBool` for the `AD_SYNC_ENABLED` value.
-pub fn enabled_from_env() -> bool {
-    matches!(
-        std::env::var("AD_SYNC_ENABLED").as_deref(),
-        Ok("1" | "t" | "T" | "true" | "TRUE" | "True")
-    )
-}
 
 /// The built worker: one configured directory (`ad.SyncWorker`).
 #[derive(Clone)]
@@ -79,30 +50,6 @@ pub struct AdRuntime {
     pub wake: Notify,
     /// Completed loop iterations (a cycle ran or was skipped); tests poll it.
     pub cycles: std::sync::atomic::AtomicU64,
-}
-
-/// Decrypt an env `AD_SYNC_PASSWORD_ENC` value when it holds a sealed `EK01` config-secret
-/// envelope (#183). Fails closed if sealed and the codec is absent or decryption fails so
-/// ciphertext is never sent as an LDAP bind password; unsealed plaintext env values pass
-/// through for local/dev configs.
-pub(crate) fn decrypt_env_password(raw: &str, codec: Option<&ConfigSecretCodec>) -> Res<String> {
-    if raw.is_empty() || !is_config_secret_envelope(raw.as_bytes()) {
-        return Ok(raw.to_owned());
-    }
-    let codec = codec.ok_or_else(|| {
-        "decrypt env AD_SYNC_PASSWORD_ENC: config secret codec is not configured".to_owned()
-    })?;
-    let plain = String::from_utf8(
-        codec
-            .decrypt("ad_sync_password_enc", raw.as_bytes())
-            .map_err(|e| format!("decrypt env AD_SYNC_PASSWORD_ENC: {e}"))?,
-    )
-    .map_err(|e| format!("decrypt env AD_SYNC_PASSWORD_ENC: {e}"))?;
-    if let Ok(serde_json::Value::String(text)) = serde_json::from_str::<serde_json::Value>(&plain) {
-        Ok(text)
-    } else {
-        Ok(plain)
-    }
 }
 
 impl AdRuntime {
@@ -165,50 +112,23 @@ impl AdRuntime {
         }
         let codec = self.codec().await;
         // `read_prefixed` escapes SQL LIKE wildcards so literal `_` does not over-match (#159, #183).
-        let (domain, bind_dn, password, host, interval) =
-            match read_prefixed(&self.db, &codec, "ad_sync_").await? {
-                None => {
-                    // Fall back to startup env AD_SYNC_* settings, decrypting AD_SYNC_PASSWORD_ENC
-                    // when sealed (#183).
-                    let e = &self.env;
-                    if e.domain.is_empty() {
-                        return Ok(None);
-                    }
-                    let password = decrypt_env_password(&e.password_enc, codec.as_deref())?;
-                    (
-                        e.domain.clone(),
-                        e.bind_dn.clone(),
-                        password,
-                        e.ldap_host.clone(),
-                        e.interval_min,
-                    )
-                }
-                Some(values) => {
-                    let get = |k: &str| values.get(k).cloned().unwrap_or_default();
-                    let domain = get("ad_sync_domain");
-                    if domain.is_empty() {
-                        return Ok(None);
-                    }
-                    let mut interval = atoi_lenient(&get("ad_sync_interval_min"));
-                    if interval <= 0 {
-                        interval = 15;
-                    }
-                    (
-                        domain,
-                        get("ad_sync_bind_dn"),
-                        get("ad_sync_password_enc"),
-                        get("ad_sync_ldap_host"),
-                        interval,
-                    )
-                }
-            };
-        let client =
-            AdClient::new(&domain, &bind_dn, &password, &host, self.resolver.as_ref()).await?;
+        let db_values = read_prefixed(&self.db, &codec, "ad_sync_").await?;
+        let Some(cfg) = resolve_ad_config(db_values.as_ref(), &self.env, codec.as_deref())? else {
+            return Ok(None);
+        };
+        let client = AdClient::new(
+            &cfg.domain,
+            &cfg.bind_dn,
+            &cfg.password,
+            &cfg.ldap_host,
+            self.resolver.as_ref(),
+        )
+        .await?;
         Ok(Some(Loaded {
             worker: AdWorker {
                 client,
                 db: self.db.clone(),
-                interval_min: interval,
+                interval_min: cfg.interval_min,
                 instance: new_uuid(),
                 source_key: SOURCE_KEY.to_owned(),
             },
@@ -352,7 +272,9 @@ impl Connector for AdConnector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use setjoin_config_secret::{ConfigSecretCodec, ConfigSecretKeyring, CryptoProfile};
+    use setjoin_config_secret::{
+        is_config_secret_envelope, ConfigSecretCodec, ConfigSecretKeyring, CryptoProfile,
+    };
     use std::collections::BTreeMap;
 
     fn test_codec() -> ConfigSecretCodec {

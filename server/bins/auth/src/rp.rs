@@ -707,11 +707,12 @@ impl AuthServer {
                 )))
                 .unwrap();
         }
-        if !login::enabled(&self.auth_db, "feature.identity_model_v2")
-            .await
-            .unwrap_or(false)
-        {
-            return Self::not_found();
+        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
+            Ok(true) => {}
+            Ok(false) => return Self::not_found(),
+            Err(_) => {
+                return Self::failure(503, "identity model unavailable", req.uri().path());
+            }
         }
         let query = setjoin_identity::issuance::query(req.uri().query().unwrap_or(""));
         let Some(provider) = self
@@ -818,11 +819,12 @@ impl AuthServer {
         provider: &setjoin_identity::rp::Provider,
         raw_flow: &str,
     ) -> Response<Body> {
-        if !login::enabled(&self.auth_db, "feature.identity_model_v2")
-            .await
-            .unwrap_or(false)
-        {
-            return Self::not_found();
+        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
+            Ok(true) => {}
+            Ok(false) => return Self::not_found(),
+            Err(_) => {
+                return Self::failure(503, "identity model unavailable", req.uri().path());
+            }
         }
         let Some(flow) =
             setjoin_identity::rp::LinkFlow::open(raw_flow, self.config.secret.as_bytes(), provider)
@@ -974,11 +976,12 @@ impl AuthServer {
         name: &str,
         raw_flow: &str,
     ) -> Response<Body> {
-        if !login::enabled(&self.auth_db, "feature.identity_model_v2")
-            .await
-            .unwrap_or(false)
-        {
-            return Self::not_found();
+        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
+            Ok(true) => {}
+            Ok(false) => return Self::not_found(),
+            Err(_) => {
+                return Self::failure(503, "identity model unavailable", req.uri().path());
+            }
         }
         let Some(flow) =
             setjoin_identity::rp::LinkFlow::open(raw_flow, self.config.secret.as_bytes(), provider)
@@ -1061,11 +1064,12 @@ impl AuthServer {
         raw_flow: &str,
         token: &str,
     ) -> Response<Body> {
-        if !login::enabled(&self.auth_db, "feature.identity_model_v2")
-            .await
-            .unwrap_or(false)
-        {
-            return Self::not_found();
+        match login::enabled(&self.auth_db, "feature.identity_model_v2").await {
+            Ok(true) => {}
+            Ok(false) => return Self::not_found(),
+            Err(_) => {
+                return Self::failure(503, "identity model unavailable", req.uri().path());
+            }
         }
         let Some(flow) =
             setjoin_identity::rp::LinkFlow::open(raw_flow, self.config.secret.as_bytes(), provider)

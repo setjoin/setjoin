@@ -367,9 +367,10 @@ pub(super) async fn handle<K: KeySource + 'static>(
             let Ok(body) = strict_fields(&mut r, GRANT_FIELDS).await else {
                 return ctx.json();
             };
-            let advanced = flag("feature.drive_access_governance")
-                .await
-                .unwrap_or(false);
+            let advanced = match flag("feature.drive_access_governance").await {
+                Ok(v) => v,
+                Err(_) => return ctx.problem(500, "request failed"),
+            };
             let Some(grant) = Grant::new(&body, advanced) else {
                 return ctx.wire();
             };

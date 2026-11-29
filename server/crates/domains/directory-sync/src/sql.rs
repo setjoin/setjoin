@@ -59,6 +59,32 @@ pub const CONFIG_KEY_EXISTS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const CONFIG_DEPLOYMENT_ID: SqlContract = SqlContract {
+    id: "directory_sync.config_deployment_id",
+    domain: "directory-sync",
+    sql: "SELECT value #>> '{}' FROM system_config WHERE key = 'identity.deployment_id'",
+    params: &[],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CONFIG_PREFIXED_WORKER: SqlContract = SqlContract {
+    id: "directory_sync.config_prefixed_worker",
+    domain: "directory-sync",
+    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE $1 ESCAPE '\\' ORDER BY key",
+    params: &[Type::TEXT],
+    columns: &[
+        ColumnSpec::named("key", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("encrypted", Type::BOOL),
+    ],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const CONFIG_UPSERT_BATCH_ENCRYPTED: SqlContract = SqlContract {
     id: "directory_sync.config_upsert_batch_encrypted",
     domain: "directory-sync",
@@ -840,6 +866,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CONFIG_AD,
     CONFIG_LDAP,
     CONFIG_KEY_EXISTS,
+    CONFIG_DEPLOYMENT_ID,
+    CONFIG_PREFIXED_WORKER,
     CONFIG_UPSERT_BATCH_ENCRYPTED,
     SYNC_LOG,
     HEALTH_LAST_SYNC,

@@ -6305,6 +6305,7 @@ dependencies = [
  "setjoin-config-secret",
  "setjoin-conformance",
  "setjoin-contracts",
+ "setjoin-directory-sync",
  "setjoin-gateway",
  "setjoin-identity",
  "setjoin-pg",

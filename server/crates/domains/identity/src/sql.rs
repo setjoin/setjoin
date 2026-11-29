@@ -819,6 +819,20 @@ pub const OIDC_REQUESTS_L88: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PASSWORD_AD_TARGET: SqlContract = SqlContract {
+    id: "identity.password_ad_target",
+    domain: "identity",
+    sql: "SELECT COALESCE(sync_source, 'local'), COALESCE(ad_object_guid::text, '') FROM users WHERE id = $1",
+    params: &[Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const PASSWORD_L127: SqlContract = SqlContract {
     id: "identity.password_l127",
     domain: "identity",
@@ -2528,6 +2542,7 @@ pub const CONTRACTS: &[SqlContract] = &[
     RP_OUTCOME_LOOKUP_SESSION,
     OIDC_REQUESTS_L72,
     OIDC_REQUESTS_L88,
+    PASSWORD_AD_TARGET,
     PASSWORD_L127,
     PASSWORD_L157,
     PASSWORD_L168,
