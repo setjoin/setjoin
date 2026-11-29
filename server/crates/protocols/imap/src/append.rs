@@ -120,9 +120,9 @@ impl Session {
                 return true;
             }
         };
-        // `args[:braceIdx]` with braceIdx == -1 panics in Go.
         let Some(brace) = brace else {
-            return false;
+            self.reply(tag, "BAD Invalid literal size");
+            return true;
         };
         let prefix = args[..brace].trim();
         let Some(mailbox_name) = prefix.split_whitespace().next() else {
@@ -130,6 +130,23 @@ impl Session {
             return true;
         };
         let mailbox_name = canonical_mailbox(mailbox_name.trim_matches('"'));
+
+        let (mut seen, mut flagged, mut answered, mut draft) = (false, false, false, false);
+        if let (Some(open), Some(close)) = (prefix.find('('), prefix.find(')')) {
+            if open + 1 > close {
+                self.reply(tag, "BAD Invalid flag list");
+                return true;
+            }
+            for flag in prefix[open + 1..close].split_whitespace() {
+                match flag.to_uppercase().as_str() {
+                    "\\SEEN" => seen = true,
+                    "\\FLAGGED" => flagged = true,
+                    "\\ANSWERED" => answered = true,
+                    "\\DRAFT" => draft = true,
+                    _ => {}
+                }
+            }
+        }
 
         self.out.extend_from_slice(b"+ Ready for literal data\r\n");
         if !self.flush().await {
@@ -146,23 +163,6 @@ impl Session {
         };
         // The line ending after the literal; its errors are ignored.
         let _ = tokio::time::timeout(crate::conn::READ_TIMEOUT, self.conn.read_line()).await;
-
-        let (mut seen, mut flagged, mut answered, mut draft) = (false, false, false, false);
-        if let (Some(open), Some(close)) = (prefix.find('('), prefix.find(')')) {
-            // Go slices prefix[open+1:close]; ")" before "(" panics.
-            if open + 1 > close {
-                return false;
-            }
-            for flag in prefix[open + 1..close].split_whitespace() {
-                match flag.to_uppercase().as_str() {
-                    "\\SEEN" => seen = true,
-                    "\\FLAGGED" => flagged = true,
-                    "\\ANSWERED" => answered = true,
-                    "\\DRAFT" => draft = true,
-                    _ => {}
-                }
-            }
-        }
         let Some(dest) = self.append_destination(&mailbox_name).await else {
             self.reply(tag, "NO No such mailbox");
             return true;
@@ -234,7 +234,10 @@ impl Session {
                         .ok_or(Abort::Failed)?;
                     let body = body.as_deref().ok_or(Abort::Failed)?;
                     let message_id = format!("<append-{next}@setjoin.local>");
-                    let thread = format!("append-{next}");
+                    // Scope raw_ref and thread_id by (mailbox_id, tag_id, uid) so
+                    // APPENDed rows never collide across mailboxes or folders and
+                    // jmap_email_purge blob dedup stays isolated (#231).
+                    let thread = format!("append-{}-{}-{next}", dest.mailbox, dest.tag_id);
                     let inserted = tx
                         .query(
                             "INSERT INTO messages (mailbox_id, folder_id, imap_uid, message_id, subject, \

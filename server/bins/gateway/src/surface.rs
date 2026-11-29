@@ -14,9 +14,9 @@ use setjoin_pg::ScopedExecutor;
 use setjoin_static::{downloads, health::HealthGate, metrics, openapi, wellknown};
 use std::sync::Arc;
 
-/// Process configuration Go reads from its environment/koanf layers. The
-/// executable resolves Go's YAML/environment layers before constructing the
-/// startup snapshot. Reload does not rebuild these handlers, as in Go.
+/// Process configuration loaded from environment/YAML layers. The executable
+/// constructs a startup snapshot (including auto-detected `network_mode`), and
+/// `ReloadingSurfaceRoute` overlays hot-reloaded `Runtime` snapshots per request (#284).
 #[derive(Clone)]
 pub struct SurfaceConfig {
     pub network_mode: String,
@@ -30,11 +30,22 @@ pub struct SurfaceConfig {
 impl SurfaceConfig {
     pub fn from_settings(settings: &crate::configuration::Settings) -> Self {
         let mut config = Self::from_env();
-        config.network_mode = settings.string("network.mode");
-        config.website_dir = !settings.string("website.dir").is_empty();
-        config.imap_tls = !settings.string("imap.tls_addr").is_empty();
-        config.setjoin.crypto_profile = settings.string("crypto.algorithm_profile");
+        config.apply_settings(settings);
         config
+    }
+
+    /// Overlay reloadable configuration fields onto this surface snapshot (#284).
+    /// Preserves startup auto-detected `network_mode` when `network.mode` is empty.
+    pub fn apply_settings(&mut self, settings: &crate::configuration::Settings) {
+        let mode = settings.string("network.mode");
+        if !mode.is_empty() {
+            self.network_mode = mode;
+        }
+        self.website_dir = !settings.string("website.dir").is_empty();
+        self.imap_tls = !settings.string("imap.tls_addr").is_empty();
+        self.setjoin.crypto_profile = settings.string("crypto.algorithm_profile");
+        self.setjoin.login_field = settings.string("auth.login_field");
+        self.setjoin.login_domain_hint = settings.string("auth.login_domain_hint");
     }
 
     pub fn from_env() -> Self {
@@ -47,9 +58,8 @@ impl SurfaceConfig {
                     p if p.is_empty() => "standard".into(),
                     p => p,
                 },
-                // Go declares these fields but never decodes them from any layer.
-                login_field: String::new(),
-                login_domain_hint: String::new(),
+                login_field: env("AUTH_LOGIN_FIELD"),
+                login_domain_hint: env("AUTH_LOGIN_DOMAIN_HINT"),
             },
             // Go's default `imap.tls_addr` is ":993"; a present, empty variable disables it.
             imap_tls: std::env::var("IMAP_TLS_ADDR").map_or(true, |v| !v.is_empty()),
@@ -76,6 +86,41 @@ pub struct SurfaceRoute<K: KeySource + 'static> {
     pub discovery: Option<Arc<crate::discovery::Discovery>>,
     /// Go registrations absent at startup fall through to this same root mux.
     pub fallback: Option<Arc<crate::catchall::CatchallRoute>>,
+}
+
+/// Wraps [`SurfaceRoute`] so profile-dependent handlers (`/.well-known/setjoin`,
+/// `/downloads/asset/*`, `/.well-known/autoconfig/*`, `/favicon.ico`) reflect
+/// hot-reloaded [`crate::configuration::Runtime`] snapshots (#284 item 2).
+pub struct ReloadingSurfaceRoute<K: KeySource + 'static> {
+    pub inner: SurfaceRoute<K>,
+    pub configuration: Arc<crate::configuration::Runtime>,
+}
+
+impl<K: KeySource + 'static> Intercept for ReloadingSurfaceRoute<K> {
+    fn requires_session(&self, r: &Request<Body>) -> bool {
+        self.inner.requires_session(r)
+    }
+    fn matches(&self, r: &Request<Body>) -> bool {
+        self.inner.matches(r)
+    }
+    fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
+        self.inner.admits_member(h, s)
+    }
+    fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
+        let mut live_cfg = (*self.inner.config).clone();
+        live_cfg.apply_settings(&self.configuration.current_settings());
+        let route = SurfaceRoute {
+            exec: self.inner.exec.clone(),
+            worker: self.inner.worker.clone(),
+            keys: self.inner.keys.clone(),
+            issuer: self.inner.issuer.clone(),
+            config: Arc::new(live_cfg),
+            health: self.inner.health.clone(),
+            discovery: self.inner.discovery.clone(),
+            fallback: self.inner.fallback.clone(),
+        };
+        route.handle(r, c)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -722,4 +767,41 @@ pub(crate) fn unregistered(r: &Request<Body>, proto: &'static str) -> Response<B
         .headers_mut()
         .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn apply_settings_preserves_detected_network_mode_when_config_is_empty() {
+        let mut cfg = SurfaceConfig::from_env();
+        cfg.network_mode = "china".into();
+
+        let empty_mode = crate::configuration::Settings::parse(
+            "crypto:\n  algorithm_profile: hybrid\nauth:\n  login_field: upn\n  login_domain_hint: corp.test\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.apply_settings(&empty_mode);
+        assert_eq!(
+            cfg.network_mode, "china",
+            "empty network.mode must not clobber startup auto-detected mode"
+        );
+        assert_eq!(cfg.setjoin.crypto_profile, "hybrid");
+        assert_eq!(cfg.setjoin.login_field, "upn");
+        assert_eq!(cfg.setjoin.login_domain_hint, "corp.test");
+
+        let explicit_mode = crate::configuration::Settings::parse(
+            "network:\n  mode: airgap\n",
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        cfg.apply_settings(&explicit_mode);
+        assert_eq!(
+            cfg.network_mode, "airgap",
+            "explicit non-empty network.mode must override startup mode"
+        );
+    }
 }

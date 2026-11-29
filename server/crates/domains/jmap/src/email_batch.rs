@@ -7,7 +7,7 @@
 //! [`TxFactory::run_mailbox_read_contract`] strictly from a [`ReadCapability`].
 use setjoin_authz::principals::{MutateCapability, ReadCapability, TxFactory};
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_pg::{CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
+use setjoin_pg::{operation_hex, CommandOutcome, ReceiptCommand, Rejection, Row, StatementFailure};
 use std::time::Instant;
 
 use crate::email_set::SetOutcome;
@@ -49,6 +49,8 @@ pub async fn email_batch(
     ids: &[i64],
 ) -> SetOutcome {
     let mailbox = mutate.mailbox().get();
+    let actor = mutate.actor().get();
+    let op_hex = operation_hex(envelope.operation);
     let ids = ids.to_vec();
     let (receipt, contract) = match op {
         BatchOp::Recover => (RECOVER_RECEIPT, &sql::EMAIL_RECOVER),
@@ -60,7 +62,7 @@ pub async fn email_batch(
             envelope,
             deadline,
             contract,
-            &[&mailbox, &ids],
+            &[&mailbox, &actor, &op_hex, &ids],
             Some(receipt),
             decode,
         )

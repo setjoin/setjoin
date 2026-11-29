@@ -477,8 +477,7 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     )
                     .await
                     {
-                        CommandOutcome::Committed(500) => database(),
-                        CommandOutcome::Committed(_) => status_only(204),
+                        CommandOutcome::Committed(()) => status_only(204),
                         CommandOutcome::RolledBack(e) => failed(&e),
                         CommandOutcome::Unknown { operation } => unknown(operation),
                     }
@@ -662,7 +661,10 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     .await
                     {
                         CommandOutcome::Committed(()) => status_only(204),
-                        CommandOutcome::RolledBack(_) => plain(500, "reorder update failed"),
+                        CommandOutcome::RolledBack(e) => match db::sqlstate(&e).as_deref() {
+                            Some("23505") => plain(409, "priority already in use"),
+                            _ => plain(500, "reorder update failed"),
+                        },
                         CommandOutcome::Unknown { operation } => unknown(operation),
                     }
                 }
@@ -670,29 +672,66 @@ impl<K: KeySource + 'static> Intercept for AdminOrgPoliciesRoute<K> {
                     let Ok(body) = json_body::<Preview>(&mut r, 1 << 20).await else {
                         return plain(400, "invalid JSON");
                     };
+                    if body.policy <= 0 || body.user <= 0 || body.mailbox <= 0 {
+                        return plain(400, "policyId, userId, and mailboxId must be positive");
+                    }
                     match db::preview(&factory, &admin_proof, body.policy, body.user, body.mailbox)
                         .await
                     {
                         Ok(text) => reply(text),
-                        Err(_) => plain(500, "preview failed"),
+                        Err(e) => match e.sqlstate.as_deref() {
+                            Some("BZ076") => {
+                                plain(422, "email address policy rendered an empty local-part")
+                            }
+                            Some("BZ075") => {
+                                plain(409, "email address policy collision suffix exhausted")
+                            }
+                            Some(code) if code.starts_with("22") => {
+                                plain(400, "invalid preview input")
+                            }
+                            _ => plain(500, "preview failed"),
+                        },
                     }
                 }
                 Action::PolicyMatchCount => {
                     let Ok(body) = json_body::<Conditions>(&mut r, 1 << 20).await else {
                         return plain(400, "invalid JSON");
                     };
+                    let domains = numbers(&body.domains);
+                    if domains
+                        .as_ref()
+                        .is_some_and(|ids| ids.iter().any(|id| *id <= 0))
+                    {
+                        return plain(400, "condDomainIds must contain positive domain IDs");
+                    }
+                    let mailbox_types = texts(&body.mailbox_types);
+                    if mailbox_types.as_ref().is_some_and(|types| {
+                        types.iter().any(|t| {
+                            !matches!(
+                                t.as_str(),
+                                "personal" | "shared" | "room" | "equipment" | "distribution"
+                            )
+                        })
+                    }) {
+                        return plain(400, "invalid mailbox type in condMailboxType");
+                    }
                     match db::match_count(
                         &factory,
                         &admin_proof,
                         &texts(&body.departments),
-                        &numbers(&body.domains),
-                        &texts(&body.mailbox_types),
+                        &domains,
+                        &mailbox_types,
                         &texts(&body.ad_ous),
                     )
                     .await
                     {
                         Ok(text) => reply(text),
-                        Err(_) => plain(500, "match-count failed"),
+                        Err(e) => match e.sqlstate.as_deref() {
+                            Some(code) if code.starts_with("22") => {
+                                plain(400, "invalid match-count filter")
+                            }
+                            _ => plain(500, "match-count failed"),
+                        },
                     }
                 }
                 Action::PolicyApply => {

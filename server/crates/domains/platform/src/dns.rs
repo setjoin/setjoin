@@ -189,13 +189,13 @@ pub async fn scope_name(
     Ok(rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
 }
 
-/// First selector row of `domain_signing_keys`, or every one.
+/// First active selector row of `domain_signing_keys`, or every active one.
 async fn selectors(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     domain: &str,
     one: bool,
-) -> Option<Vec<String>> {
+) -> Result<Vec<String>, StatementFailure> {
     let contract = if one {
         &sql::DNS_SELECTORS_ONE
     } else {
@@ -203,37 +203,39 @@ async fn selectors(
     };
     let rows = factory
         .run_admin_read_contract(admin, contract, &[&domain])
-        .await
-        .ok()?;
-    Some(
-        rows.iter()
-            .filter_map(|r| r.try_get::<_, String>(0).ok())
-            .collect(),
-    )
+        .await?;
+    rows.iter()
+        .map(|r| r.try_get::<_, String>(0).map_err(|_| super::invalid()))
+        .collect()
 }
 
 /// `GET /admin/dns/records`.
-pub async fn records(factory: &TxFactory, admin: &AdminPermissionProof, domain: &str) -> String {
-    let host = factory
+pub async fn records(
+    factory: &TxFactory,
+    admin: &AdminPermissionProof,
+    domain: &str,
+) -> Result<String, StatementFailure> {
+    let host_rows = factory
         .run_admin_read_contract(admin, &sql::DNS_GATEWAY_HOSTNAME, &[])
-        .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
+        .await?;
+    let host = host_rows
+        .first()
+        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
         .unwrap_or_default();
     let host = if host.is_empty() {
         format!("mail.{domain}")
     } else {
         host
     };
-    let stamp = factory
+    let stamp_rows = factory
         .run_admin_read_contract(admin, &sql::DNS_UTC_STAMP, &[])
-        .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, String>(0).ok()))
+        .await?;
+    let stamp = stamp_rows
+        .first()
+        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
         .unwrap_or_default();
     let mut dkim: Vec<String> = selectors(factory, admin, domain, false)
-        .await
-        .unwrap_or_default()
+        .await?
         .iter()
         .map(|sel| {
             format!(
@@ -253,7 +255,7 @@ pub async fn records(factory: &TxFactory, admin: &AdminPermissionProof, domain: 
             ))
         ));
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"domain\":{},\"mx\":{},\"spf\":{},\"dkim\":[{}],\"dmarc\":{},\"mtasts\":{},\"tlsa\":{},\"reverseDns\":{},\"recommendedA\":{}}}",
         s(domain),
         s(&format!("{domain} IN MX 10 {host}.")),
@@ -264,7 +266,7 @@ pub async fn records(factory: &TxFactory, admin: &AdminPermissionProof, domain: 
         s(&format!("_25._tcp.{host} IN TLSA 3 1 1 (<sha256-hex-of-server-cert>)")),
         s(&format!("<your-server-ip>.in-addr.arpa IN PTR {host}.")),
         s(&format!("{host} IN A <your-server-ip>")),
-    ))
+    )))
 }
 
 struct Check {
@@ -329,7 +331,7 @@ pub async fn verify(
     admin: &AdminPermissionProof,
     resolver: &Resolver,
     domain: &str,
-) -> String {
+) -> Result<String, StatementFailure> {
     let mut checks = Vec::new();
     let mut all = true;
     match resolver.mx(domain).await {
@@ -370,8 +372,9 @@ pub async fn verify(
     )
     .await;
     if let Some(selector) = selectors(factory, admin, domain, true)
-        .await
-        .and_then(|v| v.into_iter().next())
+        .await?
+        .into_iter()
+        .next()
     {
         all &= txt_check(
             resolver,
@@ -383,7 +386,7 @@ pub async fn verify(
         )
         .await;
     }
-    done(format!(
+    Ok(done(format!(
         "{{\"domain\":{},\"checks\":{},\"allPass\":{all}}}",
         s(domain),
         if checks.is_empty() {
@@ -398,5 +401,5 @@ pub async fn verify(
                     .join(",")
             )
         }
-    ))
+    )))
 }

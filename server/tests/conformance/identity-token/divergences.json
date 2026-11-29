@@ -40,6 +40,15 @@
     "mutant": "drive-token-drops-act"
   },
   {
+    "case": "app-password-only",
+    "reason": "owner ruling 2026-11-14 (#355a): POST /api/drive/native-token HTTP Basic accepts app passwords only and refuses account passwords (including TOTP users' account passwords) and guests; frozen Go accepted account passwords. Recorded goldens stay unchanged.",
+    "issue": "#355a",
+    "reviewer": "owner 2026-11-14",
+    "reviewed": true,
+    "review": "owner ruling 2026-11-14 (#355a): DAV/Drive Basic accepts app passwords only",
+    "secure_test": "bins/gateway/tests/drive_native_token.rs::drive_native_basic_account_password_refused"
+  },
+  {
     "baseline": "goldens/bootstrap-bound-rows.json",
     "sha256": "24469259095522f68d81845a28a83d5cba3a0a964aa60faca4c94266e50d8c81",
     "expectation": "security/bootstrap-bound-rows.json",
@@ -72,6 +81,14 @@
     "reviewed": true
   },
   {
+    "baseline": "goldens/drive-native-actor.json",
+    "sha256": "652aef2421a7b16c32af6af980cb9801443fdd47db5bed4a42f5bc606da7933d",
+    "expectation": "security/drive-native-actor.json",
+    "reason": "owner-approved security fix 2026-11-05 (#495: the derived Drive token keeps the source token's act provenance).",
+    "reviewer": "owner 2026-11-05",
+    "reviewed": true
+  },
+  {
     "baseline": "goldens/impersonate-domain-scope-rows.json",
     "sha256": "dbcc3f8396f0dde324981309c066d254b3df762881464fc24a64b6f3dc758a9b",
     "expectation": "security/impersonate-domain-scope-rows.json",
@@ -88,20 +105,35 @@
     "reviewed": true
   },
   {
-    "baseline": "goldens/drive-native-actor.json",
-    "sha256": "652aef2421a7b16c32af6af980cb9801443fdd47db5bed4a42f5bc606da7933d",
-    "expectation": "security/drive-native-actor.json",
-    "reason": "owner-approved security fix 2026-11-05 (#495: the derived Drive token keeps the source token's act provenance).",
-    "reviewer": "owner 2026-11-05",
+    "baseline": "goldens/webpush-http-rows.json",
+    "sha256": "dd7163eea69b9735743ba9f3f0ef836e464b87a190f63f46282053d9d34b280b",
+    "expectation": "security/webpush-http-rows.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#277): rejected http:// WebPush registration writes no push_devices row.",
+    "reviewer": "owner Wave 5B 2026-11-29",
     "reviewed": true
   },
   {
-    "case": "app-password-only",
-    "reason": "owner ruling 2026-11-14 (#355a): POST /api/drive/native-token HTTP Basic accepts app passwords only and refuses account passwords (including TOTP users' account passwords) and guests; frozen Go accepted account passwords. Recorded goldens stay unchanged.",
-    "issue": "#355a",
-    "reviewer": "owner 2026-11-14",
-    "reviewed": true,
-    "review": "owner ruling 2026-11-14 (#355a): DAV/Drive Basic accepts app passwords only",
-    "secure_test": "bins/gateway/tests/drive_native_token.rs::drive_native_basic_account_password_refused"
+    "baseline": "goldens/webpush-http.json",
+    "sha256": "0f998f94770a2e95b14862247e1b53cc68a36ae22b4530290d98018d4fcd46d9",
+    "expectation": "security/webpush-http.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#277): POST /auth/device/register enforces HTTPS on WebPush endpoints instead of accepting http:// while returning an HTTPS error message.",
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webpush-repeat-rows.json",
+    "sha256": "637d17bcee8feaf532a743877ed8d9fe3e9c039d0ab75b22081e9548aaa0d552",
+    "expectation": "security/webpush-repeat-rows.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#277): identical WebPush re-registration leaves a single push_devices row instead of duplicating.",
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webpush-repeat.json",
+    "sha256": "b832953d8d2d0988c5847f58613b250c6e1fd27dff9336911bdf1ffff249907a",
+    "expectation": "security/webpush-repeat.json",
+    "reason": "owner-approved Wave 5B fix 2026-11-29 (#277): POST /auth/device/register deduplicates identical WebPush subscriptions in rust_identity_webpush_register.",
+    "reviewer": "owner Wave 5B 2026-11-29",
+    "reviewed": true
   }
 ]

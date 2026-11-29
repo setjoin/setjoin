@@ -315,11 +315,11 @@ fn merge_error_map<'a>(
 }
 
 /// Merge reducer phase results, attachment ownership `notCreated` errors,
-/// malformed `notDestroyed` IDs, and snooze results with Q1 `updated` shape:
-/// - Pure ordinary OR ordinary + all-failed snoozes: `"updated": [<i64>, ...]`
+/// malformed `notDestroyed` IDs, and snooze results with RFC 8620 `updated`
+/// object shape (`{"<id>": null}`):
+/// - Pure ordinary OR ordinary + all-failed snoozes: reducer's `"updated": {"<id>": null}`
 /// - Pure snooze with >= 1 success: `"updated": {"<id>": null}`
-/// - Mixed ordinary + >= 1 successful snooze: converts ordinary array IDs into
-///   `"<id>": null` alongside successful snoozes in `"updated": { ... }`.
+/// - Mixed ordinary + >= 1 successful snooze: merges both into `"updated": { ... }`.
 pub(super) fn merge_response(
     parts: &[String],
     denied_created: &BTreeMap<String, String>,
@@ -354,15 +354,25 @@ pub(super) fn merge_response(
         let mut updated_map: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
         if had_ordinary_update {
             if let Some(existing) = root.get("updated") {
-                if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(existing.get()) {
-                    for item in items {
-                        let key = match item {
-                            Value::Number(n) => n.to_string(),
-                            Value::String(s) => s,
-                            _ => continue,
-                        };
-                        updated_map.insert(key, RawValue::from_string("null".to_owned()).ok()?);
+                match serde_json::from_str::<Value>(existing.get()) {
+                    Ok(Value::Object(entries)) => {
+                        for (k, v) in entries {
+                            let raw = serde_json::to_string(&v).ok()?;
+                            updated_map.insert(k, RawValue::from_string(raw).ok()?);
+                        }
                     }
+                    Ok(Value::Array(items)) => {
+                        for item in items {
+                            let key = match item {
+                                Value::Number(n) => n.to_string(),
+                                Value::String(s) => s,
+                                _ => continue,
+                            };
+                            updated_map
+                                .insert(key, RawValue::from_string("null".to_owned()).ok()?);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -487,14 +497,14 @@ mod tests {
     #[test]
     fn q1_updated_shape_matrix() {
         let ord =
-            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":[10]}"#
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":{"10":null}}"#
                 .to_owned();
-        // 1. Pure ordinary -> array
+        // 1. Pure ordinary -> RFC 8620 ID-keyed object
         assert_eq!(
             merge_response(&[ord.clone()], &BTreeMap::new(), &[], true, &[], &[]).unwrap(),
-            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":[10]}"#
+            r#"{"accountId":"12","newState":"2","notUpdated":{},"oldState":"1","updated":{"10":null}}"#
         );
-        // 2. Ordinary + all-failed snooze -> array kept
+        // 2. Ordinary + all-failed snooze -> object kept
         assert_eq!(
             merge_response(
                 &[ord.clone()],
@@ -508,7 +518,7 @@ mod tests {
                 )],
             )
             .unwrap(),
-            r#"{"accountId":"12","newState":"2","notUpdated":{"bad":{"description":"invalid message id","type":"invalidArguments"}},"oldState":"1","updated":[10]}"#
+            r#"{"accountId":"12","newState":"2","notUpdated":{"bad":{"description":"invalid message id","type":"invalidArguments"}},"oldState":"1","updated":{"10":null}}"#
         );
         // 3. Pure snooze -> object map
         assert_eq!(

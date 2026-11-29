@@ -1,0 +1,68 @@
+[
+  {
+    "baseline": "goldens/dmarc-report-mailto-basic.json",
+    "sha256": "0f75a094a7f25ee702b51be9a3f58ffa8226000875bc3ba3e5850430e30528e4",
+    "expectation": "security/dmarc-report-mailto-basic.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records, orders org-name deterministically)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::mailto_basic_tick"
+  },
+  {
+    "baseline": "goldens/dmarc-report-failures-fail.json",
+    "sha256": "70c6ad9df703d39ace5e8f186eb8cc6377f0cbac4f4d45cd0c977843a39b24e9",
+    "expectation": "security/dmarc-report-failures-fail.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records accurately instead of marking all fail)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::failures_fail_tick"
+  },
+  {
+    "baseline": "goldens/dmarc-report-rua-forms.json",
+    "sha256": "ac8d4b69cf80ace58e0e195cc3afcb93743bd6a21ea46ac9843f2bc2023f0a69",
+    "expectation": "security/dmarc-report-rua-forms.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records, orders org-name deterministically)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::rua_forms_tick"
+  },
+  {
+    "baseline": "goldens/dmarc-report-two-uris.json",
+    "sha256": "3ff9b7db6127031b50b6e7fe11f5323c810298567513dfd4b60d8fc705b83940",
+    "expectation": "security/dmarc-report-two-uris.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records, orders org-name deterministically)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::two_uris_tick"
+  },
+  {
+    "baseline": "goldens/dmarc-report-null-policy.json",
+    "sha256": "131ba97b1e070860e4035377f99b9db3e621884cfdb5582bcc400639efe4adde",
+    "expectation": "security/dmarc-report-null-policy.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records, orders org-name deterministically)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::null_policy_tick"
+  },
+  {
+    "baseline": "goldens/dmarc-report-mixed-age.json",
+    "sha256": "80fe839aa008eea41d27f3e99ee225b0dd77765957c4a0d388d10c98da939e5f",
+    "expectation": "security/dmarc-report-mixed-age.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#245: dmarc-report gzip+base64 encodes attachment, splits per-row/outcome records accurately)",
+    "issue": "#245",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/dmarc_report_recorded.rs::mixed_age_tick"
+  }
+]

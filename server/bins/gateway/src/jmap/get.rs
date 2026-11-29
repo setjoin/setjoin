@@ -24,9 +24,9 @@ pub const MAX_IDS: usize = 256;
 pub enum GetArgs {
     Valid {
         raw_account_id: String,
-        /// Go's `parseIDList` valid ids; empty when `ids` was absent/`null`/`[]`
-        /// or all-malformed.
-        ids: Vec<i64>,
+        /// Valid positive IDs; `None` only when `ids` was absent or `null`,
+        /// `Some(vec![])` when `ids: []` or all-malformed (#252).
+        ids: Option<Vec<i64>>,
         /// Malformed ids, in request order.
         bad: Vec<String>,
         properties: Option<Vec<String>>,
@@ -56,9 +56,9 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<GetRequest> {
         },
     };
     let raw_ids = match fields.get("ids") {
-        None => Vec::new(),
+        None => None,
         Some(raw) => match go_string_array_field(raw.get()) {
-            Ok(opt) => opt.unwrap_or_default(),
+            Ok(opt) => opt,
             Err(detail) => {
                 return Some(GetRequest {
                     client_id: client_id.to_owned(),
@@ -79,16 +79,22 @@ pub fn classify_call(raw_args: &str, client_id: &str) -> Option<GetRequest> {
             }
         },
     };
-    let too_many = raw_ids.len() > MAX_IDS;
-    let (mut ids, mut bad) = (Vec::new(), Vec::new());
-    if !too_many {
-        for id in raw_ids {
-            match parse_id(&id) {
-                Some(v) => ids.push(v),
-                None => bad.push(id),
+    let too_many = raw_ids.as_ref().is_some_and(|v| v.len() > MAX_IDS);
+    let mut bad = Vec::new();
+    let ids = if too_many {
+        None
+    } else {
+        raw_ids.map(|items| {
+            let mut valid = Vec::with_capacity(items.len());
+            for id in items {
+                match parse_id(&id) {
+                    Some(v) => valid.push(v),
+                    None => bad.push(id),
+                }
             }
-        }
-    }
+            valid
+        })
+    };
     Some(GetRequest {
         client_id: client_id.to_owned(),
         args: GetArgs::Valid {
@@ -142,24 +148,24 @@ mod tests {
             r.args,
             GetArgs::Valid {
                 raw_account_id: "0012".into(),
-                ids: vec![5, 6],
+                ids: Some(vec![5, 6]),
                 bad: vec!["x".into(), "0".into(), "-3".into()],
                 properties: Some(vec!["subject".to_owned()]),
                 too_many: false,
             }
         );
 
-        for args in [
-            r#"{"accountId":"12"}"#,
-            r#"{"accountId":"12","ids":[]}"#,
-            r#"{"accountId":"12","ids":null}"#,
+        for (args, expected_ids) in [
+            (r#"{"accountId":"12"}"#, None),
+            (r#"{"accountId":"12","ids":[]}"#, Some(vec![])),
+            (r#"{"accountId":"12","ids":null}"#, None),
         ] {
             let r = classify_call(args, "c1").unwrap();
             assert_eq!(
                 r.args,
                 GetArgs::Valid {
                     raw_account_id: "12".into(),
-                    ids: vec![],
+                    ids: expected_ids,
                     bad: vec![],
                     properties: None,
                     too_many: false,

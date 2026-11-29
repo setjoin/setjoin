@@ -1764,14 +1764,16 @@ conditional-access policy is in a domain-scoped admin's reach (org-wide grant, o
 
 ### Rust admin organization-policy transactions (#372)
 
-`rust_admin_department_create|update|delete|assign_user` and `rust_admin_eap_reorder` mirror frozen Go's
-`admin_departments.go` handlers and `EmailAddressPolicyHandler.Reorder` in Go's check order. Department reducers
-return `{status,detail[,id]}`; the Rust adapter rolls back every refusal, except update's 500 verdict, which
-commits because Go keeps the subtree path rewrite when its later field UPDATE fails. Reorder loops per id so the
-enabled-priority unique index behaves as in Go. Go audits none of these writes. No table, grant or seed changes;
-Go keeps its calls (follow-up: retire them). Server contract:
+`rust_admin_department_create|update|delete|assign_user` and `rust_admin_eap_reorder` own
+department and email-address-policy mutations in one transaction each. Department reducers
+return `{status,detail[,id]}` and every non-success status rolls back cleanly: `create` and
+`update` validate `parentId <= 0` up front (400), and `update` also validates empty field sets,
+self/descendant parent moves, and int4 `sortOrder` bounds before any subtree path rewrite so a
+refusal or SQL error never leaves rewritten paths behind (#184). `rust_admin_eap_reorder` uses a
+two-phase priority update inside one transaction so swapping two enabled policies succeeds without
+colliding on `eap_priority_unique_idx` (#184). No table, grant or seed changes. Server contract:
 [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-org-policies-372-all-16-on).
-`tests/rust_admin_org_policies.pg` covers paths, refusals, the kept rewrite and reorder collisions.
+`tests/rust_admin_org_policies.pg` covers paths, refusals, atomic rollback and enabled-policy swaps.
 
 ### Rust MDM policy transactions (#310)
 
@@ -1787,29 +1789,29 @@ covers the refusals, the delete and the reorder order.
 
 ### Rust admin group-mapping update (#369)
 
-`rust_admin_group_mappings_put` mirrors frozen Go's `UpdateGroupMappings` (`admin_identity.go`)
-as one transaction in Go's check order; see the reducer header. It returns `{status,detail}` (204
-on success) and writes nothing on any other status. No table, grant or seed changes; Go keeps its
-calls (follow-up: retire them). Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-idv2-sources-369-all-26-on).
+`rust_admin_group_mappings_put` runs `UpdateGroupMappings` in one transaction: sorted `admin_role`
+label validation, `roles.manage`, `admin_authority_fence()`, per-label Rule A and scope checks,
+SAML update (404 when unknown idp; #180) or OIDC `jsonb ||` merge (preserving >2^53 integers without
+float64 loss; #180), and `sso_admin_role_grant_authority` refresh (replacing legacy V244
+`authorized_by: null` entries with `p_actor` on save). Returns `{status,detail}` (204 on success)
+and writes nothing on any other status. Covered by `tests/rust_admin_group_mappings_put.pg`.
+Server contract: [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-idv2-sources-369-all-26-on).
 ### Rust admin user-lifecycle transactions (#282)
 
-`rust_admin_user_create|update|delete` mirror frozen Go's worker-pool user
-transactions (`admin_users.go`) and run on the worker credential: the webhook
-publication reducers are worker-only and the delete cascade is cross-tenant. Create
-resolves the local domain from the raw address, applies the domain-scope gate,
-calls `provision_account` create-only and then `webhook_user_changed_publish`;
-update names only the supplied columns (an `UPDATE OF` trigger fires on SET
-membership) with the domain scope in the same WHERE; delete repeats Go's reach,
-protection check, publication and cascade order. Each answers `{status,...}` and the
-Rust adapter rolls back every non-success status. `admin_protection_check` errors
-propagate for the adapter's autonomous denial audit. `rust_admin_user_secure` revokes
-OAuth families and sessions then calls `secure_account`; `rust_admin_app_password_revoke`
-adds Go's `app_password_revoke` audit to the revoking UPDATE (one transaction, Go audits
-in a second autocommit); `rust_admin_user_sign_ins` sets `app.current_user_id` to the
-target for the forced-RLS `login_events` read, as Go's `RunUserScoped`; both repeat Go's earlier
-domain gate inside the statement (R1/R3, so a domain move between the two cannot widen reach). Password reset
-and CSV rows call the existing `admin_reset_password` and `provision_account`. No table,
-grant or seed changes; Go keeps its calls (follow-up: retire them). Server contract:
+`rust_admin_user_create|update|delete` own worker-pool user lifecycle transactions
+and run on the worker credential: the webhook publication reducers are worker-only and the delete
+cascade is cross-tenant. Create resolves the local domain from the canonicalized address (`p_email`,
+#177), applies the domain-scope gate, calls `provision_account` create-only and then
+`webhook_user_changed_publish`; update names only the supplied columns (an `UPDATE OF` trigger fires
+on SET membership) with the domain scope in the same WHERE; delete checks existence for both
+global and domain-scoped admins (404 on missing user id; #177), then reach, protection check,
+publication and cascade. Each answers `{status,...}` and the Rust adapter rolls back every
+non-success status. `admin_protection_check` errors propagate for the adapter's autonomous denial
+audit. `rust_admin_user_secure` revokes OAuth families and sessions then calls `secure_account`;
+`rust_admin_app_password_revoke` adds `app_password_revoke` audit to the revoking UPDATE (one
+transaction); `rust_admin_user_sign_ins` sets `app.current_user_id` to the target for the forced-RLS
+`login_events` read; both repeat the domain gate inside the statement (R1/R3). Password reset and
+CSV rows call the existing `admin_reset_password` and `provision_account`. Server contract:
 [Admin identity DOX](../../server/crates/domains/admin-identity/DOX.md#slice-user-lifecycle-282).
 `tests/rust_admin_user_lifecycle.pg` covers statuses, rollback and the RLS read.
 
@@ -2581,6 +2583,13 @@ notes containing `"` or `\` (escaped by `audit_canon` as `\"` / `\\`) no longer 
 with `22P02` (`invalid input syntax for type bytea`), while plain ASCII without
 backslashes hashes byte-identically to the legacy formula so existing chains verify
 unchanged. Proof: `tests/audit_row_hash_escape.pg` and `tests/audit_chain_v2.pg`.
+
+## Auth event log security providers (`V303__auth_event_log_providers.sql`, #224)
+
+`V303__auth_event_log_providers.sql` expands `auth_event_log_provider_check` to include
+`'threat'`, `'rate_limit'`, and `'conditional_access'` so IMAP/protocol security denial
+audit rows persist instead of failing check-constraint validation. Proof:
+`setjoin-imap::hooks::threat_decisions_gate_login_in_gos_order`.
 
 ## Exchange assessment runs generation uniqueness (`V301__exchange_runs_drop_project_generation_unique.sql`, #216)
 

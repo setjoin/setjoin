@@ -4,7 +4,7 @@
 //! applier's transaction.
 
 use crate::gojson;
-use regex::{bytes::Regex as BytesRegex, Regex};
+use regex::Regex;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -180,32 +180,85 @@ fn string_member(payload: Option<&[u8]>, name: &str) -> String {
     out
 }
 
-fn valid_pair() -> &'static BytesRegex {
-    static R: OnceLock<BytesRegex> = OnceLock::new();
-    R.get_or_init(|| {
-        BytesRegex::new(r"\\uD[89abAB][0-9a-fA-F]\\uD[C-Fc-f][0-9a-fA-F][0-9a-fA-F]").unwrap()
-    })
+fn parse_hex4(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let mut val = 0u16;
+    for &b in &bytes[..4] {
+        let digit = match b {
+            b'0'..=b'9' => (b - b'0') as u16,
+            b'a'..=b'f' => (b - b'a' + 10) as u16,
+            b'A'..=b'F' => (b - b'A' + 10) as u16,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    Some(val)
 }
 
-fn unsafe_stray() -> &'static BytesRegex {
-    static R: OnceLock<BytesRegex> = OnceLock::new();
-    R.get_or_init(|| {
-        BytesRegex::new(
-            r"\\u0000|\\uD[89AB][0-9A-Fa-f]|\\uD[C-F][0-9A-Fa-f][0-9A-Fa-f]|\\ud[89ab][0-9a-fA-F]\\ud[C-Fc-f][0-9a-fA-F][0-9a-fA-F]",
-        )
-        .unwrap()
-    })
-}
-
-/// Go's literal `payloadSafeForJSONB` regexes, including their surrogate bug:
-/// lowercase lone surrogates slip through; uppercase valid pairs are flagged.
-/// A literal NUL or `\u0000` escape is always rejected.
+/// Check whether a raw JSON payload is safe for PostgreSQL `jsonb`:
+/// rejects raw NUL bytes, `\u0000` escapes, and unpaired UTF-16 surrogates
+/// (both uppercase and lowercase hex), while allowing valid surrogate pairs
+/// of any hex case and escaped backslashes (`\\u...`). Fixed for #257.
 pub fn payload_safe_for_jsonb(payload: &[u8]) -> bool {
     if payload.contains(&0) {
         return false;
     }
-    let stripped = valid_pair().replace_all(payload, &b""[..]);
-    !unsafe_stray().is_match(&stripped)
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < payload.len() {
+        let b = payload[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = false;
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= payload.len() {
+                    return false;
+                }
+                if payload[i + 1] == b'u' {
+                    let Some(code) = payload.get(i + 2..i + 6).and_then(parse_hex4) else {
+                        return false;
+                    };
+                    if code == 0x0000 {
+                        return false;
+                    }
+                    if (0xD800..=0xDBFF).contains(&code) {
+                        // High surrogate MUST be followed by \uDC00..\uDFFF.
+                        let valid_low = payload.get(i + 6..i + 8) == Some(b"\\u")
+                            && payload
+                                .get(i + 8..i + 12)
+                                .and_then(parse_hex4)
+                                .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                        if !valid_low {
+                            return false;
+                        }
+                        i += 12;
+                        continue;
+                    }
+                    if (0xDC00..=0xDFFF).contains(&code) {
+                        // Unpaired low surrogate.
+                        return false;
+                    }
+                    i += 6;
+                } else {
+                    // Other escape (including `\\`, `\"`, `\n`, ...).
+                    i += 2;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 #[cfg(test)]
@@ -231,13 +284,24 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_safety_matches_go_regexes() {
+    fn jsonb_safety_handles_nuls_and_surrogates_in_all_cases() {
+        // Valid surrogate pairs in lowercase, uppercase, and mixed case are safe (#257).
         assert!(payload_safe_for_jsonb(br#"{"a":"\ud83d\ude00"}"#));
+        assert!(payload_safe_for_jsonb(br#"{"a":"\uD83D\uDE00"}"#));
+        assert!(payload_safe_for_jsonb(br#"{"a":"\uD83d\udE00"}"#));
+        // Escaped backslashes are literal text, not escapes.
+        assert!(payload_safe_for_jsonb(
+            br#"{"a":"\\u0000 \\uD800 \\ud800"}"#
+        ));
+        // NUL escapes and raw NUL bytes are rejected.
         assert!(!payload_safe_for_jsonb(br#"{"a":"\u0000"}"#));
-        // Frozen Go's malformed regex misses lowercase unpaired surrogates.
-        // The session oracle covers the resulting PostgreSQL rejection.
-        assert!(payload_safe_for_jsonb(br#"{"a":"\ud800"}"#));
-        assert!(!payload_safe_for_jsonb(br#"{"a":"\uD800"}"#));
         assert!(!payload_safe_for_jsonb(b"{\"a\":\"\x00\"}"));
+        // Unpaired high and low surrogates in both cases are rejected (#257).
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\ud800"}"#));
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\uD800"}"#));
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\udc00"}"#));
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\uDC00"}"#));
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\uD83D\u0041"}"#));
+        assert!(!payload_safe_for_jsonb(br#"{"a":"\uDE00\uD83D"}"#));
     }
 }

@@ -93,7 +93,22 @@ fn shown(key: &str, text: &str, encrypted: bool) -> String {
     if encrypted || is_secret_key(key) {
         return s(REDACTED);
     }
-    serde_json::from_str::<Value>(text).map_or("null".into(), |v| go_any(&v))
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) => go_any(&v),
+        Err(err) => {
+            // #226: valid jsonb values that exceed IEEE-754 f64 range (e.g. 1e400) fail
+            // serde_json::Value decoding; preserve compacted raw JSON instead of masking as null.
+            eprintln!(
+                "setjoin-platform: config value for key={key:?} failed JSON decode ({err}); returning raw jsonb text"
+            );
+            let raw = compact(text);
+            if raw.is_empty() {
+                "null".into()
+            } else {
+                raw
+            }
+        }
+    }
 }
 
 /// `GET /admin/system/config[?prefix=]`.
@@ -275,4 +290,19 @@ pub async fn import_item(
             },
         )
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_preserves_unrepresentable_jsonb_numbers_226() {
+        assert_eq!(shown("normal", "42", false), "42");
+        assert_eq!(shown("secret_enc", "42", false), "\"[ENCRYPTED]\"");
+        assert_eq!(shown("secret", "42", true), "\"[ENCRYPTED]\"");
+        // PostgreSQL jsonb allows arbitrary-precision decimals like 1e400 that overflow f64.
+        assert_eq!(shown("big_num", " 1e400 ", false), "1e400");
+        assert_eq!(shown("empty", "   ", false), "null");
+    }
 }

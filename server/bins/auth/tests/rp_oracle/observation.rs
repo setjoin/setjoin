@@ -123,7 +123,8 @@ pub(super) fn expected_for(baseline: &std::path::Path, actual: &Value) -> Result
         [
             "owner-approved security fix 2026-11-06 (#530)",
             "owner-approved security fix 2026-11-05 (#547)",
-            "owner-approved functional fix 2026-11-09 (#548)"
+            "owner-approved functional fix 2026-11-09 (#548)",
+            "owner-approved Wave 5B fix 2026-11-29 (#331)"
         ]
         .iter()
         .any(|accepted| reason.contains(accepted)),

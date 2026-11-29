@@ -99,6 +99,8 @@ pub async fn create_request(
     challenge: &str,
     method: &str,
     scopes: &[String],
+    prompt: &str,
+    max_age: Option<i64>,
     operation: setjoin_contracts::ids::OperationId,
 ) -> setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure> {
     let id = match grants::random_hex(16) {
@@ -134,6 +136,8 @@ pub async fn create_request(
             (&method, Type::TEXT),
             (&scopes, Type::TEXT_ARRAY),
             (&expiry, Type::TIMESTAMPTZ),
+            (&prompt, Type::TEXT),
+            (&max_age, Type::INT8),
         ],
         |_| Ok(id.clone()),
     )
@@ -264,7 +268,7 @@ pub fn metadata(hostname: &str) -> String {
         ),
         (
             "introspection_endpoint_auth_methods_supported",
-            json!(["client_secret_basic", "client_secret_post"]),
+            json!(["client_secret_basic"]),
         ),
         (
             "revocation_endpoint_auth_methods_supported",
@@ -326,51 +330,6 @@ fn discovery_values(hostname: &str) -> serde_json::Value {
         "token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],
         "userinfo_endpoint":format!("{base}/userinfo")
     })
-}
-
-/// The frozen wrapper only augments GET. Other methods expose the original
-/// library projection, including its unsupported capabilities (parity).
-pub fn discovery_unwrapped(hostname: &str) -> String {
-    let mut doc = discovery_values(hostname);
-    doc["response_types_supported"] = json!(["code", "id_token", "id_token token"]);
-    doc["grant_types_supported"] = json!([
-        "authorization_code",
-        "implicit",
-        "refresh_token",
-        "urn:ietf:params:oauth:grant-type:jwt-bearer"
-    ]);
-    doc["device_authorization_endpoint"] =
-        json!(format!("https://{hostname}/device_authorization"));
-    let keys = [
-        "issuer",
-        "authorization_endpoint",
-        "token_endpoint",
-        "introspection_endpoint",
-        "userinfo_endpoint",
-        "revocation_endpoint",
-        "end_session_endpoint",
-        "device_authorization_endpoint",
-        "jwks_uri",
-        "scopes_supported",
-        "response_types_supported",
-        "grant_types_supported",
-        "subject_types_supported",
-        "id_token_signing_alg_values_supported",
-        "token_endpoint_auth_methods_supported",
-        "revocation_endpoint_auth_methods_supported",
-        "revocation_endpoint_auth_signing_alg_values_supported",
-        "introspection_endpoint_auth_methods_supported",
-        "introspection_endpoint_auth_signing_alg_values_supported",
-        "claims_supported",
-        "code_challenge_methods_supported",
-        "request_uri_parameter_supported",
-    ];
-    crate::issuance::object(
-        &keys
-            .iter()
-            .map(|k| (*k, doc[*k].clone()))
-            .collect::<Vec<_>>(),
-    ) + "\n"
 }
 
 /// Native clients may vary loopback scheme/host/port as frozen Go does; path

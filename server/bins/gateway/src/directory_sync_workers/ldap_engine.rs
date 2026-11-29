@@ -122,12 +122,28 @@ impl Worker {
                 message: e.to_string(),
             });
         }
-        let page = if limit > 0 && limit < 500 { limit } else { 500 };
-        let users = self
-            .client
-            .search_users(&mut ldap, &self.filter, page)
-            .await
-            .map_err(network);
+        let search_err = |e: ClientError| ConnError {
+            class: match &e {
+                ClientError::Search(_) => ConnClass::Search,
+                ClientError::Bind {
+                    invalid_credentials: true,
+                    ..
+                } => ConnClass::BindAuth,
+                _ => ConnClass::Network,
+            },
+            message: e.to_string(),
+        };
+        let users = if limit > 0 {
+            self.client
+                .search_users_limited(&mut ldap, &self.filter, limit as usize)
+                .await
+                .map_err(search_err)
+        } else {
+            self.client
+                .search_users(&mut ldap, &self.filter, 500)
+                .await
+                .map_err(search_err)
+        };
         let _ = ldap.unbind().await;
         users
     }
@@ -399,29 +415,6 @@ impl Worker {
         Ok(())
     }
 
-    async fn resolve_anchor(&self, c: &WorkerConnection, subject: &str) -> Res<Anchor> {
-        let rows = c
-            .query(
-                "SELECT ldap_sync_anchor_resolve($1::text, NULL::bigint)::text",
-                &[(&subject, Type::TEXT)],
-            )
-            .await?;
-        let raw: String = rows
-            .first()
-            .ok_or("anchor resolution returned no row")?
-            .get(0);
-        let v: Value =
-            serde_json::from_str(&raw).map_err(|e| format!("decode anchor resolution: {e}"))?;
-        let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
-        let num = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
-        Ok(Anchor {
-            resolution: text("resolution"),
-            user_id: num("userId"),
-            generation: num("generation"),
-            reason: text("reason"),
-        })
-    }
-
     async fn upsert_user(
         &self,
         c: &WorkerConnection,
@@ -446,125 +439,66 @@ impl Worker {
                 dept = rows.first().map(|r| r.get::<_, i64>(0));
             }
         }
-        let mut existing: i64 = 0;
-        let mut anchored = false;
-        let mut generation = 0i64;
-        if !u.immutable_subject.is_empty() {
-            let res = self
-                .resolve_anchor(c, &u.immutable_subject)
-                .await
-                .map_err(|e| format!("resolve anchor for {:?}: {e}", u.immutable_subject))?;
-            generation = res.generation;
-            match res.resolution.as_str() {
-                "anchored" => {
-                    existing = res.user_id;
-                    anchored = true;
-                }
-                "missing" | "no_source" => {}
-                "stale" => {
-                    return Err(format!(
-                        "anchor {:?} is stale: source generation moved past {} (outcome retried next cycle)",
-                        u.immutable_subject, res.generation
-                    ))
-                }
-                _ => {
-                    result.skipped += 1;
-                    log_warn(&format!(
-                        "LDAP sync: anchor denied lifecycle authority; entry skipped without email fallback email={canon} reason={}",
-                        res.reason
-                    ));
-                    if res.user_id != 0 {
-                        c.query(
-                            "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, 'email', $2, $3, 'ldap')",
-                            &[(&res.user_id, Type::INT8), (&canon, Type::TEXT), (&u.immutable_subject, Type::TEXT)],
-                        )
-                        .await
-                        .map_err(|e| format!("record denied-anchor conflict for user {}: {e}", res.user_id))?;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        if !anchored {
-            let rows = c
-                .query(
-                    "SELECT id, sync_source FROM users WHERE lower(email) = $1",
-                    &[(&canon, Type::TEXT)],
-                )
-                .await;
-            // Go treats any scan error (including no row) as "create".
-            let found = rows.ok().and_then(|r| {
-                r.first()
-                    .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
-            });
-            let Some((id, sync_source)) = found else {
-                if !printable_ascii(&u.email) || (!u.upn.is_empty() && !printable_ascii(&u.upn)) {
-                    result.skipped += 1;
-                    log_warn(&format!(
-                        "LDAP sync: directory entry carries control characters in its address; refusing to provision email={canon}"
-                    ));
-                    return Ok(());
-                }
-                if reserved(&canon) {
-                    return Err("provision_account: email local-part is reserved (RFC 2142)".into());
-                }
-                let enabled = !u.disabled;
-                let upn = canonical_address(&u.upn);
-                let rows = c
-                    .query(
-                        "SELECT provision_account(p_email => $1, p_display_name => $2, p_enabled => $3, p_sync_source => 'ldap', \
-                         p_first_name => $4, p_last_name => $5, p_job_title => $6, p_phone => $7, p_department_id => $8, \
-                         p_ad_upn => $9, p_krb5_principal => $10)::text",
-                        &[
-                            (&canon, Type::TEXT),
-                            (&none_if_empty(&u.display_name), Type::TEXT),
-                            (&enabled, Type::BOOL),
-                            (&none_if_empty(&u.first_name), Type::TEXT),
-                            (&none_if_empty(&u.last_name), Type::TEXT),
-                            (&none_if_empty(&u.title), Type::TEXT),
-                            (&none_if_empty(&u.phone), Type::TEXT),
-                            (&dept, Type::INT8),
-                            (&none_if_empty(&upn), Type::TEXT),
-                            (&none_if_empty(&u.upn), Type::TEXT),
-                        ],
-                    )
-                    .await?;
-                if !u.immutable_subject.is_empty() {
-                    let raw: String = rows.first().map(|r| r.get(0)).unwrap_or_default();
-                    let user_id = serde_json::from_str::<Value>(&raw)
-                        .ok()
-                        .and_then(|v| v.get("user_id").and_then(Value::as_i64))
-                        .unwrap_or(0);
-                    if user_id != 0 {
-                        self.link_provisioned_user(c, user_id, &u.immutable_subject, generation)
-                            .await;
-                    }
-                }
-                result.created += 1;
-                return Ok(());
-            };
-            existing = id;
-            if sync_source != "ldap" {
+        let rows = c
+            .query(
+                "SELECT id, sync_source FROM users WHERE lower(email) = $1",
+                &[(&canon, Type::TEXT)],
+            )
+            .await;
+        // Go treats any scan error (including no row) as "create".
+        let found = rows.ok().and_then(|r| {
+            r.first()
+                .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+        });
+        let Some((existing, sync_source)) = found else {
+            if !printable_ascii(&u.email) || (!u.upn.is_empty() && !printable_ascii(&u.upn)) {
                 result.skipped += 1;
-                let remote = if u.immutable_subject.is_empty() {
-                    canon.clone()
-                } else {
-                    u.immutable_subject.clone()
-                };
                 log_warn(&format!(
-                    "LDAP sync: directory entry does not anchor the matched account; skipping email={canon} account_sync_source={sync_source}"
+                    "LDAP sync: directory entry carries control characters in its address; refusing to provision email={canon}"
                 ));
-                c.query(
-                    "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, 'email', $2, $3, 'ldap')",
-                    &[(&existing, Type::INT8), (&canon, Type::TEXT), (&remote, Type::TEXT)],
-                )
-                .await
-                .map_err(|e| format!("record unanchored directory match for user {existing}: {e}"))?;
                 return Ok(());
             }
+            if reserved(&canon) {
+                return Err("provision_account: email local-part is reserved (RFC 2142)".into());
+            }
+            let enabled = !u.disabled;
+            let upn = canonical_address(&u.upn);
+            c.query(
+                "SELECT provision_account(p_email => $1, p_display_name => $2, p_enabled => $3, p_sync_source => 'ldap', \
+                 p_first_name => $4, p_last_name => $5, p_job_title => $6, p_phone => $7, p_department_id => $8, \
+                 p_ad_upn => $9, p_krb5_principal => $10)::text",
+                &[
+                    (&canon, Type::TEXT),
+                    (&none_if_empty(&u.display_name), Type::TEXT),
+                    (&enabled, Type::BOOL),
+                    (&none_if_empty(&u.first_name), Type::TEXT),
+                    (&none_if_empty(&u.last_name), Type::TEXT),
+                    (&none_if_empty(&u.title), Type::TEXT),
+                    (&none_if_empty(&u.phone), Type::TEXT),
+                    (&dept, Type::INT8),
+                    (&none_if_empty(&upn), Type::TEXT),
+                    (&none_if_empty(&u.upn), Type::TEXT),
+                ],
+            )
+            .await?;
+            result.created += 1;
+            return Ok(());
+        };
+        if sync_source != "ldap" {
+            result.skipped += 1;
+            log_warn(&format!(
+                "LDAP sync: directory entry does not anchor the matched account; skipping email={canon} account_sync_source={sync_source}"
+            ));
+            c.query(
+                "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, 'email', $2, $3, 'ldap')",
+                &[(&existing, Type::INT8), (&canon, Type::TEXT), (&canon, Type::TEXT)],
+            )
+            .await
+            .map_err(|e| format!("record unanchored directory match for user {existing}: {e}"))?;
+            return Ok(());
         }
         if u.disabled {
-            self.disable_sync_user(c, existing, "directory disabled entry", generation)
+            self.disable_sync_user(c, existing, "directory disabled entry", 0)
                 .await?;
             result.disabled += 1;
             return Ok(());
@@ -634,37 +568,6 @@ impl Worker {
         .await
         .map_err(|e| format!("disable user {user}: {e}"))?;
         Ok(())
-    }
-
-    async fn link_provisioned_user(
-        &self,
-        c: &WorkerConnection,
-        user: i64,
-        subject: &str,
-        generation: i64,
-    ) {
-        let pinned: Option<i64> = (generation > 0).then_some(generation);
-        match c
-            .query(
-                "SELECT ldap_sync_anchor_link($1::bigint, $2::text, $3::bigint)::text",
-                &[(&user, Type::INT8), (&subject, Type::TEXT), (&pinned, Type::INT8)],
-            )
-            .await
-        {
-            Err(e) => log_warn(&format!(
-                "LDAP sync: could not anchor provisioned account to immutable subject user_id={user}: {e}"
-            )),
-            Ok(rows) => {
-                let raw: String = rows.first().map(|r| r.get(0)).unwrap_or_default();
-                match serde_json::from_str::<Value>(&raw) {
-                    Err(_) => log_warn("LDAP sync: undecodable anchor-link outcome"),
-                    Ok(v) if v.get("linked").and_then(Value::as_bool) != Some(true) => log_warn(&format!(
-                        "LDAP sync: immutable subject was not anchored to the provisioned account; link left unchanged user_id={user}"
-                    )),
-                    Ok(_) => {}
-                }
-            }
-        }
     }
 
     async fn disable_absent_users(
@@ -850,13 +753,6 @@ impl Worker {
         }
         Ok((authorized, subject_to_id))
     }
-}
-
-struct Anchor {
-    resolution: String,
-    user_id: i64,
-    generation: i64,
-    reason: String,
 }
 
 fn none_if_empty(s: &str) -> Option<String> {

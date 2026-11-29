@@ -282,6 +282,849 @@
     "secure_test": "crates/authz/tests/policy_gate_db.rs::surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifecycle"
   },
   {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<two-labels>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<two-labels>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read",
+    "field": "/response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-repeat",
+    "field": "/first_response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<two-labels>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<two-labels>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-repeat",
+    "field": "/first_response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-repeat",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":[\"<two-labels>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":{\"<two-labels>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-repeat",
+    "field": "/response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-cross-tenant",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<foreign-message>\":{\"type\":\"notFound\"}},\"oldState\":\"0\",\"updated\":[]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<foreign-message>\":{\"type\":\"notFound\"}},\"oldState\":\"0\",\"updated\":{}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "mark-read-invalid-seen",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<two-labels>\":{\"type\":\"invalidArguments\",\"description\":\"Update failed\"}},\"oldState\":\"0\",\"updated\":[]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<two-labels>\":{\"type\":\"invalidArguments\",\"description\":\"Update failed\"}},\"oldState\":\"0\",\"updated\":{}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-flag",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<two-labels>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<two-labels>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-flag",
+    "field": "/response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-move-label",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<inbox-only>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<inbox-only>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-move-label",
+    "field": "/response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-repeat",
+    "field": "/first_response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<inbox-only>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<inbox-only>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-repeat",
+    "field": "/first_response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-repeat",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":[\"<inbox-only>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":{\"<inbox-only>\":null}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-update-repeat",
+    "field": "/response/headers/content-length/0",
+    "from": "182",
+    "to": "187",
+    "issue": "#263",
+    "reason": "Content-Length reflects RFC 8620 Email/set updated object shape (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/set",
+    "case": "email-set-invalid-keyword",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<two-labels>\":{\"type\":\"invalidArguments\",\"description\":\"Update failed\"}},\"oldState\":\"0\",\"updated\":[]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"0\",\"notUpdated\":{\"<two-labels>\":{\"type\":\"invalidArguments\",\"description\":\"Update failed\"}},\"oldState\":\"0\",\"updated\":{}},\"0\"]]}\n",
+    "issue": "#263",
+    "reason": "RFC 8620 \u00a75.3 Email/set updated is an ID-keyed object ({\"<id>\":null} or {}), not an array (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/recover",
+    "case": "email-recover",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_recover",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_recover) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/recover",
+    "case": "email-recover-repeat",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_recover",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_recover) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/recover",
+    "case": "email-recover-repeat",
+    "field": "/audit/1",
+    "from_missing": true,
+    "to": {
+      "action": "email_recover",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_recover) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/recover",
+    "case": "email-recover-foreign-message",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_recover",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_recover) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/recover",
+    "case": "email-recover-malformed",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_recover",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_recover) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/purge",
+    "case": "email-purge",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_purge",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_purge) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/purge",
+    "case": "email-purge-repeat",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_purge",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_purge) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/purge",
+    "case": "email-purge-repeat",
+    "field": "/audit/1",
+    "from_missing": true,
+    "to": {
+      "action": "email_purge",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_purge) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/purge",
+    "case": "email-purge-foreign-message",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_purge",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_purge) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Email/purge",
+    "case": "email-purge-malformed",
+    "field": "/audit/0",
+    "from_missing": true,
+    "to": {
+      "action": "email_purge",
+      "actor_user_id": "<user>",
+      "details": {
+        "operation": "<operation-id>"
+      },
+      "id": "<audit-id>",
+      "mailbox_id": "<mailbox>",
+      "message_id": null,
+      "occurred_at": "<timestamp>"
+    },
+    "issue": "#252",
+    "reason": "Email/recover and Email/purge now write atomic mailbox_audit_log (email_purge) rows carrying details.operation (#252).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Mailbox/get",
+    "case": "mailbox-get",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Mailbox/get\",{\"list\":[{\"id\":\"<tag:Inbox>\",\"name\":\"Inbox\",\"role\":\"inbox\",\"color\":\"#7C8DB5\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":0,\"totalEmails\":2,\"isSubscribed\":true,\"totalThreads\":2,\"unreadEmails\":2,\"unreadThreads\":2},{\"id\":\"<tag:Oracle Label>\",\"name\":\"Oracle Label\",\"role\":null,\"color\":null,\"myRights\":{\"mayDelete\":true,\"mayRename\":true,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":0,\"totalEmails\":1,\"isSubscribed\":true,\"totalThreads\":1,\"unreadEmails\":1,\"unreadThreads\":1},{\"id\":\"<tag:Sent>\",\"name\":\"Sent\",\"role\":\"sent\",\"color\":\"#5CB85C\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":10,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Drafts>\",\"name\":\"Drafts\",\"role\":\"drafts\",\"color\":\"#F0AD4E\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":20,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Trash>\",\"name\":\"Trash\",\"role\":\"trash\",\"color\":\"#D9534F\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":30,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Spam>\",\"name\":\"Spam\",\"role\":\"spam\",\"color\":\"#D9534F\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":40,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Starred>\",\"name\":\"Starred\",\"role\":null,\"color\":\"#F5A623\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":50,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Snoozed>\",\"name\":\"Snoozed\",\"role\":\"snoozed\",\"color\":\"#9B59B6\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":60,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Scheduled>\",\"name\":\"Scheduled\",\"role\":\"scheduled\",\"color\":\"#3498DB\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":70,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Important>\",\"name\":\"Important\",\"role\":null,\"color\":\"#E74C3C\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":80,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Muted>\",\"name\":\"Muted\",\"role\":null,\"color\":\"#888888\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":90,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Other>\",\"name\":\"Other\",\"role\":null,\"color\":\"#888888\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":100,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0}],\"state\":\"0\",\"notFound\":null,\"accountId\":\"<mailbox>\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Mailbox/get\",{\"list\":[{\"id\":\"<tag:Inbox>\",\"name\":\"Inbox\",\"role\":\"inbox\",\"color\":\"#7C8DB5\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":0,\"totalEmails\":2,\"isSubscribed\":true,\"totalThreads\":2,\"unreadEmails\":2,\"unreadThreads\":2},{\"id\":\"<tag:Oracle Label>\",\"name\":\"Oracle Label\",\"role\":null,\"color\":null,\"myRights\":{\"mayDelete\":true,\"mayRename\":true,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":0,\"totalEmails\":1,\"isSubscribed\":true,\"totalThreads\":1,\"unreadEmails\":1,\"unreadThreads\":1},{\"id\":\"<tag:Sent>\",\"name\":\"Sent\",\"role\":\"sent\",\"color\":\"#5CB85C\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":10,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Drafts>\",\"name\":\"Drafts\",\"role\":\"drafts\",\"color\":\"#F0AD4E\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":20,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Trash>\",\"name\":\"Trash\",\"role\":\"trash\",\"color\":\"#D9534F\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":30,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Spam>\",\"name\":\"Spam\",\"role\":\"spam\",\"color\":\"#D9534F\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":40,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Starred>\",\"name\":\"Starred\",\"role\":null,\"color\":\"#F5A623\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":50,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Snoozed>\",\"name\":\"Snoozed\",\"role\":\"snoozed\",\"color\":\"#9B59B6\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":60,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Scheduled>\",\"name\":\"Scheduled\",\"role\":\"scheduled\",\"color\":\"#3498DB\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":70,\"totalEmails\":0,\"isSubscribed\":true,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Important>\",\"name\":\"Important\",\"role\":null,\"color\":\"#E74C3C\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":80,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Muted>\",\"name\":\"Muted\",\"role\":null,\"color\":\"#888888\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":90,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0},{\"id\":\"<tag:Other>\",\"name\":\"Other\",\"role\":null,\"color\":\"#888888\",\"myRights\":{\"mayDelete\":false,\"mayRename\":false,\"maySubmit\":true,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":100,\"totalEmails\":0,\"isSubscribed\":false,\"totalThreads\":0,\"unreadEmails\":0,\"unreadThreads\":0}],\"state\":\"0\",\"notFound\":null,\"accountId\":\"<mailbox>\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "jmap_mailbox_get now computes owner myRights.maySubmit as true instead of SQL NULL (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Mailbox/get",
+    "case": "mailbox-get-ids",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Mailbox/get\",{\"accountId\":\"<mailbox>\",\"list\":[{\"id\":\"<tag:Oracle Label>\",\"name\":\"Oracle Label\",\"role\":null,\"color\":null,\"myRights\":{\"mayDelete\":true,\"mayRename\":true,\"maySubmit\":null,\"maySetSeen\":true,\"mayAddItems\":true,\"mayReadItems\":true,\"mayCreateChild\":true,\"mayRemoveItems\":true,\"maySetKeywords\":true},\"parentId\":null,\"sortOrder\":0,\"totalEmails\":1,\"isSubscribed\":true,\"totalThreads\":1,\"unreadEmails\":1,\"unreadThreads\":1}],\"notFound\":[\"<foreign-tag:Oracle Label>\",\"999999999\",\"bad\"],\"state\":\"0\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Mailbox/get\",{\"accountId\":\"<mailbox>\",\"list\":[{\"id\":\"<tag:Oracle Label>\",\"name\":\"Oracle Label\"}],\"notFound\":[\"<foreign-tag:Oracle Label>\",\"999999999\",\"bad\"],\"state\":\"0\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "jmap_mailbox_get now honors p_properties projection (retaining id plus requested fields) (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Mailbox/get",
+    "case": "mailbox-get-ids",
+    "field": "/response/headers/content-length/0",
+    "from": "572",
+    "to": "242",
+    "issue": "#261",
+    "reason": "Content-Length reflects projected Mailbox/get response (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Thread/get",
+    "case": "thread-get-invalid",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:serverFail\",\"status\":500,\"detail\":\"database error\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Thread/get\",{\"list\":[{\"id\":\"thr-inbox-only\",\"emailIds\":[\"<inbox-only>\"]},{\"id\":\"thr-two-labels\",\"emailIds\":[\"<two-labels>\"]}],\"state\":\"0\",\"notFound\":null,\"accountId\":\"<mailbox>\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "jmap_thread_get handles NULL p_ids by returning all non-deleted threads instead of crashing FOREACH with serverFail (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Thread/get",
+    "case": "thread-get-invalid",
+    "field": "/response/headers/content-length/0",
+    "from": "167",
+    "to": "251",
+    "issue": "#261",
+    "reason": "Content-Length reflects valid Thread/get response for omitted ids (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/get\",{\"list\":[{\"email\":\"owner@oracle.example\",\"familyName\":\"Family\",\"givenName\":\"Given\",\"id\":\"i<user>\",\"isDefault\":true,\"mayDelete\":false,\"name\":\"Identity Owner\"},{\"email\":\"alias-owner@oracle.example\",\"id\":\"a<alias>\",\"isDefault\":false,\"mayDelete\":true,\"name\":\"Alias Name\",\"replyTo\":\"reply@oracle.example\",\"signature\":\"Old signature\"}],\"state\":\"1767225600\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/get\",{\"list\":[{\"email\":\"owner@oracle.example\",\"familyName\":\"Family\",\"givenName\":\"Given\",\"id\":\"i<user>\",\"isDefault\":true,\"mayDelete\":false,\"name\":\"Identity Owner\"},{\"email\":\"alias-owner@oracle.example\",\"id\":\"a<alias>\",\"isDefault\":false,\"mayDelete\":true,\"name\":\"Alias Name\",\"replyTo\":\"reply@oracle.example\",\"signature\":\"Old signature\"}],\"state\":\"1767225600000000\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "IDENTITY_STATE uses microsecond timestamp resolution so sub-second updates advance state (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get",
+    "field": "/response/headers/content-length/0",
+    "from": "438",
+    "to": "444",
+    "issue": "#261",
+    "reason": "Content-Length reflects microsecond Identity state token (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get-cross-tenant",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/get\",{\"list\":[{\"email\":\"owner@oracle.example\",\"familyName\":\"Family\",\"givenName\":\"Given\",\"id\":\"i<user>\",\"isDefault\":true,\"mayDelete\":false,\"name\":\"Identity Owner\"},{\"email\":\"alias-owner@oracle.example\",\"id\":\"a<alias>\",\"isDefault\":false,\"mayDelete\":true,\"name\":\"Alias Name\",\"replyTo\":\"reply@oracle.example\",\"signature\":\"Old signature\"}],\"state\":\"1767225600\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:accountNotFound\",\"status\":400,\"detail\":\"accountId does not match authenticated user\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "Identity/get now validates accountId and rejects foreign accounts with accountNotFound (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get-cross-tenant",
+    "field": "/response/headers/content-length/0",
+    "from": "438",
+    "to": "201",
+    "issue": "#261",
+    "reason": "Content-Length reflects accountNotFound response (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get-invalid",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/get\",{\"list\":[{\"email\":\"owner@oracle.example\",\"familyName\":\"Family\",\"givenName\":\"Given\",\"id\":\"i<user>\",\"isDefault\":true,\"mayDelete\":false,\"name\":\"Identity Owner\"},{\"email\":\"alias-owner@oracle.example\",\"id\":\"a<alias>\",\"isDefault\":false,\"mayDelete\":true,\"name\":\"Alias Name\",\"replyTo\":\"reply@oracle.example\",\"signature\":\"Old signature\"}],\"state\":\"1767225600\"},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:invalidArguments\",\"status\":400,\"detail\":\"invalid string array argument\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "Identity/get now validates ids/properties types and rejects malformed arguments with invalidArguments (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/get",
+    "case": "identity-get-invalid",
+    "field": "/response/headers/content-length/0",
+    "from": "438",
+    "to": "188",
+    "issue": "#261",
+    "reason": "Content-Length reflects invalidArguments response (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/changes\",{\"created\":[],\"destroyed\":[],\"hasMoreChanges\":false,\"newState\":\"1767225600\",\"oldState\":\"0\",\"updated\":[\"i<user>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/changes\",{\"created\":[],\"destroyed\":[],\"hasMoreChanges\":false,\"newState\":\"1767225600000000\",\"oldState\":\"0\",\"updated\":[\"i<user>\"]},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "IDENTITY_STATE uses microsecond timestamp resolution so sub-second updates advance state (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes",
+    "field": "/response/headers/content-length/0",
+    "from": "204",
+    "to": "210",
+    "issue": "#261",
+    "reason": "Content-Length reflects microsecond Identity state token (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes-cross-tenant",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/changes\",{\"created\":[],\"destroyed\":[],\"hasMoreChanges\":false,\"newState\":\"1767225600\",\"oldState\":\"0\",\"updated\":[\"i<user>\"]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:accountNotFound\",\"status\":400,\"detail\":\"accountId does not match authenticated user\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "Identity/changes now validates accountId and rejects foreign accounts with accountNotFound (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes-cross-tenant",
+    "field": "/response/headers/content-length/0",
+    "from": "204",
+    "to": "201",
+    "issue": "#261",
+    "reason": "Content-Length reflects accountNotFound response (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes-invalid",
+    "field": "/response/body",
+    "from": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Identity/changes\",{\"created\":[],\"destroyed\":[],\"hasMoreChanges\":false,\"newState\":\"1767225600\",\"oldState\":\"\",\"updated\":[]},\"0\"]]}\n",
+    "to": "{\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"error\",{\"type\":\"urn:ietf:params:jmap:error:invalidArguments\",\"status\":400,\"detail\":\"invalid string argument\"},\"0\"]]}\n",
+    "issue": "#261",
+    "reason": "Identity/changes now rejects malformed argument types with invalidArguments instead of ignoring decode errors (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "POST /jmap Identity/changes",
+    "case": "identity-changes-invalid",
+    "field": "/response/headers/content-length/0",
+    "from": "194",
+    "to": "182",
+    "issue": "#261",
+    "reason": "Content-Length reflects invalidArguments response (#261).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-reference-formats",
+    "field": "/response/frames/0",
+    "from": "{\"@type\":\"Response\",\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Core/echo\",{\"rows\":[{\"z\":1,\"a\":2}],\"big\":9007199254740993,\"exp\":1e21},\"raw\"],[\"Core/echo\",{\"copied\":{\"a\":2,\"z\":1},\"literal\":{\"z\":3,\"a\":4}},\"fold\"],[\"Core/echo\",{\"exp\":1e+21,\"large\":9007199254740992,\"literal\":{\"z\":3,\"a\":4}},\"number\"]],\"requestId\":\"formats\"}",
+    "to": "{\"@type\":\"Response\",\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Core/echo\",{\"rows\":[{\"z\":1,\"a\":2}],\"big\":9007199254740993,\"exp\":1e21},\"raw\"],[\"Core/echo\",{\"copied\":{\"a\":2,\"z\":1},\"literal\":{\"z\":3,\"a\":4}},\"fold\"],[\"Core/echo\",{\"exp\":1e+21,\"large\":9007199254740993,\"literal\":{\"z\":3,\"a\":4}},\"number\"]],\"requestId\":\"formats\"}",
+    "issue": "#263",
+    "reason": "WebSocket result-reference resolution preserves exact 64-bit integer precision instead of rounding via float64 (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-guest-no-mailbox",
+    "field": "/response/status",
+    "issue": "#263",
+    "reason": "Guests without a primary mailbox are rejected pre-upgrade with HTTP 403 instead of upgrading to 101 and closing (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 101,
+    "to": 403
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-guest-no-mailbox",
+    "field": "/response/body",
+    "issue": "#263",
+    "reason": "Guests without a primary mailbox are rejected pre-upgrade with HTTP 403 instead of upgrading to 101 and closing (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": "no primary mailbox\n"
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-guest-no-mailbox",
+    "field": "/response/headers",
+    "issue": "#263",
+    "reason": "Guests without a primary mailbox are rejected pre-upgrade with HTTP 403 instead of upgrading to 101 and closing (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": {
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';",
+      "content-type": "text/plain; charset=utf-8",
+      "cross-origin-opener-policy": "same-origin",
+      "permissions-policy": "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()",
+      "referrer-policy": "strict-origin-when-cross-origin",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY"
+    }
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-guest-no-mailbox",
+    "field": "/response/frames",
+    "issue": "#263",
+    "reason": "Guests without a primary mailbox are rejected pre-upgrade with HTTP 403 instead of upgrading to 101 and closing (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": [
+      "closed"
+    ],
+    "to_missing": true
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-prod-pin",
+    "field": "/response/status",
+    "issue": "#263",
+    "reason": "Configured allowed_host passes WebSocket origin check without a contradictory second Host-only check (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 403,
+    "to": 101
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-prod-pin",
+    "field": "/response/body",
+    "issue": "#263",
+    "reason": "Configured allowed_host passes WebSocket origin check without a contradictory second Host-only check (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": "Forbidden\n",
+    "to_missing": true
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-prod-pin",
+    "field": "/response/headers",
+    "issue": "#263",
+    "reason": "Configured allowed_host passes WebSocket origin check without a contradictory second Host-only check (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": {
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';",
+      "content-type": "text/plain; charset=utf-8",
+      "cross-origin-opener-policy": "same-origin",
+      "permissions-policy": "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()",
+      "referrer-policy": "strict-origin-when-cross-origin",
+      "sec-websocket-version": "13",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY"
+    },
+    "to_missing": true
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "lifetime-prod-pin",
+    "field": "/response/frames",
+    "issue": "#263",
+    "reason": "Configured allowed_host passes WebSocket origin check without a contradictory second Host-only check (#263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": [
+      "{\"@type\":\"error\",\"type\":\"urn:ietf:params:jmap:error:unknownType\",\"status\":400,\"detail\":\"unknown @type\"}"
+    ]
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/email_state",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 1,
+    "to": 2
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/journal/1",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": {
+      "datatype": "email",
+      "entity_id": "<two-labels>",
+      "op": "updated",
+      "state_seq": 2
+    }
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/messages/1/is_read",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": true,
+    "to": false
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/tags/Inbox/state",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 3,
+    "to": 4
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/tags/Inbox/unread",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 1,
+    "to": 2
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/tags/Oracle Label/state",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 2,
+    "to": 3
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/effects/own/after/tags/Oracle Label/unread",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": 0,
+    "to": 1
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/notify/1",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": "{\"event\" : \"state_change\", \"tag_id\" : null, \"state\" : 2}"
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/response/frames/0",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": "{\"@type\":\"Response\",\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":[\"<two-labels>\"]},\"set\"]],\"requestId\":\"write-0\"}",
+    "to": "{\"@type\":\"Response\",\"sessionState\":\"0-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"0\",\"updated\":{\"<two-labels>\":null}},\"set\"]],\"requestId\":\"write-0\"}"
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/response/frames/1",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": "{\"@type\":\"Response\",\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":[\"<two-labels>\"]},\"set\"]],\"requestId\":\"write-1\"}",
+    "to": "{\"@type\":\"Response\",\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":{\"<two-labels>\":null}},\"set\"]],\"requestId\":\"write-1\"}"
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/response/frames/2",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from": "{\"@type\":\"Response\",\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"1\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":[\"<two-labels>\"]},\"set\"]],\"requestId\":\"write-2\"}",
+    "to": "{\"@type\":\"Response\",\"sessionState\":\"1-0-0-0-0-0-0-<timestamp>\",\"methodResponses\":[[\"Email/set\",{\"accountId\":\"<mailbox>\",\"newState\":\"2\",\"notUpdated\":{},\"oldState\":\"1\",\"updated\":{\"<two-labels>\":null}},\"set\"]],\"requestId\":\"write-2\"}"
+  },
+  {
+    "route": "GET /jmap/ws",
+    "case": "ws-write-repeat-v2",
+    "field": "/response/frames/4",
+    "issue": "#22/#255/#263",
+    "reason": "Email/set applies RFC 8620 keywords/$seen patch path (write-2 marks unread and emits StateChange) and returns updated as an ID-keyed object (#22, #255, #263).",
+    "reviewer": "Wave 3A JMAP SQL & Seam fixes (2026-11-28)",
+    "reviewed": true,
+    "from_missing": true,
+    "to": "{\"@type\":\"StateChange\",\"changed\":{\"<mailbox>\":{\"Email\":\"2\",\"Mailbox\":\"0\",\"Thread\":\"0\"}}}"
+  },
+  {
     "baseline": "goldens/jmap-session-native.json",
     "sha256": "36a13cbf5311174b5c448e1c08766b8377c011c7c37110f3806ca67b2d2ae4a1",
     "expectation": "security/jmap-session-native.json",
@@ -302,5 +1145,27 @@
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
     "secure_test": "bins/gateway/tests/jmap_other.rs::jmap_session_native"
+  },
+  {
+    "baseline": "sse/streamed-notifications.json",
+    "sha256": "6ee7d2cddda4cba83542146b3a10104da7c0b45791638fb7a6f991266b99dd7c",
+    "expectation": "security/streamed-notifications.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#264: SSE delivers control notifications such as offline.wipe instead of discarding them)",
+    "issue": "#264",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_streamed_notifications"
+  },
+  {
+    "baseline": "sse/raw-json.json",
+    "sha256": "aa7375d6e9d017bebcf57578ac28ec7695f902ac6e58025b288133ed6a556deb",
+    "expectation": "security/raw-json.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#264: SSE prefixes every line of multiline JSON payloads with data:)",
+    "issue": "#264",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_raw_json"
   }
 ]

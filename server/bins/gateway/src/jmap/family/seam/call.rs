@@ -665,9 +665,12 @@ pub(crate) fn send_imip(cx: &Cx<'_>, mail: Imip) {
     );
 }
 
-/// Go `parseIDList`: `None` (SQL NULL) when there are no valid and no bad ids.
+/// Parse an explicit JMAP `ids` slice into `(Some(valid), bad)` (#252).
+/// An empty slice returns `(Some(vec![]), vec![])` so reducers receive SQL
+/// `ARRAY[]::bigint[]` (empty result) rather than `NULL` (all rows). Callers
+/// handle omitted/`null` `ids` as `(None, vec![])` before calling this helper.
 pub(crate) fn parse_id_list(ids: &[String]) -> (Option<Vec<i64>>, Vec<String>) {
-    let mut valid = Vec::new();
+    let mut valid = Vec::with_capacity(ids.len());
     let mut bad = Vec::new();
     for id in ids {
         match crate::jmap::get::parse_id(id) {
@@ -675,11 +678,7 @@ pub(crate) fn parse_id_list(ids: &[String]) -> (Option<Vec<i64>>, Vec<String>) {
             None => bad.push(id.clone()),
         }
     }
-    if valid.is_empty() && bad.is_empty() {
-        (None, bad)
-    } else {
-        (Some(valid), bad)
-    }
+    (Some(valid), bad)
 }
 
 /// Go `addNotFound`.
@@ -1307,8 +1306,8 @@ mod tests {
     }
 
     #[test]
-    fn id_lists_follow_go() {
-        assert_eq!(parse_id_list(&[]), (None, vec![]));
+    fn id_lists_follow_rfc8620() {
+        assert_eq!(parse_id_list(&[]), (Some(vec![]), vec![]));
         assert_eq!(
             parse_id_list(&["x".to_owned()]),
             (Some(vec![]), vec!["x".to_owned()])

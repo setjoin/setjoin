@@ -1,11 +1,13 @@
 //! Group `branding`: Go's `BrandingHandler` (`/admin/branding`). The read needs
 //! `requireMailPerm`, the update `mail.pipeline`. The update reads a multipart form the way
 //! `ParseMultipartForm(2 MiB)` does (query values count too), stores an optional logo under
-//! `branding/logo` and answers `{"status":"ok"}` whatever happened to the config writes.
+//! `branding/logo`, saves JSON-encoded `brand_name` / `brand_logo_url`, and propagates
+//! database errors (#243).
 use super::{Action, Env};
 use crate::recovery_worker::ObjectStore as _;
 use crate::{Body, Response};
 use hyper::Request;
+use setjoin_pg::CommandOutcome;
 use setjoin_platform::branding;
 
 const CAP: usize = 2 << 20;
@@ -110,7 +112,11 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         .or_else(|| form.names.first().cloned())
         .unwrap_or_default();
     if !name.is_empty() {
-        let _ = branding::set(e.factory, e.user, e.admin, "brand_name", &name, e.operation).await;
+        match branding::set(e.factory, e.user, e.admin, "brand_name", &name, e.operation).await {
+            CommandOutcome::Committed(()) => {}
+            CommandOutcome::RolledBack(_) => return e.bare(500, "database error"),
+            CommandOutcome::Unknown { operation } => return e.unknown(operation),
+        }
     }
     if let Some((bytes, kind)) = form.logo {
         let kind = if kind.is_empty() {
@@ -128,7 +134,7 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
         let Some(next) = crate::jmap::random() else {
             return e.bare(503, "service unavailable");
         };
-        let _ = branding::set(
+        match branding::set(
             e.factory,
             e.user,
             e.admin,
@@ -136,7 +142,12 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             "/blob/branding/logo",
             next,
         )
-        .await;
+        .await
+        {
+            CommandOutcome::Committed(()) => {}
+            CommandOutcome::RolledBack(_) => return e.bare(500, "database error"),
+            CommandOutcome::Unknown { operation } => return e.unknown(operation),
+        }
     }
     e.reply(setjoin_platform::done("{\"status\":\"ok\"}".into()), 200)
 }

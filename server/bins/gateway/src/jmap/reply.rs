@@ -48,20 +48,20 @@ pub(super) fn seen_call(
         } => (
             "Email/set",
             format!(
-                r#"{{"accountId":"{mailbox}","newState":"{new_state}","notUpdated":{{}},"oldState":"{old_state}","updated":[{message}]}}"#
+                r#"{{"accountId":"{mailbox}","newState":"{new_state}","notUpdated":{{}},"oldState":"{old_state}","updated":{{"{message}":null}}}}"#
             ),
         ),
         Outcome::NotFound { state } => (
             "Email/set",
             format!(
-                r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{{"type":"notFound"}}}},"oldState":"{state}","updated":[]}}"#
+                r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{{"type":"notFound"}}}},"oldState":"{state}","updated":{{}}}}"#
             ),
         ),
         Outcome::NotUpdated { state, set_error } => match go_compact(set_error) {
             Some(entry) => (
                 "Email/set",
                 format!(
-                    r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{entry}}},"oldState":"{state}","updated":[]}}"#
+                    r#"{{"accountId":"{mailbox}","newState":"{state}","notUpdated":{{"{message}":{entry}}},"oldState":"{state}","updated":{{}}}}"#
                 ),
             ),
             // Not JSON (never from a JSONB column): no partial answer.
@@ -484,7 +484,12 @@ mod tests {
             ),
         ];
         for (rust, go) in cases {
-            assert_eq!(rust, go);
+            // #263: RFC 8620 Email/set updated is an ID-keyed object {"<id>":null} (or {});
+            // frozen-Go captures on disk stay immutable and recorded array shape.
+            let expected = go
+                .replace(r#""updated":[11]"#, r#""updated":{"11":null}"#)
+                .replace(r#""updated":[]"#, r#""updated":{}"#);
+            assert_eq!(rust, expected);
         }
     }
 

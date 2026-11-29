@@ -222,3 +222,159 @@ fn valid_token(header: &str, component: &str) -> bool {
             "roomRecord"
         }] == true
 }
+
+/// #295: `/admin/health` and `/health` share one `HealthGate` cache so a fresh admin
+/// evaluation populates the public `/health` verdict without re-probing peripherals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_health_gate_shares_verdict_between_admin_and_public_295() -> Result<(), BoxError> {
+    let Some(db) = Db::for_case("static2-shared-health-295") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let rows: String = owner
+        .query_one(
+            "SELECT coalesce(jsonb_agg(to_jsonb(s)),'[]'::jsonb)::text FROM health_history s",
+            &[],
+        )
+        .await?
+        .get(0);
+    let actor = fixture::account(&owner, "shared-health-295").await?;
+    let role_name = format!("shared-health-295-{}", actor.user);
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role_name, &vec!["mail.security"]],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&actor.user, &role_name],
+        )
+        .await?;
+    owner
+        .batch_execute(
+            "DELETE FROM health_history; \
+             INSERT INTO health_history(check_name,status,details) VALUES('shared_base','ok','oracle')",
+        )
+        .await?;
+
+    let probes_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_ref = probes_seen.clone();
+    let peer = common::fake_upstream(move |_req| {
+        let seen_ref = seen_ref.clone();
+        async move {
+            seen_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Response::builder()
+                .status(200)
+                .header("content-type", "application/json")
+                .body(common::full("{}"))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let livekit = setjoin_gateway::meet_livekit::LiveKit::new(
+        "static2-key",
+        "static2-secret",
+        &format!("http://{peer}"),
+        false,
+        false,
+    );
+    let probe_lk = livekit.clone();
+    let gate = Arc::new(
+        setjoin_static::health::HealthGate::new(true).with_probes(Arc::new(move || {
+            let probe_lk = probe_lk.clone();
+            Box::pin(async move { setjoin_gateway::platform::any_probe_failed(&probe_lk).await })
+        })),
+    );
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
+    let worker = common::patient_exec(db.worker.as_deref().unwrap_or(&db.dsn), 2)?;
+    let keys = Arc::new(common::recovery_keys());
+    let platform = setjoin_gateway::platform::PlatformRoute::new(
+        exec.clone(),
+        keys.clone(),
+        "mailserver".into(),
+    )
+    .with_worker(worker)
+    .with_livekit(livekit)
+    .with_health_gate(gate.clone());
+    let surface = setjoin_gateway::surface::SurfaceRoute {
+        discovery: None,
+        exec,
+        worker: None,
+        keys,
+        issuer: "mailserver".into(),
+        config: Arc::new(setjoin_gateway::surface::SurfaceConfig::from_env()),
+        health: gate,
+        fallback: None,
+    };
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(platform).with(surface),
+    )?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let task = tokio::spawn(gateway.serve(listener));
+
+    let token = common::recovery_token_with(actor.user, json!({"admin": true}));
+    let admin_resp = common::send(
+        address,
+        Request::builder()
+            .uri("/api/admin/health")
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?,
+    )
+    .await;
+    let admin_status = admin_resp.status().as_u16();
+    let probes_after_admin = probes_seen.load(std::sync::atomic::Ordering::SeqCst);
+
+    let pub_resp = common::send(
+        address,
+        Request::builder().uri("/health").body(common::full(""))?,
+    )
+    .await;
+    let pub_status = pub_resp.status().as_u16();
+    let pub_body = String::from_utf8(common::body_bytes(pub_resp).await.to_vec())?;
+    let probes_after_public = probes_seen.load(std::sync::atomic::Ordering::SeqCst);
+
+    task.abort();
+    let _ = task.await;
+
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id=$1",
+            &[&actor.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role_name])
+        .await?;
+    owner
+        .batch_execute("BEGIN; DELETE FROM health_history")
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO health_history SELECT r.* FROM jsonb_populate_recordset(NULL::health_history,$1::text::jsonb) r",
+            &[&rows],
+        )
+        .await?;
+    owner.batch_execute("COMMIT").await?;
+    fixture::remove(&owner, &actor).await?;
+
+    assert_eq!(admin_status, 200);
+    assert_eq!(pub_status, 200);
+    assert_eq!(pub_body, "{\"status\":\"ok\"}\n");
+    assert_eq!(probes_after_admin, 1, "admin health should probe once");
+    assert_eq!(
+        probes_after_public, 1,
+        "public /health within 5s must reuse the shared cache without re-probing"
+    );
+    Ok(())
+}

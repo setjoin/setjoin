@@ -71,12 +71,14 @@ impl RuntimeTasks {
         Ok(())
     }
     /// Independent Go autocommit statements; a broken first connection must
-    /// not prevent the OIDC pool call from trying a fresh connection.
+    /// not prevent later pool calls from trying a fresh connection.
     pub async fn cleanup_tick(&self) -> Result<(), Error> {
         let rotated = async { self.db.connect().await?.execute("DELETE FROM oauth_tokens WHERE rotated_at IS NOT NULL AND rotated_at < now() - make_interval(secs => $1)", &[(&60_i64, Type::INT8)]).await.map_err(Error::from) }.await;
         let oidc = async { self.db.connect().await?.execute("DELETE FROM oidc_tokens WHERE expires_at < now() - interval '5 minutes' AND (refresh_expires_at IS NULL OR refresh_expires_at < now()) AND (revoked_at IS NULL OR revoked_at < now() - interval '5 minutes')", &[]).await.map_err(Error::from) }.await;
+        let webauthn_replays = async { self.db.connect().await?.execute("SELECT rust_identity_webauthn_replays_prune($1)", &[(&3600_i32, Type::INT4)]).await.map_err(Error::from) }.await;
         rotated?;
         oidc?;
+        webauthn_replays?;
         Ok(())
     }
 }

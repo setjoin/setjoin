@@ -30,6 +30,10 @@ struct Config {
     recovery_region: String,
     #[serde(default)]
     recovery_bucket: String,
+    #[serde(default)]
+    release_origin: String,
+    #[serde(default)]
+    release_mirrors: Vec<String>,
 }
 impl Config {
     fn read(path: &Path) -> Result<Self> {
@@ -44,6 +48,8 @@ impl Config {
                 recovery_endpoint: String::new(),
                 recovery_region: String::new(),
                 recovery_bucket: String::new(),
+                release_origin: String::new(),
+                release_mirrors: Vec::new(),
             }
         };
         ensure!(
@@ -83,8 +89,26 @@ impl Config {
             );
             // Store's audited HTTP client enforces TLS; cleartext is loopback only.
         }
+        if !c.release_origin.is_empty() {
+            crate::mirrors::MirrorList::new(&c.release_origin, &c.release_mirrors)?;
+        } else {
+            ensure!(
+                c.release_mirrors.len() <= crate::mirrors::MAX_MIRRORS,
+                "too many release mirrors configured"
+            );
+            for mirror in &c.release_mirrors {
+                crate::mirrors::validate_base_url(mirror)?;
+            }
+        }
         Ok(c)
     }
+}
+
+/// Reads and validates optional `releaseOrigin` / `releaseMirrors` from an updater
+/// `execution.json` file for use by `setjoin-updater fetch --execution-config`.
+pub(crate) fn read_release_mirror_config(path: &Path) -> Result<(String, Vec<String>)> {
+    let cfg = Config::read(path)?;
+    Ok((cfg.release_origin, cfg.release_mirrors))
 }
 fn normalized_endpoint(raw: &str) -> Result<String> {
     let explicit = raw.contains("://");
@@ -306,7 +330,16 @@ async fn once_run(
         if !matches!(intent.state.as_str(), "approved" | "scheduled") {
             return Ok(());
         }
-        stage::verify_tree(store, &intent.release_id, &intent.manifest_digest)?;
+        if let Some(a) = adapters.as_ref() {
+            stage::verify_tree_for_upgrade(
+                store,
+                &a.config.install_root,
+                &intent.release_id,
+                &intent.manifest_digest,
+            )?;
+        } else {
+            stage::verify_tree(store, &intent.release_id, &intent.manifest_digest)?;
+        }
         j.append(intent.prepared(executor))?;
     }
     let last = j.events.last().unwrap().clone();
@@ -319,7 +352,16 @@ async fn once_run(
         j.next("claimed", "claimed", json!({"claimed":true}))?;
     }
     let last = j.events.last().unwrap();
-    stage::verify_tree(store, &last.release_id, &last.manifest_digest)?;
+    if let Some(a) = adapters.as_ref() {
+        stage::verify_tree_for_upgrade(
+            store,
+            &a.config.install_root,
+            &last.release_id,
+            &last.manifest_digest,
+        )?;
+    } else {
+        stage::verify_tree(store, &last.release_id, &last.manifest_digest)?;
+    }
     // A durable local boundary is authoritative after a lost reducer response.
     let remote = control
         .latest()
@@ -485,7 +527,7 @@ async fn step(
     let root = &a.config.install_root;
     match name {
         "preflight" => {
-            let m = stage::verify_tree(store, &e.release_id, &e.manifest_digest)?;
+            let m = stage::verify_tree_for_upgrade(store, root, &e.release_id, &e.manifest_digest)?;
             let registry = if m.feature_registry.is_none() && m.schema_to < 183 {
                 json!({"present":false,"unknown_rows":0})
             } else {
@@ -556,7 +598,7 @@ async fn step(
             Ok(json!({"core_services":"stopped"}))
         }
         "apply_migrations" => {
-            let m = stage::verify_tree(store, &e.release_id, &e.manifest_digest)?;
+            let m = stage::verify_tree_for_upgrade(store, root, &e.release_id, &e.manifest_digest)?;
             migration::apply(&mut a.owner, root, &m, &e.manifest_digest).await?;
             Ok(json!({"schema_from":m.schema_from,"schema_to":m.schema_to}))
         }

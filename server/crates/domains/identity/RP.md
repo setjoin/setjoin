@@ -109,6 +109,19 @@ Goldens re-baselined under `tests/conformance/identity-rp/security/` with entrie
 its `divergences.json`: groups-first (provenance) and normalized (flow clears), plus
 their qualified companions.
 
+## Wave 5B fixes (#315, #331, 2026-11-29)
+
+- `rp::Mapping` deserializes with Go-folded case-insensitive keys (matching
+  `saml.rs::GoConfig`, #315).
+- `GET/HEAD /auth/oidc/providers` lists enabled OIDC providers (`no-store`);
+  `GET /auth/oidc/login` without `?provider=` defaults to the sole configured
+  provider when exactly one exists (#331).
+- `GET /auth/oidc/callback` redirects browser logins with `303 See Other` to
+  `/apps` (or an allowlisted same-origin `return_to` cookie validated by
+  `safe_return_to`), setting the `HttpOnly` `access_token` cookie and returning
+  an empty body with no raw tokens (#331). Webmail renders one provider-qualified
+  SSO button per configured provider.
+
 ## Follow-ups (#547, owner-approved security fixes 2026-11-05)
 
 - Settlement never rewrites the account address to the IdP-asserted one

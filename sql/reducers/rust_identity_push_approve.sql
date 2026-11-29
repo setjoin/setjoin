@@ -29,7 +29,9 @@ BEGIN
     ELSIF p_result='accepted' THEN
         UPDATE push_mfa_challenges SET verified_at=now(),approved_at=now()
             WHERE id=p_challenge_id AND user_id=p_user_id AND verified_at IS NULL AND expires_at>now();
-        RETURN 'accepted';
+        IF FOUND THEN
+            RETURN 'accepted';
+        END IF;
     END IF;
     RETURN 'invalid';
 END;

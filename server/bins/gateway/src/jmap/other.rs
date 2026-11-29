@@ -148,7 +148,7 @@ pub fn classify_call(method: &str, raw_args: &str, client_id: &str) -> Option<Ot
                 Err(msg) => return invalid(raw_account_id, msg),
             };
             too_many = raw_ids.as_ref().is_some_and(|ids| ids.len() > 256);
-            let ids = raw_ids.filter(|ids| !ids.is_empty()).map(|raw| {
+            let ids = raw_ids.map(|raw| {
                 raw.into_iter()
                     .filter_map(|id| match super::get::parse_id(&id) {
                         Some(id) => Some(id),

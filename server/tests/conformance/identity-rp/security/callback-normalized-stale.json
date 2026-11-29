@@ -23,21 +23,6 @@
         "sub": "_actor",
         "typ": "access",
         "uid": "_actor"
-      },
-      "refresh": {
-        "aud": [
-          "mailserver-gateway"
-        ],
-        "email": "_email",
-        "exp": 2592000,
-        "fam": "_family",
-        "iat": "_now",
-        "iss": "mailserver",
-        "jti": "_refresh_jti",
-        "nbf": "_now",
-        "sub": "_actor",
-        "typ": "refresh",
-        "uid": "_actor"
       }
     },
     "effects": {
@@ -154,9 +139,10 @@
       "query": "code=_code&state=_state"
     },
     "response": {
-      "body": "{\"access_token\":\"_access\",\"expires_in\":3600,\"refresh_token\":\"_refresh\"}\n",
+      "body": "",
       "headers": {
-        "content-type": "application/json",
+        "cache-control": "no-store",
+        "location": "/apps",
         "set-cookie": [
           "oidc_state=; Max-Age=0; HttpOnly; SameSite=Lax",
           "oidc_verifier=; Max-Age=0; HttpOnly; SameSite=Lax",
@@ -165,7 +151,7 @@
           "access_token=_access; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict"
         ]
       },
-      "status": 200
+      "status": 303
     }
   },
   "route": "GET /auth/oidc/callback"

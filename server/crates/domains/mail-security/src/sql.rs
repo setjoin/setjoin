@@ -155,7 +155,8 @@ pub const DMARC_LIVE_TOTALS: SqlContract = SqlContract {
           COALESCE(SUM(count_none),0)::bigint, COALESCE(SUM(count_temperror),0)::bigint \
           FROM dmarc_reports \
           WHERE ($1::text = '' OR domain = $1::text) \
-            AND end_time = date_trunc('day', now() AT TIME ZONE 'UTC')",
+            AND begin_time < ((date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') AT TIME ZONE 'UTC') \
+            AND end_time > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')",
     params: &[Type::TEXT],
     columns: &[
         ColumnSpec::unnamed(Type::INT8),
@@ -177,7 +178,8 @@ pub const DMARC_LIVE_BY_DOMAIN: SqlContract = SqlContract {
           COALESCE(SUM(count_pass),0)::bigint as pass, COALESCE(SUM(count_fail),0)::bigint as fail \
           FROM dmarc_reports \
           WHERE ($1::text = '' OR domain = $1::text) \
-            AND end_time = date_trunc('day', now() AT TIME ZONE 'UTC') \
+            AND begin_time < ((date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') AT TIME ZONE 'UTC') \
+            AND end_time > (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') \
           GROUP BY domain ORDER BY domain LIMIT 20) q ORDER BY q.domain",
     params: &[Type::TEXT],
     columns: &[

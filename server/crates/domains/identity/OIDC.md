@@ -24,10 +24,10 @@ key material and immutable Go recordings live in `tests/conformance/identity-oid
 All 28 OP route/command suites are qualified and ON. Public gateway namespace
 closures are local; RP#340 and SAML#341 retain their named ownership.
 
-Discovery preserves the frozen GET-only wrapper: HEAD/POST retain the library's
-uncorrected implicit/device advertisements (`oidc_op_discovery.go:86`), a known
-functional Go defect. RFC8414 metadata stays public even when the OP is disabled,
-uses its own field order/scopes/auth-method lists and has no-store. OP CORS allows
+Discovery serves the canonical document for GET, HEAD, and POST without
+unsupported implicit/jwt-bearer/device capabilities (#306). RFC8414 metadata
+stays public even when the OP is disabled, advertises only supported
+`client_secret_basic` introspection auth (#306), and has no-store. OP CORS allows
 only the configured exact origins plus `https://HOSTNAME`, GET/HEAD/POST and the
 six Go headers; credentials are never exposed. `OIDC_PROVIDER_ALLOWED_ORIGINS`
 reads `oidc_provider.allowed_origins` and keeps the HTTPS/loopback config gate.
@@ -53,10 +53,13 @@ normal profile and OpenSSL for valid pre-existing Go keys ring cannot load. Requ
 remain distinct; callbacks cannot issue from an uncompleted/expired request.
 
 Code exchange consumes the exact live hash under its credential-derived user
-scope through `rust_identity_oidc_consume` (SELECT FOR UPDATE + DELETE). Missing/
-wrong verifier, wrong client/secret, redirect mismatch and replay retain Go's
-order and error bytes; a failed PKCE attempt leaves the code consumed. User and
-scopes come from this sealed stored capability, never form identity fields.
+scope through `rust_identity_oidc_consume` (SELECT FOR UPDATE + DELETE) and
+verifies stored `code_challenge_method == "S256"` (rejecting `plain` or other
+methods with `invalid_grant`, #306). `/authorize` enforces `prompt=none` without
+interactive handoff (`login_required` / `consent_required`) and persists
+`prompt` and `max_age` (V302), enforced on `GET`/`POST /auth/oidc/op/complete`
+(#306). Refresh rotation locks the hash-derived owned anchor and preserves
+`auth_time`, `acr`, and `amr` (V302) across rotated tokens (#306).
 
 Fresh access INSERT and refresh-hash attachment are separate acknowledged user
 transactions because Go uses two independent autocommits. A failed attachment

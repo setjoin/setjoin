@@ -505,6 +505,11 @@
           "consumer": "mail-security",
           "mode": "read_only",
           "reason": "Auth event log lookup in mail-security threat analytics."
+        },
+        {
+          "consumer": "platform",
+          "mode": "read_only",
+          "reason": "Admin platform health monitor 24h failed-authentication count (#243)."
         }
       ]
     },

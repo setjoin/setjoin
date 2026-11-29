@@ -121,23 +121,28 @@ sets (the rest are the function defaults, which equal Go's explicit NULL/false).
 
 State: no cached worker. `LdapRuntime::reload` is Go's `ReloadConfig` run on demand
 (per request and per tick), so a config write that Go still handles is seen at once; a
-failing reload means "no worker" (503 not configured), as in Go. `PUT config` seals `*_enc`
+failing reload means "no worker" (503 not configured), as in Go. `PUT config` validates `ldap_sync_enabled`, `ldap_sync_tls`, `ldap_sync_user_filter`, and
+`ldap_sync_subject_attribute` up front (400 with zero rows persisted, #179), seals `*_enc`
 keys with `setjoin-config-secret` (the `[ENCRYPTED]` echo preserves the stored secret, an
 absent one is `500 failed to save LDAP config`), upserts all keys in one receipted
-statement (`F02`/`ldap_config_set`), reloads and wakes the loop.
+statement (`F02`/`ldap_config_set`), reloads and wakes the loop once (coalesced `Notify`, #179).
+`DryRun(5)` (test-connection) issues a single bounded paged search (`size=5`, `sizeLimit=5`)
+and stops at the sample limit instead of paging the full directory (#179). Search failures are
+classified distinctly (`ConnClass::Search`) from network errors (#179).
 
 Worker: `RUST_WORKERS_ON=ldap-sync` requires `GO_WORKERS_OFF=ldap-sync` (startup refuses
-otherwise). Credential is `DB_WORKER_DSN` falling back to `DB_DSN` (Go's reloaded worker
-uses the request pool; see BUGS in the ticket). Process-local state is derived from the
+otherwise). Credential is `DB_WORKER_DSN` falling back to `DB_DSN` (BYPASSRLS under FORCE RLS, #179).
+Process-local state is derived from the
 database, so routes work with or without the Rust worker; run routes and worker together.
 
 Parity limits, all deliberate and not oracle-visible: `canonical_address` uses mailparse
 where Go uses `net/mail`; ldap3's own filter parser re-reads the canonical filter (an
 attribute name outside ldap3's grammar fails at search time where Go would send it);
-non-UTF-8 attribute values are not carried; the legacy-path anchor code mirrors Go but is
-unreachable through the handler (a subject attribute always selects the normalized path).
-Go's config-change hook also launches an extra coalesced `SyncNow`; Rust relies on the
-restart cycle only.
+non-UTF-8 attribute values are not carried; dead legacy-path anchor code in `upsert_user`
+was removed (#179; a subject attribute always selects the normalized path).
+Go's config-change hook also launched an extra coalesced `SyncNow`; Rust relies on a single
+coalesced `Notify` wakeup (#179). Post-parity fixes (#179) are SHA-256-pinned in
+`tests/conformance/directory-sync/divergences.json`.
 
 Oracle: `cargo test -p setjoin-gateway --test ldap_runtime -- --test-threads=1`
 (cases `tests/ldap_oracle/scenarios.rs`; goldens `goldens/ldap-<route>-<case>.json`,
@@ -163,16 +168,20 @@ manager GUID lookups in chunks of 100). `SystemResolver` is hickory-resolver on
 Go's handler-built worker always runs the identity-source pipeline (`SetIdentitySourceStore`
 binds `legacy:ad` to every worker), so `ad/sync.go`'s legacy upsert path (departments,
 proxy aliases, `ad_sync_last_usn`, `source='ad'` log rows) is unreachable from the routes and
-is not ported; `ad::runtime::AdConnector` is `ad.normalizedConnector` (label `AD`, usn
-cursor `{"usn":"<n>"}`, no preflight, duplicate subjects are not rejected by the engine).
-`ldap::normalized::Connector` and `sync_with` are the shared engine; the LDAP connector is the
-other implementation. Every effect is a reducer call; ownership is the source row and lease.
+is not ported; `ad::runtime::AdConnector` is `ad.normalizedConnector` (label `AD`, usn cursor `{"usn":"<n>"}`,
+no preflight, duplicate subjects rejected before `identity_source_batch_begin`, #183).
+`ldap::normalized::Connector` and `sync_with` are the shared engine (paused/busy lease returns
+a populated `duration`, #183); the LDAP connector is the other implementation. Every effect is
+a reducer call; ownership is the source row and lease (worker pool `DB_WORKER_DSN`).
 
-State: nothing cached. `AdRuntime::reload` is Go's `ReloadConfig` on demand: not enabled means
-no worker; no `ad_sync_%` rows means the worker `NewADHandler` builds from `AD_SYNC_*`
-(domain, bind DN, password, host, interval); a row set without `ad_sync_domain` means no
-worker; discovery failure means no worker plus an error (`PUT config` answers `500 saved AD
-config but could not activate it`). The key pattern is `LIKE 'ad\_sync\_%' ESCAPE '\'` (#159; underscores escaped). Enabled is Go's resolved `feature.ad_sync`, which `main.go` pins to
+State: nothing cached. `AdRuntime::reload` runs on demand (no stale worker cache and SRV retried
+per request/tick): not enabled means no worker; no `ad_sync_` rows (matched literally with
+`LIKE 'ad\_sync\_%' ESCAPE '\'`, #159/#183) falls back to `AD_SYNC_*` env vars with
+`AD_SYNC_PASSWORD_ENC` decrypted via `ConfigSecretCodec` when sealed as `EK01` (fail-closed if
+undecryptable, #183); a row set without `ad_sync_domain` means no worker; discovery failure means
+no worker plus an error (`PUT config` answers `500 saved AD config but could not activate it`).
+Unparsable `uSNChanged` (logged and skipped) and `userAccountControl` (logged fail-closed error)
+include the entry DN (#183). Enabled is Go's resolved `feature.ad_sync`, which pins to
 `ad.sync_enabled` (env `AD_SYNC_ENABLED`) so the database toggle never matters.
 The gateway resolves YAML/environment before wiring it (#414), and keeps disabled
 handlers native; their worker is absent, as in Go.

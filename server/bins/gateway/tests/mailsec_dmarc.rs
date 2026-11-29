@@ -53,3 +53,145 @@ case!(auth_log_negative_limit, "auth-log", "negative-limit");
 case!(auth_log_combined, "auth-log", "combined");
 case!(auth_log_no_match, "auth-log", "no-match");
 case!(auth_log_status_mutant, "auth-log", "success-status-mutant");
+
+/// Regression for #245: rows written by `RecordDMARCResult` have `begin_time = today 00:00Z`
+/// and `end_time = tomorrow 00:00Z`, and MUST be counted by `GET /admin/dmarc/live`
+/// while yesterday's closed rows (`end_time = today 00:00Z`) are excluded.
+#[tokio::test]
+async fn live_counts_todays_active_record_dmarc_result_window() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use serde_json::{json, Value};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        mail_security::MailSecurityRoute, Config, Gateway, RouteTable, TrustedProxies,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let Some(db) = Db::for_case("dmarc-live-today-window") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "dmarc245-live").await?;
+    let domain: String = owner
+        .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
+        .await?
+        .get(0);
+    let role = format!("dmarc245-role-{}", a.user);
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &vec!["mail.pipeline"]],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&a.user, &role],
+        )
+        .await?;
+    let stash: Vec<String> = owner
+        .query("SELECT to_jsonb(r)::text FROM dmarc_reports r", &[])
+        .await?
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; COMMIT;",
+        )
+        .await?;
+    let result = async {
+        // Seed today's active window (as written by RecordDMARCResult: begin=today, end=tomorrow)
+        // AND yesterday's closed window (begin=yesterday, end=today).
+        owner
+            .execute(
+                "INSERT INTO dmarc_reports \
+                 (domain, report_uri, begin_time, end_time, total_count, count_none, count_pass, count_fail, count_temperror, count_permperror, policy_domain, policy_pct) \
+                 VALUES \
+                 ($1, 'mailto:rua@today.test', \
+                  (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), \
+                  ((date_trunc('day', now() AT TIME ZONE 'UTC') + interval '1 day') AT TIME ZONE 'UTC'), \
+                  9, 1, 5, 2, 1, 0, $1, 100), \
+                 ($1, 'mailto:rua@yesterday.test', \
+                  ((date_trunc('day', now() AT TIME ZONE 'UTC') - interval '1 day') AT TIME ZONE 'UTC'), \
+                  (date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'), \
+                  99, 9, 40, 40, 10, 0, $1, 100)",
+                &[&domain],
+            )
+            .await?;
+        let route = MailSecurityRoute::new(
+            common::patient_exec(db.app_dsn(), 2)?,
+            common::patient_exec(db.worker_dsn(), 2)?,
+            Arc::new(common::recovery_keys()),
+            "mailserver".into(),
+        );
+        let gateway = Gateway::new(
+            Config {
+                upstream: None,
+                trusted_proxies: TrustedProxies::parse("")?,
+                upstream_header_timeout: Duration::from_secs(30),
+                edge_limit: None,
+            },
+            RouteTable::proxy_all().with(route),
+        )?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(gateway.serve(listener));
+        let token = common::recovery_token_with(a.user, json!({"admin": true}));
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("http://{addr}/api/admin/dmarc/live"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(common::full(""))?;
+        let resp = common::send(addr, req).await;
+        let status = resp.status().as_u16();
+        let body = String::from_utf8(common::body_bytes(resp).await.to_vec())?;
+        server.abort();
+        let _ = server.await;
+        assert_eq!(status, 200, "unexpected status: {body}");
+        let doc: Value = serde_json::from_str(&body)?;
+        assert_eq!(doc["pass"], 5, "expected today's pass=5, got {doc}");
+        assert_eq!(doc["fail"], 2, "expected today's fail=2, got {doc}");
+        assert_eq!(doc["none"], 1, "expected today's none=1, got {doc}");
+        assert_eq!(doc["temperror"], 1, "expected today's temperror=1, got {doc}");
+        let by_domain = doc["byDomain"].as_array().ok_or("expected non-null byDomain")?;
+        assert_eq!(by_domain.len(), 1);
+        assert_eq!(by_domain[0]["domain"], domain);
+        assert_eq!(by_domain[0]["pass"], 5);
+        assert_eq!(by_domain[0]["fail"], 2);
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+    owner
+        .batch_execute(
+            "BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM dmarc_reports; COMMIT;",
+        )
+        .await?;
+    for row in &stash {
+        owner
+            .execute(
+                "INSERT INTO dmarc_reports SELECT * FROM jsonb_populate_record(NULL::dmarc_reports, $1::text::jsonb)",
+                &[row],
+            )
+            .await?;
+    }
+    owner
+        .execute(
+            "UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=(SELECT id FROM admin_role_groups WHERE name=$1)",
+            &[&role],
+        )
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE role_group_id=(SELECT id FROM admin_role_groups WHERE name=$1)",
+            &[&role],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name=$1", &[&role])
+        .await?;
+    fixture::remove(&owner, &a).await?;
+    result
+}

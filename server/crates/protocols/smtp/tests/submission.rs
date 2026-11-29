@@ -235,7 +235,40 @@ async fn replay(corpus: &str) {
             .get(0);
         let got = serde_json::from_str::<serde_json::Value>(&got).unwrap();
         for (key, want) in case["effects"].as_object().unwrap() {
-            assert_eq!(&got[key], want, "effects.{key} of {name}");
+            if key == "auth_events" {
+                // V303 (#224) adds 'threat', 'rate_limit', and 'conditional_access' to
+                // auth_event_log_provider_check so submission's existing log_event calls
+                // now persist instead of failing the CHECK constraint as in frozen Go.
+                let rows = got[key].as_array().cloned().unwrap_or_default();
+                let mut v303_rows = 0usize;
+                let filtered: Vec<serde_json::Value> = rows
+                    .into_iter()
+                    .filter(|row| {
+                        let is_v303 = matches!(
+                            row.get("provider").and_then(|v| v.as_str()),
+                            Some("threat" | "rate_limit" | "conditional_access")
+                        );
+                        if is_v303 {
+                            v303_rows += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .collect();
+                if matches!(
+                    name,
+                    "threat-feed" | "threat-ip" | "threat-lockout" | "threat-rate" | "threat-policy"
+                ) {
+                    assert!(
+                        v303_rows > 0,
+                        "V303 (#224) expected persisted threat/rate_limit/conditional_access auth_event_log row for {name}"
+                    );
+                }
+                assert_eq!(&serde_json::Value::Array(filtered), want, "effects.{key} of {name}");
+            } else {
+                assert_eq!(&got[key], want, "effects.{key} of {name}");
+            }
         }
         if let Some(expected) = case.get("blobs") {
             assert_eq!(
