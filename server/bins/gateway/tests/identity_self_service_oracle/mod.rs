@@ -301,11 +301,11 @@ impl UploadStore {
     }
 }
 
-async fn settle_job(c:&tokio_postgres::Client,job:i64,user:i64,runner:Option<&setjoin_gateway::migration::Runner>)->Result<(),BoxError> {
+async fn settle_job(c:&tokio_postgres::Client,job:i64,user:i64,runner:Option<&setjoin_gateway::migration::Runner>,accept_paused:bool)->Result<(),BoxError> {
     let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
     loop {
         let phase:String=c.query_one("SELECT status FROM migration_jobs WHERE id=$1 AND user_id=$2",&[&job,&user]).await?.get(0);
-        if matches!(phase.as_str(),"completed"|"failed"|"cancelled") && runner.is_none_or(|r|!r.orchestrator.is_running(job)) {return Ok(());}
+        if (matches!(phase.as_str(),"completed"|"failed"|"cancelled") || (accept_paused && phase=="paused")) && runner.is_none_or(|r|!r.orchestrator.is_running(job)) {return Ok(());}
         if std::time::Instant::now()>=deadline {return Err(format!("migration {job} failed to settle: {phase}").into());}
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -853,7 +853,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             if response.status().as_u16()!=if action=="migration-pause" {202}else{204} {return Err("first migration control was not admitted".into());}
             let _=common::body_bytes(response).await;
             released.notify_one();
-            settle_job(&c,control_job.ok_or("live repeat job")?,a.user,migration_runner.as_ref()).await?;
+            settle_job(&c,control_job.ok_or("live repeat job")?,a.user,migration_runner.as_ref(),action=="migration-pause").await?;
         }
         if action=="migration-resume" && label=="repeat" {
             let token=access_token(action,label,a.user);
@@ -861,7 +861,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             if response.status()!=202 {return Err("first resume was not admitted".into());}
             let _=common::body_bytes(response).await;
             let job=ids.iter().find(|(_,name)|*name=="migration-resume-a").ok_or("paused repeat fixture")?.0;
-            settle_job(&c,job,a.user,migration_runner.as_ref()).await?;
+            settle_job(&c,job,a.user,migration_runner.as_ref(),false).await?;
         }
         if action=="migration-delete" && label=="repeat" {
             let token=access_token(action,label,a.user);
@@ -921,12 +921,12 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         }
         if let Some(job)=control_job {
             released.notify_one();
-            settle_job(&c,job,a.user,migration_runner.as_ref()).await?;
+            settle_job(&c,job,a.user,migration_runner.as_ref(),action=="migration-pause").await?;
         }
         if action=="migration-status" && (raw.contains("source_config_enc") || raw.contains("IDLOGIN4-hidden")) {return Err("migration status leaked source configuration".into());}
         if action=="migration-resume" && (status==202 || mutant) {
             let job=ids.iter().find(|(_,name)|*name=="migration-resume-a").ok_or("owned paused fixture")?.0;
-            settle_job(&c,job,a.user,migration_runner.as_ref()).await?;
+            settle_job(&c,job,a.user,migration_runner.as_ref(),false).await?;
         }
         if action=="migration-start" && (status==201 || mutant) {
             let response:Value=serde_json::from_str(&raw)?;

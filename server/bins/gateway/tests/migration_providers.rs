@@ -53,7 +53,7 @@ async fn ews_https_session_enumerates_mail_calendar_contacts_and_checkpoints(
 #[tokio::test]
 async fn m365_https_session_uses_oauth_and_resolves_one_mailbox() -> Result<(), common::BoxError> {
     use setjoin_gateway::migration_runner::m365::{M365Config, M365Connector};
-    let peer = fake_microsoft::Peer::start("127.0.0.87:443", "success").await?;
+    let peer = fake_microsoft::Peer::start("127.0.0.1:0", "success").await?;
     let cfg = M365Config {
         client_id: "client".into(),
         client_secret: "secret".into(),
@@ -74,7 +74,9 @@ async fn m365_https_session_uses_oauth_and_resolves_one_mailbox() -> Result<(), 
         .iter()
         .any(|i| i.raw == fake_microsoft::MAIL.as_bytes()));
     assert!(items.iter().any(|i| i.ics.contains("UID:graph-event\r\n")));
-    assert!(items.iter().any(|i| i.vcf.contains("FN:Graph contact\r\n")));
+    assert!(items
+        .iter()
+        .any(|i| i.vcf.contains("UID:contact-1\r\n") && i.vcf.contains("FN:Graph contact\r\n")));
     let seen = peer.seen.lock().unwrap();
     assert!(seen.iter().any(|r| r["path"]
         .as_str()
@@ -122,5 +124,167 @@ async fn ews_negotiates_connection_bound_authentication() -> Result<(), common::
         .unwrap()
         .starts_with("Negotiate "));
     // Every request uses the real HTTPS handshake and the recorded provider frame.
+    Ok(())
+}
+
+/// #317 item 5: EWS falls back to HTTPS Basic auth when the server challenges with Basic
+/// (either directly or after Negotiate fails with 401).
+#[tokio::test]
+async fn ews_basic_auth_fallback_succeeds_over_https() -> Result<(), common::BoxError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use http_body_util::BodyExt;
+    use hyper::{Request, Response};
+    use std::sync::{Arc, Mutex};
+    use tokio_rustls::{
+        rustls::{self, pki_types::PrivatePkcs8KeyDer},
+        TlsAcceptor,
+    };
+
+    for challenge_header in ["Basic realm=\"EWS\"", "Negotiate, Basic realm=\"EWS\""] {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["ews.mbox7.test".into()])?;
+        let ca = cert.pem();
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )?;
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let expected_basic = format!("Basic {}", STANDARD.encode("DOMAIN\\service:pw"));
+        let auths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let log = auths.clone();
+        let header = challenge_header.to_owned();
+        let expected = expected_basic.clone();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let (acceptor, log, header, expected) = (
+                    acceptor.clone(),
+                    log.clone(),
+                    header.clone(),
+                    expected.clone(),
+                );
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let svc =
+                        hyper::service::service_fn(move |r: Request<hyper::body::Incoming>| {
+                            let (log, header, expected) =
+                                (log.clone(), header.clone(), expected.clone());
+                            async move {
+                                let auth = r
+                                    .headers()
+                                    .get("authorization")
+                                    .and_then(|v| v.to_str().ok())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let _ = r.into_body().collect().await;
+                                log.lock().unwrap().push(auth.clone());
+                                if auth == expected {
+                                    return Ok::<_, std::convert::Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .header("content-type", "text/xml")
+                                            .body(common::full("<t:FolderId Id=\"inbox\"/>"))
+                                            .unwrap(),
+                                    );
+                                }
+                                if let Some(tok) = auth
+                                    .strip_prefix("Negotiate ")
+                                    .and_then(|v| STANDARD.decode(v).ok())
+                                {
+                                    let kind = tok
+                                        .get(8..12)
+                                        .and_then(|b| b.try_into().ok())
+                                        .map(u32::from_le_bytes);
+                                    if kind == Some(1) {
+                                        // Send a valid NTLM Type 2 challenge (with 4-byte MsvAvEOL TargetInfo),
+                                        // then reject Type 3 with 401+Basic so the client exercises Basic fallback.
+                                        let mut chal = b"NTLMSSP\0".to_vec();
+                                        chal.extend(2u32.to_le_bytes()); // Type 2
+                                        chal.extend([0u8; 4]); // TargetNameLen/MaxLen = 0
+                                        chal.extend(48u32.to_le_bytes()); // TargetNameOffset = 48
+                                        chal.extend(0x0088_0205u32.to_le_bytes()); // Flags (with TARGET_INFO)
+                                        chal.extend([0x12; 8]); // ServerChallenge
+                                        chal.extend([0u8; 8]); // Reserved
+                                        chal.extend(4u16.to_le_bytes()); // TargetInfoLen = 4
+                                        chal.extend(4u16.to_le_bytes()); // TargetInfoMaxLen = 4
+                                        chal.extend(48u32.to_le_bytes()); // TargetInfoOffset = 48
+                                        chal.extend([0u8; 4]); // MsvAvEOL (AvId=0, AvLen=0)
+                                        return Ok(Response::builder()
+                                            .status(401)
+                                            .header(
+                                                "www-authenticate",
+                                                format!("Negotiate {}", STANDARD.encode(chal)),
+                                            )
+                                            .body(common::full(""))
+                                            .unwrap());
+                                    }
+                                }
+                                Ok(Response::builder()
+                                    .status(401)
+                                    .header("www-authenticate", header)
+                                    .body(common::full(""))
+                                    .unwrap())
+                            }
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .add_root_certificate(reqwest::Certificate::from_pem(ca.as_bytes())?)
+            .resolve("ews.mbox7.test", address)
+            .build()?;
+        let cfg = EwsConfig {
+            server_url: format!("https://ews.mbox7.test:{}/EWS", address.port()),
+            username: "DOMAIN\\service".into(),
+            password: "pw".into(),
+            ..Default::default()
+        };
+        EwsConnector::with_client(cfg, client)?
+            .test_connection()
+            .await
+            .map_err(|e| format!("Basic fallback failed for {challenge_header}: {e}"))?;
+        server.abort();
+        let seen = auths.lock().unwrap();
+        assert_eq!(
+            seen.last().map(String::as_str),
+            Some(expected_basic.as_str()),
+            "expected final request to authenticate with Basic for {challenge_header}"
+        );
+    }
+    Ok(())
+}
+
+/// #317 item 6: EWS folder discovery propagates provider errors (HTTP 403/500, SOAP errors)
+/// instead of silently skipping them and returning an empty batch.
+#[tokio::test]
+async fn ews_discovery_surfaces_provider_errors() -> Result<(), common::BoxError> {
+    let peer = fake_microsoft::Peer::start("127.0.0.1:0", "http-error").await?;
+    let cfg = EwsConfig {
+        server_url: format!("https://ews.mbox7.test:{}/EWS", peer.address.port()),
+        username: "DOMAIN\\service".into(),
+        password: "pw".into(),
+        ..Default::default()
+    };
+    let mut source = EwsConnector::with_client(cfg, peer.client.clone())?;
+    let err = match source.next_batch().await {
+        Err(e) => e,
+        Ok(_) => panic!("HTTP 403 during EWS folder discovery must return an error"),
+    };
+    assert!(
+        err.contains("EWS HTTP 403"),
+        "expected HTTP 403 discovery error, got: {err}"
+    );
     Ok(())
 }

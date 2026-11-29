@@ -220,6 +220,8 @@ mod unmatched_recorded;
 mod user_risk_startup;
 #[path = "wave4a_fixes.rs"]
 mod wave4a_fixes;
+#[path = "wave8a_migration_fixes.rs"]
+mod wave8a_migration_fixes;
 #[path = "webhook_dispatch.rs"]
 mod webhook_dispatch;
 #[path = "webhook_workers_startup.rs"]

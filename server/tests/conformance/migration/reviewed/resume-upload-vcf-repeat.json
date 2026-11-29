@@ -1,5 +1,5 @@
 {
-  "case": "upload-vcf-repeat",
+  "case": "resume-upload-vcf-repeat",
   "format": 1,
   "observation": {
     "audit": [],
@@ -131,7 +131,7 @@
                   0
                 ],
                 "contact": [
-                  0
+                  1
                 ],
                 "email": 0,
                 "mailbox": "<mailbox-b>",
@@ -285,7 +285,7 @@
                   0
                 ],
                 "contact": [
-                  0
+                  1
                 ],
                 "email": 0,
                 "mailbox": "<mailbox-b>",
@@ -367,6 +367,5 @@
       },
       "status": 409
     }
-  },
-  "route": "POST /admin/migration/jobs/{id}/resume"
+  }
 }

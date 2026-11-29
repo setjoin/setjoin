@@ -865,9 +865,12 @@ pub const MIGRATION_HAS_GLOBAL: SqlContract = SqlContract {
 pub const MIGRATION_MAILBOX_FOR_EMAIL: SqlContract = SqlContract {
     id: "mailboxes.migration_mailbox_for_email",
     domain: "mailboxes",
-    sql: "SELECT m.id FROM mailboxes m JOIN users u ON m.user_id = u.id WHERE u.email = $1 LIMIT 1",
+    sql: "SELECT m.id, u.id FROM mailboxes m JOIN users u ON m.user_id = u.id WHERE u.email = $1 LIMIT 1",
     params: &[Type::TEXT],
-    columns: &[ColumnSpec::named("id", Type::INT8)],
+    columns: &[
+        ColumnSpec::named("id", Type::INT8),
+        ColumnSpec::named("id", Type::INT8),
+    ],
     scope: SqlScope::AdminRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
@@ -877,10 +880,12 @@ pub const MIGRATION_INSERT_JOB: SqlContract = SqlContract {
     id: "mailboxes.migration_insert_job",
     domain: "mailboxes",
     sql: "WITH i AS (INSERT INTO migration_jobs (user_id, source_type, source_config_enc, target_mailbox_id, conflict_strategy, status) \
-         VALUES ($1::bigint, $2::text, $3::bytea, $4::bigint, 'skip', 'pending') RETURNING id) SELECT id FROM i",
+         SELECT m.user_id, $2::text, $3::bytea, m.id, 'skip', 'pending' \
+         FROM mailboxes m WHERE m.id = $4::bigint AND m.user_id = $1::bigint \
+         RETURNING id) SELECT id FROM i",
     params: &[Type::INT8, Type::TEXT, Type::BYTEA, Type::INT8],
     columns: &[ColumnSpec::named("id", Type::INT8)],
-    scope: SqlScope::UserScoped,
+    scope: SqlScope::WorkerBypass,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
