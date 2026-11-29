@@ -300,3 +300,57 @@ Before extracting a "shared" abstraction from N call sites, **measure the actual
 - **Device-unlock tier** — offline key released automatically while the OS user is logged in / device unlocked (Outlook-style, default, no prompt).
 - **Biometric app-lock tier** — offline key gated behind a biometric gesture (opt-in; `feature.biometric_unlock`).
 - **Vault passphrase** — DEPRECATED; Model M has no user passphrase anywhere on the client. guard-core's `self.key` (the single key behind TOTP seeds, the ECDH push key, AND the offline store key) is now **born random and held wrapped in the OS keystore** (`new_with_keystore()`), not derived from a passphrase. An optional passphrase tier is a future add for zero-knowledge customers, not the default.
+
+## Subsystem (setjoind)
+
+A selectable runtime unit of the unified `setjoind` server binary (`--subsystems=...`, default `all`). The four coarse subsystems are **`http`** (webmail/JMAP/DAV/Drive/Chat/Meet/Admin HTTP surface), **`auth`** (identity/IdP/OIDC/SAML/MFA/SCIM routes and JWT signing-key custody), **`protocols`** (SMTP, IMAP, LDAP, and Federation listeners), and **`workers`** (background cron, outbox, and drain execution). `asrbotd`, `updater`, `mailctl`, and `release` are separate binaries, not subsystems of `setjoind`.
+
+- _Avoid_: **role** (collides with RBAC `admin_roles`, `role_groups`, and `mailbox_roles`), **service** or **microservice** (implies separate deployments by default).
+
+## PolicyGate
+
+The single fail-closed request and connection admission seam across all interactive protocols (`HTTP`, `JMAP`, `DAV`, `WS`/`SSE`, `IMAP`, `SMTP` submission, `LDAP`), parameterized by `ProtocolSurface`. Evaluates all cross-cutting outer caps — session revocation/CAE, Conditional Access, Device Trust, Guest constraints, app entitlements, and live admin JIT/SoD — before any domain code runs; no domain ACL may ever widen an outer cap.
+
+- _Avoid_: per-listener ad-hoc auth checks, **ReBAC** for outer session/device/conditional-access caps.
+
+## ScopedTx (capability transactions)
+
+The four unforgeable transaction capability types minted at the `authz`/`setjoind` seam so domain modules never hold a raw database pool: **`MailboxTx<ReadOnly | ReadWrite>`** (target `app.current_mailbox_id` + acting `app.current_user_id`, covering owned and grant-verified delegated/shared mailboxes), **`UserTx`** (`app.current_user_id` for mailbox-less domains and guests), **`AdminReadTx` / `AdminWriteTx`** (live governed roles + org/OU/domain scope reach, with compile-time mandatory `AuditEvent` on `AdminWriteTx` commits and sensitive eDiscovery/content reads), and **`WorkerTx`** (`DB_WORKER_DSN` `BYPASSRLS`, unreachable from HTTP handlers).
+
+- _Avoid_: passing raw pools to domain handlers, **generic `DB` handle**.
+
+## SyncWakeup
+
+A content-free, scope-keyed realtime notification (`{scopeKind, scopeId, seq}`) emitted once per mutated scope (`mailbox`, `space`, `channel`) and fanned out to authorized subscribers by `setjoind`'s in-process push hub. Strictly a latency hint — never carries entity bodies or replaces durable delta pulls. Paired with a `user:<id>` `scope_revoked` event that detaches hub subscriptions and triggers immediate local cache purge on access loss.
+
+- _Avoid_: carrying message/document payloads over `pg_notify`, per-member write-transaction fan-out loops.
+
+## SyncCoordinator
+
+The single thin TypeScript delta-sync substrate shared by online webmail (in-memory stores) and native shells (`offline-core` SQLCipher stores). Multiplexes one WS/SSE connection across subscribed scopes, applies server-returned `created`/`updated`/`destroyed` IDs and revocation reconciles as pure cache coordination (never re-deriving server filters/sorts), obeys `ARCH-023` bounded steps, and falls back to full resync on `cannotCalculateChanges` (`BZ011`).
+
+- _Avoid_: **sync ledger** (retired `ARCH-008` name), **collection-store factory** (prohibited by `ARCH-009` — per-app CRUD/forms stay per-app).
+
+## WorkQueue
+
+The unified durable PostgreSQL transactional outbox and async execution queue (`work_items` + `work_dead_letters`, claimed via `FOR UPDATE SKIP LOCKED`) for internal side-effects, retries (including S3 WORM Object Lock arming), indexing, and background jobs. Guarantees at-least-once delivery with mandatory idempotent handlers, active-row `idempotency_key` deduplication, jittered backoff, and `mailctl`-replayable dead letters. Distinct from **`ScheduledAction`** (`scheduled_actions`), which models cancelable user-facing deferred intent (`send`, `snooze`, `remind`, `dsn`) and enqueues onto `WorkQueue` when `fire_at` arrives.
+
+- _Avoid_: conflating internal async side-effects with `ScheduledAction`, process-local in-memory retry ledgers (lost on restart).
+
+## WorkerSupervisor
+
+The single background runtime inside `setjoind`'s `workers` subsystem (`ARCH-037`) that drives `WorkQueue` consumers, protocol-specific queue drains (`outbound_queue`, federation outbox), and periodic cron schedules over `WorkerTx` (`ARCH-038`, `DB_WORKER_DSN` `BYPASSRLS`). Verifies `rolbypassrls OR rolsuper` once at boot (fail-closed), replaces single-host session-affine cron locks with Postgres `SKIP LOCKED` schedule leases for multi-node HA, and enforces uniform cancellation and join within `setjoind`'s 30 s graceful drain.
+
+- _Avoid_: ad-hoc per-domain ticker goroutines/tasks without supervisor drain bounds, single-host `cron:scheduler-single-flight` session locks.
+
+## SearchEngine
+
+The two-tier full-text and eDiscovery search seam (`ARCH-034`): **Tier 1** is PostgreSQL authority (built-in `tsvector`/`ILIKE` plus optional `pg_bigm`, always available as 信创-safe and rebuild fallback); **Tier 2** is an embedded MIT `tantivy` peripheral fed asynchronously from `WorkQueue` (in-process local SSD `MmapDirectory` on single-node installs; single-writer leader RPC on multi-node HA). Strictly a rebuildable derived index — never an authorization or compliance authority; every candidate ID is re-authorized inside PostgreSQL, and eDiscovery guarantees deterministic completeness via an `indexed_outbox_seq` watermark + Postgres tail scan and honest `extraction_status` reporting.
+
+- _Avoid_: trusting index ACL metadata without Postgres re-authorization, treating the search index as authoritative backup state, embedding `CC-BY-SA` dictionaries (`lindera-cc-cedict`).
+
+## EdgeContract
+
+The schema-first HTTP API contract for Setjoin's non-JMAP/non-DAV routes (`ARCH-035`): authored in modular per-family TypeSpec (`@typespec/openapi3`), compiled to OpenAPI 3.1 baselines gated by `oasdiff` (enforcing the 12-month compatibility window), consumed in webmail via `openapi-typescript` + `openapi-fetch` over `src/lib/http.ts`, and bound strictly at the `bins/setjoind` HTTP edge (plain generated `serde` DTOs + conformance tests; zero OpenAPI proc-macros inside domain crates).
+
+- _Avoid_: spreading OpenAPI proc-macros (`utoipa`/`aide`) into `crates/domains/*`, using ConnectRPC or type-only exporters (`ts-rs`/`specta`) as the HTTP contract layer.
