@@ -115,6 +115,12 @@ impl Fixture {
         }
         let dsn = std::env::var("TEST_DB_DSN")
             .map_err(|_| io::Error::other("TEST_DB_DSN required for server boot fixture"))?;
+        let direct = std::env::var("DB_DIRECT_DSN")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| dsn.clone());
+        setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+            .map_err(|err| io::Error::other(format!("exclusive test DB lock: {err}")))?;
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("gofree-boot-startup-{}-{id}", std::process::id()));
