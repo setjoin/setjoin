@@ -95,3 +95,24 @@ BEGIN
   END LOOP;
 END;
 $$ LANGUAGE plpgsql STABLE;
+
+-- Canonical post-admission content-view audit with snapshot-visible 15-minute
+-- deduplication (#144: consolidated from rust_drive_audit_view.sql). Enforces
+-- that p_actor matches app.current_user_id (42501) and preserves concurrent
+-- view behavior without adding uniqueness constraints.
+CREATE OR REPLACE FUNCTION drive_access_audit_view(
+  p_actor BIGINT, p_space_id BIGINT, p_version_id BIGINT
+) RETURNS VOID LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
+BEGIN
+  IF p_actor IS DISTINCT FROM NULLIF(current_setting('app.current_user_id', true), '')::bigint THEN
+    RAISE EXCEPTION 'actor does not match authenticated context' USING ERRCODE = '42501';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM public.drive_audit_log a
+     WHERE a.space_id = p_space_id AND a.user_id = p_actor AND a.action = 'view'
+       AND a.target_id = p_version_id AND a.occurred_at > now() - interval '15 minutes'
+  ) THEN
+    PERFORM public.drive_access_audit(p_actor, p_space_id, 'view', 'version', p_version_id, NULL, NULL, NULL, NULL);
+  END IF;
+END;
+$$;

@@ -478,6 +478,21 @@ pub(crate) fn rfc3339(time: x509_parser::time::ASN1Time) -> String {
     )
 }
 
+/// Validate an uploaded TLS certificate PEM before writing it to disk (#322).
+/// Requires a non-empty `CERTIFICATE` PEM block whose DER satisfies the shared
+/// certificate parsing profile.
+pub fn validate_cert_pem(data: &[u8]) -> Result<(), &'static str> {
+    if data.is_empty() {
+        return Err("invalid certificate PEM");
+    }
+    let (_, pem) = x509_parser::pem::parse_x509_pem(data).map_err(|_| "invalid certificate PEM")?;
+    if pem.label != "CERTIFICATE" {
+        return Err("invalid certificate PEM");
+    }
+    crate::certificate::parse(&pem.contents).map_err(|_| "invalid certificate PEM")?;
+    Ok(())
+}
+
 /// `readCertInfo`: the first PEM block must be a CERTIFICATE that parses; anything else is
 /// "no certificate". `now` is Unix seconds.
 pub fn cert_info(path: &str, now: i64) -> Option<CertInfo> {
@@ -604,5 +619,13 @@ mod tests {
         );
         assert_eq!(lenient_strings(r#""x""#), None);
         assert_eq!(lenient_strings("null"), None);
+    }
+
+    #[test]
+    fn validate_cert_pem_rejects_empty_and_malformed_inputs() {
+        assert!(validate_cert_pem(FIXTURE.as_bytes()).is_ok());
+        assert!(validate_cert_pem(b"").is_err());
+        assert!(validate_cert_pem(b"not a certificate").is_err());
+        assert!(validate_cert_pem(b"-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----").is_err());
     }
 }

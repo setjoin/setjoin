@@ -376,7 +376,7 @@ pub async fn simple_write(
             run_json_write(
                 factory,
                 user,
-                "rust_drive_restore_version",
+                "drive_file_restore_version_with_manifest",
                 &sql::RESTORE_VERSION,
                 &[&actor, &target, &payload],
                 digest,
@@ -484,7 +484,7 @@ pub async fn audit_view(
     run_void_write(
         factory,
         user,
-        "rust_drive_audit_view",
+        "drive_access_audit_view",
         &sql::AUDIT_VIEW,
         &[&actor, &space, &version],
         digest.as_bytes(),

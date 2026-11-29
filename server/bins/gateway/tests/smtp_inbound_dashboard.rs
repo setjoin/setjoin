@@ -138,7 +138,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
                 step["reply"].as_str().unwrap()
             );
             if let Some(expected) = step.get("batch_stats") {
-                // #325: frozen Go left Hits=0 on cache reuse; Rust increments Hits on the reused load.
+                // #322/#325: frozen Go left Hits=0 on cache reuse; Rust increments Hits on the reused load.
                 let mut adjusted = expected.clone();
                 if batch_checks > 0 {
                     adjusted["Hits"] = json!(batch_checks);

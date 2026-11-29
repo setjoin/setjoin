@@ -49,22 +49,22 @@ Engines: polardb = PolarDB for PostgreSQL · opengauss = openGauss · gaussdb = 
 
 Counting unit: the function NAME. Live universe extracted from `sql/reducers/*.sql`:
 
-- Reducer files: 822 · declarations: 1289 · unique names: 1286
+- Reducer files: 821 · declarations: 1290 · unique names: 1287
 - Represented in `compatibility_matrix.csv`: 106 names (106 rows) — representation is not attestation
 - Names with any evidence-bearing cell (attested anywhere): 0
-- Canonical complement (no CSV row): 1180 → `unattested_functions.csv`
+- Canonical complement (no CSV row): 1181 → `unattested_functions.csv`
 
-Per-engine attestation against the full 1286-name universe (a name is attested-for-engine iff its cell is non-`untested`):
+Per-engine attestation against the full 1287-name universe (a name is attested-for-engine iff its cell is non-`untested`):
 
 | Engine | Attested | Not attested |
 |---|---|---|
-| polardb | 0 | 1286 |
-| opengauss | 0 | 1286 |
-| gaussdb | 0 | 1286 |
-| kingbase | 0 | 1286 |
-| dameng | 0 | 1286 |
-| oceanbase_pg | 0 | 1286 |
-| oceanbase_oracle | 0 | 1286 |
+| polardb | 0 | 1287 |
+| opengauss | 0 | 1287 |
+| gaussdb | 0 | 1287 |
+| kingbase | 0 | 1287 |
+| dameng | 0 | 1287 |
+| oceanbase_pg | 0 | 1287 |
+| oceanbase_oracle | 0 | 1287 |
 
 `uses_digest` is SOURCE-DERIVED USAGE — a non-comment `digest(` call exists in the defining file (73 files / 142 call sites repo-wide). It is never a parity attestation; pgcrypto parity is attested (or not) per engine via `pgcrypto_digest_parity` above. Covered rows with `uses_digest`: 17 of 106.
 
@@ -127,7 +127,7 @@ The reducers below are the certification critical path for the primary combinati
 | device | 2 |
 | directory | 11 |
 | dlp | 1 |
-| drive | 139 |
+| drive | 141 |
 | effective | 1 |
 | email | 8 |
 | entity | 2 |
@@ -176,9 +176,9 @@ The reducers below are the certification critical path for the primary combinati
 | reminders | 6 |
 | resolve | 1 |
 | revoke | 1 |
-| rule | 4 |
+| rule | 5 |
 | rules | 1 |
-| rust | 206 |
+| rust | 204 |
 | saved | 3 |
 | scheduled | 13 |
 | scim | 5 |
@@ -203,7 +203,7 @@ The reducers below are the certification critical path for the primary combinati
 | webhook | 10 |
 | work | 21 |
 | worker | 5 |
-| Total | 1180 across 104 families |
+| Total | 1181 across 104 families |
 
 <!-- END GENERATED -->
 

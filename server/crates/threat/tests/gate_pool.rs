@@ -410,6 +410,192 @@ async fn boot_probe_refuses_credential_without_lockout_execute() {
     assert!(refused.contains("lockout"), "{refused}");
 }
 
+fn with_role_dsn(base: &str, role: &str, password: &str) -> String {
+    if base.starts_with("postgres://") || base.starts_with("postgresql://") {
+        let rest = base
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(base);
+        let host_part = rest.split_once('@').map(|(_, h)| h).unwrap_or(rest);
+        format!("postgres://{role}:{password}@{host_part}")
+    } else {
+        let parts: Vec<&str> = base
+            .split_whitespace()
+            .filter(|kv| !kv.starts_with("user=") && !kv.starts_with("password="))
+            .collect();
+        format!("{} user={role} password={password}", parts.join(" "))
+    }
+}
+
+/// #388 item 3a: cover both the `has_function_privilege = false` branch (when
+/// `lockout_check`/`lockout_clear` execute but `lockout_escalate`/`lockout_arm`
+/// are denied) and the `detect_spray` boot probe branch when `spray_detect` is ON.
+#[tokio::test]
+async fn boot_probe_refuses_denied_privilege_and_spray_probe() {
+    use futures_util::FutureExt;
+    let _s = SERIAL.lock().await;
+    let dsn = dsn();
+    let db = connect(&dsn).await;
+    let role = format!("gate388_probe_{}", std::process::id());
+    let pass = "gate388_probe_pw";
+    db.batch_execute(&format!(
+        "DROP ROLE IF EXISTS {role}; CREATE ROLE {role} LOGIN PASSWORD '{pass}';"
+    ))
+    .await
+    .unwrap();
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let role_dsn = with_role_dsn(&dsn, &role, pass);
+        // Grant USAGE + EXECUTE on lockout_check and lockout_clear ONLY, leaving
+        // lockout_escalate / lockout_arm denied so probe_worker hits `has_function_privilege=false`.
+        db.batch_execute(&format!(
+            "GRANT USAGE ON SCHEMA public TO {role};
+             GRANT EXECUTE ON FUNCTION public.lockout_check(text[]) TO {role};
+             GRANT EXECUTE ON FUNCTION public.lockout_clear(text[]) TO {role};"
+        ))
+        .await
+        .unwrap();
+        let err = Gate::load(
+            ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+            WorkerPools::from_dsn(&role_dsn).unwrap(),
+            quiet(),
+            None,
+        )
+        .await
+        .err()
+        .expect("missing lockout_escalate/arm EXECUTE must fail has_function_privilege probe")
+        .to_string();
+        assert!(
+            err.contains("has_function_privilege"),
+            "expected has_function_privilege refusal, got: {err}"
+        );
+
+        // Now grant lockout_escalate and lockout_arm too, leaving detect_spray denied.
+        db.batch_execute(&format!(
+            "GRANT EXECUTE ON FUNCTION public.lockout_escalate(text, integer) TO {role};
+             GRANT EXECUTE ON FUNCTION public.lockout_arm(text, integer) TO {role};"
+        ))
+        .await
+        .unwrap();
+        // With spray_detect OFF, boot succeeds.
+        assert!(
+            Gate::load(
+                ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+                WorkerPools::from_dsn(&role_dsn).unwrap(),
+                quiet(),
+                None,
+            )
+            .await
+            .is_ok(),
+            "all lockout privileges granted should pass boot probe when spray_detect is OFF"
+        );
+        // With spray_detect ON, the detect_spray boot probe must refuse boot.
+        let spray_err = Gate::load(
+            ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+            WorkerPools::from_dsn(&role_dsn).unwrap(),
+            with(quiet(), "spray_detect"),
+            None,
+        )
+        .await
+        .err()
+        .expect("missing detect_spray EXECUTE must fail boot probe when spray_detect is ON")
+        .to_string();
+        assert!(
+            spray_err.contains("detect_spray"),
+            "expected detect_spray refusal, got: {spray_err}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = db
+        .batch_execute(&format!(
+            "REVOKE ALL PRIVILEGES ON ALL FUNCTIONS IN SCHEMA public FROM {role};
+             REVOKE USAGE ON SCHEMA public FROM {role};
+             DROP ROLE IF EXISTS {role};"
+        ))
+        .await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// #388 item 3c: killing a pooled backend connection must not poison the pool;
+/// subsequent checks recover on a newly established backend PID.
+#[tokio::test]
+async fn killed_pooled_backend_recovers() {
+    let _s = SERIAL.lock().await;
+    let dsn = dsn();
+    let app = uniq("gate388-kill");
+    let app = app.as_str();
+    let db = connect(&dsn).await;
+    let (ip, user) = ("198.18.36.77", "gate388-kill@example.test");
+    forget(&db, ip, user).await;
+    let worker = WorkerPools {
+        check: pool(&tagged(&dsn, app), 1, 1000, 2000),
+        record: pool(&tagged(&dsn, &format!("{app}-rec")), 1, 1000, 2000),
+    };
+    let gate = load(ScopedExecutor::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
+    assert_eq!(
+        gate.decide(&meta(ip, user), true).await.action,
+        ThreatAction::Allow
+    );
+    let killed_pid: i32 = db
+        .query_one(
+            "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 LIMIT 1",
+            &[&app],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let terminated: bool = db
+        .query_one("SELECT pg_terminate_backend($1)", &[&killed_pid])
+        .await
+        .unwrap()
+        .get(0);
+    assert!(terminated, "expected backend {killed_pid} to be terminated");
+
+    // Wait briefly for the backend to disappear from pg_stat_activity.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db
+        .query_one(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid=$1",
+            &[&killed_pid],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0)
+        != 0
+    {
+        assert!(Instant::now() < deadline, "killed backend did not exit");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Pool may surface at most one error on the already-dead socket before recycling,
+    // then must recover cleanly on a new backend PID.
+    let mut recovered = false;
+    for _ in 0..3 {
+        if gate.decide(&meta(ip, user), true).await.action == ThreatAction::Allow {
+            recovered = true;
+            break;
+        }
+    }
+    assert!(recovered, "check pool failed to recover after backend kill");
+    let new_pid: i32 = db
+        .query_one(
+            "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 LIMIT 1",
+            &[&app],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    forget(&db, ip, user).await;
+    assert_ne!(
+        new_pid, killed_pid,
+        "pool must establish a fresh backend after termination"
+    );
+}
+
 #[tokio::test]
 async fn reserved_record_pool_escalates_while_check_pool_is_saturated() {
     let _s = SERIAL.lock().await;
@@ -569,6 +755,62 @@ async fn oversized_username_still_escalates_ip_key() {
     assert!(
         counted.contains(&format!("ip:{ip}")),
         "ip key not escalated: {counted:?}"
+    );
+    // bounded_name hashes >255-byte usernames so the bounded user: key also succeeds.
+    assert!(
+        counted.iter().any(|k| k.starts_with("user:")),
+        "bounded user key should also escalate: {counted:?}"
+    );
+}
+
+/// #388 item 3b: explicitly assert that when the `user:` key actually FAILS in
+/// PostgreSQL (NUL byte rejected by TEXT parameter), `ip:` STILL escalates and
+/// no `user:` / `ip_user:` row was persisted.
+#[tokio::test]
+async fn failing_user_key_does_not_roll_back_ip_escalation() {
+    let _s = SERIAL.lock().await;
+    let dsn = dsn();
+    let db = connect(&dsn).await;
+    let ip = "198.18.36.42";
+    let bad_user = "nul\0fail@example.test";
+    db.execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key = $1",
+        &[&format!("ip:{ip}")],
+    )
+    .await
+    .unwrap();
+    let gate = load(
+        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        WorkerPools::from_dsn(&dsn).unwrap(),
+        quiet(),
+    )
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        gate.record(&meta(ip, bad_user), false, 0),
+    )
+    .await
+    .expect("bounded");
+    let rows: Vec<String> = db
+        .query(
+            "SELECT lockout_key FROM auth_lockouts WHERE lockout_key = $1 OR lockout_key LIKE 'user:nul%' OR lockout_key LIKE $2 ORDER BY lockout_key",
+            &[&format!("ip:{ip}"), &format!("ip_user:{ip}:%")],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    db.execute(
+        "DELETE FROM auth_lockouts WHERE lockout_key = $1",
+        &[&format!("ip:{ip}")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![format!("ip:{ip}")],
+        "user: and ip_user: keys must have failed while ip: escalated: {rows:?}"
     );
 }
 

@@ -11,9 +11,11 @@ resolved user predicate. No row or empty placeholder is cold; disabled, corrupt,
 wrong-user and invalid numeric models skip scoring. A `Batch` belongs to one
 connection, serializes recipient fanout, holds models for 50 scored deliveries,
 and releases on drop, including listener cancellation. Per-call mode does not
-update batch gauges. Go's process gauge defects remain: cache hits are never
-reported to the store, and dropping several models decrements the model gauge
-only once (bytes release completely). `process_stats` is shared by the gateway
+update batch gauges. Cache hits increment `Stats.hits` and batch release
+decrements `resident_models` by the exact count of released models (#322;
+frozen Go left global hits at 0 and decremented resident_models by 1).
+Duplicate header continuation lines no longer mutate the first retained header
+(#320). `process_stats` is shared by the gateway
 composition root between its two inbound listeners and the HTTP spam dashboard;
 tests can supply independent stats with `Store::with_stats`.
 

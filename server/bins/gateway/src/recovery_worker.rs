@@ -423,14 +423,7 @@ impl S3Store {
             .or_else(|| headers.get("Last-Modified"))
             .map(String::as_str)
             .unwrap_or_default();
-        let valid = [
-            "%a, %-d %b %Y %H:%M:%S GMT",
-            "%a, %e %b %Y %H:%M:%S GMT",
-            "%a, %e %b %y %H:%M:%S GMT",
-        ]
-        .iter()
-        .any(|format| chrono::NaiveDateTime::parse_from_str(modified, format).is_ok());
-        if !valid {
+        if !valid_s3_object_date(modified) {
             return Err(format!("Last-Modified time format is invalid, failed with unable to parse {modified} in any of the input formats: [Mon, 2 Jan 2006 15:04:05 GMT Mon, _2 Jan 2006 15:04:05 GMT Mon, _2 Jan 06 15:04:05 GMT]"));
         }
         Ok(response.to_vec())
@@ -2248,7 +2241,7 @@ impl S3Store {
             .get_object_stream(key)
             .await
             .map_err(|e| e.to_string())?;
-        if response.status_code != 200 {
+        if !matches!(response.status_code, 200 | 206) {
             return Err(format!("S3 get returned HTTP {}", response.status_code));
         }
         let mut bytes = Vec::with_capacity(length.min(4 << 20));
@@ -2318,6 +2311,38 @@ impl S3Store {
         use crate::recovery_worker::ObjectStore as _;
         self.put(key, bytes, "application/octet-stream").await
     }
+}
+
+/// MinIO's three Go `time.Parse` layouts for S3 `Last-Modified`: variable/space-padded
+/// day, two/four digit year, optional fractional seconds (`.` or `,`), and literal `GMT`
+/// (with weekday tolerance matching Go `time.Parse`, #320).
+pub(crate) fn valid_s3_object_date(value: &str) -> bool {
+    let parts: Vec<_> = value.split(' ').filter(|s| !s.is_empty()).collect();
+    if parts.len() != 6
+        || parts[5] != "GMT"
+        || parts[0].len() != 4
+        || !parts[0].ends_with(',')
+        || !(1..=2).contains(&parts[1].len())
+        || !parts[1].bytes().all(|b| b.is_ascii_digit())
+        || !matches!(parts[3].len(), 2 | 4)
+        || !parts[3].bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(day) = parts[1].parse::<u32>() else {
+        return false;
+    };
+    let Ok(mut year) = parts[3].parse::<u32>() else {
+        return false;
+    };
+    if parts[3].len() == 2 {
+        year += if year >= 69 { 1900 } else { 2000 };
+    }
+    let canonical = format!(
+        "{} {day:02} {} {year:04} {} GMT",
+        parts[0], parts[2], parts[4]
+    );
+    setjoin_mime::parse_http_time(canonical.as_bytes()).is_some()
 }
 
 /// One key of a bucket listing: the key and its `LastModified` (`None` when the
@@ -3588,5 +3613,103 @@ mod tests {
             }
             other => panic!("expected WormLocked403 with observed retain_until, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn valid_s3_object_date_accepts_legacy_and_fractional_dates() {
+        for ok in [
+            "Mon, 02 Nov 2026 00:00:00 GMT",
+            "Mon, 2 Nov 2026 00:00:00 GMT",
+            "Mon,  2 Nov 2026 00:00:00 GMT",
+            "Tue, 2 Nov 26 0:00:00,123 GMT",
+            "Tue,  2 Nov 26 15:04:05.999999 GMT",
+            "Fri, 31 Dec 99 23:59:59 GMT",
+        ] {
+            assert!(super::valid_s3_object_date(ok), "should accept {ok}");
+        }
+        for bad in [
+            "",
+            "invalid",
+            "Mon, 02 Nov 2026 00:00:00 UTC",
+            "Mon, 32 Nov 2026 00:00:00 GMT",
+            "Mon, 02 Nov 2026 25:00:00 GMT",
+        ] {
+            assert!(!super::valid_s3_object_date(bad), "should reject {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_prefix_accepts_http_206_and_smtp_raw_accepts_legacy_dates() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        use hyper::{body::Incoming, service::service_fn, Request, Response};
+        use hyper_util::rt::TokioIo;
+
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _server = AbortOnDrop(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let resp = if path.ends_with("/partial") {
+                            Response::builder()
+                                .status(206)
+                                .header("Content-Range", "bytes 0-9/10")
+                                .header("Last-Modified", "Mon, 02 Nov 2026 00:00:00 GMT")
+                                .body(Full::new(Bytes::from_static(b"0123456789")))
+                                .unwrap()
+                        } else if path.ends_with("/legacy-date") {
+                            Response::builder()
+                                .status(200)
+                                .header("Last-Modified", "Tue, 2 Nov 26 0:00:00,123 GMT")
+                                .body(Full::new(Bytes::from_static(b"From: a@b.test\r\n\r\nhi")))
+                                .unwrap()
+                        } else if path.ends_with("/bad-date") {
+                            Response::builder()
+                                .status(200)
+                                .header("Last-Modified", "not-a-date")
+                                .body(Full::new(Bytes::from_static(b"body")))
+                                .unwrap()
+                        } else {
+                            Response::builder()
+                                .status(204)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap()
+                        };
+                        Ok::<_, std::convert::Infallible>(resp)
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        }));
+
+        let store = S3Store::new(&format!("http://{addr}"), "mailblobs", "ak", "sk").unwrap();
+        *store.region.lock().await = Some("us-east-1".into());
+
+        // #320 item 3: read_prefix accepts 206 and truncates to requested prefix length.
+        let prefix = store.read_prefix("partial", 5).await.expect("206 accepted");
+        assert_eq!(prefix, b"01234");
+        assert!(store.read_prefix("other", 5).await.is_err());
+
+        // #320 item 4: smtp_raw accepts legacy 2-digit year + fractional Last-Modified.
+        let raw = store
+            .smtp_raw("legacy-date")
+            .await
+            .expect("legacy fractional date accepted");
+        assert_eq!(raw, b"From: a@b.test\r\n\r\nhi");
+        assert!(store.smtp_raw("bad-date").await.is_err());
     }
 }

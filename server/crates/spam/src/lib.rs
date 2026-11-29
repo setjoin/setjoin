@@ -103,7 +103,9 @@ impl Batch {
         if self.calls >= 50 {
             self.reset();
         }
-        if !self.models.contains_key(&user) {
+        if self.models.contains_key(&user) {
+            self.store.stats.hits.fetch_add(1, Ordering::Relaxed);
+        } else {
             let model = self.store.load(user).await?;
             self.models.insert(user, model);
             self.store.stats.loads.fetch_add(1, Ordering::Relaxed);
@@ -115,8 +117,6 @@ impl Batch {
                 .stats
                 .resident_bytes
                 .fetch_add(RESIDENT_BYTES, Ordering::Relaxed);
-        } else {
-            self.store.stats.hits.fetch_add(1, Ordering::Relaxed);
         }
         self.calls += 1;
         Ok(self.models[&user].score(raw))
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(mid.loads, 3);
         assert_eq!(
             mid.hits, 2,
-            "#325: batch hits gauge must increment on reuse"
+            "#322/#325: batch hits gauge must increment on reuse"
         );
         assert_eq!(mid.resident_models, 3);
         assert_eq!(mid.resident_bytes, 3 * RESIDENT_BYTES);
@@ -198,7 +198,7 @@ mod tests {
         assert_eq!(after.hits, 2);
         assert_eq!(
             after.resident_models, 0,
-            "#325: dropping 3 models must decrement resident_models by 3"
+            "#322/#325: dropping 3 models must decrement resident_models by 3"
         );
         assert_eq!(after.resident_bytes, 0);
     }

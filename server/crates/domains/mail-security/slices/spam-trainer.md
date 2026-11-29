@@ -44,8 +44,9 @@ Each save is exactly Go's one autocommit statement: a warm CAS UPDATE on
 conflict arm can only replace an empty enabled placeholder. Reset, disable and
 competing-save races refuse persistence; errors and uncertain outcomes never
 log success or requeue the batch. There is no new reducer, audit or notify.
-Go's `sample_count` counts saved batches (101 messages / two ticks yields 2),
-including a fetched message with no features; this is preserved for parity.
+`sample_count` counts trained messages per saved batch (101 messages across two
+ticks yields 101; #320, divergence `D-320-1`), and continuation lines of an
+ignored duplicate header do not mutate the first retained header (#320, `D-320-2`).
 
 `bins/gateway/tests/spam_trainer_recorded.rs` replays 27 immutable frozen-Go
 seed/tick cases: complete model blobs, row counters/flags and independently

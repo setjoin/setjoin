@@ -3,8 +3,10 @@
 Thin HTTP process over the F21 `setjoin-identity` crate and shared authz key
 custody. `Config::from_env` reads SETJOIN_CONFIG YAML then environment overrides.
 DB_DSN is the request pool; no worker/direct credentials are substituted.
-DB_WORKER_DSN (YAML db.worker_dsn), defaulting to DB_DSN, is used only for
-cross-tenant revocation reconciliation. Startup
+DB_WORKER_DSN (YAML db.worker_dsn), defaulting to DB_DSN, backs cross-tenant
+revocation reconciliation and the Threat Gate's bounded worker pools
+(`WorkerPools::from_dsns`, `check` = 8 / `record` = 2); startup refuses to
+boot if the worker credential lacks lockout/spray privileges (`bins/auth/src/main.rs`). Startup
 checks the embedded schema version and loads the existing encrypted signing key
 snapshot. JWT_SIGNING_ALG selects ES256 or defaults to SM2 for `smx` (and
 `hybrid` with an SM2 key) and HS256 otherwise; `hybrid` with an SM2 key signs

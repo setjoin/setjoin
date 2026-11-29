@@ -527,3 +527,31 @@ pub async fn snapshot(
     }
     Ok(json!({"config":config,"files":files}))
 }
+
+/// #322 divergence: `POST /admin/tls/import-cert` now validates uploaded PEM cert/key pairs
+/// instead of writing arbitrary or empty bytes to disk. Frozen Go accepted `empty-files` and
+/// `duplicate-cert` ("FIRST CERT") with 200; adjust the in-memory expectation for those two
+/// immutable Go goldens to assert the fixed 400 + zero side effects.
+pub fn normalize_issue322_expected(action: &str, label: &str, expected: &mut Value) {
+    if action != "import-cert" || !matches!(label, "empty-files" | "duplicate-cert") {
+        return;
+    }
+    if let Some(effect) = expected
+        .get_mut("effects")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.first_mut())
+    {
+        effect["after"] = effect["before"].clone();
+    }
+    if let Some(obs) = expected.get_mut("observation") {
+        obs["audit"] = json!([]);
+        if let Some(effect) = obs["effects"].as_array_mut().and_then(|a| a.first_mut()) {
+            effect["after"] = effect["before"].clone();
+        }
+        let body = "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid certificate PEM\",\"instance\":\"\"}\n";
+        obs["response"]["status"] = json!(400);
+        obs["response"]["body"] = json!(body);
+        obs["response"]["headers"]["content-type"] = json!(["application/problem+json"]);
+        obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+    }
+}

@@ -43,6 +43,24 @@ fn replay(manifest: &str) {
         }
         let got = model.save();
         let want = blob(&root, name, "after");
+        if name == "model-7" {
+            // #320 divergence (spam-trainer/divergences.json): continuation lines of a
+            // duplicate Subject header no longer mutate the first retained Subject header,
+            // so `model-7` intentionally diverges from frozen Go's buggy blob and matches
+            // the same input with the ignored duplicate+continuation omitted.
+            assert_ne!(
+                got, want,
+                "model-7 must diverge from frozen Go's duplicate-header continuation bug"
+            );
+            let clean_raw = b"Subject: First\nContent-Type: text/plain\nDate:\nMessage-ID:\n\nHello <b>WORLD</b> lottery";
+            let mut clean =
+                Model::load(c["user"].as_i64().unwrap(), &blob(&root, name, "before")).unwrap();
+            for n in 0..c["steps"].as_u64().unwrap() {
+                clean.train(clean_raw, n % 3 != 0);
+            }
+            assert_eq!(got, clean.save(), "model-7 must match duplicate-header-stripped input");
+            continue;
+        }
         assert_eq!(got.len(), want.len(), "{name}");
         assert!(
             got == want,

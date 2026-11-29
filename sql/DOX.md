@@ -1697,9 +1697,10 @@ case as well as sequential deduplication. This composes existing authority, with
 
 ### Rust Drive content-view audit transaction (#275)
 
-`rust_drive_audit_view` preserves frozen Go's post-admission transaction:
-query the actor/space/version view in the preceding 15 minutes, then append via
-`drive_access_audit` only when absent. The gateway supplies an authenticated
+`drive_access_audit_view` (in `sql/reducers/drive_access_audit.sql`, consolidated
+from retired `rust_drive_audit_view` in #144 / V305) preserves the post-admission
+transaction: query the actor/space/version view in the preceding 15 minutes, then
+append via `drive_access_audit` only when absent. The gateway supplies an authenticated
 actor and admitted metadata; the reducer also checks the current-user GUC.
 There is no new uniqueness lock, state bump or notification. The public
 pgTAP contract is `tests/rust_drive_audit_view.pg`; recorded HTTP repeats
@@ -1707,15 +1708,16 @@ compare the full audit chain and absence of unrelated writes.
 
 ### Rust Drive statement snapshots (#275)
 
-`rust_drive_content_meta` preserves Go's metadata admission and subsequent
+`rust_drive_content_meta` preserves metadata admission and subsequent
 manifest SELECT as separate statements in one user-scoped transaction.
 VOLATILE is required: a membership revocation committed between them changes
 manifest RLS visibility. The admitted metadata still drives the later view
-audit, as Go does. `drive_b_recorded::content_revoked` compares the empty,
+audit. `drive_b_recorded::content_revoked` compares the empty,
 truncated stream, retained audit and absence of storage I/O against frozen Go.
-`rust_drive_restore_version` similarly wraps the canonical restore and fresh
-source-manifest read; any read failure rolls the whole save back. The public
-app-role contracts are `tests/rust_drive_transfer_snapshots.pg`.
+`drive_file_restore_version_with_manifest` (in `sql/reducers/drive_file_restore_version.sql`,
+consolidated from retired `rust_drive_restore_version` in #144 / V305) wraps the
+canonical restore and fresh source-manifest read; any read failure rolls the whole
+save back. The public app-role contracts are `tests/rust_drive_transfer_snapshots.pg`.
 
 ### Rust admin role transactions (#278)
 

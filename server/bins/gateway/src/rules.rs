@@ -363,8 +363,9 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                     };
                     if *r.method() == Method::POST && external_path.as_str().ends_with("/test") {
                         return match setjoin_rules::admin_test(&tx, &proof, target).await {
-                            Ok(false) => crate::mailboxes::bare(404, "rule not found", &c, &id),
-                            _ => crate::mailboxes::bare(500, "database error", &c, &id),
+                            Ok(Some(body)) => reply(body, 200, &c, &id),
+                            Ok(None) => crate::mailboxes::bare(404, "rule not found", &c, &id),
+                            Err(_) => crate::mailboxes::bare(500, "database error", &c, &id),
                         };
                     }
                     if *r.method() == Method::DELETE {

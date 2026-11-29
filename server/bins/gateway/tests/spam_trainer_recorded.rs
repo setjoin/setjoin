@@ -376,7 +376,17 @@ async fn frozen_go_spam_trainer_seed_plus_one_tick() -> Result<(), BoxError> {
             if recording {
                 setjoin_conformance::golden::record(&path,&json!({"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;
             } else {
-                let golden:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+                let mut golden:Value=serde_json::from_slice(&std::fs::read(path)?)?;
+                if name == "batch-overflow" {
+                    // #320 divergence (spam-trainer/divergences.json): sample_count now
+                    // counts trained messages (101 across two ticks) instead of batches (2).
+                    assert_eq!(
+                        observation["row"]["sample_count"],
+                        json!(101),
+                        "batch-overflow must count 101 trained messages, not 2 batches"
+                    );
+                    golden["observation"]["row"]["sample_count"] = json!(101);
+                }
                 setjoin_conformance::golden::compare(&golden["observation"],&observation)?;
                 println!("GOLDEN-REPLAY: spam-trainer :: {name}");
             }

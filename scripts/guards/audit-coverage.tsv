@@ -914,6 +914,7 @@ rule_config_create.sql	rule_config_create	MUST	core	lifecycle/authority transiti
 rule_config_delete.sql	rule_config_delete	MUST	core	lifecycle/authority transition (WP3 core class)
 rule_config_template_create.sql	rule_config_template_create	MUST	core	lifecycle/authority transition (WP3 core class)
 rule_config_update.sql	rule_config_update	MUST	core	lifecycle/authority transition (WP3 core class)
+rule_dry_run.sql	rule_dry_run	READ_ONLY	-	pure read path (guard re-derives no DML)
 rules_apply_retroactive.sql	rules_apply_retroactive	EXEMPT	-	user-content mutation outside the frozen WP3 MUST classes; ownership-scoped, not an authority transition
 scheduled_actions_dispatch.sql	run_scheduled_action	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_device_checkin.sql	rust_device_checkin	EXEMPT	-	device telemetry and heartbeat; frozen Go writes no admin audit or notification
@@ -972,9 +973,9 @@ rust_compliance_retention_update.sql	rust_compliance_retention_update	MUST	core	
 rust_compliance_search_complete.sql	rust_compliance_search_complete	EXEMPT	-	async eDiscovery search worker completion mechanics; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_contacts_import_remove.sql	rust_contacts_import_remove	EXEMPT	-	user-content mutation outside the frozen WP3 MUST classes; ownership-scoped, not an authority transition
 rust_contacts_import_write.sql	rust_contacts_import_write	EXEMPT	-	user-content mutation outside the frozen WP3 MUST classes; ownership-scoped, not an authority transition
-rust_drive_audit_view.sql	rust_drive_audit_view	EXEMPT	-	write-by-delegation front door calling drive_access_audit (EXEMPT)
+drive_access_audit.sql	drive_access_audit_view	EXEMPT	-	write-by-delegation canonical front door calling drive_access_audit (EXEMPT, #144)
 rust_drive_content_meta.sql	rust_drive_content_meta	READ_ONLY	-	pure read path (guard re-derives no DML)
-rust_drive_restore_version.sql	rust_drive_restore_version	EXEMPT	-	write-by-delegation front door calling drive_file_restore_version (user-content version restore)
+drive_file_restore_version.sql	drive_file_restore_version_with_manifest	EXEMPT	-	write-by-delegation canonical front door calling drive_file_restore_version (user-content version restore, #144)
 rust_guest_invite.sql	rust_guest_approval_decide	EXEMPT	-	callee-backed wrapper delegating to guest_invite_approval_decide and rust_guest_invite_prepare (MUST/core, audited there)
 rust_guest_invite.sql	rust_guest_invite	EXEMPT	-	callee-backed wrapper delegating to provision_account, guest_profile_apply, and guest_invite_create (MUST/core, audited there)
 rust_guest_invite_accept.sql	rust_guest_invite_accept_finish	MUST	core	lifecycle/authority transition (WP3 core class)

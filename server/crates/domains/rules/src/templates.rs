@@ -35,12 +35,16 @@ fn item(r: &Row, detail: bool) -> Result<String, StatementFailure> {
         String::new()
     };
     let id: i64 = r.try_get(0).map_err(|_| invalid())?;
+    let desc = r
+        .try_get::<_, Option<String>>(2)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
     Ok(format!(
         "{{\"actions\":{},\"category\":{},\"conditions\":{},\"description\":{}{enabled},\"id\":{id},\"isSystem\":{},\"name\":{},\"parameters\":{},\"sortOrder\":{}}}",
         raw(r.try_get(5).map_err(|_| invalid())?),
         s(r.try_get(3).map_err(|_| invalid())?),
         raw(r.try_get(4).map_err(|_| invalid())?),
-        s(r.try_get(2).map_err(|_| invalid())?),
+        s(&desc),
         r.try_get::<_, bool>(7).map_err(|_| invalid())?,
         s(r.try_get(1).map_err(|_| invalid())?),
         raw(r.try_get(6).map_err(|_| invalid())?),
@@ -66,7 +70,7 @@ pub async fn list(
     Ok(done(format!(
         "[{}]",
         rows.iter()
-            .map_while(|r| item(r, false).ok())
+            .filter_map(|r| item(r, false).ok())
             .collect::<Vec<_>>()
             .join(",")
     )))
@@ -141,9 +145,10 @@ pub async fn create(
     t: &super::input::Template,
     op: [u8; 16],
 ) -> CommandOutcome<String, StatementFailure> {
+    let enabled = t.enabled.unwrap_or(true);
     let sort = t.sort.unwrap_or(0);
     let digest = format!(
-        "{}:{:?}:{}:{:?}:{:?}:{:?}:{sort}",
+        "{}:{:?}:{}:{:?}:{:?}:{:?}:{enabled}:{sort}",
         t.name, t.description, t.category, t.conditions.0, t.actions.0, t.parameters.0
     );
     let envelope = user_envelope(user, op, "template.create", &digest);
@@ -160,6 +165,7 @@ pub async fn create(
                 &t.conditions.0,
                 &t.actions.0,
                 &t.parameters.0,
+                &enabled,
                 &sort,
             ],
             Some(ReceiptCommand {
