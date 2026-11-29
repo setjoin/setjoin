@@ -122,7 +122,10 @@ pub fn finish(text: String) -> String {
 fn case_json(r: &Row) -> Result<String, StatementFailure> {
     let id: i64 = r.try_get(0).map_err(|_| invalid())?;
     let name: String = r.try_get(1).map_err(|_| invalid())?;
-    let description: String = r.try_get(2).map_err(|_| invalid())?;
+    let description: String = r
+        .try_get::<_, Option<String>>(2)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
     let status: String = r.try_get(3).map_err(|_| invalid())?;
     let user: i64 = r.try_get(4).map_err(|_| invalid())?;
     let closed: Option<String> = r.try_get(5).map_err(|_| invalid())?;
@@ -366,8 +369,14 @@ pub async fn get_search(
     let r = rows.first().ok_or_else(invalid)?;
     let id: i64 = r.try_get(0).map_err(|_| invalid())?;
     let name: String = r.try_get(1).map_err(|_| invalid())?;
-    let keywords: String = r.try_get(2).map_err(|_| invalid())?;
-    let kql: String = r.try_get(3).map_err(|_| invalid())?;
+    let keywords: String = r
+        .try_get::<_, Option<String>>(2)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
+    let kql: String = r
+        .try_get::<_, Option<String>>(3)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
     if !kql.is_empty() {
         kql::parse(&kql).map_err(|error| StatementFailure {
             sqlstate: None,
@@ -376,9 +385,18 @@ pub async fn get_search(
         })?;
     }
 
-    let from: String = r.try_get(4).map_err(|_| invalid())?;
-    let date_from: String = r.try_get(5).map_err(|_| invalid())?;
-    let date_to: String = r.try_get(6).map_err(|_| invalid())?;
+    let from: String = r
+        .try_get::<_, Option<String>>(4)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
+    let date_from: String = r
+        .try_get::<_, Option<String>>(5)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
+    let date_to: String = r
+        .try_get::<_, Option<String>>(6)
+        .map_err(|_| invalid())?
+        .unwrap_or_default();
     let query: String = r.try_get(7).map_err(|_| invalid())?;
     let status: String = r.try_get(8).map_err(|_| invalid())?;
     let count: Option<i32> = r.try_get(9).map_err(|_| invalid())?;

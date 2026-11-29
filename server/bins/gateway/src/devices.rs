@@ -579,10 +579,23 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                     Ok(body) => reply(200, body),
                     Err(_) => problem(500, "database error"),
                 },
-                Action::MdmDevices => match mdm::list_devices(&factory, &proof, scope).await {
-                    Ok(body) => reply(200, body),
-                    Err(_) => problem(500, "failed to list devices"),
-                },
+                Action::MdmDevices => {
+                    let status = query(r.uri(), "status").unwrap_or_default();
+                    let platform = query(r.uri(), "platform").unwrap_or_default();
+                    let user_id = match query(r.uri(), "user_id") {
+                        Some(raw) if !raw.is_empty() => match raw.parse::<i64>() {
+                            Ok(n) if n > 0 => n,
+                            _ => return problem(400, "invalid user_id"),
+                        },
+                        _ => 0,
+                    };
+                    match mdm::list_devices(&factory, &proof, scope, &status, &platform, user_id)
+                        .await
+                    {
+                        Ok(body) => reply(200, body),
+                        Err(_) => problem(500, "failed to list devices"),
+                    }
+                }
                 Action::MdmDevice => {
                     let Some(device) = parse_uuid(&segment(&path, 5)) else {
                         return problem(400, "invalid device_id");
@@ -797,7 +810,7 @@ impl<K: KeySource + 'static> Intercept for DevicesRoute<K> {
                             .unwrap_or_default(),
                         None => String::new(),
                     };
-                    match lockdown::transition(&factory, &user, device, to, &reason, operation)
+                    match lockdown::transition_admin(&factory, &proof, device, to, &reason, operation)
                         .await
                     {
                         CommandOutcome::Committed(()) => reply(

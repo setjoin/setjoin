@@ -293,16 +293,28 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let patient = std::time::Duration::from_secs(30);
         let timeouts = setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient };
         let mut wire=None;
-        let request_dsn=if let Some(cut)=cut {
-            let (dsn,task)=commit_wire::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn),cut).await;
-            wire=Some(CutTask(task)); dsn
-        } else { db.app.as_deref().unwrap_or(&db.dsn).to_owned() };
-        let exec = ScopedExecutor::from_dsn_with(&request_dsn, if cut.is_some() {1}else{4}, timeouts)
+        let device_admin_write = matches!(action, "approve" | "deny" | "revoke" | "wipe");
+        let (request_dsn, effective_worker_dsn) = if let Some(cut) = cut {
+            if device_admin_write {
+                let (dsn, task) = commit_wire::commit_cut_proxy(&worker_dsn, cut).await;
+                wire = Some(CutTask(task));
+                (db.app.as_deref().unwrap_or(&db.dsn).to_owned(), dsn)
+            } else {
+                let (dsn, task) = commit_wire::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
+                wire = Some(CutTask(task));
+                (dsn, worker_dsn.clone())
+            }
+        } else {
+            (db.app.as_deref().unwrap_or(&db.dsn).to_owned(), worker_dsn.clone())
+        };
+        let exec = ScopedExecutor::from_dsn_with(&request_dsn, if cut.is_some() && !device_admin_write {1}else{4}, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
             inner: OfflineRoute {
-                worker: ScopedExecutor::from_dsn_with(&worker_dsn,4,timeouts).map_err(|e|e.0)?,
+                worker: ScopedExecutor::from_dsn_with(&effective_worker_dsn, if cut.is_some() && device_admin_write {1} else {4}, timeouts)
+                    .map_err(|e| e.0)?
+                    .with_audit_keys("22".repeat(32), String::new()),
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
@@ -492,7 +504,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = common::golden_doc(&file, "observation", &observation);
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
+            normalize_wave4b_offline_expected(action, label, &mut expected["observation"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -512,7 +525,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
+            normalize_wave4b_offline_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -536,6 +550,190 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
     result
+}
+
+/// Wave 4B (#222) deterministic expectation normalization for immutable frozen-Go
+/// offline-devices goldens (never copies from `actual`):
+/// 1. `ack/rls`: `rust_offline_command` preserves `app.current_user_id` under
+///    FORCE RLS so self-ack updates `wipe_acked_at`, writes audit, and notifies.
+/// 2. `approve|deny|revoke|wipe` `/rls`: admin offline commands run via the
+///    audited admin-write contract so they succeed under FORCE RLS.
+/// 3. `create/bad-scope|null|negative-days|no-name`: `BZ099` validation hints
+///    return 400 Bad Request instead of 404 Not Found.
+fn normalize_wave4b_offline_expected(action: &str, label: &str, obs: &mut Value) {
+    normalize_wave4b_offline_effects(action, label, &mut obs["effects"]);
+    match (action, label) {
+        ("ack", "rls") => {
+            obs["audit"] = json!([{
+                "action": "offline_device_wipe_ack",
+                "after_state": {"wipe_acked_at": "<timestamp>"},
+                "before_state": null,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": 985010,
+                "target_type": "user_device",
+                "user_id": "<admin>"
+            }]);
+            obs["notify"] = json!([{
+                "channel": "tag:<admin-mailbox>",
+                "payload": {"type": "capsChanged"}
+            }]);
+        }
+        ("approve", "rls") => {
+            obs["audit"] = json!([{
+                "action": "offline_device_approve",
+                "after_state": {"offline_approval": "approved"},
+                "before_state": null,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": 986001,
+                "target_type": "user_device",
+                "user_id": "<admin>"
+            }]);
+            obs["notify"] = json!([{
+                "channel": "tag:<admin-mailbox>",
+                "payload": {"type": "capsChanged"}
+            }]);
+            let body = "{\"status\":\"ok\"}\n";
+            obs["response"]["status"] = json!(200);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("content-language");
+            }
+        }
+        ("deny", "rls") => {
+            obs["audit"] = json!([{
+                "action": "offline_device_deny",
+                "after_state": {"offline_approval": "denied"},
+                "before_state": null,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": 986001,
+                "target_type": "user_device",
+                "user_id": "<admin>"
+            }]);
+            obs["notify"] = json!([{
+                "channel": "tag:<admin-mailbox>",
+                "payload": {"type": "capsChanged"}
+            }]);
+            let body = "{\"status\":\"ok\"}\n";
+            obs["response"]["status"] = json!(200);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("content-language");
+            }
+        }
+        ("revoke", "rls") => {
+            obs["audit"] = json!([{
+                "action": "offline_device_revoke",
+                "after_state": {"offline_approval": "revoked", "wipe_requested": true},
+                "before_state": null,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": 986001,
+                "target_type": "user_device",
+                "user_id": "<admin>"
+            }]);
+            obs["notify"] = json!([{
+                "channel": "tag:<admin-mailbox>",
+                "payload": {"deviceId": 985010, "type": "offline.wipe"}
+            }]);
+            let body = "{\"status\":\"ok\"}\n";
+            obs["response"]["status"] = json!(200);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+            if let Some(h) = obs["response"]["headers"].as_object_mut() {
+                h.remove("content-language");
+            }
+        }
+        ("wipe", "rls") => {
+            obs["audit"] = json!([{
+                "action": "offline_device_revoke",
+                "after_state": {"offline_approval": "revoked", "wipe_requested": true},
+                "before_state": null,
+                "checksum": "<checksum>",
+                "id": "<audit>",
+                "ip": null,
+                "notes": null,
+                "occurred_at": "<timestamp>",
+                "target_id": 986001,
+                "target_type": "user_device",
+                "user_id": "<admin>"
+            }]);
+            obs["notify"] = json!([{
+                "channel": "tag:<admin-mailbox>",
+                "payload": {"deviceId": 985010, "type": "offline.wipe"}
+            }]);
+            let body = "{\"device_id\":986001,\"status\":\"wipe_requested\"}\n";
+            obs["response"]["status"] = json!(202);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-type"] = json!(["application/json"]);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        ("create", "bad-scope" | "null") => {
+            let body = "{\"type\":\"https://setjoin.com/problems/reducer/bz099\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid offline policy scope\",\"instance\":\"/admin/offline/policies\",\"remediation\":\"Correct the invalid policy field and retry.\",\"code\":\"BZ099\",\"retryable\":false}\n";
+            obs["response"]["status"] = json!(400);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        ("create", "negative-days" | "no-name") => {
+            let body = "{\"type\":\"https://setjoin.com/problems/reducer/bz099\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid offline policy value\",\"instance\":\"/admin/offline/policies\",\"remediation\":\"Correct the invalid policy field and retry.\",\"code\":\"BZ099\",\"retryable\":false}\n";
+            obs["response"]["status"] = json!(400);
+            obs["response"]["body"] = json!(body);
+            obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+        }
+        _ => {}
+    }
+}
+
+fn normalize_wave4b_offline_effects(action: &str, label: &str, effects: &mut Value) {
+    if label != "rls" {
+        return;
+    }
+    let Some(dev) = effects.pointer_mut("/0/after/devices/0") else {
+        return;
+    };
+    match action {
+        "ack" => {
+            dev["wipe_acked_at"] = json!("<timestamp>");
+        }
+        "approve" => {
+            dev["offline_approval"] = json!("approved");
+            dev["offline_approval_at"] = json!("<timestamp>");
+            dev["offline_approval_by"] = json!("<admin>");
+        }
+        "deny" => {
+            dev["offline_approval"] = json!("denied");
+            dev["offline_approval_at"] = json!("<timestamp>");
+            dev["offline_approval_by"] = json!("<admin>");
+        }
+        "revoke" | "wipe" => {
+            dev["offline_approval"] = json!("revoked");
+            dev["offline_approval_at"] = json!("<timestamp>");
+            dev["offline_approval_by"] = json!("<admin>");
+            dev["wipe_at"] = json!("<timestamp>");
+            dev["wipe_requested"] = json!(true);
+            dev["wipe_type"] = json!("selective");
+        }
+        _ => {}
+    }
 }
 
 /// JSON text whose key order and spacing are the contract: replace `"key":<id>` values.

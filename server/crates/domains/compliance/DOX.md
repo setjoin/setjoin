@@ -31,10 +31,9 @@ request-selected credential or SET ROLE. Cases use the request credential.
 ## eDiscovery case reads
 
 List and detail preserve Go struct field order, HTML escaping, RFC3339 seconds,
-optional closed/description fields and search counts. A NULL description makes
-ListCases return 500 (pgx retains the scan error in Rows.Err); GetCase returns
-404. Detail's child-search query is best-effort. These are parity behaviors,
-not accepted divergences. Case listing ignores query input.
+optional closed/description fields and search counts. NULL `description` values
+are decoded as `Option<String>` and omitted from JSON (200, #218). Detail's
+child-search query is best-effort. Case listing ignores query input.
 
 ## eDiscovery case writes and message holds
 
@@ -42,56 +41,53 @@ CreateCase, UpdateCase, DeleteCase and AssociateSearch are each Go's single
 statement, with no audit/state/notify. Rust binds the verified actor in its
 statement and uses the foundation receipt transaction. CloseCase calls
 `rust_compliance_case_close`; hold/release call `rust_compliance_message_hold`
-on the explicit worker credential. Those reducers combine the data and audit
-that Go commits separately, preserving Go's best-effort audit behavior. Hold
-also preserves Go's swallowed UPDATE errors and unconditional audit of empty or
-repeated requests. No JMAP state, journal entry or notification is added.
+on the explicit worker credential. Both reducers commit data and audit atomically
+and propagate UPDATE/audit failures (rolling back and returning 500, #218).
 Unknown commit outcomes return 503 with `X-Operation-ID`, per the foundation rail.
 
 Body decoding uses the gateway's Go-compatible first-value/field-occurrence
 helpers: folded keys, trailing input ignored, string null as a no-op, pointer
 null as a reset, null integer-slice elements as zero. Case edits may target a
-closed case; search association may target a closed case. Go permits both.
+closed case; search association may target a closed case.
 
 ## Search results
 
 `GET /admin/ediscovery/{id}` uses `mail.export` and the worker pool. It renders
 Go's search struct and its nullable results list; content comes only from the
 persisted result binding of a case-bound completed search, capped at 500 rows.
-Absent optional query keys make Go's Scan fail (404), even when the search row
-exists. Stored mailbox IDs follow Go's float64-to-int64 conversion. Child row
-iteration/scan failures retain or skip rows exactly as frozen Go does.
+Absent optional JSONB query keys default cleanly to empty strings (200, #218).
+Stored mailbox IDs follow Go's float64-to-int64 conversion.
 
 ## Search jobs and KQL
 
 SearchStart commits its one INSERT before launching a process-local, bounded
 2-hour worker job. The request's routing decision chooses its writer; there is
 no shared cron/singleton to disable through GO_WORKERS_OFF. Running/failed
-transitions are individual Go statements with creator predicates. Completion
-calls `rust_compliance_search_complete` for count, persisted result replacement
-and complete status atomically. Terms use bound text-array parameters; only
-allowlisted parser operators/columns enter SQL. Go's 4096-character, 32-depth,
-128-term limits and parser/SQL quirks are retained. Error quoting uses generated
-Go 1.26.6 Unicode 15 printable ranges (see the independent Go probe in the corpus).
-Quoted NUL made frozen Go's parser loop without progress; `kql::parse` refuses any NUL
-("query contains a NUL character", a 400 on both routes): owner-approved security fix 2026-11-05, #436.
+transitions are individual statements with creator predicates. Completion calls
+`rust_compliance_search_complete` (joining `mailboxes mb` so KQL `mailbox:`
+predicates work, #218) for count, persisted result replacement and complete
+status atomically. When `keywords` is empty, legacy search omits the FTS clause
+so `fromAddr`-only searches match messages (#218). Terms use bound text-array
+parameters; only allowlisted parser operators/columns enter SQL. Go's 4096-char,
+32-depth, and 128-term limits remain. `kql::parse` rejects NUL (#436), trailing
+`AND`/`OR` operators, and unterminated quoted strings with 400, and negated
+`subject:`/`body:` emit valid `NOT (col @@ plainto_tsquery(...))` SQL (#218).
 
 ## Export
 
 Export requires `mail.export`, an active case and completed persisted coverage
-for every deduplicated positive numeric ID. `rust_compliance_export_authorize`
-commits its mandatory audit before any custody or object byte; audit failure
-returns 500 with no outbound object request. Organization-wide worker reads
-then stream message metadata and signed S3 bytes through a bounded channel.
-Client disconnect cancels pending reads; Go's 2 KiB HTTP buffering boundary and
-successfully copied prefixes on object errors are preserved. HEAD drains object
-reads even though Hyper discards its body. Large JSON/HEAD responses hide the
-known buffer length to preserve Go's framing. Original query bytes survive into
-the custody hash and ID header; audit JSON uses Go's per-byte UTF-8 replacement,
-and malformed/semicolon query pairs are dropped as Go does. Custody hashes use
-the audited SHA-256 crate over the original comma-separated IDs. Invalid numeric
-IDs are ignored by Go, including the empty numeric set; duplicate custody counts
-retain the original request count. PST remains an audited 501 as frozen Go does.
+for every deduplicated positive numeric ID. `ids` must be valid UTF-8
+comma-separated positive integers (1..=500); malformed, non-positive, or
+non-UTF-8 `ids` return 400 `invalid ids`, and duplicate IDs are deduplicated
+preserving order before custody headers, checksum, and audit (#218).
+`rust_compliance_export_authorize` rejects empty IDs and commits its mandatory
+audit before any custody or object byte; audit failure returns 500 with no
+outbound object request. Organization-wide worker reads then stream message
+metadata and signed S3 bytes through a bounded channel (using `blob_object` so
+valid 200 OK blobs without `Last-Modified` export cleanly while 404/read errors
+fail with 500 before headers flush or abort the stream after flush, #218).
+Client disconnect cancels pending reads; HEAD drains object reads. PST remains
+an audited 501.
 
 ## Oracle
 
@@ -130,9 +126,11 @@ raw JSONB order and timestamp shapes.
 Policy create/update/delete call `rust_compliance_chat_policy` on the request
 credential. The worker-owned DEFINER function performs Go's organization-wide
 exposure read, fences the authenticated manage grant in each mutation, and
-contains core audit failures in a savepoint. Preserve the seven-day re-arm,
-`confirm=DESTROY` and Go's no-op pending-policy re-arm quirk. No state bump or
-notification is added. SQL seam: `sql/tests/rust_compliance_chat.pg`.
+contains core audit failures in a savepoint. Preserve the seven-day re-arm and
+`confirm=DESTROY`; updating a pending (`effective_at > now()`) policy includes
+the target policy in its pre-update baseline so no-op updates keep
+`moreDestructive = false` and do not restart its grace window (#220). No state
+bump or notification is added. SQL seam: `sql/tests/rust_compliance_chat.pg`.
 Grace cases preserve deadline change bits and remaining grace hours before
 normalizing timestamps, so an omitted or unnecessary re-arm remains observable.
 
@@ -151,8 +149,9 @@ and best-effort core audit in one request-owned transaction on the explicit work
 credential. Persisted search/read actors come only from auth; DTOs build an
 allowlisted query. Go's Han property comes from `setjoin_contracts::han`. Raw JSONB
 field order and arbitrarily large numeric tokens survive response compaction.
-Date validation retains Go's hour24/minute60 offset acceptance while sending the
-unchanged bound to PostgreSQL (including its subsequent generic500).
+Date validation uses shared `go_time::parse_rfc3339` (`GoTime` preserving
+±24:00..±24:60 UTC offsets across all callers, #220) while sending the
+unchanged bound to PostgreSQL.
 The matcher decodes resource segments and preserves Go StripPrefix's encoded-API
 mount404. The HTTP corpus covers cursors/limits, nonmembers, SOD, decoded paths,
 canonical/optional audit faults and the1001-digit stored-payload regression.
@@ -179,9 +178,9 @@ revocation and zero actors. No worker ownership changes in this slice.
 `retention.rs` and gateway `retention_audit.rs` own the second slice, including
 `/admin/content-search/*`. Qualification lives in
 `tests/conformance/retention-audit/CASES.md` and `tests/retention_audit_recorded.rs`.
-Policy reads preserve Go's nullable-description scan failure and omit empty
-strings. Creation only accepts delete/hold; updates additionally accept the
-schema's archive action. A null patch field is ignored, including retainDays.
+Policy reads decode nullable `description` as `Option<String>` and omit empty
+strings (#219). Creation and updates both accept `delete`, `archive`, and `hold`
+(#219). A null patch field is ignored, including retainDays.
 Verified live authority supplies the domain predicate; global admins may target
 any domain, and domain admins see global policies but cannot mutate them.
 The three `rust_compliance_retention_*` reducers commit Go's returning-row audit
@@ -190,55 +189,49 @@ the ownership predicate. Audit failure rolls the change back. Scoped creation
 uses the authenticated domain, never the requested identity. No extra JMAP state,
 journal or notification is added.
 
-Log retention get/set/prune uses the Mail console and compliance.write gates.
-Frozen Go allows authorized domain-scoped principals on this global surface;
-permission-denial and authorized domain-scope recordings distinguish those cases.
-Missing, non-integer or non-positive settings read as null. Setting replaces all
-four values, treating omitted/null/non-positive values as zero. The four ordered
-upserts run in `rust_compliance_log_retention_set`; table triggers publish four
-`config_changed` events in that transaction. Prune calls Go's existing
-`prune_log_tables`, preserving the WORM audit-table exclusion and returned counts.
-`rust_compliance_log_prune` wraps the existing prune reducer: Go ignores
-Rows.Err, so an execution failure rolls back all pruning yet returns 200 with an
-empty array. This bug is recorded in `log_prune-query-failure.json`, not fixed.
+Log retention get/set/prune uses the Mail console, compliance.write, and
+org-wide-only gates: domain-scoped principals are rejected with an audited 403
+`console.denied` (#219). Missing, non-integer or non-positive settings read as
+null. Setting replaces all four values, treating omitted/null/non-positive values
+as zero. The four ordered upserts run in `rust_compliance_log_retention_set`;
+table triggers publish four `config_changed` events in that transaction. Prune
+calls `prune_log_tables` through `rust_compliance_log_prune`, preserving WORM
+audit-table exclusion and propagating DB errors as 500 (#219).
 
 ### Global audit console
 
 `audit.rs` owns list, CSV, chain verification and audit policy. Reads require
-`audit.read`; CSV and policy writes require `audit.export`. Domain-scoped principals are refused by Go’s central global-only permission
+`audit.read`; CSV and policy writes require `audit.export`. Domain-scoped principals are refused by the central global-only permission
 guard, with a distinct audited reason before handler execution. Policy PUT applies the live header reason
 gate before decoding, always requires its body reason, records the verified actor,
-and preserves Go's best-effort audit in `rust_compliance_audit_policy_set`.
+and commits audit atomically in `rust_compliance_audit_policy_set` (#437).
 Missing header denials commit their own best-effort sensitive-action audit.
 
 List preserves Go struct order, omitted fields, raw JSON image key order and
-nullable empty lists. CSV uses the foundation Go format, ignores filters and stops
-at the first Scan error: pgx closes its iterator even though Go writes continue.
-A newest NULL target_type therefore produces a header-only CSV (a recorded Go
-bug); the rows case also proves formula escaping and multiline output. Chain
-verification calls the existing verifier through a scoped read so trusted audit
-keys apply; the gateway parses optional ID bounds exactly as Go does.
+nullable empty lists; invalid UTF-8 query encoding or malformed `user_id` return
+400 (#219). CSV uses the foundation Go format, renders nullable `target_type` as
+an empty string instead of truncating on scan error (#219), and preserves formula
+escaping and multiline output. Chain verification calls the existing verifier
+through a scoped read so trusted audit keys apply; the gateway parses optional
+ID bounds exactly as Go does.
 
 ### Content search and purge
 
 `content.rs` uses the explicit worker credential after compliance.write and an
-org-wide-only gate. Legacy FTS/from/date/mailbox filters and the existing KQL
-compiler retain Go behavior; KQL replaces the legacy filters. Arguments remain
-bound text-array values, including integer-exact mailbox IDs. The 64 KiB body cap,
-first JSON value, folded keys and null slice elements match Go. A NUL-bearing KQL
-request is a local 400 (#436), as for eDiscovery; no golden claims that shape.
-Go ignores Rows.Err, including date/data binding errors after pgx's statement
-description, and returns empty successful results. Rust preserves that behavior
-for data errors even when its unnamed array plan fails before RowDescription.
+org-wide-only gate. Legacy FTS/from/date/mailbox filters and the KQL compiler
+support `fromAddr`-only searches (omitting FTS when keywords are empty), return
+400 on invalid dates/query data and unclosed/trailing KQL, and emit valid negated
+KQL SQL (#218, #219). Arguments remain bound text-array values, including
+integer-exact mailbox IDs. The 64 KiB body cap, first JSON value, folded keys
+and null slice elements match Go. A NUL-bearing KQL request is a local 400 (#436).
 
-Purge calls the same `content_purge_messages` reducer as Go, through the foundation
-receipt transaction. Actor ID/email come from the verified token. It preserves
-held messages/mailboxes, duplicate/missing counts, audit and rollback on any
-non-hold error, including failures after earlier deletes. Reason length counts
-UTF-8 bytes as Go does. Message/tag rows and counters, both mailboxes' JMAP states,
-journal and mailbox audit are recorded. Go changes tag counters but adds no JMAP
-state bump, journal or notification; Rust adds none. Case/ownership IDs supplied
-in the body never select actor authority.
+Purge calls `content_purge_messages` through the foundation receipt transaction.
+Actor ID/email come from the verified token. It preserves held messages/mailboxes,
+duplicate/missing counts, audit and rollback on any non-hold error, emits JMAP
+`destroyed` journal rows, bumps `mailboxes.jmap_email_state`, and pushes
+`tag:<mailbox>` `state_change` notifications (Wave 2.7 #554). Reason minimum
+length counts Unicode characters (`chars().count() < 10`), not UTF-8 bytes (#219).
+Case/ownership IDs supplied in the body never select actor authority.
 
 ### Retention/audit qualification
 

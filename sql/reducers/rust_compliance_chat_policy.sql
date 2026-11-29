@@ -41,7 +41,7 @@ BEGIN
 
 WITH before_pol AS (
   SELECT applies_to, duration_days FROM chat_retention_policies
-   WHERE enabled AND effective_at <= now()
+   WHERE enabled AND (effective_at <= now() OR id = p_id)
 ), after_pol AS (
   SELECT applies_to, duration_days FROM chat_retention_policies
    WHERE id <> p_id AND enabled AND effective_at <= now()

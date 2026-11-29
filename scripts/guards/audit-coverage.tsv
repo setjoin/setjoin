@@ -918,6 +918,7 @@ rules_apply_retroactive.sql	rules_apply_retroactive	EXEMPT	-	user-content mutati
 scheduled_actions_dispatch.sql	run_scheduled_action	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_device_checkin.sql	rust_device_checkin	EXEMPT	-	device telemetry and heartbeat; frozen Go writes no admin audit or notification
 rust_device_enroll_transition.sql	rust_device_enroll_transition	EXEMPT	-	delegates to device_enroll_transition (MUST/core), which writes the lifecycle audit and notifies on revocation
+rust_device_enroll_transition.sql	rust_device_enroll_transition_admin	EXEMPT	-	callee-backed admin wrapper delegating to rust_device_enroll_transition -> device_enroll_transition (MUST/core)
 rust_device_secret_reseal.sql	rust_device_secret_reseal	EXEMPT	-	credential storage maintenance; re-seals the same device secret without a lifecycle transition or notification
 rust_admin_app_password_revoke.sql	rust_admin_app_password_revoke	MUST	core	lifecycle/authority transition (WP3 core class)
 rust_admin_department_assign_user.sql	rust_admin_department_assign_user	EXEMPT	-	admin directory/department assignment; outside the frozen WP3 MUST classes (frozen Go parity)
@@ -1067,6 +1068,7 @@ rust_mdm_policy_delete.sql	rust_mdm_policy_delete	EXEMPT	-	MDM policy configurat
 rust_mdm_policy_reorder.sql	rust_mdm_policy_reorder	EXEMPT	-	MDM policy priority reorder; outside the frozen WP3 MUST classes (frozen Go parity)
 rust_migration_apply_aux_object.sql	rust_migration_apply_aux_object	EXEMPT	-	upgrade-program mechanics delegating to migration_aux_object_begin/complete and jmap/calendar importers (EXEMPT)
 rust_offline_command.sql	rust_offline_command	MUST	core	lifecycle/authority transition (WP3 core class)
+rust_offline_command.sql	rust_offline_command_admin	EXEMPT	-	callee-backed admin wrapper delegating to rust_offline_command (MUST/core)
 rust_offline_device_prefs.sql	rust_offline_device_set_preferences	EXEMPT	-	callee-backed wrapper delegating to offline_device_set_preferences (MUST/routine, audited there)
 rust_offline_devices_pending.sql	rust_offline_devices_pending	READ_ONLY	-	pure read path (guard re-derives no DML)
 rust_platform_sod_mode_set.sql	rust_platform_sod_mode_set	MUST	core	lifecycle/authority transition (WP3 core class)

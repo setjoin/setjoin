@@ -14,13 +14,14 @@ use tokio::sync::{mpsc, oneshot};
 enum Ready {
     Full(Vec<u8>),
     Stream,
+    Error(String),
 }
 pub(crate) struct Writer {
     prefix: Vec<u8>,
     head: bool,
     overflow: bool,
     ready: Option<oneshot::Sender<Ready>>,
-    tx: mpsc::Sender<Bytes>,
+    tx: mpsc::Sender<Result<Bytes, String>>,
 }
 impl Writer {
     pub(crate) async fn write(&mut self, bytes: Bytes) -> Result<(), String> {
@@ -39,14 +40,21 @@ impl Writer {
         if let Some(ready) = self.ready.take() {
             ready.send(Ready::Stream).map_err(|_| "client closed")?;
             self.tx
-                .send(Bytes::from(std::mem::take(&mut self.prefix)))
+                .send(Ok(Bytes::from(std::mem::take(&mut self.prefix))))
                 .await
                 .map_err(|_| "client closed")?;
         }
         self.tx
-            .send(bytes)
+            .send(Ok(bytes))
             .await
             .map_err(|_| "client closed".into())
+    }
+    pub(crate) async fn fail(mut self, err: String) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(Ready::Error(err));
+        } else {
+            let _ = self.tx.send(Err(err)).await;
+        }
     }
     pub(crate) fn finish(mut self) {
         if let Some(ready) = self.ready.take() {
@@ -58,7 +66,7 @@ impl Writer {
         }
     }
 }
-struct Stream(mpsc::Receiver<Bytes>);
+struct Stream(mpsc::Receiver<Result<Bytes, String>>);
 impl hyper::body::Body for Stream {
     type Data = Bytes;
     type Error = crate::BoxError;
@@ -66,9 +74,12 @@ impl hyper::body::Body for Stream {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
-        self.0
-            .poll_recv(cx)
-            .map(|item| item.map(|bytes| Ok(hyper::body::Frame::data(bytes))))
+        self.0.poll_recv(cx).map(|item| {
+            item.map(|res| match res {
+                Ok(bytes) => Ok(hyper::body::Frame::data(bytes)),
+                Err(err) => Err(err.into()),
+            })
+        })
     }
 }
 pub(crate) struct Selection {
@@ -129,8 +140,17 @@ pub(crate) async fn response(
                     return;
                 }
                 if !key.is_empty() {
-                    if let Some(store) = &store {
-                        let _ = store.compliance_copy(&key, &mut w).await;
+                    match &store {
+                        Some(store) => {
+                            if let Err(err) = store.compliance_copy(&key, &mut w).await {
+                                w.fail(err).await;
+                                return;
+                            }
+                        }
+                        None => {
+                            w.fail("blob store unavailable".into()).await;
+                            return;
+                        }
                     }
                 }
                 if w.write(Bytes::from_static(b"\r\n")).await.is_err() {
@@ -141,25 +161,44 @@ pub(crate) async fn response(
         };
         tokio::select! {_=closed.closed()=>{},_=work=>{}}
     });
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
     match rx.await {
         Ok(Ready::Full(bytes)) => {
+            let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
             *r.body_mut() = http_body_util::Full::new(Bytes::from(bytes))
                 .map_err(|never| match never {})
                 .boxed();
+            r.headers_mut()
+                .insert("content-type", "application/mbox".parse().unwrap());
+            r.headers_mut()
+                .insert("content-disposition", disposition.parse().unwrap());
+            r
         }
         Ok(Ready::Stream) => {
+            let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, request_id);
             *r.body_mut() = Stream(chunks).boxed();
             r.headers_mut()
                 .insert("transfer-encoding", "chunked".parse().unwrap());
+            r.headers_mut()
+                .insert("content-type", "application/mbox".parse().unwrap());
+            r.headers_mut()
+                .insert("content-disposition", disposition.parse().unwrap());
+            r
         }
-        Err(_) => {}
+        Ok(Ready::Error(err)) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "level": "WARN",
+                    "msg": "ediscovery export failed",
+                    "error": err,
+                })
+            );
+            crate::compliance::problem(500, "failed to export message blob", c, &request_id)
+        }
+        Err(_) => {
+            crate::compliance::problem(500, "failed to export message blob", c, &request_id)
+        }
     }
-    r.headers_mut()
-        .insert("content-type", "application/mbox".parse().unwrap());
-    r.headers_mut()
-        .insert("content-disposition", disposition.parse().unwrap());
-    r
 }
 
 /// Go Query().Get semantics, retaining invalid UTF-8 for the custody digest.
@@ -238,7 +277,7 @@ where
             r.headers_mut()
                 .insert("transfer-encoding", "chunked".parse().unwrap());
         }
-        Err(_) => {}
+        Ok(Ready::Error(_)) | Err(_) => {}
     }
     r.headers_mut()
         .insert("content-type", kind.parse().unwrap());

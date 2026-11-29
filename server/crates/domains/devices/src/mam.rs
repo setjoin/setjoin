@@ -123,12 +123,9 @@ pub async fn notify(
 #[allow(clippy::type_complexity)]
 pub fn group(body: &[u8]) -> Result<(String, i64, Option<serde_json::Map<String, Value>>), String> {
     use super::gojson::{self, Kind, V};
-    // Go ignores null for these non-pointer scalar fields, retaining an
-    // earlier duplicate's value. Keep the policy-map decoder on the original body.
-    let mut value = gojson::first(body)?;
-    if let gojson::J::Obj(ref mut fields) = value {
-        fields.retain(|(_, v)| !matches!(v, gojson::J::Null));
-    }
+    // `gojson::fields` natively ignores `null` for non-pointer scalar fields,
+    // retaining an earlier duplicate's value (#217).
+    let value = gojson::first(body)?;
     let fields = gojson::fields(
         &value,
         &[("group_type", Kind::Str), ("group_id", Kind::Int64)],
@@ -402,24 +399,29 @@ pub async fn delete_device(
         .await
 }
 
-/// pgx decodes `map[string]any` numbers as float64 before encoding/json writes
-/// the response. Use libstd's shortest float formatting with Go's fixed versus
-/// exponent thresholds, including its explicit positive exponent sign.
+/// Format event detail JSON while preserving exact 64-bit integers above 2^53
+/// (fixing frozen Go's `map[string]any` float64 rounding, #217).
 fn event_details_json(value: &Value) -> Result<String, StatementFailure> {
     Ok(match value {
         Value::Number(number) => {
-            let number = number
-                .as_f64()
-                .filter(|n| n.is_finite())
-                .ok_or_else(invalid)?;
-            let absolute = number.abs();
-            if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
-                let text = format!("{number:e}");
-                let (mantissa, exponent) = text.split_once('e').ok_or_else(invalid)?;
-                let exponent: i32 = exponent.parse().map_err(|_| invalid())?;
-                format!("{mantissa}e{exponent:+}")
+            if let Some(i) = number.as_i64() {
+                i.to_string()
+            } else if let Some(u) = number.as_u64() {
+                u.to_string()
             } else {
-                format!("{number}")
+                let number = number
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(invalid)?;
+                let absolute = number.abs();
+                if absolute != 0.0 && !(1e-6..1e21).contains(&absolute) {
+                    let text = format!("{number:e}");
+                    let (mantissa, exponent) = text.split_once('e').ok_or_else(invalid)?;
+                    let exponent: i32 = exponent.parse().map_err(|_| invalid())?;
+                    format!("{mantissa}e{exponent:+}")
+                } else {
+                    format!("{number}")
+                }
             }
         }
         Value::Array(values) => format!(
@@ -440,4 +442,30 @@ fn event_details_json(value: &Value) -> Result<String, StatementFailure> {
         ),
         _ => value.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::event_details_json;
+
+    #[test]
+    fn event_details_preserves_exact_64bit_integers() {
+        let val: serde_json::Value = serde_json::json!({
+            "big": 9_007_199_254_740_993_i64,
+            "max_i64": i64::MAX,
+            "max_u64": u64::MAX,
+            "small": 1e-7_f64
+        });
+        let rendered = event_details_json(&val).unwrap();
+        assert!(rendered.contains("\"big\":9007199254740993"), "{rendered}");
+        assert!(
+            rendered.contains(&format!("\"max_i64\":{}", i64::MAX)),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("\"max_u64\":{}", u64::MAX)),
+            "{rendered}"
+        );
+        assert!(rendered.contains("\"small\":1e-7"), "{rendered}");
+    }
 }

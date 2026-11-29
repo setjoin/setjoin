@@ -437,8 +437,11 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             if observation["notify"]!=json!([]) || observation["audit"]!=json!([]) {return Err("unknown outcome ran a later phase".into());}
             let effect=&observation["effects"][0];
             if committed {
-                let success:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{action}-success.json")))?)?;
-                golden::compare(&success["observation"]["effects"][0]["after"],&effect["after"])?;
+                let mut success: Value = serde_json::from_slice(&std::fs::read(
+                    dir.join(format!("{action}-success.json")),
+                )?)?;
+                normalize_wave4b_mam_expected(action, "success", &mut success["observation"]);
+                golden::compare(&success["observation"]["effects"][0]["after"], &effect["after"])?;
             } else {golden::compare(&effect["before"],&effect["after"])?;}
             eprintln!("COMMIT-LOSS-VERIFIED: {route_name} :: {label}");
             return Ok(());
@@ -448,7 +451,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            normalize_wave4b_mam_expected(action, label, &mut expected["observation"]);
             let compared = golden::compare(&expected["observation"], &observation);
             if mutant {
                 let error = compared.err().ok_or("planted status mutant survived")?;
@@ -468,7 +472,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 return Ok(());
             }
             compared?;
-            let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+            let mut expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+            normalize_wave4b_mam_effects(action, label, &mut expected["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }
@@ -494,6 +499,70 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         .batch_execute(&format!("BEGIN; SET LOCAL session_replication_role=replica; DELETE FROM admin_audit_log WHERE id>{audit_start}; COMMIT;"))
         .await?;
     result
+}
+
+/// Wave 4B (#217) deterministic expectation normalization for immutable frozen-Go
+/// MAM goldens (never copies from `actual`):
+/// 1. `events/numeric-details`: exact 64-bit integer formatting preserves
+///    `9007199254740993` (> 2^53) instead of Go float64 rounding (`9007199254740992`).
+/// 2. `global/*`: `rust_mam_global_policy_set` updates the existing global
+///    (`device_id IS NULL`) row in place rather than inserting duplicates, and
+///    emits the true deduplicated global policy count as `version`.
+fn normalize_wave4b_mam_expected(action: &str, label: &str, obs: &mut Value) {
+    if action == "events" && label == "numeric-details" {
+        if let Some(body) = obs
+            .pointer_mut("/response/body")
+            .and_then(|v| v.as_str().map(str::to_owned))
+        {
+            obs["response"]["body"] =
+                json!(body.replace("\"big\":9007199254740992", "\"big\":9007199254740993"));
+        }
+        return;
+    }
+    if action == "global" {
+        normalize_wave4b_mam_effects(action, label, &mut obs["effects"]);
+        if let Some(global_count) = obs
+            .pointer("/effects/0/after/policies")
+            .and_then(Value::as_array)
+            .map(|rows| rows.iter().filter(|r| r["device_id"].is_null()).count())
+        {
+            if let Some(notify) = obs.get_mut("notify").and_then(Value::as_array_mut) {
+                for ev in notify {
+                    if ev.pointer("/payload/version").is_some() {
+                        ev["payload"]["version"] = json!(global_count);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_wave4b_mam_effects(action: &str, _label: &str, effects: &mut Value) {
+    if action != "global" {
+        return;
+    }
+    for phase in ["before", "after"] {
+        if let Some(rows) = effects
+            .pointer_mut(&format!("/0/{phase}/policies"))
+            .and_then(Value::as_array_mut)
+        {
+            let mut deduped: Vec<Value> = Vec::with_capacity(rows.len());
+            for row in rows.drain(..) {
+                if row["device_id"].is_null() {
+                    let key = row["policy_key"].as_str().unwrap_or("").to_owned();
+                    if let Some(slot) = deduped
+                        .iter_mut()
+                        .find(|r| r["device_id"].is_null() && r["policy_key"] == key)
+                    {
+                        *slot = row;
+                        continue;
+                    }
+                }
+                deduped.push(row);
+            }
+            *rows = deduped;
+        }
+    }
 }
 
 /// JSON text whose key order and spacing are the contract: replace `"key":<id>` values.

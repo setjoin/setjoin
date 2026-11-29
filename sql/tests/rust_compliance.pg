@@ -1,6 +1,6 @@
--- Public reducer seam: verified actor, idempotent close and committed audit.
+-- Public reducer seam: verified actor, idempotent close, strict audit, KQL mailbox join (#218).
 BEGIN;
-SELECT plan(28);
+SELECT plan(33);
 CREATE TEMP TABLE compl1_actor(mailbox_id bigint,user_id bigint);
 INSERT INTO compl1_actor(mailbox_id) VALUES(mk_account('compl1-sql'));
 UPDATE compl1_actor a SET user_id=m.user_id FROM mailboxes m WHERE m.id=a.mailbox_id;
@@ -65,13 +65,14 @@ DROP TRIGGER gofree_compl1_completion_fault ON ediscovery_searches;
 SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE user_id=(SELECT user_id FROM compl1_actor)),4,'search completion adds no audit');
 
 UPDATE ediscovery_cases SET status='active' WHERE id=(SELECT id FROM compl1_case);
-SELECT is(rust_compliance_export_authorize(0,(SELECT id FROM compl1_case),'{}','[]','127.0.0.1'),'403:Forbidden','export rejects an absent verified actor');
-SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),-1,'{}','[]','127.0.0.1'),'404:case not found','export requires a case');
+SELECT is(rust_compliance_export_authorize(0,(SELECT id FROM compl1_case),ARRAY[1]::bigint[],'["1"]','127.0.0.1'),'403:Forbidden','export rejects an absent verified actor');
+SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),-1,ARRAY[1]::bigint[],'["1"]','127.0.0.1'),'404:case not found','export requires a case');
 SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),ARRAY[(SELECT id FROM compl1_message)],'[]','127.0.0.1'),'403:message ids are not bound to this case''s completed search results','export refuses unbound content before audit');
-SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),'{}','["wat"]','127.0.0.1'),'','Go empty numeric ID set still audits');
-SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE user_id=(SELECT user_id FROM compl1_actor) AND action='ediscovery_export'),1,'only admitted export audits');
+SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),'{}','[]','127.0.0.1'),'400:1-500 ids required','empty numeric ID set is rejected before audit');
+SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE user_id=(SELECT user_id FROM compl1_actor) AND action='ediscovery_export'),0,'rejected empty export writes no audit');
 SELECT rust_compliance_search_complete((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_search),
- 'm.subject_tsv @@ plainto_tsquery(''simple'',($1::text[])[1])',ARRAY['Hold']);
+ 'mb.email ILIKE ''%'' || ($1::text[])[1] || ''%'' AND NOT (m.subject_tsv @@ plainto_tsquery(''simple'',($1::text[])[2]))',ARRAY['compl1-sql','nonexistentneedle']);
+SELECT is((SELECT result_count FROM ediscovery_searches WHERE id=(SELECT id FROM compl1_search)),1,'search_complete joins mailboxes mb and evaluates negated FTS cleanly');
 SELECT is(rust_compliance_export_authorize((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),ARRAY[(SELECT id FROM compl1_message)],'["bound"]','127.0.0.1'),'','bound export commits its audit');
 SELECT ok(EXISTS(
  SELECT 1 FROM jsonb_array_elements(
@@ -80,5 +81,16 @@ SELECT ok(EXISTS(
  WHERE (elem->>'id')::bigint = (SELECT id FROM compl1_message)
    AND (elem->>'received_at')::timestamptz = (SELECT received_at FROM messages WHERE id = (SELECT id FROM compl1_message))
 ), '5-arg hold returns exact (id, received_at) reference');
+CREATE FUNCTION pg_temp.compl1_audit_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ RAISE EXCEPTION 'audit fault' USING ERRCODE='23514';
+END;
+$$;
+CREATE TRIGGER gofree_compl1_audit_fault BEFORE INSERT ON admin_audit_log FOR EACH ROW EXECUTE FUNCTION pg_temp.compl1_audit_fault();
+SELECT throws_ok($test$SELECT rust_compliance_case_close((SELECT user_id FROM compl1_actor),(SELECT id FROM compl1_case),'fault','127.0.0.1')$test$,'23514','audit fault','case close propagates audit failure instead of swallowing');
+SELECT is((SELECT status FROM ediscovery_cases WHERE id=(SELECT id FROM compl1_case)),'active','case remains active when close audit fails');
+SELECT throws_ok($test$SELECT rust_compliance_message_hold((SELECT user_id FROM compl1_actor),ARRAY[(SELECT id FROM compl1_message)],false,'127.0.0.1',true)$test$,'23514','audit fault','hold/release propagates audit failure instead of swallowing');
+SELECT ok((SELECT held FROM messages WHERE id=(SELECT id FROM compl1_message)),'message remains held when release audit fails');
+DROP TRIGGER gofree_compl1_audit_fault ON admin_audit_log;
 SELECT * FROM finish();
 ROLLBACK;

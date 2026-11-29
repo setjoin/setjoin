@@ -1,6 +1,7 @@
--- The Rust wrapper keeps frozen Go's unscoped request-pool behavior (#310).
+-- Device enrollment transition adapter (#217 / #435): preserves caller user GUC
+-- under FORCE RLS and enforces permission-aware reach.
 BEGIN;
-SELECT plan(9);
+SELECT plan(12);
 CREATE TEMP TABLE rust_enroll_fixture AS SELECT mk_account('rust-enroll') AS mailbox;
 SELECT set_config('app.current_user_id',
     (SELECT user_id::text FROM account_scope((SELECT mailbox FROM rust_enroll_fixture))), true);
@@ -16,18 +17,17 @@ SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.cur
     'BZ095', NULL, 'the existing illegal-transition refusal is preserved');
 UPDATE devices SET enroll_state = 'enrolled', approved_by = NULL, approved_at = NULL WHERE id = 980001;
 SET LOCAL ROLE setjoin_app;
--- V289 (#546e) dropped legacy open devices_admin_read SELECT policy; without
--- app.current_user_id, device_enroll_transition fails closed on its initial
--- SELECT as BZ095 device_not_found instead of leaking existence and failing
--- later on device_enroll_events INSERT with 42501 (see conformance
--- devices/divergences.json transition-rls-own).
-SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'approved', 'app pool', true)$$,
-    'BZ095', 'Device 980001 not found', 'even the admin own-device transition fails closed without Go user scope');
-SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'enrolled', 'the rejected transition leaves the device unchanged');
-SELECT lives_ok($$SELECT device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'approved', 'scoped call')$$,
-    'the caller can still make its scoped call after the wrapper refusal');
-SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'approved', 'the subsequent scoped call commits its transition');
+-- #217: caller user GUC is preserved so own-device transition succeeds under setjoin_app FORCE RLS.
+SELECT is(rust_device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'approved', 'app pool', true)->>'to_state',
+    'approved', 'admin own-device transition succeeds under setjoin_app with actor GUC');
+SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'approved', 'the app-role transition commits its state change');
+SELECT is((SELECT count(*)::int FROM device_enroll_events WHERE device_id = 980001 AND reason = 'app pool'), 1,
+    'device_enroll_events audit row is written under setjoin_app');
+SELECT lives_ok($$SELECT device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'scoped call')$$,
+    'the caller can make a subsequent scoped transition');
+SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'revoked', 'the subsequent scoped call commits its transition');
 RESET ROLE;
+UPDATE devices SET enroll_state = 'approved', revoked_at = NULL WHERE id = 980001;
 -- #435: p_in_scope is computed by the mutating statement; a device outside the reach answers
 -- exactly like a missing one and nothing changes.
 SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'foreign', false)$$,
@@ -35,5 +35,10 @@ SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.cur
 SELECT throws_ok($$SELECT rust_device_enroll_transition(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'unknown', NULL)$$,
     'BZ095', 'Device 980001 not found', 'an unknown reach fails closed');
 SELECT is((SELECT enroll_state FROM devices WHERE id = 980001), 'approved', 'the refused transitions leave the device unchanged');
+-- Admin-write wrapper computes permission-aware reach inside the reducer.
+SELECT throws_ok($$SELECT rust_device_enroll_transition_admin(-1, 980001, 'revoked', 'no grant')$$,
+    'BZ095', 'Device 980001 not found', 'admin wrapper refuses actor without mam.write reach');
+SELECT is(rust_device_enroll_transition_admin(current_setting('app.current_user_id')::bigint, 980001, 'revoked', 'admin wrapper')->>'to_state',
+    'revoked', 'admin wrapper transitions device when actor has mam.write reach');
 SELECT * FROM finish();
 ROLLBACK;

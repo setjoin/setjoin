@@ -882,9 +882,10 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_mdm_policy_delete` | rust_mdm_policy_delete.sql | Frozen-Go MDM policy delete: enabled-global count and target scope probes, last-global refusal (409), DELETE (404 when absent), one transaction. Returns `{status}`. | policy id | none |
-| `rust_mdm_policy_reorder` | rust_mdm_policy_reorder.sql | Frozen-Go MDM policy reorder: one UPDATE per id in list order, first id highest priority. | ids | none |
-| `rust_device_enroll_transition` | rust_device_enroll_transition.sql | Invoker-rights wrapper over `device_enroll_transition` matching frozen Go's missing user GUC; function-local empty scope preserves RLS refusals even for the actor's own device. | actor, device, to state, reason | existing lifecycle audit and revoke notify, only on success |
+| `rust_mdm_policy_delete` | rust_mdm_policy_delete.sql | MDM policy delete (#217): advisory-locked enabled-global count, target scope/enabled lock, refuses deleting the last enabled global policy (409) while allowing disabled global deletes, DELETE (404 when absent). Returns `{status}`. | policy id | none |
+| `rust_mdm_policy_reorder` | rust_mdm_policy_reorder.sql | MDM policy reorder: one UPDATE per id in list order, first id highest priority. | ids | none |
+| `rust_device_enroll_transition` | rust_device_enroll_transition.sql | Invoker-rights wrapper over `device_enroll_transition` preserving the caller's user GUC under FORCE RLS and enforcing `p_in_scope` (BZ095 on false/NULL, #217/#435). | actor, device, to state, reason, in_scope | existing lifecycle audit and revoke notify |
+| `rust_device_enroll_transition_admin` | rust_device_enroll_transition.sql | Admin-write wrapper (`AdminWriteTx`) computing `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer before delegating to `rust_device_enroll_transition` (#217/#435). | actor, device, to state, reason | existing lifecycle audit and revoke notify |
 
 ### Rust admin user-lifecycle transactions (#282)
 
@@ -946,7 +947,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Contract | Parameters | Effects |
 |---|---|---|---|---|
-| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Frozen-Go global policy map writes plus global row count; NULL-distinct duplicate keys preserved. | policy map | data only; checked notify is a later transaction |
+| `rust_mam_global_policy_set` | rust_mam_global_policy_set.sql | Global policy map upsert plus deduplicated global row count; serializes per key with advisory xact locks (`ORDER BY hashtext(key), key`) and UPDATE-then-INSERT so `device_id IS NULL` keys never duplicate (#217). | policy map | data only; checked notify is a later transaction |
 | `rust_mam_group_policy_set` | rust_mam_group_policy_set.sql | Frozen-Go group map upserts in one transaction under the authenticated admin GUC. | group type/id, policy map | data only; checked notify is a later transaction |
 | `rust_mam_device_policy_set` | rust_mam_device_policy_set.sql | Frozen-Go per-device map transaction; same-statement domain reach, atomic scope refusal (BZ081). Evidence and notification remain later transactions. | resolved device id, live domain scope, policy map | policy data only |
 
@@ -954,17 +955,18 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_compliance_case_close` | rust_compliance_case_close.sql | Frozen-Go active-case close and best-effort `ediscovery_case_close` audit in one call; false for missing/already-closed cases. | verified actor, case, reason, IP | audit; none |
-| `rust_compliance_message_hold` | rust_compliance_message_hold.sql | Frozen-Go message hold/release and unconditional best-effort audit; query errors become an empty result. 4-arg (`bigint[]`) and 5-arg (`p_with_refs boolean -> jsonb` `(id, received_at)` refs, also shipped in `V283__compliance_message_hold_refs.sql`) overloads. Worker credential, admitted org-wide actor only. | verified actor, IDs, hold flag, IP[, with_refs] | audit; no bump/notify (Go parity) |
-| `rust_compliance_search_complete` | rust_compliance_search_complete.sql | Frozen-Go executeSearch count, result rebind (latest 500), complete status atomically. Predicate uses fixed templates/allowlisted AST columns; all values bound in a text array. Worker credential; search metadata repeats verified creator. | verified actor, search, generated predicate, bound values | none |
-- `rust_compliance_export_authorize.sql` — active case/binding authorization and
+| `rust_compliance_case_close` | rust_compliance_case_close.sql | Active-case close and mandatory `ediscovery_case_close` audit in one transaction (audit errors roll back, #218); false for missing/already-closed cases. | verified actor, case, reason, IP | audit; none |
+| `rust_compliance_message_hold` | rust_compliance_message_hold.sql | Message hold/release and mandatory audit in one transaction (UPDATE/audit errors roll back, #218). 4-arg (`bigint[]`) and 5-arg (`p_with_refs boolean -> jsonb` `(id, received_at)` refs, also shipped in `V283__compliance_message_hold_refs.sql`) overloads. Worker credential, admitted org-wide actor only. | verified actor, IDs, hold flag, IP[, with_refs] | audit; no bump/notify |
+| `rust_compliance_search_complete` | rust_compliance_search_complete.sql | Execute search count, result rebind (latest 500, joining `mailboxes mb` for KQL `mailbox:` predicates, #218), and complete status atomically. Predicate uses fixed templates/allowlisted AST columns; all values bound in a text array. Worker credential; search metadata repeats verified creator. | verified actor, search, generated predicate, bound values | none |
+- `rust_compliance_export_authorize.sql` — active case/binding authorization (rejecting empty ID sets, #218) and
   mandatory pre-stream export audit, using the verified organization-wide actor.
 
 ### Rust offline governance (#312)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_offline_command` | rust_offline_command.sql | Invoker adapter to existing offline authority; preserves frozen Go's absent user GUC and restores caller scope. | verified actor, mailbox, literal operation, validated fields | existing policy audit and capability notification |
+| `rust_offline_command` | rust_offline_command.sql | Invoker adapter to existing offline authority; preserves the caller's user GUC under FORCE RLS and enforces `p_reach` on device transitions (#222/#440). | verified actor, mailbox, literal operation, validated fields, reach | existing policy audit and capability notification |
+| `rust_offline_command_admin` | rust_offline_command.sql | Admin-write wrapper (`AdminWriteTx`) restricting actions to `approve/deny/revoke/wipe` and computing `admin_can_reach_perm(..., ARRAY['mam.write'])` inside the reducer before delegating to `rust_offline_command` (#222/#440). | verified actor, mailbox, device action, validated fields | existing device audit and capability/wipe notification |
 
 ### Rust Chat compliance (#291)
 
@@ -981,8 +983,8 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_compliance_retention_update` | rust_compliance_retention_update.sql | Scoped locked pre-image, patch and mandatory before/after audit; false if not found. | verified actor/scope, ID, patch, IP | policy, audit |
 | `rust_compliance_retention_delete` | rust_compliance_retention_delete.sql | Scoped DELETE with mandatory returning-row audit; false if not found. | verified actor/scope, ID, IP | policy, audit |
 | `rust_compliance_log_retention_set` | rust_compliance_log_retention_set.sql | Four ordered global log-retention config upserts in one transaction, mirroring Go. | verified actor, four day values | config, trigger-owned config_changed |
-| `rust_compliance_log_prune` | rust_compliance_log_prune.sql | Existing prune reducer with Go's ignored Rows.Err execution-failure behavior (rollback and empty result). | verified actor | prune deletes; none on execution failure |
-| `rust_compliance_audit_policy_set` | rust_compliance_audit_policy_set.sql | Verified-actor audit policy change with Go's best-effort core audit. False on missing policy. | verified actor, level, areas, reason, IP | policy, best-effort audit |
+| `rust_compliance_log_prune` | rust_compliance_log_prune.sql | Invokes `prune_log_tables` and propagates execution failures (rolling back and returning 500, #219). | verified actor | prune deletes |
+| `rust_compliance_audit_policy_set` | rust_compliance_audit_policy_set.sql | Verified-actor audit policy change with mandatory atomic core audit (#437). False on missing policy. | verified actor, level, areas, reason, IP | policy, mandatory audit |
 
 ### Rust platform terms-of-use transactions (#303)
 

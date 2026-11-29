@@ -363,13 +363,39 @@ fn describe(v: &J) -> &'static str {
     }
 }
 
-/// Decode a JSON object into scalar fields named by their JSON key. The result
-/// holds one slot per schema entry (`None` when absent or `null`). `Err` is the
-/// first `UnmarshalTypeError` text, produced after the whole value decoded, as
-/// Go does. `go_struct` is the Go struct's name (`""` for an anonymous one).
+/// Decode a JSON object into non-pointer scalar fields named by their JSON key.
+/// Matches Go's `encoding/json`: `null` is a no-op on non-pointer scalar fields,
+/// retaining any earlier duplicate key's value.
 pub fn fields(
     value: &J,
     schema: &[(&str, Kind)],
+    go_struct: &str,
+    go_package: &str,
+) -> Result<Vec<Option<V>>, String> {
+    fields_with_pointers(value, schema, &[], go_struct, go_package)
+}
+
+/// Decode a JSON object where every field in `schema` is a Go pointer field
+/// (`*string`, `*bool`, `*int`, `*int64`): `null` resets the field to `None`.
+pub fn pointer_fields(
+    value: &J,
+    schema: &[(&str, Kind)],
+    go_struct: &str,
+    go_package: &str,
+) -> Result<Vec<Option<V>>, String> {
+    let all: Vec<&str> = schema.iter().map(|(name, _)| *name).collect();
+    fields_with_pointers(value, schema, &all, go_struct, go_package)
+}
+
+/// Decode a JSON object into scalar and pointer fields named by their JSON key.
+/// For fields named in `pointers`, `null` resets the slot to `None`; for
+/// non-pointer scalar fields, `null` is a no-op (retaining any earlier duplicate
+/// value), matching Go's `encoding/json`. `Err` is the first `UnmarshalTypeError`
+/// text, produced after the whole value decoded, as Go does.
+pub fn fields_with_pointers(
+    value: &J,
+    schema: &[(&str, Kind)],
+    pointers: &[&str],
     go_struct: &str,
     go_package: &str,
 ) -> Result<Vec<Option<V>>, String> {
@@ -399,7 +425,11 @@ pub fn fields(
             )
         };
         match (kind, v) {
-            (_, J::Null) => out[slot] = None,
+            (_, J::Null) => {
+                if pointers.iter().any(|p| fold(p) == fold(name)) {
+                    out[slot] = None;
+                }
+            }
             (Kind::Str, J::Str(s)) => out[slot] = Some(V::Str(s.clone())),
             (Kind::Bool, J::Bool(b)) => out[slot] = Some(V::Bool(*b)),
             (Kind::Int | Kind::Int64, J::Num(n)) => match n.parse::<i64>() {
@@ -576,6 +606,25 @@ mod tests {
         assert_eq!(
             go("{\"name\":null,\"enabled\":true}").unwrap(),
             vec![None, None, Some(V::Bool(true))]
+        );
+    }
+
+    #[test]
+    fn duplicate_null_preserves_scalar_but_clears_pointer_field() {
+        let schema = [("level", Kind::Str), ("scope_id", Kind::Int)];
+        let parsed = first(br#"{"level":"account","level":null,"scope_id":5,"scope_id":null}"#)
+            .unwrap();
+        assert_eq!(
+            fields(&parsed, &schema, "req", "admin.").unwrap(),
+            vec![Some(V::Str("account".into())), Some(V::Int(5))]
+        );
+        assert_eq!(
+            pointer_fields(&parsed, &schema, "req", "admin.").unwrap(),
+            vec![None, None]
+        );
+        assert_eq!(
+            fields_with_pointers(&parsed, &schema, &["scope_id"], "req", "admin.").unwrap(),
+            vec![Some(V::Str("account".into())), None]
         );
     }
 }
