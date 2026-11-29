@@ -138,6 +138,6 @@
     "review": "security/availability Go bug fixed in Rust",
     "reason": "Frozen Go's postAuth treats every non-200/204 response—including 500/503 transient risk-read or DB faults—as a failed authentication attempt, incrementing lockout and tarpit counters and locking out legitimate users during backend outages. Rust's threat_tail skips recording attempts when reply.status().is_server_error().",
     "go_source": "shared/threat/interceptor.go:907-913",
-    "secure_test": "bins/auth/tests/fail_closed.rs::server_error_does_not_increment_threat_attempts"
+    "secure_test": "bins/auth/tests/fail_closed.rs::server_error_does_not_increment_threat_attempts, bins/auth/tests/guest_invite_oracle.rs::guest_post_password_nul"
   }
 ]

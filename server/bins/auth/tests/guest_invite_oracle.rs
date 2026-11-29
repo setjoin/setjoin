@@ -1208,7 +1208,7 @@ async fn exercise(
     // there is no Go golden to record; replay pins it through `phase1` instead.
     // Fault cases are native rollback tests: the Go recorder skips `fault` cases
     // (scripts/gofree-record.sh), so they have no golden; they assert the strict
-    // 500 response, unchanged rows, audit and receipts, and one failure attempt.
+    // 500 response, unchanged rows, audit and receipts, and zero failure attempts (#458).
     let native_fault = kind.starts_with("fault-");
     if recording && kind != "gateway-cross-site-origin" && !native_fault {
         let source = std::env::var("GOFREE_GO_SOURCE")
@@ -1284,6 +1284,42 @@ async fn exercise(
                 count(native, at),
                 Some(10),
                 "native records 10 failure rows at {at}"
+            );
+            let rows = go
+                .pointer_mut(at)
+                .and_then(Value::as_array_mut)
+                .ok_or("Go artifact lacks attempts")?;
+            let last = rows
+                .iter()
+                .rposition(|x| x["outcome"] == "failure")
+                .ok_or("no Go failure row")?;
+            rows.remove(last);
+        }
+    }
+    if !recording && kind == "password-nul" && method == "POST" {
+        // Replay only (frozen Go golden is never modified). Recorded divergence
+        // threat-tail-excludes-5xx (#458): Go writes a failure row for the 500
+        // response; native threat_tail skips recording attempts on 5xx. Pin both
+        // counts in BOTH artifact copies, strip the one divergent Go row, and
+        // compare everything else exactly.
+        let count = |doc: &Value, at: &str| {
+            doc.pointer(at)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter(|x| x["outcome"] == "failure").count())
+        };
+        for (go, native, at) in [
+            (&mut expected, &actual, "/observation/effects/attempts"),
+            (&mut expected_rows, &effects, "/effects/0/after/attempts"),
+        ] {
+            assert_eq!(
+                count(go, at),
+                Some(1),
+                "Go recorded 1 failure row on 500 at {at}"
+            );
+            assert_eq!(
+                count(native, at),
+                Some(0),
+                "native records 0 failure rows on 500 at {at}"
             );
             let rows = go
                 .pointer_mut(at)

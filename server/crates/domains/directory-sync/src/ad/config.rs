@@ -244,7 +244,7 @@ pub trait AdPasswordWriteback: Send + Sync {
 /// restarting `setjoin-auth` or `setjoind`.
 pub struct AdWriteback {
     db: AuthDb,
-    codec: tokio::sync::OnceCell<Option<Arc<ConfigSecretCodec>>>,
+    codec: tokio::sync::OnceCell<Arc<ConfigSecretCodec>>,
     from_env: bool,
     env: EnvConfig,
     resolver: Arc<dyn SrvResolver>,
@@ -271,7 +271,9 @@ impl AdWriteback {
         resolver: Arc<dyn SrvResolver>,
     ) -> Self {
         let cell = tokio::sync::OnceCell::new();
-        let _ = cell.set(codec);
+        if let Some(c) = codec {
+            let _ = cell.set(c);
+        }
         Self {
             db,
             codec: cell,
@@ -282,15 +284,14 @@ impl AdWriteback {
     }
 
     async fn codec(&self) -> Option<Arc<ConfigSecretCodec>> {
+        if !self.from_env {
+            return self.codec.get().cloned();
+        }
         self.codec
-            .get_or_init(|| async {
-                if !self.from_env {
-                    return None;
-                }
-                load_env_codec_from_auth_db(&self.db).await
-            })
+            .get_or_try_init(|| async { load_env_codec_from_auth_db(&self.db).await.ok_or(()) })
             .await
-            .clone()
+            .ok()
+            .cloned()
     }
 
     async fn resolve_client(&self) -> Result<Option<AdClient>, String> {

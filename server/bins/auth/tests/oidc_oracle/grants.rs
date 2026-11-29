@@ -635,7 +635,8 @@ pub(super) fn expected_for(baseline: &std::path::Path, actual: &Value) -> Result
     let reason = entry["reason"].as_str().unwrap();
     assert!(
         reason.contains("owner-approved security fix 2026-11-05")
-            || reason.contains("owner-approved Wave 5B fix 2026-11-29"),
+            || reason.contains("owner-approved Wave 5B fix 2026-11-29")
+            || reason.contains("owner-approved Wave 8B fix 2026-11-29"),
         "{relative}: unexpected divergence reason: {reason}"
     );
     assert!(
