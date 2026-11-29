@@ -1,5 +1,53 @@
 [
   {
+    "baseline": "goldens/migration-pause-invalid-input-rows.json",
+    "expectation": "security/migration-pause-invalid-input-rows.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "85cc3040570296d8c3749c99f8c8a7e2092774abd67fb656dc38351dfe71a59f"
+  },
+  {
+    "baseline": "goldens/migration-pause-invalid-input.json",
+    "expectation": "security/migration-pause-invalid-input.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "bd738a9cdb47c938c085d73b6c322ade5f38b3c392e3da31c9809e73b301bf52"
+  },
+  {
+    "baseline": "goldens/migration-pause-repeat-rows.json",
+    "expectation": "security/migration-pause-repeat-rows.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "0df28f217bd5033f37a11c9d67a8674c5a480300f7cd71e7fbbe7ebe3ee38f78"
+  },
+  {
+    "baseline": "goldens/migration-pause-repeat.json",
+    "expectation": "security/migration-pause-repeat.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "b2290414ae17a29df01b3836fab0ce1b4ad35b8197b60c0c77046d8bdfc88280"
+  },
+  {
+    "baseline": "goldens/migration-pause-success-rows.json",
+    "expectation": "security/migration-pause-success-rows.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "405c3402d8a93f3a2cc3d57e587dd80221ec01511679d4e824332087152882e8"
+  },
+  {
+    "baseline": "goldens/migration-pause-success.json",
+    "expectation": "security/migration-pause-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#229, #317): pausing a running self-service upload-phase migration job cleanly persists status=paused (completed_at=null, resume_cursor=\"{}\", error_log=[]) and exits the worker task without hanging; frozen Go ignored pause during upload and ran to completed with \"ics: no uploaded ICS data\".",
+    "reviewed": true,
+    "reviewer": "diff reviewed by the #229/#317 implementer; owner decision 2026-11-28 (#229, #317)",
+    "sha256": "1e0532ab364505fb0e66ce117286da42d38c535c0934126faef1ef1c2ad2109d"
+  },
+  {
     "baseline": "goldens/migration-start-folded-imap-rows.json",
     "expectation": "security/migration-start-folded-imap-rows.json",
     "reason": "owner-approved security fix 2026-11-05 (#547): an IMAP migration start with tls_mode none is refused with 400 and creates no job (plaintext source credentials); frozen Go sealed the config and started the job (201).",

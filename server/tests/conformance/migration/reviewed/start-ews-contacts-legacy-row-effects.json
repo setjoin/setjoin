@@ -184,19 +184,19 @@
             "type": "user"
           },
           {
-            "color": null,
-            "mailbox": "<mailbox-b>",
-            "name": "Oracle Label",
-            "parent": null,
-            "sort": 0,
-            "type": "user"
-          },
-          {
             "color": "#caadbc",
             "mailbox": "<mailbox-b>",
             "name": "inbox",
             "parent": null,
             "sort": 10,
+            "type": "user"
+          },
+          {
+            "color": null,
+            "mailbox": "<mailbox-b>",
+            "name": "Oracle Label",
+            "parent": null,
+            "sort": 0,
             "type": "user"
           }
         ]
