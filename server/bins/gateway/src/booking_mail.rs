@@ -30,7 +30,7 @@ static LAST_MESSAGE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64
 fn next_message_id() -> i64 {
     use std::sync::atomic::Ordering;
     loop {
-        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let now = i64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or(0);
         let last = LAST_MESSAGE.load(Ordering::Relaxed);
         let next = if now <= last { last + 1 } else { now };
         if LAST_MESSAGE
@@ -158,7 +158,9 @@ pub fn system_mime(
             "From: {}\r\nTo: {}\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",
             address_string(from),
             address_string(to),
-            chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000"),
+            jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%a, %d %b %Y %H:%M:%S +0000"),
         ),
         message,
     ))
@@ -507,11 +509,11 @@ fn zone_known(tzid: &str) -> bool {
     })
 }
 
-fn describe(time: &chrono::DateTime<chrono::FixedOffset>, all_day: bool, tz: &str) -> String {
+fn describe(time: &jiff::civil::DateTime, all_day: bool, tz: &str) -> String {
     if all_day {
-        return time.format("%A, %B %-d, %Y").to_string();
+        return time.strftime("%A, %B %-d, %Y").to_string();
     }
-    let base = time.format("%A, %B %-d, %Y at %-I:%M %p").to_string();
+    let base = time.strftime("%A, %B %-d, %Y at %-I:%M %p").to_string();
     if !tz.is_empty() && tz != "UTC" {
         format!("{base} ({tz})")
     } else {
@@ -527,12 +529,25 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     if attendees.is_empty() {
         return Ok(None);
     }
-    let parse = |value: &Option<String>| {
-        chrono::DateTime::parse_from_rfc3339(value.as_deref().unwrap_or(""))
-            .map_err(|e| format!("parse time: {e}"))
-    };
-    let start = parse(&p.start)?;
-    let end = parse(&p.end)?;
+    let parse =
+        |value: &Option<String>| -> Result<(jiff::civil::DateTime, jiff::Timestamp), String> {
+            let pieces = jiff::fmt::temporal::DateTimeParser::new()
+                .parse_pieces(value.as_deref().unwrap_or(""))
+                .map_err(|e| format!("parse time: {e}"))?;
+            let offset = match pieces.offset() {
+                Some(jiff::fmt::temporal::PiecesOffset::Zulu) => jiff::tz::Offset::UTC,
+                Some(jiff::fmt::temporal::PiecesOffset::Numeric(n)) => n.offset(),
+                _ => return Err("parse time: missing offset".into()),
+            };
+            let dt =
+                jiff::civil::DateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
+            let ts = offset
+                .to_timestamp(dt)
+                .map_err(|e| format!("parse time: {e}"))?;
+            Ok((dt, ts))
+        };
+    let (start_dt, start_ts) = parse(&p.start)?;
+    let (end_dt, end_ts) = parse(&p.end)?;
     let uid = p.uid.clone().unwrap_or_default();
     let title = p.title.clone().unwrap_or_default();
     let description = p.description.clone().unwrap_or_default();
@@ -547,7 +562,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
         role: Some("organizer".into()),
         ..Default::default()
     };
-    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let nanos = i64::try_from(jiff::Timestamp::now().as_nanosecond()).unwrap_or(0);
     let boundary = format!("mailserver-imip-{nanos}");
     let safe_name = strip_header(&organizer_name);
     let safe_email = strip_header(&organizer_email);
@@ -555,10 +570,10 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
 
     let mut text = format!(
         "Invitation: {safe_title}\nWhen: {}",
-        describe(&start, all_day, &tz)
+        describe(&start_dt, all_day, &tz)
     );
     if !all_day {
-        text += &format!(" - {}", describe(&end, all_day, &tz));
+        text += &format!(" - {}", describe(&end_dt, all_day, &tz));
     }
     text.push('\n');
     if !location.is_empty() {
@@ -583,7 +598,9 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     let mut calendar = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nPRODID:-//Mailserver//iMIP//EN\r\nBEGIN:VEVENT\r\n");
     calendar += &format!(
         "DTSTAMP:{}\r\n",
-        chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ")
     );
     calendar += &format!("SEQUENCE:{}\r\n", p.sequence.unwrap_or(0));
     calendar += &(fold(&format!("UID:{}", escape_text(&uid))) + "\r\n");
@@ -595,26 +612,26 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
         calendar += &(fold(&format!("LOCATION:{}", escape_text(&location))) + "\r\n");
     }
     if all_day {
-        calendar += &format!("DTSTART;VALUE=DATE:{}\r\n", start.format("%Y%m%d"));
-        calendar += &format!("DTEND;VALUE=DATE:{}\r\n", end.format("%Y%m%d"));
+        calendar += &format!("DTSTART;VALUE=DATE:{}\r\n", start_dt.strftime("%Y%m%d"));
+        calendar += &format!("DTEND;VALUE=DATE:{}\r\n", end_dt.strftime("%Y%m%d"));
     } else if !tz.is_empty() && tz != "UTC" && zone_known(&tz) {
         calendar += &format!(
             "DTSTART;TZID={}:{}\r\n",
             param_value(&tz),
-            start.format("%Y%m%dT%H%M%S")
+            start_dt.strftime("%Y%m%dT%H%M%S")
         );
         calendar += &format!(
             "DTEND;TZID={}:{}\r\n",
             param_value(&tz),
-            end.format("%Y%m%dT%H%M%S")
+            end_dt.strftime("%Y%m%dT%H%M%S")
         );
     } else {
-        let utc = |t: &chrono::DateTime<chrono::FixedOffset>| {
-            t.with_timezone(&chrono::Utc)
-                .format("%Y%m%dT%H%M%SZ")
+        let utc = |t: &jiff::Timestamp| {
+            t.to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y%m%dT%H%M%SZ")
                 .to_string()
         };
-        calendar += &format!("DTSTART:{}\r\nDTEND:{}\r\n", utc(&start), utc(&end));
+        calendar += &format!("DTSTART:{}\r\nDTEND:{}\r\n", utc(&start_ts), utc(&end_ts));
     }
     if let Some(status) = p.status.as_deref().filter(|s| !s.is_empty()) {
         calendar += &format!("STATUS:{}\r\n", status.to_uppercase());
@@ -649,7 +666,9 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     let mime = format!(
         "From: {safe_name} <{safe_email}>\r\nTo: {}\r\nSubject: Invitation: {safe_title}\r\nDate: {}\r\nMessage-ID: <{nanos}@mailserver>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative; boundary={boundary}\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{text}\r\n--{boundary}\r\nContent-Type: text/calendar; method=REQUEST; component=VEVENT; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n{calendar}\r\n--{boundary}--\r\n",
         to.join(", "),
-        chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000"),
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%a, %d %b %Y %H:%M:%S +0000"),
     );
     let key = format!("imip/{}.eml", sha256_hex(&mime));
     let recipients = attendees

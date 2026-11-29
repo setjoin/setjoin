@@ -1,6 +1,6 @@
 //! Frozen Go's ordered conditional-access evaluation. HTTP runtime and the
 //! uncached admin simulator share this public seam and the parent vocabulary.
-use chrono::{TimeZone, Timelike};
+use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Value};
 
 #[derive(Clone, Default)]
@@ -146,16 +146,16 @@ fn time_matches(v: &Value, c: &Context) -> bool {
     if start.is_empty() || end.is_empty() {
         return true;
     }
-    let tz = text(v, "tz")
-        .parse::<chrono_tz::Tz>()
-        .unwrap_or(chrono_tz::UTC);
-    let now = c
-        .request_time
-        .unwrap_or_else(|| chrono::Utc::now().timestamp());
-    let Some(t) = tz.timestamp_opt(now, 0).single() else {
-        return false;
+    let tz = TimeZone::get(text(v, "tz")).unwrap_or(TimeZone::UTC);
+    let ts = match c.request_time {
+        Some(sec) => match Timestamp::from_second(sec) {
+            Ok(ts) => ts,
+            Err(_) => return false,
+        },
+        None => Timestamp::now(),
     };
-    let minute = (t.hour() * 60 + t.minute()) as i64;
+    let t = ts.to_zoned(tz);
+    let minute = i64::from(t.hour()) * 60 + i64::from(t.minute());
     let parse = |s: &str| {
         let Some((h, m)) = s.split_once(':') else {
             return minute;

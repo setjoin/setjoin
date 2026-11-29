@@ -75,11 +75,7 @@ fn parse_snooze_until(patch_raw: &str) -> Option<String> {
     if s.len() < 20 || s.as_bytes().get(10) != Some(&b'T') || s.ends_with('z') {
         return None;
     }
-    use chrono::Timelike;
-    let dt = chrono::DateTime::parse_from_rfc3339(s).ok()?;
-    if dt.nanosecond() >= 1_000_000_000 {
-        return None;
-    }
+    s.parse::<jiff::Timestamp>().ok()?;
     Some(s.clone())
 }
 
@@ -368,8 +364,7 @@ pub(super) fn merge_response(
                                 Value::String(s) => s,
                                 _ => continue,
                             };
-                            updated_map
-                                .insert(key, RawValue::from_string("null".to_owned()).ok()?);
+                            updated_map.insert(key, RawValue::from_string("null".to_owned()).ok()?);
                         }
                     }
                     _ => {}

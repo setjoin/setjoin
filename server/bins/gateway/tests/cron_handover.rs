@@ -1,7 +1,6 @@
 //! #365: per-task cron locks let tasks leave Go one at a time.
-use crate::common::boot::CommandBootExt;
 use crate::common;
-use chrono::TimeZone;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::workers::{go_cron_task_is_off, Action, CronScheduler};
@@ -24,10 +23,10 @@ fn counting(send: tokio::sync::mpsc::UnboundedSender<&'static str>) -> Action {
     })
 }
 
-fn at_0250() -> chrono::DateTime<chrono::Local> {
-    chrono::Local
-        .with_ymd_and_hms(2026, 10, 25, 2, 50, 0)
-        .single()
+fn at_0250() -> jiff::Zoned {
+    jiff::civil::date(2026, 10, 25)
+        .at(2, 50, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::system())
         .unwrap()
 }
 
@@ -170,7 +169,11 @@ async fn losing_a_task_lock_connection_stops_the_scheduler() -> Result<(), BoxEr
     Ok(())
 }
 
-fn gateway(db: &Db, rust_on: &str, go_off: Option<&str>) -> std::io::Result<crate::common::boot::Child> {
+fn gateway(
+    db: &Db,
+    rust_on: &str,
+    go_off: Option<&str>,
+) -> std::io::Result<crate::common::boot::Child> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
     command
         .env_clear()
@@ -216,13 +219,7 @@ async fn executable_refuses_unported_cron_tasks() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("cron-handover-startup-refusals") else {
         return Ok(());
     };
-    refused(
-        &db,
-        "cron:no-such-task",
-        None,
-        "no Rust implementation",
-    )
-    .await?;
+    refused(&db, "cron:no-such-task", None, "no Rust implementation").await?;
     Ok(())
 }
 

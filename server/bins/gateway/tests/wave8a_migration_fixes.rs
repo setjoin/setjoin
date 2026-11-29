@@ -52,7 +52,7 @@ impl ObjectStore for MemStore {
 fn admin_token(user: i64) -> String {
     common::recovery_token_with(
         user,
-        json!({"admin": true, "perms": ["forged.permission"], "auth_time": chrono::Utc::now().timestamp()}),
+        json!({"admin": true, "perms": ["forged.permission"], "auth_time": jiff::Timestamp::now().as_second()}),
     )
 }
 

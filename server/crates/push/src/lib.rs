@@ -180,7 +180,7 @@ fn production() -> bool {
             };
             eprintln!(
                 "{} WARN envutil: invalid boolean value; substituting false raw={displayed}",
-                chrono::Local::now().format("%Y/%m/%d %H:%M:%S")
+                jiff::Zoned::now().strftime("%Y/%m/%d %H:%M:%S")
             );
             false
         }

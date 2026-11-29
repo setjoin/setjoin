@@ -1,6 +1,5 @@
 //! Certificate-expiry monitoring of the certificate chain actually served by TLS.
 
-use chrono::{DateTime, Utc};
 use setjoin_pg::cert_monitor::CertMonitorDatabase;
 use std::future::Future;
 use std::time::Duration;
@@ -8,7 +7,7 @@ use std::time::Duration;
 /// Metadata supplied by the TLS certificate selector for its first usable SNI.
 #[derive(Clone)]
 pub struct Certificate {
-    pub not_after: DateTime<Utc>,
+    pub not_after: jiff::Timestamp,
     pub common_name: String,
     pub dns_names: Vec<String>,
 }
@@ -34,7 +33,7 @@ impl CertMonitor {
         tokio::pin!(shutdown);
         loop {
             let certs = source();
-            let (status, days, details) = describe(&certs, Utc::now());
+            let (status, days, details) = describe(&certs, jiff::Timestamp::now());
             match self
                 .database
                 .record_until(status, days, &details, &mut shutdown)
@@ -52,18 +51,21 @@ impl CertMonitor {
     }
 }
 
-fn describe(certs: &[Certificate], now: DateTime<Utc>) -> (&'static str, i32, String) {
+fn describe(certs: &[Certificate], now: jiff::Timestamp) -> (&'static str, i32, String) {
     let Some(cert) = certs.iter().min_by_key(|cert| cert.not_after) else {
         return ("error", 0, "no TLS certificates loaded".into());
     };
     // Go's int conversion truncates towards zero, including expired certs.
-    let days = (cert.not_after.signed_duration_since(now).num_seconds() / 86_400) as i32;
+    let days = (cert.not_after.duration_since(now).as_secs() / 86_400) as i32;
     let subject = if cert.common_name.is_empty() {
         cert.dns_names.first().map_or("", String::as_str)
     } else {
         &cert.common_name
     };
-    let date = cert.not_after.format("%Y-%m-%d");
+    let date = cert
+        .not_after
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%d");
     if days <= 0 {
         (
             "error",

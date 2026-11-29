@@ -8,7 +8,7 @@ use crate::model::{
     BoxFuture, CandidateBatch, CandidateQuery, DocCorpus, DocumentKey, EngineHealth, ScopeHint,
     SearchEngine, SearchError, SearchTier, SearchVisibility, MAX_SCOPE_IDS,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use setjoin_pg::{MailboxTx, Param, ReadOnly, Row, ScopedExecutor, Type, UserTx};
 use std::sync::Arc;
 
@@ -220,7 +220,7 @@ pub async fn tier1_mail_candidates(
         let id: i64 = row
             .try_get(1)
             .map_err(|e| SearchError::Database(format!("decode mail id: {e}")))?;
-        let received_at: DateTime<Utc> = row
+        let received_at: Timestamp = row
             .try_get(2)
             .map_err(|e| SearchError::Database(format!("decode mail received_at: {e}")))?;
         keys.push(DocumentKey::Mail {

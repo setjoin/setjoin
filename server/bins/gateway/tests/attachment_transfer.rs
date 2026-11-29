@@ -84,7 +84,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  let policy_json:String=owner.query_one("SELECT offline_effective_policy_snapshot($1,$2)::text",&[&caller.mailbox,&device]).await?.get(0);
  // Go hashes json.RawMessage from PostgreSQL (including JSONB's whitespace).
  let generation=format!("{:x}",Sha256::digest(policy_json.as_bytes()));
- let now=chrono::Utc::now().timestamp();
+ let now=jiff::Timestamp::now().as_second();
  let target=if case=="owner-other-account"{foreign.mailbox}else if case.starts_with("delegate-")&&case!="delegate-wrong-account"{account.mailbox}else{caller.mailbox};
  let claims=json!({"uid":caller.user,"email":"x@test","typ":"access","scp":"mail-attachment","jti":"blobs1-derived","fam":"blobs1-family","iss":"mailserver","aud":["mailserver-gateway"],"iat":now-10,"exp":now+300,"device":{"id":"blobs1-fingerprint","platform":"desktop","trust_tier":"trusted","compliance_status":"ok","wipe_requested":false},"attachment":{"sha256":hash,"account_id":target,"mailbox_id":caller.mailbox,"device_id":device,"device_fingerprint":"blobs1-fingerprint","policy_generation":generation,"origin_jti":"blobs1-origin","origin_iat":now-30}});
  let token=sign(&claims);

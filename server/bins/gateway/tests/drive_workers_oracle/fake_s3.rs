@@ -169,7 +169,7 @@ impl DriveS3 {
                                 .status(200)
                                 .header("Content-Length", body.len())
                                 .header("ETag", "\"fake\"")
-                                .header("Last-Modified", chrono::DateTime::parse_from_rfc3339(modified).map(|t| t.with_timezone(&chrono::Utc).format("%a, %d %b %Y %H:%M:%S GMT").to_string()).unwrap_or_default())
+                                .header("Last-Modified", modified.parse::<jiff::Timestamp>().map(|t| t.to_zoned(jiff::tz::TimeZone::UTC).strftime("%a, %d %b %Y %H:%M:%S GMT").to_string()).unwrap_or_default())
                                 .body(if parts.method == hyper::Method::HEAD { crate::common::full("") } else { crate::common::full(body.clone()) })
                                 .unwrap(),
                             None => error(404, "NoSuchKey"),
@@ -206,7 +206,7 @@ impl DriveS3 {
                         entry["body_len"] = json!(body.len());
                         s.log.push(entry);
                         if s.reject_put { return error(403,"AccessDenied"); }
-                        s.objects.insert(key.to_owned(), (body, chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+                        s.objects.insert(key.to_owned(), (body, jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()));
                         hyper::Response::builder().status(200).header("ETag", "\"fake\"").body(crate::common::full("")).unwrap()
                     }
                     _ => error(405, "MethodNotAllowed"),
@@ -223,8 +223,10 @@ impl DriveS3 {
 
     /// Add an object last modified `age_secs` ago.
     pub fn put(&self, key: &str, body: &[u8], age_secs: i64) {
-        let modified = (chrono::Utc::now() - chrono::Duration::seconds(age_secs))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let modified = (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(age_secs))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string();
         self.state
             .lock()
             .unwrap()

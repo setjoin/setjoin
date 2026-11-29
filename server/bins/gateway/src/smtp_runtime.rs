@@ -81,6 +81,66 @@ fn boolean(get: &dyn Fn(&str) -> Option<String>, var: &str) -> Result<bool, Stri
     }
 }
 
+fn parse_duration_text(raw: &str) -> Option<std::time::Duration> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut rest = s;
+    let mut total_nanos: u128 = 0;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        let (num_str, after_num) = rest.split_at(num_end);
+        if num_str.is_empty() {
+            return None;
+        }
+        let unit_end = after_num
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(after_num.len());
+        let (unit, tail) = after_num.split_at(unit_end);
+        let unit_ns: u128 = match unit {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => 1,
+            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => 1_000,
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1_000_000,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000_000_000,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60 * 1_000_000_000,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600 * 1_000_000_000,
+            "d" | "day" | "days" => 86_400 * 1_000_000_000,
+            "w" | "wk" | "wks" | "week" | "weeks" => 7 * 86_400 * 1_000_000_000,
+            _ => return None,
+        };
+        let nanos = if let Some((whole, frac)) = num_str.split_once('.') {
+            if frac.contains('.') || (whole.is_empty() && frac.is_empty()) {
+                return None;
+            }
+            let w: u128 = if whole.is_empty() {
+                0
+            } else {
+                whole.parse().ok()?
+            };
+            let mut frac_ns: u128 = 0;
+            let mut scale = unit_ns;
+            for b in frac.bytes() {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                scale /= 10;
+                frac_ns = frac_ns.checked_add(u128::from(b - b'0') * scale)?;
+            }
+            w.checked_mul(unit_ns)?.checked_add(frac_ns)?
+        } else {
+            num_str.parse::<u128>().ok()?.checked_mul(unit_ns)?
+        };
+        total_nanos = total_nanos.checked_add(nanos)?;
+        rest = tail.trim_start();
+    }
+    let secs = u64::try_from(total_nanos / 1_000_000_000).ok()?;
+    let subsec_nanos = (total_nanos % 1_000_000_000) as u32;
+    Some(std::time::Duration::new(secs, subsec_nanos))
+}
+
 fn inbound_config(
     get: &dyn Fn(&str) -> Option<String>,
     cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
@@ -99,12 +159,12 @@ fn inbound_config(
         if value == "0"
             || value
                 .strip_prefix('-')
-                .is_some_and(|v| humantime::parse_duration(v).is_ok())
+                .is_some_and(|v| parse_duration_text(v).is_some())
         {
             return Ok(std::time::Duration::ZERO);
         }
-        Ok(humantime::parse_duration(&value)
-            .unwrap_or_else(|_| humantime::parse_duration(default).expect("constant duration")))
+        Ok(parse_duration_text(&value)
+            .unwrap_or_else(|| parse_duration_text(default).expect("constant duration")))
     };
     // SMTP only signs with the already-derived link-protect key; the master JWT_SECRET
     // is never read here and is not rendered into smtp.env.

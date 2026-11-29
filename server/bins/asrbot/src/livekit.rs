@@ -11,15 +11,15 @@
 //! signal socket or failed peer connection ends the session), publish media,
 //! E2EE, region discovery.
 
+use crate::lk_proto as lk;
+use crate::lk_proto::signal_request::Message as Req;
+use crate::lk_proto::signal_response::Message as Resp;
 use crate::log::{self, s};
 use crate::worker::RtpReader;
 use crate::wsdial::{self, Socket};
 use async_trait::async_trait;
 use bytes::BytesMut;
 use futures_util::{SinkExt, StreamExt};
-use livekit_protocol as lk;
-use livekit_protocol::signal_request::Message as Req;
-use livekit_protocol::signal_response::Message as Resp;
 use prost::Message as _;
 use rtc::data_channel::RTCDataChannelInit;
 use rtc::rtp_transceiver::rtp_sender::RtpCodecKind;

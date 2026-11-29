@@ -8,11 +8,11 @@ use aes::{
     Aes128,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use chrono::{DateTime, Utc};
 use common::BoxError;
 use futures_util::FutureExt;
 use hmac::{Hmac, Mac};
 use hyper::{Request, Response};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{json, Value};
 use setjoin_authz::{
     auth_chain::Chain,
@@ -207,8 +207,14 @@ fn der_int(val: i64) -> Vec<u8> {
 fn der_general_string(s: &str) -> Vec<u8> {
     der_tlv(0x1b, s.as_bytes())
 }
-fn der_generalized_time(ts: DateTime<Utc>) -> Vec<u8> {
-    der_tlv(0x18, ts.format("%Y%m%d%H%M%SZ").to_string().as_bytes())
+fn der_generalized_time(ts: Timestamp) -> Vec<u8> {
+    der_tlv(
+        0x18,
+        ts.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%d%H%M%SZ")
+            .to_string()
+            .as_bytes(),
+    )
 }
 fn der_principal(name_type: i64, components: &[&str]) -> Vec<u8> {
     let mut strs = Vec::new();
@@ -267,8 +273,8 @@ impl TicketMinter {
         const SPNEGO_OID: [u8; 6] = [0x2b, 0x06, 0x01, 0x05, 0x05, 0x02];
         const KRB5_OID: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02];
         let seq_n = self.cusec.fetch_add(1, Ordering::SeqCst) as i64 + 100;
-        let now = Utc::now();
-        let end = now + chrono::Duration::hours(1);
+        let now = Timestamp::now();
+        let end = now + SignedDuration::from_hours(1);
         let session_key = [0x55u8; 16];
         let seed = (seq_n & 0xff) as u8;
 
@@ -549,7 +555,7 @@ async fn spawn_dav_gateway(
 }
 
 fn member_jwt(user_id: i64, email: &str, secret: &str) -> String {
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     let claims = json!({
         "uid": user_id,
         "email": email,

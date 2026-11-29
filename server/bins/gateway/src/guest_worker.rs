@@ -86,7 +86,7 @@ pub async fn remove_participant(
     identity: &str,
 ) -> Result<(), String> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT"}"#);
     let claims = serde_json::json!({"iss":key,"iat":now,"nbf":now,"exp":now+21600,"video":{"roomAdmin":true,"room":room}});
     let input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));

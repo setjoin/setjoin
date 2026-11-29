@@ -1,7 +1,7 @@
 //! Bundled F02 slice 1 admission and both operator rollback switches through the executable.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use common::{body_bytes, full, send, BoxError};
 use hyper::{Request, Response};
 use setjoin_conformance::{fixture, harness::Db};
@@ -161,7 +161,9 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
                 if !exited.is_some_and(|s| !s.success()) {
-                    return Err(format!("gateway {mode} should have been rejected: {exited:?}").into());
+                    return Err(
+                        format!("gateway {mode} should have been rejected: {exited:?}").into(),
+                    );
                 }
                 drop(process);
                 continue;
@@ -185,7 +187,9 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
             for (method, path) in NATIVE.iter().chain(AD_RUNTIME.iter()) {
                 let native = (mode == "native" && NATIVE.contains(&(method, path)))
                     || (mode == "native" && AD_RUNTIME.contains(&(method, path)))
-                    || (mode == "ad-disabled" && (NATIVE.contains(&(method, path)) || AD_RUNTIME.contains(&(method, path))));
+                    || (mode == "ad-disabled"
+                        && (NATIVE.contains(&(method, path))
+                            || AD_RUNTIME.contains(&(method, path))));
                 let response = send(
                     address,
                     Request::builder()
@@ -229,7 +233,9 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                 "native" => {
                     "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0".to_owned()
                 }
-                "ad-disabled" => "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0".to_owned(),
+                "ad-disabled" => {
+                    "setjoin_gateway_proxied_to_go_by_family_total{family=\"F02\"} 0".to_owned()
+                }
                 "routes-off" => format!(
                     "setjoin_gateway_proxied_to_go_by_family_total{{family=\"F02\"}} {}",
                     NATIVE.len() + AD_RUNTIME.len()

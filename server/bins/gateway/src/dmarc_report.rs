@@ -368,10 +368,10 @@ impl DmarcReport {
             let Some(xml) = self.build(&c, &domain).await else {
                 continue;
             };
-            let now = chrono::Utc::now();
+            let now = jiff::Timestamp::now();
             let message_id = format!(
                 "<dmarc-report-{domain}-{}@{}>",
-                now.timestamp(),
+                now.as_second(),
                 self.hostname
             );
             let raw = raw_message(
@@ -380,8 +380,10 @@ impl DmarcReport {
                 &domain,
                 &message_id,
                 &xml,
-                &now.format("%a, %d %b %Y %H:%M:%S +0000").to_string(),
-                &format!("dmarc-{}", now.timestamp_nanos_opt().unwrap_or(0)),
+                &now.to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%a, %d %b %Y %H:%M:%S +0000")
+                    .to_string(),
+                &format!("dmarc-{}", now.as_nanosecond()),
             );
             let from = format!("dmarc-reports@{}", self.hostname);
             let rcpts = vec![email.clone()];
@@ -487,7 +489,7 @@ impl DmarcReport {
             &org,
             &self.hostname,
             domain,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
             min_begin,
             max_end,
             pct,

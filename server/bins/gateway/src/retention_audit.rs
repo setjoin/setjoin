@@ -254,7 +254,9 @@ impl<K: KeySource + 'static> Intercept for RetentionAuditRoute<K> {
                     "content-disposition",
                     format!(
                         "attachment; filename=audit-log-{}.csv",
-                        chrono::Local::now().format("%Y%m%d")
+                        jiff::Timestamp::now()
+                            .to_zoned(jiff::tz::TimeZone::system())
+                            .strftime("%Y%m%d")
                     )
                     .parse()
                     .unwrap(),

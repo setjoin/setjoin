@@ -2,11 +2,11 @@ use super::*;
 const FOREIGN_SECRET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 pub(super) fn timestamp(raw: &Value) -> Result<(), Err> {
     let raw = raw.as_str().ok_or("missing timestamp")?;
-    let value = chrono::DateTime::parse_from_rfc3339(raw)?;
+    let value = raw.parse::<jiff::Timestamp>()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
-    if (now - value.timestamp()).abs() > 30 {
+    if (now - value.as_second()).abs() > 30 {
         return Err(format!("unexpected timestamp: {raw}").into());
     }
     Ok(())

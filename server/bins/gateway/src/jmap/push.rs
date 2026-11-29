@@ -467,15 +467,17 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 });
                 let _connection = registry.register(user, Some(mailbox), chat, close.clone());
                 let _session = commands.denylist.as_ref().and_then(|d| {
-                    chrono::DateTime::from_timestamp(identity.issued_at(), 0).map(|iat| {
-                        d.register_session(
-                            user,
-                            iat,
-                            identity.token_id(),
-                            identity.token_family(),
-                            close,
-                        )
-                    })
+                    jiff::Timestamp::from_second(identity.issued_at())
+                        .ok()
+                        .map(|iat| {
+                            d.register_session(
+                                user,
+                                iat,
+                                identity.token_id(),
+                                identity.token_family(),
+                                close,
+                            )
+                        })
                 });
                 // A revoke between authentication and LISTEN/registration cannot
                 // escape through a missed notification or a stale cache snapshot.
@@ -612,7 +614,9 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                         _=ping.tick()=>{if socket.send(Message::Ping(Vec::new().into())).await.is_err(){break}continue},
                         _=tokio::time::sleep_until(revalidate_at)=>{
                             revalidate_at = tokio::time::Instant::now() + jittered_revalidate_interval();
-                            let mut allowed=identity.expires_at().is_some_and(|exp|chrono::Utc::now().timestamp()<exp);
+                            let mut allowed = identity
+                                .expires_at()
+                                .is_some_and(|exp| jiff::Timestamp::now().as_second() < exp);
                             allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mailbox).await.unwrap_or(false);
                             for channel in &admitted {
                                 let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
@@ -875,14 +879,15 @@ pub(super) fn cache_denies<K: KeySource>(
 ) -> bool {
     commands.denylist.as_ref().is_some_and(|d| {
         !d.loaded()
-            || chrono::DateTime::from_timestamp(identity.issued_at(), 0).is_none_or(|iat| {
-                d.is_revoked(
+            || match jiff::Timestamp::from_second(identity.issued_at()) {
+                Err(_) => true,
+                Ok(iat) => d.is_revoked(
                     identity.user_id(),
                     identity.token_id(),
                     identity.token_family(),
                     iat,
-                )
-            })
+                ),
+            }
     })
 }
 pub(super) async fn enabled(exec: &setjoin_pg::ScopedExecutor, key: &str) -> bool {
@@ -955,8 +960,8 @@ pub(super) fn revoked_payload(payload: &str, identity: &PushIdentity) -> bool {
         "all" => value
             .get("not_before")
             .and_then(|v| v.as_str())
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-            .is_some_and(|v| identity.issued_at() <= v.timestamp()),
+            .and_then(|v| v.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|v| identity.issued_at() <= v.as_second()),
         _ => false,
     }
 }

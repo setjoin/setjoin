@@ -650,9 +650,10 @@ fn expires_at(ttl: i64) -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         + Duration::from_secs(ttl as u64);
-    let base = chrono::DateTime::from_timestamp(d.as_secs() as i64, 0)
-        .unwrap_or_default()
-        .format("%Y-%m-%dT%H:%M:%S")
+    let base = jiff::Timestamp::from_second(d.as_secs() as i64)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
     let nanos = format!("{:09}", d.subsec_nanos());
     let fraction = nanos.trim_end_matches('0');

@@ -855,7 +855,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
         if start >= end {
             return error(400, "start must be before end");
         }
-        if end.signed_duration_since(start) > chrono::Duration::hours(366 * 24) {
+        if end.signed_duration_since(start) > jiff::SignedDuration::from_hours(366 * 24) {
             return error(400, "free/busy window is limited to 366 days per request");
         }
         if auth.context().mailbox_id() == 0 {

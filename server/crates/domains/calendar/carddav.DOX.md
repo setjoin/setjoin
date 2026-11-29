@@ -5,7 +5,7 @@ Parent: [Calendar DOX](DOX.md).
 ## CardDAV HTTP slice (#427)
 
 `bins/gateway/src/carddav.rs` implements the CardDAV compatibility layer using
-`dav-server`'s method model. It shares CalDAV's HTTP reply encoder and uses the
+direct `hyper::Method` dispatch (replacing `dav-server` in `#449`). It shares CalDAV's HTTP reply encoder and uses the
 verified user proof and contacts entitlement; denied access emits Go's independent
 best-effort routine audit. Data access belongs in `src/carddav.rs` of this crate.
 Oracle: `setjoin-gateway --test carddav`, with assigned owner/app DSNs and

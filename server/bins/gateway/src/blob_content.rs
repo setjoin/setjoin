@@ -346,9 +346,8 @@ fn etag_matches(mut raw: &str, expected: &str, weak: bool) -> bool {
 }
 
 // Go accepts HTTP's three date layouts and ignores weekday/date consistency.
-// chrono owns calendar validation; RFC850's 69 pivot follows Go time.Parse.
+// jiff owns calendar validation; RFC850's 69 pivot follows Go time.Parse.
 fn http_timestamp(value: &str) -> Option<i64> {
-    use chrono::Datelike;
     let (text, format, obsolete) = if let Some((weekday, text)) = value.split_once(", ") {
         if ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
             .iter()
@@ -381,9 +380,9 @@ fn http_timestamp(value: &str) -> Option<i64> {
         }
         (text, "%b %e %H:%M:%S %Y", false)
     };
-    let mut date = chrono::NaiveDateTime::parse_from_str(text, format).ok()?;
+    let mut date = jiff::civil::DateTime::strptime(format, text).ok()?;
     if obsolete && date.year() == 2069 {
-        date = date.with_year(1969)?;
+        date = date.with().year(1969).build().ok()?;
     }
-    Some(date.and_utc().timestamp())
+    Some(jiff::tz::Offset::UTC.to_timestamp(date).ok()?.as_second())
 }

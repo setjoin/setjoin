@@ -399,12 +399,12 @@ impl MeetReconcile {
                 .collect();
             format!("[{}]", items.join(","))
         };
-        let started = chrono::DateTime::from_timestamp_micros(started_micros)
-            .ok_or("bad start time")?
-            .with_timezone(&chrono::Local);
+        let started = jiff::Timestamp::from_microsecond(started_micros)
+            .map_err(|_| "bad start time")?
+            .to_zoned(jiff::tz::TimeZone::system());
         let name = format!(
             "Recording \u{2014} {title} \u{2014} {} (#{id}).mp4",
-            started.format("%Y-%m-%d %H:%M")
+            started.strftime("%Y-%m-%d %H:%M")
         );
         c.batch("BEGIN").await?;
         let outcome = async {

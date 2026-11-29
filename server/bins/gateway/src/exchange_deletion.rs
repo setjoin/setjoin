@@ -93,7 +93,10 @@ impl<S: ObjectStore> DeletionWorker<S> {
             };
             let raw = setjoin_mailboxes::go_escape(&raw);
             let sha = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let now = jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
             let Ok(receipt) = self.signer.sign(
                 ReceiptSubject {
                     kind: "deletion",

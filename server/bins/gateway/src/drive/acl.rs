@@ -1167,11 +1167,12 @@ fn rfc3339(raw: &str) -> Option<String> {
     if !zone_ok || raw.ends_with('z') {
         return None;
     }
-    let parsed = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+    let parsed = raw.parse::<jiff::Timestamp>().ok()?;
     Some(
         parsed
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string(),
     )
 }
 

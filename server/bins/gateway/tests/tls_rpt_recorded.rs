@@ -398,15 +398,16 @@ async fn run_case(
         };
         worker.tick().await;
     }
-    let yesterday = chrono::Utc::now() - chrono::Duration::days(1);
-    let today = chrono::Utc::now();
+    let yesterday = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
+        .to_zoned(jiff::tz::TimeZone::UTC);
+    let today = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
     let mask = |text: &str| {
-        text.replace(&yesterday.format("%Y%m%d").to_string(), "<yesterday>")
+        text.replace(&yesterday.strftime("%Y%m%d").to_string(), "<yesterday>")
             .replace(
-                &yesterday.format("%Y-%m-%d").to_string(),
+                &yesterday.strftime("%Y-%m-%d").to_string(),
                 "<yesterday-date>",
             )
-            .replace(&today.format("%Y-%m-%d").to_string(), "<today-date>")
+            .replace(&today.strftime("%Y-%m-%d").to_string(), "<today-date>")
             .replace(&format!("127.0.0.1:{}", receiver.port), "127.0.0.1:<port>")
     };
     let mut requests: Vec<Value> = receiver.seen.lock().unwrap().clone();

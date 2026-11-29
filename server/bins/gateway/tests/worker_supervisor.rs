@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{Duration as ChronoDuration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::admin_job_workers::{BulkRoleJobs, EapJobs};
 use setjoin_gateway::blob_retention::{self, WormArmPayload, WORK_KIND_WORM_ARM};
@@ -665,7 +665,7 @@ async fn durable_worm_arming_restart_404_403_invalid_and_dlq_replay() -> Result<
     let queue = WorkQueue::new(pool);
 
     let make_payload = |sha: &str, days: i64| -> WormArmPayload {
-        let until = blob_retention::retain_until(Utc::now(), days);
+        let until = blob_retention::retain_until(Timestamp::now(), days);
         WormArmPayload {
             sha256: sha.to_owned(),
             object_key: sha.to_owned(),
@@ -822,7 +822,7 @@ async fn durable_worm_arming_restart_404_403_invalid_and_dlq_replay() -> Result<
             ("WORM_RETENTION_DAYS", Some("30")),
         ]);
         let upload_time_until =
-            blob_retention::retain_until(Utc::now() - ChronoDuration::seconds(30), 30);
+            blob_retention::retain_until(Timestamp::now() - SignedDuration::from_secs(30), 30);
         let payload = WormArmPayload {
             sha256: "549worm_403_ok".to_owned(),
             object_key: "549worm_403_ok".to_owned(),

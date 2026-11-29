@@ -214,14 +214,9 @@ impl Runtime {
                 if self.store.promote(sha, &staging_key).await.is_err() {
                     continue;
                 }
-                let Ok(raw) = storage::reactivate_blob_v2(
-                    factory,
-                    user,
-                    op,
-                    sha,
-                    Some(staging_key.as_str()),
-                )
-                .await
+                let Ok(raw) =
+                    storage::reactivate_blob_v2(factory, user, op, sha, Some(staging_key.as_str()))
+                        .await
                 else {
                     // Leave staging_key intact on an ambiguous DB error so a committed
                     // blob.promote_verify keeps its bytes; 24h sweep reaps if uncommitted.
@@ -467,9 +462,8 @@ impl Runtime {
                 counts[0] += 1;
                 if !keys.remove(&object.key) {
                     counts[1] += 1;
-                    details.push(
-                        json!({"sha256":object.key,"issue":"orphaned","size":object.size}),
-                    );
+                    details
+                        .push(json!({"sha256":object.key,"issue":"orphaned","size":object.size}));
                 }
                 if counts[0] % 1000 == 0 {
                     scan_progress(&db, id, counts, &details, false).await;
@@ -603,15 +597,7 @@ impl Runtime {
         let runtime = self.clone();
         tokio::spawn(async move {
             completion.outcome = runtime
-                .migrate(
-                    &db,
-                    id,
-                    source,
-                    target_store,
-                    stop,
-                    cancel_requested,
-                    local,
-                )
+                .migrate(&db, id, source, target_store, stop, cancel_requested, local)
                 .await;
             drop(completion);
         });
@@ -807,7 +793,7 @@ impl Runtime {
             "%a, %e %b %y %H:%M:%S GMT",
         ]
         .iter()
-        .any(|f| chrono::NaiveDateTime::parse_from_str(modified, f).is_ok())
+        .any(|f| jiff::civil::DateTime::strptime(f, modified).is_ok())
         {
             return Err("invalid source Last-Modified".into());
         }

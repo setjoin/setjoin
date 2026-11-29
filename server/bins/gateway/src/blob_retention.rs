@@ -98,8 +98,10 @@ pub fn config() -> Config {
 }
 
 /// `time.Now().AddDate(0, 0, days)` rendered as `encoding/xml` renders a `time.Time`.
-pub fn retain_until(now: chrono::DateTime<chrono::Utc>, days: i64) -> String {
-    crate::admin_job_workers::go_rfc3339_nano(now + chrono::Duration::days(days))
+pub fn retain_until(now: jiff::Timestamp, days: i64) -> String {
+    crate::admin_job_workers::go_rfc3339_nano(
+        now + jiff::SignedDuration::from_hours(days.saturating_mul(24)),
+    )
 }
 
 /// Apply WORM retention using an explicit pre-computed `retain_until` timestamp.
@@ -118,7 +120,7 @@ pub async fn apply<S: ObjectStore>(
     worm: &Worm,
     key: &str,
 ) -> Result<(), RetentionError> {
-    let until = retain_until(chrono::Utc::now(), worm.days);
+    let until = retain_until(jiff::Timestamp::now(), worm.days);
     apply_until(store, &worm.mode, key, &until).await
 }
 

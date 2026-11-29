@@ -22,6 +22,77 @@ use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
 
 use super::Method;
 
+/// Validate and normalize an RFC 3339 timestamp while preserving its numeric offset.
+pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
+    let b = raw.as_bytes();
+    if !raw.is_ascii() || b.len() < 20 {
+        return None;
+    }
+    let is_digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !is_digits(&b[0..4])
+        || !is_digits(&b[5..7])
+        || !is_digits(&b[8..10])
+        || !is_digits(&b[11..13])
+        || !is_digits(&b[14..16])
+        || !is_digits(&b[17..19])
+    {
+        return None;
+    }
+    let mut at = 19;
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while at < b.len() && b[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at == start {
+            return None;
+        }
+    }
+    let tz_tail = &b[at..];
+    if !(tz_tail == b"Z"
+        || (tz_tail.len() == 6
+            && matches!(tz_tail[0], b'+' | b'-')
+            && is_digits(&tz_tail[1..3])
+            && tz_tail[3] == b':'
+            && is_digits(&tz_tail[4..6])))
+    {
+        return None;
+    }
+    let pieces = jiff::fmt::temporal::DateTimeParser::new()
+        .parse_pieces(raw)
+        .ok()?;
+    if pieces.time_zone_annotation().is_some() {
+        return None;
+    }
+    let offset = match pieces.offset()? {
+        jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
+        jiff::fmt::temporal::PiecesOffset::Numeric(n) => {
+            if n.offset().seconds() % 60 != 0 {
+                return None;
+            }
+            n.offset()
+        }
+        _ => return None,
+    };
+    let time = pieces.time()?;
+    let dt = jiff::civil::DateTime::from_parts(pieces.date(), time);
+    offset.to_timestamp(dt).ok()?;
+    let secs = offset.seconds();
+    let sign = if secs < 0 { '-' } else { '+' };
+    let abs = secs.abs();
+    Some(format!(
+        "{dt}{sign}{:02}:{:02}",
+        abs / 3600,
+        (abs % 3600) / 60
+    ))
+}
+
 /// A scoped read statement: Go's reducer call plus the actor guard ($2 actor).
 /// Family params start at `$3`; `$2` may only be the reducer's second argument.
 macro_rules! read_sql {
@@ -333,7 +404,7 @@ mod tests {
         "serde_json",
         "base64",
         "sha2",
-        "chrono",
+        "jiff",
         "regex",
         "super",
         "self",
@@ -783,6 +854,30 @@ mod tests {
                     .any(|line| line.starts_with(&format!("{name}\t"))),
                 "{name} is not in jmap_methods.golden"
             );
+        }
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_non_rfc3339_temporal_forms() {
+        assert_eq!(
+            super::parse_rfc3339("2026-11-01T00:00:00Z").as_deref(),
+            Some("2026-11-01T00:00:00+00:00")
+        );
+        assert_eq!(
+            super::parse_rfc3339("2026-11-01T12:34:56.5+02:30").as_deref(),
+            Some("2026-11-01T12:34:56.5+02:30")
+        );
+        for bad in [
+            "2026-11-01T00:00:00Z[UTC]",
+            "2026-11-01T00:00+00:00",
+            "2026-11-01T00:00:00+05",
+            "2026-11-01T00:00:00+0530",
+            "2026-11-01T00:00:00+05:30:15",
+            "2026-11-01T00:00:00.Z",
+            "2026-11-01T00:00:00,5Z",
+            "2026-11-01T00:00:00z",
+        ] {
+            assert_eq!(super::parse_rfc3339(bad), None, "must reject {bad}");
         }
     }
 }

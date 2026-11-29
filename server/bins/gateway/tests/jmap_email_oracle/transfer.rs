@@ -65,7 +65,7 @@ pub fn normalize(
         return Err("minted TTL/time or parent-expiry parity differs".into());
     }
     let expires = response["expiresAt"].as_str().ok_or("expiresAt")?;
-    if chrono::DateTime::parse_from_rfc3339(expires)?.timestamp() != exp {
+    if expires.parse::<jiff::Timestamp>()?.as_second() != exp {
         return Err("expiry envelope mismatch".into());
     }
     for key in ["uid", "email", "fam", "device"] {

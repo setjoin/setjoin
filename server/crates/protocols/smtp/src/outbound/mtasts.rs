@@ -111,7 +111,7 @@ impl Policy {
         policy.is_well_formed().then_some(policy)
     }
     fn valid(&self) -> bool {
-        let now = i128::from(chrono::Utc::now().timestamp_nanos_opt().unwrap());
+        let now = jiff::Timestamp::now().as_nanosecond();
         now - self.fetched < i128::from(self.max_age) * 1_000_000_000
     }
     fn from_json(raw: &str, fetched: i128) -> Option<Self> {
@@ -133,7 +133,7 @@ impl Policy {
                 "mode" if !value.is_null() => policy.mode = value.as_str()?.into(),
                 "maxage" if !value.is_null() => policy.max_age = value.as_i64()?,
                 "cachedat" if !value.is_null() => {
-                    chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
+                    value.as_str()?.parse::<jiff::Timestamp>().ok()?;
                 }
                 "mx" => {
                     policy.mx = if value.is_null() {
@@ -201,7 +201,7 @@ impl MtaSts {
                 if let Ok(rows)=connection.query("SELECT domain,policy_json::text,to_char(fetched_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM mta_sts_policies",&[]).await {
                     for row in rows {
                         let (Ok(domain),Ok(raw),Ok(fetched))=(row.try_get::<_,String>(0),row.try_get::<_,String>(1),row.try_get::<_,String>(2)) else {continue};
-                        let Some(fetched)=chrono::DateTime::parse_from_rfc3339(&fetched).ok().and_then(|t|t.timestamp_nanos_opt()).map(i128::from) else{continue};
+                        let Ok(fetched)=fetched.parse::<jiff::Timestamp>().map(jiff::Timestamp::as_nanosecond) else{continue};
                         if let Some(policy)=Policy::from_json(&raw,fetched).filter(Policy::valid) {loaded.insert(domain,policy);}
                     }
                 }
@@ -263,10 +263,8 @@ impl MtaSts {
         else {
             return fallback;
         };
-        let at = chrono::Utc::now();
-        let Some(fetched_ns) = at.timestamp_nanos_opt().map(i128::from) else {
-            return fallback;
-        };
+        let at = jiff::Timestamp::now();
+        let fetched_ns = at.as_nanosecond();
         let Some(policy) = Policy::from_body(&body[..body.len().min(65536)], fetched_ns, Some(id))
         else {
             return fallback;
@@ -289,7 +287,7 @@ impl MtaSts {
             .as_mut()
             .unwrap()
             .insert(domain.into(), policy.clone());
-        let timestamp = at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+        let timestamp = at.to_string();
         let raw=serde_json::json!({"Version":policy.version,"Mode":policy.mode,"MX":policy.mx,"MaxAge":policy.max_age,"CachedAt":timestamp}).to_string();
         if let Ok(connection) = self.db.connect_session().await {
             let _=connection.query("INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES($1,$2::jsonb,$3::timestamptz) ON CONFLICT(domain) DO UPDATE SET policy_json=$2::jsonb,fetched_at=$3::timestamptz",&[(&domain,Type::TEXT),(&raw,Type::TEXT),(&timestamp,Type::TEXT)]).await;

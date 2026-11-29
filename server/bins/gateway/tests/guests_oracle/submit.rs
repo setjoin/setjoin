@@ -79,7 +79,7 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
   let request=rows.last().and_then(|r|r["id"].as_i64()).unwrap_or(0);
   let audit=owner.query("SELECT to_jsonb(t)::text FROM admin_audit_log t WHERE id>$1 ORDER BY id",&[&cursor]).await?.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?;
   let notify=notifications.drain(&owner).await?.iter().map(|s|serde_json::from_str::<Value>(s)).collect::<Result<Vec<_>,_>>()?;
-  let normalized=raw.replace(&format!("\"requestId\":{request}"),"\"requestId\":\"<request>\"");if let Some(date)=headers.get_mut("date"){chrono::DateTime::parse_from_rfc2822(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("bad wire length".into())}*length=json!([normalized.len().to_string()]);}
+  let normalized=raw.replace(&format!("\"requestId\":{request}"),"\"requestId\":\"<request>\"");if let Some(date)=headers.get_mut("date"){jiff::fmt::rfc2822::parse(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("bad wire length".into())}*length=json!([normalized.len().to_string()]);}
   let mut observation=json!({"request":{"method":"POST","path":"/me/guest-invites","external_path":"/api/me/guest-invites","body":body.replace(&foreign,"approver@host.test")},"response":{"status":status,"headers":headers,"body":normalized},"effects":[{"table":"approval_requests","before":before,"after":rows}],"audit":audit,"notify":notify});
   if kind=="repeat"{let first=observation["effects"][0]["before"][0]["id"].as_i64().ok_or("first request")?;prior_request(&mut observation,"",first);}
   normalize(&mut observation,"",a.user,b.user,a.domain,policy,request)?;
@@ -174,7 +174,7 @@ fn normalize(
                 key,
                 "created_at" | "updated_at" | "occurred_at" | "expires_at"
             ) {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 *s = "<timestamp>".into();
             } else if key == "checksum" {
                 if s.is_empty() {

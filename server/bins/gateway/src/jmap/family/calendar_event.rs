@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Datelike, FixedOffset, Timelike, Utc};
+use jiff::{civil::DateTime as CivilDateTime, Timestamp};
 use serde_json::{value::RawValue, Value};
 
 use super::args::{decode, Kind};
@@ -1076,12 +1076,25 @@ fn build_invite_mime(payload: &str) -> Result<Option<BuiltImip>, &'static str> {
     if !p.kind.is_empty() || p.attendees.is_empty() {
         return Ok(None);
     }
-    let start = DateTime::parse_from_rfc3339(&p.start).map_err(|_| "invalid start")?;
-    let end = DateTime::parse_from_rfc3339(&p.end).map_err(|_| "invalid end")?;
+    let parse_dt = |raw: &str| -> Option<(CivilDateTime, Timestamp)> {
+        let pieces = jiff::fmt::temporal::DateTimeParser::new()
+            .parse_pieces(raw)
+            .ok()?;
+        let offset = match pieces.offset()? {
+            jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
+            jiff::fmt::temporal::PiecesOffset::Numeric(n) => n.offset(),
+            _ => return None,
+        };
+        let dt = CivilDateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
+        let ts = offset.to_timestamp(dt).ok()?;
+        Some((dt, ts))
+    };
+    let start = parse_dt(&p.start).ok_or("invalid start")?;
+    let end = parse_dt(&p.end).ok_or("invalid end")?;
     let recurrence_id = if p.recurrence_id.is_empty() {
         None
     } else {
-        Some(DateTime::parse_from_rfc3339(&p.recurrence_id).map_err(|_| "invalid recurrenceId")?)
+        Some(parse_dt(&p.recurrence_id).ok_or("invalid recurrenceId")?)
     };
     let method = if p.method.eq_ignore_ascii_case("CANCEL") {
         "CANCEL"
@@ -1133,8 +1146,21 @@ fn build_counter_mime(payload: &str) -> Result<BuiltImip, &'static str> {
     if p.organizer_email.is_empty() || p.attendee_email.is_empty() {
         return Err("counter payload missing organizer or attendee");
     }
-    let start = DateTime::parse_from_rfc3339(&p.start).map_err(|_| "invalid start")?;
-    let end = DateTime::parse_from_rfc3339(&p.end).map_err(|_| "invalid end")?;
+    let parse_dt = |raw: &str| -> Option<(CivilDateTime, Timestamp)> {
+        let pieces = jiff::fmt::temporal::DateTimeParser::new()
+            .parse_pieces(raw)
+            .ok()?;
+        let offset = match pieces.offset()? {
+            jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
+            jiff::fmt::temporal::PiecesOffset::Numeric(n) => n.offset(),
+            _ => return None,
+        };
+        let dt = CivilDateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
+        let ts = offset.to_timestamp(dt).ok()?;
+        Some((dt, ts))
+    };
+    let start = parse_dt(&p.start).ok_or("invalid start")?;
+    let end = parse_dt(&p.end).ok_or("invalid end")?;
 
     let att = [PayloadAttendee {
         email: p.attendee_email.clone(),
@@ -1179,12 +1205,12 @@ struct RenderParams<'a> {
     title: &'a str,
     description: &'a str,
     location: &'a str,
-    start: DateTime<FixedOffset>,
-    end: DateTime<FixedOffset>,
+    start: (CivilDateTime, Timestamp),
+    end: (CivilDateTime, Timestamp),
     all_day: bool,
     timezone: &'a str,
     rrule: &'a str,
-    recurrence_id: Option<DateTime<FixedOffset>>,
+    recurrence_id: Option<(CivilDateTime, Timestamp)>,
     sequence: i64,
     status: &'a str,
     organizer_email: &'a str,
@@ -1195,8 +1221,8 @@ struct RenderParams<'a> {
 }
 
 fn render_imip_mime(p: RenderParams<'_>) -> String {
-    let now = Utc::now();
-    let nanos = now.timestamp_nanos_opt().unwrap_or(0);
+    let now = Timestamp::now();
+    let nanos = i64::try_from(now.as_nanosecond()).unwrap_or(0);
     let mut boundary = String::from("mailserver-imip-");
     let _ = write!(&mut boundary, "{nanos}");
 
@@ -1301,7 +1327,7 @@ fn render_imip_mime(p: RenderParams<'_>) -> String {
     mail
 }
 
-fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: DateTime<Utc>) -> String {
+fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: Timestamp) -> String {
     let mut cal = String::new();
     let _ = write!(
         &mut cal,
@@ -1327,26 +1353,26 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: DateTime<Utc>)
 
     if p.all_day {
         cal.push_str("DTSTART;VALUE=DATE:");
-        push_ical_date(&mut cal, p.start);
+        push_ical_date(&mut cal, p.start.0);
         cal.push_str("\r\nDTEND;VALUE=DATE:");
-        push_ical_date(&mut cal, p.end);
+        push_ical_date(&mut cal, p.end.0);
         cal.push_str("\r\n");
     } else if known_tz {
         let safe_tz = param_value(p.timezone);
         cal.push_str("DTSTART;TZID=");
         cal.push_str(&safe_tz);
         cal.push(':');
-        push_ical_local(&mut cal, p.start);
+        push_ical_local(&mut cal, p.start.0);
         cal.push_str("\r\nDTEND;TZID=");
         cal.push_str(&safe_tz);
         cal.push(':');
-        push_ical_local(&mut cal, p.end);
+        push_ical_local(&mut cal, p.end.0);
         cal.push_str("\r\n");
     } else {
         cal.push_str("DTSTART:");
-        push_ical_utc(&mut cal, p.start.with_timezone(&Utc));
+        push_ical_utc(&mut cal, p.start.1);
         cal.push_str("\r\nDTEND:");
-        push_ical_utc(&mut cal, p.end.with_timezone(&Utc));
+        push_ical_utc(&mut cal, p.end.1);
         cal.push_str("\r\n");
     }
 
@@ -1360,7 +1386,7 @@ fn build_itip_calendar(p: &RenderParams<'_>, known_tz: bool, now: DateTime<Utc>)
     }
     if let Some(rec_id) = p.recurrence_id {
         cal.push_str("RECURRENCE-ID:");
-        push_ical_utc(&mut cal, rec_id.with_timezone(&Utc));
+        push_ical_utc(&mut cal, rec_id.1);
         cal.push_str("\r\n");
     }
 
@@ -1566,13 +1592,14 @@ fn build_attendee_line(prop: &str, att: &PayloadAttendee) -> Option<String> {
     Some(out)
 }
 
-fn push_rfc1123z(out: &mut String, t: DateTime<Utc>) {
+fn push_rfc1123z(out: &mut String, ts: Timestamp) {
+    let t = ts.to_zoned(jiff::tz::TimeZone::UTC);
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let day = DAYS[t.weekday().num_days_from_sunday() as usize];
-    let month = MONTHS[t.month0() as usize];
+    let day = DAYS[t.weekday().to_sunday_zero_offset() as usize];
+    let month = MONTHS[(t.month() - 1) as usize];
     let _ = write!(
         out,
         "{day}, {:02} {month} {:04} {:02}:{:02}:{:02} +0000",
@@ -1584,11 +1611,11 @@ fn push_rfc1123z(out: &mut String, t: DateTime<Utc>) {
     );
 }
 
-fn push_ical_date(out: &mut String, t: DateTime<FixedOffset>) {
+fn push_ical_date(out: &mut String, t: CivilDateTime) {
     let _ = write!(out, "{:04}{:02}{:02}", t.year(), t.month(), t.day());
 }
 
-fn push_ical_local(out: &mut String, t: DateTime<FixedOffset>) {
+fn push_ical_local(out: &mut String, t: CivilDateTime) {
     let _ = write!(
         out,
         "{:04}{:02}{:02}T{:02}{:02}{:02}",
@@ -1601,7 +1628,8 @@ fn push_ical_local(out: &mut String, t: DateTime<FixedOffset>) {
     );
 }
 
-fn push_ical_utc(out: &mut String, t: DateTime<Utc>) {
+fn push_ical_utc(out: &mut String, ts: Timestamp) {
+    let t = ts.to_zoned(jiff::tz::TimeZone::UTC);
     let _ = write!(
         out,
         "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
@@ -1614,7 +1642,7 @@ fn push_ical_utc(out: &mut String, t: DateTime<Utc>) {
     );
 }
 
-fn push_human_time(out: &mut String, t: DateTime<FixedOffset>, all_day: bool, tz: &str) {
+fn push_human_time(out: &mut String, (t, _): (CivilDateTime, Timestamp), all_day: bool, tz: &str) {
     const DAYS: [&str; 7] = [
         "Sunday",
         "Monday",
@@ -1638,14 +1666,18 @@ fn push_human_time(out: &mut String, t: DateTime<FixedOffset>, all_day: bool, tz
         "November",
         "December",
     ];
-    let day = DAYS[t.weekday().num_days_from_sunday() as usize];
-    let month = MONTHS[t.month0() as usize];
+    let day = DAYS[t.weekday().to_sunday_zero_offset() as usize];
+    let month = MONTHS[(t.month() - 1) as usize];
     let _ = write!(out, "{day}, {month} {}, {}", t.day(), t.year());
     if all_day {
         return;
     }
-    let (pm, h12) = t.hour12();
-    let ampm = if pm { "PM" } else { "AM" };
+    let hour = t.hour();
+    let ampm = if hour >= 12 { "PM" } else { "AM" };
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
     let _ = write!(out, " at {h12}:{:02} {ampm}", t.minute());
     if !tz.is_empty() && tz != "UTC" {
         let _ = write!(out, " ({tz})");

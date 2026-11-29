@@ -61,7 +61,7 @@ fn mailctl_search_rebuild_and_verify_e2e_healthy_corrupt_and_mismatch() {
     let index_dir = std::env::temp_dir().join(format!(
         "setjoin-mailctl-search-558-{}-{}",
         std::process::id(),
-        chrono::Utc::now().timestamp_micros()
+        jiff::Timestamp::now().as_microsecond()
     ));
     let _ = std::fs::remove_dir_all(&index_dir);
     std::fs::create_dir_all(&index_dir).expect("mkdir index_dir");
@@ -71,7 +71,7 @@ fn mailctl_search_rebuild_and_verify_e2e_healthy_corrupt_and_mismatch() {
         let conn = setjoin_pg::operator::OperatorConnection::connect(&dsn)
             .await
             .expect("connect owner");
-        let suffix = chrono::Utc::now().timestamp_micros();
+        let suffix = jiff::Timestamp::now().as_microsecond();
         let email = format!("mctl558_{suffix}@example.test");
         let rows = conn
             .query(
@@ -214,7 +214,7 @@ fn mailctl_search_rebuild_and_verify_e2e_healthy_corrupt_and_mismatch() {
                  SELECT f.mailbox_id, f.id, $1, 'Concurrent InFlight Subject', 'conc@example.test', \
                         'ConcurrentInFlightToken', $1, 'inline:conc558' \
                    FROM public.folders f LIMIT 1 RETURNING id",
-                &[(&format!("<conc558-{}@example.test>", chrono::Utc::now().timestamp_micros()), setjoin_pg::Type::TEXT)],
+                &[(&format!("<conc558-{}@example.test>", jiff::Timestamp::now().as_microsecond()), setjoin_pg::Type::TEXT)],
             )
             .await
             .expect("insert concurrent msg");
@@ -371,7 +371,7 @@ fn mailctl_search_rebuild_and_verify_e2e_healthy_corrupt_and_mismatch() {
                     i += 1;
                     let mid = format!(
                         "<race558-{}-{i}@example.test>",
-                        chrono::Utc::now().timestamp_micros()
+                        jiff::Timestamp::now().as_microsecond()
                     );
                     if let Ok(rows) = conn
                         .query(
@@ -463,7 +463,7 @@ fn mailctl_search_rebuild_and_verify_e2e_healthy_corrupt_and_mismatch() {
                     .expect("lookup raced msg");
                 if let Some(mr) = mrows.first() {
                     let mb: i64 = mr.try_get(0).expect("mb");
-                    let ts: chrono::DateTime<chrono::Utc> = mr.try_get(1).expect("ts");
+                    let ts: jiff::Timestamp = mr.try_get(1).expect("ts");
                     let in_epoch3 = ro3
                         .contains_doc_key(&setjoin_search::DocumentKey::Mail {
                             mailbox_id: mb,

@@ -55,23 +55,15 @@ struct LifecycleEvent {
 impl LifecycleEvent {
     /// `Time.UTC().Format(time.RFC3339Nano)`; a missing time is Go's zero time.
     fn rfc3339_nano(&self) -> Option<String> {
-        use chrono::{Datelike, Timelike};
         let Some(text) = &self.time else {
             return Some("0001-01-01T00:00:00Z".into());
         };
-        let t = chrono::DateTime::parse_from_rfc3339(text)
-            .ok()?
-            .with_timezone(&chrono::Utc);
-        let mut out = format!(
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            t.year(),
-            t.month(),
-            t.day(),
-            t.hour(),
-            t.minute(),
-            t.second()
-        );
-        let nanos = format!("{:09}", t.nanosecond() % 1_000_000_000);
+        let t = text.parse::<jiff::Timestamp>().ok()?;
+        let mut out = t
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%S")
+            .to_string();
+        let nanos = format!("{:09}", t.subsec_nanosecond());
         let nanos = nanos.trim_end_matches('0');
         if !nanos.is_empty() {
             out.push('.');
@@ -285,13 +277,11 @@ impl MailboxLifecycle {
             // Nil/past horizons perform exactly one attempt.
             let until = t["evictUntil"]
                 .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+                .and_then(|s| s.parse::<jiff::Timestamp>().ok());
             loop {
                 crate::guest_worker::remove_participant(url, key, secret, room, identity).await?;
                 let Some(remaining) = until.and_then(|end| {
-                    (end.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                        .to_std()
-                        .ok()
+                    std::time::Duration::try_from(end.duration_since(jiff::Timestamp::now())).ok()
                 }) else {
                     break;
                 };

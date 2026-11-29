@@ -151,9 +151,9 @@ impl Store {
         if self.oss {
             return self.oss_request(method, url);
         }
-        let now = chrono::Utc::now();
-        let date = now.format("%Y%m%d").to_string();
-        let time = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+        let date = now.strftime("%Y%m%d").to_string();
+        let time = now.strftime("%Y%m%dT%H%M%SZ").to_string();
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let host = match url.port() {
             Some(p) => format!("{}:{p}", url.host_str().unwrap()),
@@ -196,9 +196,9 @@ impl Store {
         method: Method,
         url: url::Url,
     ) -> Result<reqwest::RequestBuilder, String> {
-        let now = chrono::Utc::now();
-        let date = now.format("%Y%m%d").to_string();
-        let time = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+        let date = now.strftime("%Y%m%d").to_string();
+        let time = now.strftime("%Y%m%dT%H%M%SZ").to_string();
         let payload = "UNSIGNED-PAYLOAD";
         let scope = format!("{date}/{}/oss/aliyun_v4_request", self.region);
         let content = if method == Method::PUT {

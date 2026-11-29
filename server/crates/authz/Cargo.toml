@@ -11,7 +11,7 @@ oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
 maxminddb = "=0.32.0"
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+jiff = { version = "=0.2.39", features = ["tzdb-bundle-always"] }
 
 setjoin-contracts = { path = "../contracts" }
 mailparse = "=0.16.1"
@@ -38,7 +38,6 @@ sm2 = { version = "=0.14.0", default-features = false, features = ["dsa", "pkcs8
 setjoin-config-secret = { path = "../config-secret" }
 p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 
-chrono-tz = "=0.10.4"
 ipnet = "=2.12.2"
 libc = "=0.2.191"
 

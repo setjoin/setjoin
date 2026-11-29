@@ -46,7 +46,7 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
    use http_body_util::BodyExt;use base64::{engine::general_purpose::URL_SAFE_NO_PAD,Engine};use hmac::{Hmac,Mac};
    assert_eq!(r.method(),hyper::Method::POST);assert_eq!(r.uri().path(),"/twirp/livekit.RoomService/RemoveParticipant");assert_eq!(r.headers()["content-type"],"application/protobuf");
    let token=r.headers()["authorization"].to_str().unwrap().strip_prefix("Bearer ").unwrap();let parts=token.split('.').collect::<Vec<_>>();assert_eq!(parts.len(),3);let mut mac=Hmac::<sha2::Sha256>::new_from_slice(b"test-secret").unwrap();mac.update(format!("{}.{}",parts[0],parts[1]).as_bytes());mac.verify_slice(&URL_SAFE_NO_PAD.decode(parts[2]).unwrap()).unwrap();
-   let mut claims:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();assert_eq!(claims["iss"],"test-key");assert_eq!(claims["exp"].as_i64().unwrap()-claims["iat"].as_i64().unwrap(),21600);assert_eq!(claims["iat"],claims["nbf"]);let now=chrono::Utc::now().timestamp();assert!((claims["iat"].as_i64().unwrap()-now).abs()<5);for key in ["iat","nbf","exp"]{claims[key]=json!("<timestamp>");}
+   let mut claims:Value=serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();assert_eq!(claims["iss"],"test-key");assert_eq!(claims["exp"].as_i64().unwrap()-claims["iat"].as_i64().unwrap(),21600);assert_eq!(claims["iat"],claims["nbf"]);let now=jiff::Timestamp::now().as_second();assert!((claims["iat"].as_i64().unwrap()-now).abs()<5);for key in ["iat","nbf","exp"]{claims[key]=json!("<timestamp>");}
    let bytes=r.into_body().collect().await.unwrap().to_bytes();let mut rest=bytes.as_ref();let mut fields=vec![];while !rest.is_empty(){let tag=rest[0];let length=rest[1]as usize;let text=std::str::from_utf8(&rest[2..2+length]).unwrap().to_owned();fields.push((tag,text));rest=&rest[2+length..];}assert_eq!(fields.len(),2);assert_eq!(fields[0],(10,"11111111-1111-4111-8111-111111111111".into()));assert_eq!(fields[1],(18,format!("u:{guest}")));capture.lock().unwrap().push(json!({"method":"POST","path":"/twirp/livekit.RoomService/RemoveParticipant","claims":claims,"room":fields[0].1,"identity":"u:<guest>"}));
    if matches!(case.as_str(),"failure"|"deadletter"){hyper::Response::builder().status(503).header("content-type","application/json").body(common::full("{\"code\":\"unavailable\",\"msg\":\"SFU unavailable\"}")).unwrap()}else if case=="absent"{hyper::Response::builder().status(404).header("content-type","application/json").body(common::full("{\"code\":\"not_found\",\"msg\":\"participant missing\"}")).unwrap()}else{hyper::Response::builder().header("content-type","application/protobuf").body(common::full("")).unwrap()}
   }}).await;
@@ -118,7 +118,7 @@ fn worker_normalize(v: &mut Value, key: &str, intent: i64, guest: i64) -> Result
                 }
                 *s = "u:<guest>".into();
             } else if key == "completed_at" {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 *s = "<timestamp>".into();
             }
         }

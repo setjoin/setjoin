@@ -17,7 +17,7 @@ use crate::model::{
     SearchIndexer, SearchVisibility,
 };
 use crate::tantivy_engine::schema_hash;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use setjoin_pg::{Param, Row, Type};
 use sha2::{Digest, Sha256};
@@ -704,7 +704,7 @@ where
                     corpus: entry.corpus,
                     scope_id: entry.scope_id,
                     doc_id: entry.entity_id,
-                    received_at_us: entry.received_at.map_or(0, |ts| ts.timestamp_micros()),
+                    received_at_us: entry.received_at.map_or(0, |ts| ts.as_microsecond()),
                     sub_id: entry.sub_id,
                 });
                 if let Some(aid) = &entry.action_id {
@@ -1031,7 +1031,7 @@ where
 
         let mailbox_id: i64 = col(row, 0)?;
         let id: i64 = col(row, 1)?;
-        let received_at: DateTime<Utc> = col(row, 2)?;
+        let received_at: Timestamp = col(row, 2)?;
         let subject: String = col(row, 3)?;
         let from_addr: String = col(row, 4)?;
         let from_name: String = col(row, 5)?;
@@ -1184,7 +1184,7 @@ where
                         headers.clone()
                     },
                     identifiers: att_identifiers,
-                    sort_i64: received_at.timestamp_micros(),
+                    sort_i64: received_at.as_microsecond(),
                     sort_name: if crypto_sealed {
                         String::new()
                     } else {
@@ -1208,7 +1208,7 @@ where
                 },
                 headers,
                 identifiers,
-                sort_i64: received_at.timestamp_micros(),
+                sort_i64: received_at.as_microsecond(),
                 sort_name: subject,
                 crypto_sealed,
             }),
@@ -1257,7 +1257,7 @@ where
 
         let mailbox_id: i64 = col(row, 0)?;
         let msg_id: i64 = col(row, 1)?;
-        let received_at: DateTime<Utc> = col(row, 2)?;
+        let received_at: Timestamp = col(row, 2)?;
         let subject: String = col(row, 3)?;
         let from_addr: String = col(row, 4)?;
         let is_deleted: bool = col(row, 5)?;
@@ -1342,7 +1342,7 @@ where
                 body: indexable_text,
                 headers: if crypto_sealed { Vec::new() } else { headers },
                 identifiers,
-                sort_i64: received_at.timestamp_micros(),
+                sort_i64: received_at.as_microsecond(),
                 sort_name: if crypto_sealed {
                     String::new()
                 } else {
@@ -1391,8 +1391,8 @@ where
         let id: i64 = col(row, 0)?;
         let channel_id: i64 = col(row, 1)?;
         let body: String = col(row, 2)?;
-        let deleted_at: Option<DateTime<Utc>> = col(row, 3)?;
-        let created_at: DateTime<Utc> = col(row, 4)?;
+        let deleted_at: Option<Timestamp> = col(row, 3)?;
+        let created_at: Timestamp = col(row, 4)?;
 
         let visibility = if deleted_at.is_some() {
             SearchVisibility::ComplianceOnly
@@ -1434,7 +1434,7 @@ where
                     body: Some(rev_parts.join("\n")),
                     headers: Vec::new(),
                     identifiers: vec![format!("chat_rev:{id}")],
-                    sort_i64: created_at.timestamp_micros(),
+                    sort_i64: created_at.as_microsecond(),
                     sort_name: String::new(),
                     crypto_sealed: false,
                 }),
@@ -1508,7 +1508,7 @@ where
                 },
                 headers,
                 identifiers,
-                sort_i64: created_at.timestamp_micros(),
+                sort_i64: created_at.as_microsecond(),
                 sort_name: String::new(),
                 crypto_sealed: false,
             }),
@@ -1549,9 +1549,9 @@ where
         let id: i64 = col(row, 0)?;
         let space_id: i64 = col(row, 1)?;
         let name: String = col(row, 2)?;
-        let deleted_at: Option<DateTime<Utc>> = col(row, 3)?;
-        let purged_at: Option<DateTime<Utc>> = col(row, 4)?;
-        let created_at: DateTime<Utc> = col(row, 5)?;
+        let deleted_at: Option<Timestamp> = col(row, 3)?;
+        let purged_at: Option<Timestamp> = col(row, 4)?;
+        let created_at: Timestamp = col(row, 5)?;
         let head_version_id: Option<i64> = col(row, 6)?;
         let sha_opt: Option<String> = col(row, 7)?;
         let ct_opt: Option<String> = col(row, 8)?;
@@ -1600,7 +1600,7 @@ where
                 body: indexable_text.clone(),
                 headers: Vec::new(),
                 identifiers: identifiers.clone(),
-                sort_i64: created_at.timestamp_micros(),
+                sort_i64: created_at.as_microsecond(),
                 sort_name: name.clone(),
                 crypto_sealed: false,
             }),
@@ -1621,7 +1621,7 @@ where
                     body: indexable_text,
                     headers: Vec::new(),
                     identifiers,
-                    sort_i64: created_at.timestamp_micros(),
+                    sort_i64: created_at.as_microsecond(),
                     sort_name: name,
                     crypto_sealed: false,
                 }),
@@ -1664,12 +1664,12 @@ where
         let node_id: i64 = col(row, 0)?;
         let space_id: i64 = col(row, 1)?;
         let name: String = col(row, 2)?;
-        let deleted_at: Option<DateTime<Utc>> = col(row, 3)?;
-        let purged_at: Option<DateTime<Utc>> = col(row, 4)?;
+        let deleted_at: Option<Timestamp> = col(row, 3)?;
+        let purged_at: Option<Timestamp> = col(row, 4)?;
         let vid: i64 = col(row, 5)?;
         let sha: String = col(row, 6)?;
         let ct_opt: Option<String> = col(row, 7)?;
-        let created_at: DateTime<Utc> = col(row, 8)?;
+        let created_at: Timestamp = col(row, 8)?;
 
         let key = DocumentKey::DriveFile {
             space_id,
@@ -1705,7 +1705,7 @@ where
                 body: indexable_text,
                 headers: Vec::new(),
                 identifiers,
-                sort_i64: created_at.timestamp_micros(),
+                sort_i64: created_at.as_microsecond(),
                 sort_name: name,
                 crypto_sealed: false,
             }),
@@ -1860,7 +1860,7 @@ where
     ) -> Result<bool, SearchError> {
         let id_str: String = col(row, 0)?;
         let action_kind: String = col(row, 1)?;
-        let fire_at: DateTime<Utc> = col(row, 2)?;
+        let fire_at: Timestamp = col(row, 2)?;
         let payload_text: String = col(row, 3)?;
         let status: String = col(row, 4)?;
         let mailbox_id: Option<i64> = col(row, 5)?;
@@ -1944,7 +1944,7 @@ where
                 body: Some(body_parts.join("\n")),
                 headers: vec![action_kind.clone()],
                 identifiers: vec![id_str, action_kind],
-                sort_i64: fire_at.timestamp_micros(),
+                sort_i64: fire_at.as_microsecond(),
                 sort_name: subject,
                 crypto_sealed: false,
             }),
@@ -1957,7 +1957,7 @@ where
         doc_key: &DocumentKey,
         action_uuid: &str,
         action_kind: &str,
-        fire_at: DateTime<Utc>,
+        fire_at: Timestamp,
         mailbox_id: Option<i64>,
         payload_json: &serde_json::Value,
     ) -> Result<Option<IndexDocument>, SearchError> {
@@ -1971,8 +1971,7 @@ where
             .get("received_at")
             .or_else(|| payload_json.get("receivedAt"))
             .and_then(serde_json::Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|dt| dt.with_timezone(&Utc));
+            .and_then(|s| s.parse::<Timestamp>().ok());
 
         let rows = if let Some(ts) = rec_opt {
             let params: [Param<'_>; 3] = [
@@ -2045,7 +2044,7 @@ where
             body,
             headers,
             identifiers: vec![action_uuid.to_owned(), action_kind.to_owned()],
-            sort_i64: fire_at.timestamp_micros(),
+            sort_i64: fire_at.as_microsecond(),
             sort_name: subject,
             crypto_sealed,
         }))
@@ -2115,7 +2114,7 @@ struct OutboxEntry {
     scope_id: i64,
     entity_id: i64,
     sub_id: i64,
-    received_at: Option<DateTime<Utc>>,
+    received_at: Option<Timestamp>,
     action_id: Option<String>,
 }
 
@@ -2577,7 +2576,7 @@ async fn claim_outbox_batch(
     Ok(out)
 }
 
-async fn current_db_timestamp(db: &dyn SearchPipelineDb) -> Result<DateTime<Utc>, SearchError> {
+async fn current_db_timestamp(db: &dyn SearchPipelineDb) -> Result<Timestamp, SearchError> {
     let rows = db.query_typed("SELECT now()", &[]).await?;
     let row = rows
         .first()
@@ -2697,7 +2696,7 @@ async fn advance_watermark(
 async fn delete_processed_dirty_keys(
     db: &dyn SearchPipelineDb,
     keys: &[DirtyKeyRef],
-    batch_started_at: DateTime<Utc>,
+    batch_started_at: Timestamp,
 ) -> Result<(), SearchError> {
     if keys.is_empty() {
         return Ok(());
@@ -2787,7 +2786,7 @@ pub async fn enqueue_outbox(
     scope_id: i64,
     entity_id: i64,
     sub_id: i64,
-    received_at: Option<DateTime<Utc>>,
+    received_at: Option<Timestamp>,
     content_sha256: Option<&str>,
 ) -> Result<i64, SearchError> {
     let c = corpus.as_str();

@@ -1258,7 +1258,9 @@ fn build_system_mime(
     let raw = format!(
         "From: {from}\r\nTo: <{to_addr}>\r\nSubject: {}\r\nMessage-ID: {message_id}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}",
         guest_mail::qencode(&subject),
-        chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000"),
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%a, %d %b %Y %H:%M:%S +0000"),
         guest_mail::quoted_printable(&(crlf + "\r\n")),
     );
     Ok((raw, message_id))

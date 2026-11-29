@@ -517,8 +517,10 @@ impl RelyingParty {
 }
 fn session_expiry_rfc3339() -> String {
     let expiry = std::time::SystemTime::now() + std::time::Duration::from_secs(300);
-    let dt: chrono::DateTime<chrono::Utc> = expiry.into();
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    let ts = jiff::Timestamp::try_from(expiry).unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    ts.to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 fn random_challenge() -> Result<String, &'static str> {
     use ring::rand::{SecureRandom, SystemRandom};
@@ -825,9 +827,9 @@ fn session_expired(session: &serde_json::Value) -> bool {
     if text == "0001-01-01T00:00:00Z" {
         return true;
     }
-    match chrono::DateTime::parse_from_rfc3339(text) {
+    match text.parse::<jiff::Timestamp>() {
         Ok(t) => {
-            t.timestamp()
+            t.as_second()
                 < std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -1899,8 +1901,12 @@ mod wave5b_tests {
         assert!(session_expired(&json!({"expires": "0001-01-01T00:00:00Z"})));
         assert!(session_expired(&json!({"expires": "2020-01-01T00:00:00Z"})));
         assert!(session_expired(&json!({"expires": "not-a-timestamp"})));
-        assert!(!session_expired(&json!({"expires": session_expiry_rfc3339()})));
-        assert!(!session_expired(&json!({"expires": "2099-01-01T00:00:00Z"})));
+        assert!(!session_expired(
+            &json!({"expires": session_expiry_rfc3339()})
+        ));
+        assert!(!session_expired(
+            &json!({"expires": "2099-01-01T00:00:00Z"})
+        ));
     }
 
     #[test]

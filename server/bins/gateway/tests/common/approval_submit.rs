@@ -202,7 +202,7 @@ fn normalize(
         }
         Value::String(s) => {
             if matches!(key, "created_at" | "expires_at" | "occurred_at") {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 *s = "<timestamp>".into()
             } else if key == "checksum" {
                 if s.is_empty() {

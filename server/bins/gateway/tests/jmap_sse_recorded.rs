@@ -632,7 +632,7 @@ async fn sse_idle_keepalive_survives_past_120s_and_revalidates_within_jitter_bou
             let live_token = common::recovery_token(account.user);
             let expiring_token = common::recovery_token_with(
                 account.user,
-                json!({"exp": chrono::Utc::now().timestamp() + 2}),
+                json!({"exp": jiff::Timestamp::now().as_second() + 2}),
             );
             let open_idle = |tok: String| async move {
                 let resp = common::send(

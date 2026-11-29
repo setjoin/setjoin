@@ -275,7 +275,7 @@ pub(super) fn normalize_headers(
     if let Some(date) = headers.get_mut("date") {
         if date[0]
             .as_str()
-            .is_none_or(|s| chrono::DateTime::parse_from_rfc2822(s).is_err())
+            .is_none_or(|s| jiff::fmt::rfc2822::parse(s).is_err())
         {
             return Err("invalid HTTP date".into());
         }
@@ -344,7 +344,7 @@ fn normalize(
         }
         Value::String(s) => {
             if matches!(key, "occurred_at" | "created_at" | "updated_at") {
-                if chrono::DateTime::parse_from_rfc3339(s).is_err() {
+                if s.parse::<jiff::Timestamp>().is_err() {
                     return Err("invalid DB timestamp".into());
                 }
                 *s = "<timestamp>".into();

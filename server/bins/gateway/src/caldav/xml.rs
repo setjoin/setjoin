@@ -1,6 +1,6 @@
 //! Go encoding/xml wire order, whitespace, escaping and empty-element form.
 //! CalDAV's response catalog deliberately retains Go's omitted empty markers.
-pub const CAL: &str = dav_server::caldav::NS_CALDAV_URI;
+pub const CAL: &str = "urn:ietf:params:xml:ns:caldav";
 pub const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 #[derive(Clone)]
 pub struct Element {
@@ -111,12 +111,11 @@ pub fn multistatus(responses: Vec<Element>, token: Option<&str>) -> String {
         .document()
 }
 pub fn components() -> Element {
-    use dav_server::caldav::CalendarComponentType::{VEvent, VTodo};
     node(
         "supported-calendar-component-set",
-        [VEvent, VTodo]
+        ["VEVENT", "VTODO"]
             .iter()
-            .map(|t| text("comp", "").cal().attr("name", t.as_str()))
+            .map(|t| text("comp", "").cal().attr("name", t))
             .collect(),
     )
     .cal()

@@ -17,7 +17,7 @@ static CSS_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
 });
 impl ForwardPreparation {
     fn destination(&self, token: &str) -> Option<String> {
-        let claim = verify_token(token, &self.0, chrono::Utc::now().timestamp())?;
+        let claim = verify_token(token, &self.0, jiff::Timestamp::now().as_second())?;
         (!claim.url.is_empty() && !claim.url.contains(['\r', '\n', '\0'])).then_some(claim.url)
     }
     fn plain(&self, data: &[u8], inert: bool) -> (Vec<u8>, usize) {

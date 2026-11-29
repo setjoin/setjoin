@@ -816,7 +816,9 @@ pub fn write_split_dsn_files(
 
     // Timestamped 0600 backup of pre-cutover config.env inside root-controlled db-credentials.d.
     if let Some((ref orig_content, _)) = existing_cfg {
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+        let stamp = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ");
         let backup_path = cred_dir.join(format!("config.env.pre-provision.{stamp}"));
         atomic_write_file(&backup_path, orig_content.as_bytes(), 0o600, root_owner)?;
         written.push(backup_path.display().to_string());

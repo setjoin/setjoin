@@ -322,23 +322,7 @@ pub fn normalize_for(
         xml = String::from_utf8(
             STANDARD.decode(html_escape::decode_html_entities(&encoded).as_bytes())?,
         )?;
-        let mut manager = bergshamra_keys::KeysManager::new();
-        manager.add_key(bergshamra_keys::loader::load_x509_cert_pem(certificate)?);
-        let ctx = bergshamra_dsig::DsigContext::new(manager)
-            .with_trusted_keys_only(true)
-            .with_strict_verification(true);
-        let checked = bergshamra_dsig::verify::verify(&ctx, &xml)?;
-        if !checked.is_valid() || checked.has_unverified_references() {
-            return Err("POST XML signature invalid".into());
-        }
-        if let bergshamra_dsig::verify::VerifyResult::Valid { references, .. } = checked {
-            if references.len() != 1
-                || references[0].uri != format!("#{id}")
-                || !references[0].digest_verified
-            {
-                return Err("POST reference differs".into());
-            }
-        }
+        verify_post_xml_signature(&xml, &id, certificate, &verify_signature)?;
         for name in ["DigestValue", "SignatureValue"] {
             let open = format!("<ds:{name}>");
             let close = format!("</ds:{name}>");
@@ -362,7 +346,7 @@ pub fn normalize_for(
         return Err("request/cookie identity mismatch".into());
     }
     let instant = attribute(&xml, "IssueInstant")?.to_owned();
-    if (chrono::DateTime::parse_from_rfc3339(&instant)?.timestamp() - iat).abs() > 1 {
+    if (instant.parse::<jiff::Timestamp>()?.as_second() - iat).abs() > 1 {
         return Err("request/cookie instant mismatch".into());
     }
     if claims["flow"].is_string() {
@@ -557,4 +541,175 @@ pub async fn access(
     jti: &str,
 ) -> Result<String, Err> {
     access_age(c, user, acr, jti, 60).await
+}
+
+fn verify_post_xml_signature(
+    xml: &str,
+    id: &str,
+    certificate_pem: &[u8],
+    verify_signature: &dyn Fn(&[u8], &[u8]) -> Result<(), Err>,
+) -> Result<(), Err> {
+    use bergshamra_c14n::{canonicalize_doc, C14nMode};
+    use bergshamra_xml::{uppsala, NodeSet, XmlDocument};
+    use sha2::{Digest, Sha256};
+
+    const SAMLP: &str = "urn:oasis:names:tc:SAML:2.0:protocol";
+    const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+    const EXC: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+    const ENVELOPED: &str = "http://www.w3.org/2000/09/xmldsig#enveloped-signature";
+    const RSA_SHA256: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+    const SHA256_URI: &str = "http://www.w3.org/2001/04/xmlenc#sha256";
+
+    let _cert = openssl::x509::X509::from_pem(certificate_pem)?;
+    let doc = uppsala::Parser::new()
+        .with_forbid_dtd(true)
+        .parse(xml)
+        .map_err(|e| format!("POST XML parse: {e}"))?;
+    let root = doc.document_element().ok_or("POST XML missing root")?;
+    let root_el = doc.element(root).ok_or("POST XML root not element")?;
+    if !root_el.matches_name_ns(SAMLP, "AuthnRequest") || root_el.get_attribute("ID") != Some(id) {
+        return Err("POST AuthnRequest root/ID differs".into());
+    }
+
+    // No duplicate IDs anywhere in the document.
+    let mut seen_ids = std::collections::HashSet::new();
+    for nid in doc.descendants(doc.root()) {
+        if let Some(el) = doc.element(nid) {
+            for attr in &el.attributes {
+                if attr.name.namespace_uri.is_none()
+                    && matches!(&*attr.name.local_name, "ID" | "Id" | "id")
+                    && !seen_ids.insert(attr.value.as_ref())
+                {
+                    return Err("POST duplicate XML ID".into());
+                }
+            }
+        }
+    }
+
+    let sigs = XmlDocument::find_elements(&doc, DS, "Signature");
+    if sigs.len() != 1 || doc.parent(sigs[0]) != Some(root) {
+        return Err("POST Signature count/placement invalid".into());
+    }
+    let sig_node = sigs[0];
+    let si_nodes: Vec<_> = doc
+        .children_iter(sig_node)
+        .filter(|n| {
+            doc.element(*n)
+                .is_some_and(|e| e.matches_name_ns(DS, "SignedInfo"))
+        })
+        .collect();
+    let sv_nodes: Vec<_> = doc
+        .children_iter(sig_node)
+        .filter(|n| {
+            doc.element(*n)
+                .is_some_and(|e| e.matches_name_ns(DS, "SignatureValue"))
+        })
+        .collect();
+    if si_nodes.len() != 1 || sv_nodes.len() != 1 {
+        return Err("POST SignedInfo/SignatureValue missing".into());
+    }
+    let si_node = si_nodes[0];
+    let sv_node = sv_nodes[0];
+
+    let si_children: Vec<_> = doc
+        .children_iter(si_node)
+        .filter(|n| doc.element(*n).is_some())
+        .collect();
+    if si_children.len() != 3 {
+        return Err("POST SignedInfo structure differs".into());
+    }
+    let cm = doc.element(si_children[0]).unwrap();
+    let sm = doc.element(si_children[1]).unwrap();
+    let rf = doc.element(si_children[2]).unwrap();
+    if !cm.matches_name_ns(DS, "CanonicalizationMethod")
+        || cm.get_attribute("Algorithm") != Some(EXC)
+        || !sm.matches_name_ns(DS, "SignatureMethod")
+        || sm.get_attribute("Algorithm") != Some(RSA_SHA256)
+        || !rf.matches_name_ns(DS, "Reference")
+        || rf.get_attribute("URI") != Some(&format!("#{id}"))
+    {
+        return Err("POST SignedInfo methods/reference differ".into());
+    }
+
+    let prefix_list = |parent: uppsala::NodeId| -> Vec<String> {
+        doc.children_iter(parent)
+            .filter_map(|c| doc.element(c))
+            .filter(|e| e.matches_name_ns(EXC, "InclusiveNamespaces"))
+            .flat_map(|e| {
+                e.get_attribute("PrefixList")
+                    .unwrap_or("")
+                    .split_ascii_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let c14n_prefixes = prefix_list(si_children[0]);
+
+    let rf_children: Vec<_> = doc
+        .children_iter(si_children[2])
+        .filter(|n| doc.element(*n).is_some())
+        .collect();
+    if rf_children.len() != 3 {
+        return Err("POST Reference children differ".into());
+    }
+    let transforms = doc.element(rf_children[0]).unwrap();
+    let dm = doc.element(rf_children[1]).unwrap();
+    let dv = doc.element(rf_children[2]).unwrap();
+    if !transforms.matches_name_ns(DS, "Transforms")
+        || !dm.matches_name_ns(DS, "DigestMethod")
+        || dm.get_attribute("Algorithm") != Some(SHA256_URI)
+        || !dv.matches_name_ns(DS, "DigestValue")
+    {
+        return Err("POST Reference structure differs".into());
+    }
+    let tr_nodes: Vec<_> = doc
+        .children_iter(rf_children[0])
+        .filter(|n| doc.element(*n).is_some())
+        .collect();
+    if tr_nodes.len() != 2 {
+        return Err("POST Transforms count differs".into());
+    }
+    let t0 = doc.element(tr_nodes[0]).unwrap();
+    let t1 = doc.element(tr_nodes[1]).unwrap();
+    if !t0.matches_name_ns(DS, "Transform")
+        || t0.get_attribute("Algorithm") != Some(ENVELOPED)
+        || !t1.matches_name_ns(DS, "Transform")
+        || t1.get_attribute("Algorithm") != Some(EXC)
+    {
+        return Err("POST Transform algorithms differ".into());
+    }
+    let ref_prefixes = prefix_list(tr_nodes[1]);
+
+    fn strip_subtree(doc: &uppsala::Document<'_>, n: uppsala::NodeId, set: &mut NodeSet) {
+        set.remove_id(n);
+        for c in doc.children(n) {
+            strip_subtree(doc, c, set);
+        }
+    }
+    let mut set = NodeSet::tree_without_comments(root, &doc);
+    strip_subtree(&doc, sig_node, &mut set);
+    let c14n = canonicalize_doc(&doc, C14nMode::Exclusive, Some(&set), &ref_prefixes)?;
+    let digest = Sha256::digest(&c14n);
+    let dv_text: String = doc
+        .children_iter(rf_children[2])
+        .filter_map(|c| doc.text_content(c))
+        .collect::<String>()
+        .split_ascii_whitespace()
+        .collect();
+    let expected_digest = STANDARD.decode(dv_text)?;
+    if digest.as_slice() != expected_digest.as_slice() {
+        return Err("POST DigestValue mismatch".into());
+    }
+
+    let si_set = NodeSet::tree_without_comments(si_node, &doc);
+    let si_c14n = canonicalize_doc(&doc, C14nMode::Exclusive, Some(&si_set), &c14n_prefixes)?;
+    let sv_text: String = doc
+        .children_iter(sv_node)
+        .filter_map(|c| doc.text_content(c))
+        .collect::<String>()
+        .split_ascii_whitespace()
+        .collect();
+    let sig_bytes = STANDARD.decode(sv_text)?;
+    verify_signature(&si_c14n, &sig_bytes)
 }

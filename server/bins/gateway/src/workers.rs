@@ -1,5 +1,5 @@
 //! Worker scheduling shared by the route families.
-use chrono::{DateTime, Datelike, Local, Timelike, Utc};
+use jiff::{SignedDuration, Timestamp, Zoned};
 use setjoin_pg::workers::{DirectListener, SessionRevocation, SingletonLease, WorkerDatabase};
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ struct Task {
     name: String,
     schedule: Schedule,
     timeout: Duration,
-    last_run: Option<DateTime<Local>>,
+    last_run: Option<Zoned>,
     running: Option<tokio::task::JoinHandle<()>>,
     action: Action,
     /// Per-task lock (#365); only tasks transferred out of Go carry one.
@@ -30,46 +30,51 @@ enum Schedule {
 }
 
 impl Schedule {
-    fn due(&self, now: DateTime<Local>, last: Option<DateTime<Local>>) -> bool {
+    fn due(&self, now: Zoned, last: Option<Zoned>) -> bool {
         match self {
             Self::Every(interval) => last.is_none_or(|last| {
-                now.signed_duration_since(last)
-                    .to_std()
+                Duration::try_from(now.duration_since(&last))
                     .is_ok_and(|elapsed| elapsed >= *interval)
             }),
             Self::Cron(fields) => {
-                let minute = |time: DateTime<Local>| {
-                    time.with_second(0).unwrap().with_nanosecond(0).unwrap()
+                let minute = |time: &Zoned| {
+                    time.with()
+                        .second(0)
+                        .subsec_nanosecond(0)
+                        .build()
+                        .expect("minute boundary")
                 };
-                let current = minute(now);
-                let matches = |time: DateTime<Local>| {
+                let current = minute(&now);
+                let matches = |time: &Zoned| {
                     let values = [
-                        time.minute(),
-                        time.hour(),
-                        time.day(),
-                        time.month(),
-                        time.weekday().num_days_from_sunday(),
+                        u32::from(time.minute() as u8),
+                        u32::from(time.hour() as u8),
+                        u32::from(time.day() as u8),
+                        u32::from(time.month() as u8),
+                        u32::from(time.weekday().to_sunday_zero_offset() as u8),
                     ];
                     fields
                         .iter()
                         .zip(values)
                         .all(|(field, value)| field.is_none_or(|n| n == value))
                 };
-                if last.is_none_or(|last| minute(last) < current) && matches(current) {
+                if last.as_ref().is_none_or(|last| minute(last) < current) && matches(&current) {
                     return true;
                 }
                 let Some(last) = last else {
                     return false;
                 };
-                let last = minute(last);
+                let last = minute(&last);
                 let mut slot = current;
                 let mut scanned = 0;
                 while slot > last {
-                    if scanned >= 1440 || matches(slot) {
+                    if scanned >= 1440 || matches(&slot) {
                         return true;
                     }
                     scanned += 1;
-                    slot -= chrono::Duration::minutes(1);
+                    slot = slot
+                        .checked_sub(SignedDuration::from_secs(60))
+                        .expect("valid minute slot");
                 }
                 false
             }
@@ -234,7 +239,7 @@ impl CronScheduler {
     }
 
     /// Admit due work without allowing two instances of the same task.
-    pub async fn tick(&mut self, now: DateTime<Local>) -> Result<(), WorkerError> {
+    pub async fn tick(&mut self, now: Zoned) -> Result<(), WorkerError> {
         let mut health = Ok(());
         for lease in self
             .lease
@@ -256,10 +261,10 @@ impl CronScheduler {
                     let _ = handle.await;
                 }
             }
-            if task.running.is_some() || !task.schedule.due(now, task.last_run) {
+            if task.running.is_some() || !task.schedule.due(now.clone(), task.last_run.clone()) {
                 continue;
             }
-            task.last_run = Some(now);
+            task.last_run = Some(now.clone());
             let action = task.action.clone();
             let timeout = task.timeout;
             let name = task.name.clone();
@@ -352,7 +357,10 @@ impl CronScheduler {
                     )
                     .into());
                 }
-                Event::Tick => self.tick(Local::now()).await?,
+                Event::Tick => {
+                    self.tick(Timestamp::now().to_zoned(jiff::tz::TimeZone::system()))
+                        .await?
+                }
             }
         }
     }
@@ -435,13 +443,7 @@ impl SessionDenylist {
         self.state.lock().expect("denylist lock").listening
     }
 
-    pub fn is_revoked(
-        &self,
-        user_id: i64,
-        jti: &str,
-        family: &str,
-        issued_at: DateTime<Utc>,
-    ) -> bool {
+    pub fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: Timestamp) -> bool {
         self.state
             .lock()
             .expect("denylist lock")
@@ -454,7 +456,7 @@ impl SessionDenylist {
     pub fn register_session(
         &self,
         user_id: i64,
-        issued_at: DateTime<Utc>,
+        issued_at: Timestamp,
         jti: &str,
         family: &str,
         close: CloseSession,
@@ -466,7 +468,7 @@ impl SessionDenylist {
                 id: None,
             };
         }
-        prune_protocol_rows(&mut state, utc_nanos(Utc::now()));
+        prune_protocol_rows(&mut state, utc_nanos(Timestamp::now()));
         if state
             .protocol_rows
             .values()
@@ -512,7 +514,7 @@ impl SessionDenylist {
             registry.reconcile(&rows.iter().filter_map(imap_row).collect::<Vec<_>>());
         }
         let mut state = self.state.lock().expect("denylist lock");
-        let now = utc_nanos(Utc::now());
+        let now = utc_nanos(Timestamp::now());
         prune_protocol_rows(&mut state, now);
         for row in &rows {
             apply_protocol_row(&mut state, row.clone(), now);
@@ -549,13 +551,10 @@ impl SessionDenylist {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid revocation user")
             })?,
         };
-        let not_before =
-            utc_nanos(DateTime::parse_from_rfc3339(string("not_before")?)?.with_timezone(&Utc));
+        let not_before = utc_nanos(string("not_before")?.parse::<Timestamp>()?);
         let expires = match string("expires_at")? {
             "" => None,
-            value => Some(utc_nanos(
-                DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc),
-            )),
+            value => Some(utc_nanos(value.parse::<Timestamp>()?)),
         };
         let row = SessionRevocation {
             user_id,
@@ -576,7 +575,7 @@ impl SessionDenylist {
             }
         }
         let mut state = self.state.lock().expect("denylist lock");
-        let now = utc_nanos(Utc::now());
+        let now = utc_nanos(Timestamp::now());
         prune_protocol_rows(&mut state, now);
         apply_protocol_row(&mut state, row.clone(), now);
         let mut rows = std::mem::take(&mut state.rows);
@@ -731,8 +730,8 @@ impl Drop for ListenerReadiness {
     }
 }
 
-fn utc_nanos(time: DateTime<Utc>) -> i128 {
-    i128::from(time.timestamp()) * 1_000_000_000 + i128::from(time.timestamp_subsec_nanos())
+fn utc_nanos(time: Timestamp) -> i128 {
+    time.as_nanosecond()
 }
 
 const GO_ZERO_TIME: i128 = -62_135_596_800_i128 * 1_000_000_000;

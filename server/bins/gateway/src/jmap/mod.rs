@@ -414,7 +414,7 @@ impl<K: KeySource> JmapCommands<K> {
             };
         let identity = authorized.context();
         if let Some(denylist) = &self.denylist {
-            let Some(issued) = chrono::DateTime::from_timestamp(authorized.issued_at(), 0) else {
+            let Ok(issued) = jiff::Timestamp::from_second(authorized.issued_at()) else {
                 return Err(crate::admission::problem(
                     req.headers(),
                     &ctx.identity,

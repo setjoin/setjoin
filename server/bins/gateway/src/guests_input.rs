@@ -145,8 +145,7 @@ impl<'de> serde::Deserialize<'de> for Expires {
                         );
                         let t = parse_time(&value)
                             .map_err(|_| serde::de::Error::custom("invalid time"))?;
-                        body.zero =
-                            t.timestamp() == -62135596800 && t.timestamp_subsec_nanos() == 0;
+                        body.zero = t.as_second() == -62135596800 && t.subsec_nanosecond() == 0;
                     }
                 }
                 Ok(body)
@@ -158,24 +157,27 @@ impl<'de> serde::Deserialize<'de> for Expires {
 /// pgx encodes timestamptz in whole microseconds, rather than PostgreSQL's
 /// rounding of a nine-digit timestamp string. Keep that wire boundary exact.
 pub fn timestamp(value: &str) -> Result<String, ()> {
-    use chrono::Datelike;
-    let t = parse_time(value)?;
-    let t = chrono::DateTime::from_timestamp_micros(t.timestamp_micros()).ok_or(())?;
-    if t.year() <= 0 {
-        return Ok(format!(
-            "{:04}-{} BC",
-            1 - t.year(),
-            t.format("%m-%dT%H:%M:%S%.6f+00")
-        ));
+    let (secs, nanos) = parse_time_parts(value)?;
+    let total_micros = secs
+        .checked_mul(1_000_000)
+        .and_then(|s| s.checked_add(i64::from(nanos / 1_000)))
+        .ok_or(())?;
+    let secs = total_micros.div_euclid(1_000_000);
+    let micros = total_micros.rem_euclid(1_000_000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let suffix = format!("{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}");
+    if year <= 0 {
+        return Ok(format!("{:04}-{suffix}+00 BC", 1 - year));
     }
-    if t.year() > 9999 {
-        return Ok(format!(
-            "{}-{}",
-            t.year(),
-            t.format("%m-%dT%H:%M:%S%.6f+00")
-        ));
+    if year > 9999 {
+        return Ok(format!("{year}-{suffix}+00"));
     }
-    Ok(t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+    Ok(format!("{year:04}-{suffix}Z"))
 }
 
 #[derive(Default)]
@@ -608,7 +610,34 @@ impl<'de> serde::Deserialize<'de> for Reinvite {
 /// Go 1.26's parseStrictRFC3339 deliberately retains its legacy Parse fallback
 /// (time/format_rfc3339.go, issue 54580): one-digit hours, comma fractions and
 /// zone 24/60 are accepted. Leap seconds and lowercase Z are rejected.
-pub(crate) fn parse_time(value: &str) -> Result<chrono::DateTime<chrono::Utc>, ()> {
+pub(crate) fn parse_time(value: &str) -> Result<jiff::Timestamp, ()> {
+    let (secs, nanos) = parse_time_parts(value)?;
+    jiff::Timestamp::new(secs, nanos).map_err(|_| ())
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn parse_time_parts(value: &str) -> Result<(i64, i32), ()> {
     if value.len() < 19
         || value.as_bytes().get(10) != Some(&b'T')
         || !value.as_bytes()[..4].iter().all(u8::is_ascii_digit)
@@ -666,9 +695,18 @@ pub(crate) fn parse_time(value: &str) -> Result<chrono::DateTime<chrono::Utc>, (
             (hour * 3600 + minute * 60) * if b[0] == b'+' { 1 } else { -1 },
         )
     };
-    let time = chrono::DateTime::parse_from_rfc3339(&format!("{text}Z"))
-        .map_err(|_| ())?
-        .with_timezone(&chrono::Utc);
-    time.checked_sub_signed(chrono::Duration::seconds(offset))
-        .ok_or(())
+    let dt = jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S%.f", text)
+        .or_else(|_| jiff::civil::DateTime::strptime("%Y-%m-%dT%H:%M:%S", text))
+        .map_err(|_| ())?;
+    let days = days_from_civil(
+        i64::from(dt.year()),
+        i64::from(dt.month()),
+        i64::from(dt.day()),
+    );
+    let secs = days * 86_400
+        + i64::from(dt.hour()) * 3600
+        + i64::from(dt.minute()) * 60
+        + i64::from(dt.second())
+        - offset;
+    Ok((secs, dt.subsec_nanosecond()))
 }

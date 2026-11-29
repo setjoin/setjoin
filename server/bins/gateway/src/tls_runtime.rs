@@ -114,7 +114,7 @@ fn monitored_chain(frontend: &setjoin_tls::Frontend) -> Vec<Certificate> {
         .filter_map(|der| {
             let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
             let not_after =
-                chrono::DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)?;
+                jiff::Timestamp::from_second(cert.validity().not_after.timestamp()).ok()?;
             let common_name = cert
                 .subject()
                 .iter_common_name()

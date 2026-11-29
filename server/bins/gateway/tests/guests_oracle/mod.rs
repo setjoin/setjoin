@@ -79,7 +79,7 @@ pub async fn run(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError>
  let (primary,marker)=if action=="sponsors"{(a.user,"<admin>")}else if matches!(action,"guests-list"|"guest-get"){(guest,"<guest>")}else if action=="profile-domains"{(if kind=="foreign"{b.domain}else{a.domain},if kind=="foreign"{"<other-domain>"}else{"<domain>"})}else{(profile,"<profile>")};
  let raw=raw.replace(&format!("\"invitedBy\":{}",a.user),"\"invitedBy\":\"<admin>\"").replace(&guest_email,"guest@outside.test").replace(&format!("\"sponsorUserId\":{}",a.user),"\"sponsorUserId\":\"<admin>\"");
  let body=raw.replace(&domain_name,"host.test").replace(&other_domain_name,"other.test").replace(&format!("\"id\":{primary}"),&format!("\"id\":\"{marker}\"")).replace(&format!("\"hostDomainId\":{}",a.domain),"\"hostDomainId\":\"<domain>\"");
- if let Some(date)=headers.get_mut("date"){assert!(chrono::DateTime::parse_from_rfc2822(date[0].as_str().ok_or("date")?).is_ok());*date=json!(["<timestamp>"]);}
+ if let Some(date)=headers.get_mut("date"){assert!(jiff::fmt::rfc2822::parse(date[0].as_str().ok_or("date")?).is_ok());*date=json!(["<timestamp>"]);}
  if headers.contains_key("content-length"){headers.insert("content-length".into(),json!([body.len().to_string()]));}
  let mut observation=json!({"request":{"method":"GET","path":path,"external_path":format!("/api{path}")},"response":{"status":status,"headers":headers,"body":body},"effects":[],"audit":[],"notify":[]});
  if kind.starts_with("long-query"){observation["request"]["query"]=json!(format!("q={}","x".repeat(201)));}

@@ -651,7 +651,7 @@ impl IdentityOperations {
             return Err("invalid diagnostic request scope".into());
         };
         let evidence = self.diagnostic_evidence(c, job, since).await?;
-        let created = go_rfc3339_nano(chrono::Utc::now());
+        let created = go_rfc3339_nano(jiff::Timestamp::now());
         let manifest = manifest_json(job, &created, since);
         let artifact = build_diagnostic_zip(&manifest, &evidence)?;
         if artifact.len() > MAX_ARTIFACT_BYTES {
@@ -731,15 +731,8 @@ impl IdentityOperations {
 }
 
 /// `time.RFC3339Nano` of a UTC instant: fractional seconds with trailing zeros trimmed.
-pub fn go_rfc3339_nano(at: chrono::DateTime<chrono::Utc>) -> String {
-    let base = at.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let nanos = format!("{:09}", at.timestamp_subsec_nanos());
-    let fraction = nanos.trim_end_matches('0');
-    if fraction.is_empty() {
-        format!("{base}Z")
-    } else {
-        format!("{base}.{fraction}Z")
-    }
+pub fn go_rfc3339_nano(at: jiff::Timestamp) -> String {
+    at.to_string()
 }
 
 /// Go's `json.Marshal` of the manifest map: keys sorted.
@@ -894,7 +887,7 @@ impl Rooms {
 }
 
 fn now_micros() -> i64 {
-    chrono::Utc::now().timestamp_micros()
+    jiff::Timestamp::now().as_microsecond()
 }
 
 const TRANSITION_BATCH: usize = 100;

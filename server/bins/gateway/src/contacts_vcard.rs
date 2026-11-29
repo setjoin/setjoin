@@ -134,12 +134,12 @@ fn day(s: &str) -> Option<String> {
     if b.len() != 8 || !b.iter().all(u8::is_ascii_digit) {
         return None;
     }
-    let (y, m, d): (i32, u32, u32) = (
+    let (y, m, d): (i16, i8, i8) = (
         s[..4].parse().ok()?,
         s[4..6].parse().ok()?,
         s[6..].parse().ok()?,
     );
-    chrono::NaiveDate::from_ymd_opt(y, m, d)?;
+    jiff::civil::Date::new(y, m, d).ok()?;
     Some(format!("{y:04}-{m:02}-{d:02}"))
 }
 
@@ -548,7 +548,10 @@ mod tests {
         assert!(out.contains("EMAIL;TYPE=work:alice@seed.test\r\n"), "{out}");
         assert!(out.contains("TEL;TYPE=work:+15550100\r\n"), "{out}");
         assert!(out.contains("URL;TYPE=work:https://seed.test\r\n"), "{out}");
-        assert!(out.contains("ADR;TYPE=home:\\;\\;1 Main\\;Paris\\;IDF\\;75001\\;FR\r\n"), "{out}");
+        assert!(
+            out.contains("ADR;TYPE=home:\\;\\;1 Main\\;Paris\\;IDF\\;75001\\;FR\r\n"),
+            "{out}"
+        );
         assert_eq!(out.matches("ROLE:").count(), 1, "ROLE duplicated: {out}");
         assert_eq!(out.matches("NOTE:").count(), 1, "NOTE duplicated: {out}");
     }

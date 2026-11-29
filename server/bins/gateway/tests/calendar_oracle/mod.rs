@@ -586,12 +586,13 @@ pub async fn run(route: &str, label: &str, fault: Option<&str>) -> Result<(), Bo
 }
 
 fn day_after_next_monday() -> String {
-    use chrono::Datelike;
-    let mut day = chrono::Utc::now().date_naive() + chrono::Duration::days(10);
-    while day.weekday() != chrono::Weekday::Mon {
-        day += chrono::Duration::days(1);
+    let mut day = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(10 * 24))
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .date();
+    while day.weekday() != jiff::civil::Weekday::Monday {
+        day = day.tomorrow().unwrap();
     }
-    day.format("%Y-%m-%d").to_string()
+    day.strftime("%Y-%m-%d").to_string()
 }
 
 async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), BoxError> {

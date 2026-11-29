@@ -243,7 +243,7 @@ impl<S: ObjectStore> Importer<'_, S> {
             format!(
                 "<imported-{}@{}>",
                 hex(&random),
-                chrono::Utc::now().timestamp()
+                jiff::Timestamp::now().as_second()
             )
             .into_bytes()
         } else {
@@ -576,7 +576,9 @@ impl<S: ObjectStore + 'static> Export<S> {
                 }
                 let mut out = format!(
                     "From {message_id} {}\n",
-                    chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S UTC")
+                    jiff::Timestamp::now()
+                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .strftime("%a, %d %b %Y %H:%M:%S UTC")
                 )
                 .into_bytes();
                 out.extend(self.object(reference).await);

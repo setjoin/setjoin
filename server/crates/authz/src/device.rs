@@ -264,8 +264,8 @@ impl DeviceResolver {
     }
 }
 fn timestamp(raw: &str) -> Option<f64> {
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(t.timestamp() as f64 + t.timestamp_subsec_nanos() as f64 / 1e9);
+    if let Ok(t) = raw.parse::<jiff::Timestamp>() {
+        return Some(t.as_second() as f64 + t.subsec_nanosecond() as f64 / 1e9);
     }
     // fmt.Sscanf("%d") accepts a signed decimal prefix and ignores trailing text.
     let s = raw.trim_start();

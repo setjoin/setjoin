@@ -866,7 +866,9 @@ impl Submission {
             message_id = format!("<{hex}@{}>", local_hostname());
         }
         if mime::extract_header(&msg, "Date").is_empty() {
-            let date = chrono::Local::now().format("%a, %d %b %Y %H:%M:%S %z");
+            let date = jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::system())
+                .strftime("%a, %d %b %Y %H:%M:%S %z");
             let mut prefixed = format!("Date: {date}\r\n").into_bytes();
             prefixed.extend_from_slice(&msg);
             msg = prefixed;

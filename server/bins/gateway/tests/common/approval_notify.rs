@@ -69,7 +69,7 @@ pub async fn run_case(kind: &str) -> Result<(), BoxError> {
    for decision in ["approve","deny"]{let token=super::approvals::sign_email(id,b.user,decision,4097217600);if !text.contains(&token)||!html.contains(&token){return Err(format!("notification lacks valid bound {decision} capability").into())}message["body_text"]=json!(message["body_text"].as_str().unwrap().replace(&token,&format!("<{decision}-token>")));message["body_html"]=json!(message["body_html"].as_str().unwrap().replace(&token,&format!("<{decision}-token>")));}
    let text=message["body_text"].as_str().unwrap();let html=message["body_html"].as_str().unwrap();message["size_bytes"]=json!(text.len()+html.len());
    for key in ["body_tsv","subject_tsv","from_tsv"]{if message[key].as_str().is_none_or(|s|s.is_empty()){return Err("missing notification search vector".into())}message[key]=json!("<derived-search-vector>");}
-   for key in ["sent_at","received_at"]{chrono::DateTime::parse_from_rfc3339(message[key].as_str().ok_or("timestamp")?)?;message[key]=json!("<timestamp>");}
+   for key in ["sent_at","received_at"]{message[key].as_str().ok_or("timestamp")?.parse::<jiff::Timestamp>()?;message[key]=json!("<timestamp>");}
    message["id"]=json!("<message>");message["mailbox_id"]=json!("<approver-mailbox>");message["folder_id"]=json!("<inbox-folder>");message["message_id"]=json!("<message-id>");message["raw_ref"]=json!("system:approval-notify:<request>:<approver>");
    if message["thread_id"]==message_id{message["thread_id"]=json!("<message-id>")}else if message["thread_id"].as_str().is_some_and(|s|s==msg.to_string()){message["thread_id"]=json!("<message>")}
    messages.push(message);

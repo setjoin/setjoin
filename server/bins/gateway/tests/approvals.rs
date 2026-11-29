@@ -55,7 +55,7 @@ async fn list_probe(kind: &str, mutant: bool) -> Result<(), common::BoxError> {
  let parsed:Value=serde_json::from_str(&body)?;
  if (kind=="foreign" && parsed!=json!({"pendingForMe":[],"myRequests":[]})) || (kind!="foreign"&&(parsed["myRequests"][0]["id"]!=id || parsed["myRequests"][0]["requesterUserId"]!=a.user)) {return Err("list failed to return authenticated fixture".into());}
  let body=body.replace(&format!("\"id\":{id}"),"\"id\":\"<request>\"").replace(&format!("\"requesterUserId\":{}",a.user),"\"requesterUserId\":\"<actor>\"").replace(&format!("\"approverRef\":{}",a.user),"\"approverRef\":\"<actor>\"");
- if let Some(date)=headers.get_mut("date"){if date[0].as_str().is_none_or(|s|chrono::DateTime::parse_from_rfc2822(s).is_err()){return Err("invalid HTTP Date".into());}*date=json!(["<timestamp>"]);}
+ if let Some(date)=headers.get_mut("date"){if date[0].as_str().is_none_or(|s|jiff::fmt::rfc2822::parse(s).is_err()){return Err("invalid HTTP Date".into());}*date=json!(["<timestamp>"]);}
  if headers.contains_key("content-length"){headers.insert("content-length".into(),json!([body.len().to_string()]));}
  let mut observed=json!({"request":{"method":"GET","path":"/me/approvals","external_path":"/api/me/approvals","query":if kind=="invalid"{"limit=bad&user_id=forged"}else{""}},"response":{"status":status,"headers":headers,"body":body},"effects":[],"audit":[],"notify":[]});
  if kind=="success"{observed["request"].as_object_mut().unwrap().remove("query");}

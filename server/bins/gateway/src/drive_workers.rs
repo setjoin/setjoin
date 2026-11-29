@@ -33,11 +33,9 @@ const REAP_WINDOW_SECS: i64 = 24 * 3600;
 const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 const PREVIEW_CMD_TIMEOUT: Duration = Duration::from_secs(120);
 
-fn stale(
-    modified: Option<chrono::DateTime<chrono::Utc>>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    modified.is_some_and(|m| now - m > chrono::Duration::seconds(REAP_WINDOW_SECS))
+fn stale(modified: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    modified
+        .is_some_and(|m| now.duration_since(m) > jiff::SignedDuration::from_secs(REAP_WINDOW_SECS))
 }
 
 /// Keys the Drive chunk writer itself can produce (`drive/g/<sha>` or
@@ -275,7 +273,7 @@ impl DriveMaintenance {
     /// check and the advisory lock are all required before a delete.
     async fn reap_canonical_orphans(&self, conn: &WorkerConnection) {
         let mut cursor = self.scan_after.lock().await;
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut listed = 0usize;
         let mut completed = true;
         let mut last_key = cursor.clone();
@@ -368,7 +366,7 @@ impl DriveMaintenance {
 
     /// Orphaned `tmp/upload/` objects older than 24 h.
     async fn reap_tmp(&self) {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let mut token: Option<String> = None;
         loop {
             let (objects, next) = match self

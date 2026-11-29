@@ -2,7 +2,6 @@
 //! database boundary; the gateway composes the existing certificate parser.
 use crate::mailboxes::{bare, unknown_outcome};
 use crate::{Body, RequestContext};
-use chrono::Datelike;
 use hyper::{Method, Request, Response};
 use serde_json::json;
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
@@ -141,8 +140,8 @@ pub(crate) async fn handle(
                 );
             };
             if after != -62135596800
-                && chrono::DateTime::from_timestamp(after, 0)
-                    .is_some_and(|expiry| expiry < chrono::Utc::now())
+                && jiff::Timestamp::from_second(after)
+                    .is_ok_and(|expiry| expiry < jiff::Timestamp::now())
             {
                 return bare(400, "Certificate is expired.", c, &id);
             }
@@ -366,10 +365,11 @@ pub(crate) async fn handle(
         {
             for (name, seconds) in [("issuedAt", before), ("expiresAt", after)] {
                 if seconds > 0 {
-                    if let Some(date) = chrono::DateTime::from_timestamp(seconds, 0) {
-                        if name != "expiresAt" || date.year() < 9999 {
+                    if let Ok(date) = jiff::Timestamp::from_second(seconds) {
+                        let z = date.to_zoned(jiff::tz::TimeZone::UTC);
+                        if name != "expiresAt" || z.year() < 9999 {
                             fields
-                                .push((name, json!(date.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+                                .push((name, json!(z.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())));
                         }
                     }
                 }

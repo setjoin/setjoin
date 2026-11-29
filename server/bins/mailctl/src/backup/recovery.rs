@@ -415,11 +415,17 @@ fn output(options: &Options, v: &Value) {
     let mut v = v.clone();
     for k in ["createdAt", "expiresAt"] {
         if let Some(s) = v[k].as_str() {
-            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s) {
-                let s = t
-                    .with_timezone(&chrono::Utc)
-                    .format("%Y-%m-%d %H:%M:%S%.f +0000 UTC")
+            if let Ok(t) = s.parse::<jiff::Timestamp>() {
+                let mut s = t
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%d %H:%M:%S")
                     .to_string();
+                let nanos = t.subsec_nanosecond();
+                if nanos != 0 {
+                    s.push('.');
+                    s.push_str(format!("{nanos:09}").trim_end_matches('0'));
+                }
+                s.push_str(" +0000 UTC");
                 v[k] = s.into();
             }
         }
@@ -598,7 +604,7 @@ pub(super) fn run(
     let version = api
         .with_headers("GET", "/admin/system/version", None, true, &[], 16 << 10)
         .map_err(|e| format!("read source release: {e}"))?;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let m = Manifest {
         version: 1,
         recovery_set_id: set_id,
@@ -612,7 +618,7 @@ pub(super) fn run(
             .into(),
         schema_version: snapshot.schema,
         created_at: format::time(now),
-        expires_at: format::time(now + chrono::Duration::hours(24)),
+        expires_at: format::time(now + jiff::SignedDuration::from_hours(24)),
         database: components.0,
         database_restore_list: components.1,
         blobs: components.2,

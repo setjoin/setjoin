@@ -195,9 +195,14 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                     Ok(v) => v,
                     Err(_) => return problem(500, "database error", &path, &c, request_id),
                 };
-                value["verifiedAt"] = chrono::Local::now()
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                    .into();
+                let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
+                let offset = if now.offset().seconds() == 0 {
+                    "Z".to_owned()
+                } else {
+                    now.strftime("%:z").to_string()
+                };
+                value["verifiedAt"] =
+                    format!("{}{offset}", now.strftime("%Y-%m-%dT%H:%M:%S")).into();
                 return crate::jmap::reply::response(
                     value.to_string() + "\n",
                     c.identity.proto,
@@ -608,17 +613,19 @@ fn csv_response(
     id: String,
 ) -> Response<Body> {
     use setjoin_contracts::csv::{escape_formula, record};
-    let now = chrono::Local::now();
+    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
+    let verified_at = if now.offset().seconds() == 0 {
+        format!("{}Z", now.strftime("%Y-%m-%dT%H:%M:%S"))
+    } else {
+        now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+    };
     let mut body = match summary {
         Ok(s) => record(&[
             "# chain verification".into(),
             format!("valid={}", s.valid),
             format!("checked={}", s.checked),
             format!("keyVersion={}", s.key_version),
-            format!(
-                "verifiedAt={}",
-                now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            format!("verifiedAt={verified_at}"),
         ]),
         Err(_) => record(&[
             "# verification".into(),
@@ -666,7 +673,7 @@ fn csv_response(
         "content-disposition",
         format!(
             "attachment; filename=chat-audit-{channel}-{}.csv",
-            now.format("%Y%m%d")
+            now.strftime("%Y%m%d")
         )
         .parse()
         .expect("CSV filename"),

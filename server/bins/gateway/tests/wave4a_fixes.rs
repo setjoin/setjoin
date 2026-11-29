@@ -27,7 +27,7 @@ impl SubscriptionKick for NoKick {
 fn admin_token(user: i64) -> String {
     common::recovery_token_with(
         user,
-        json!({"admin": true, "perms": ["forged.permission"], "auth_time": chrono::Utc::now().timestamp()}),
+        json!({"admin": true, "perms": ["forged.permission"], "auth_time": jiff::Timestamp::now().as_second()}),
     )
 }
 
@@ -136,12 +136,14 @@ async fn booking_omitted_answers_stores_empty_object() -> Result<(), BoxError> {
         let address = listener.local_addr()?;
         let server = tokio::spawn(gw.serve(listener));
 
-        let slot = (chrono::Utc::now() + chrono::Duration::days(3))
-            .date_naive()
-            .and_hms_opt(10, 0, 0)
+        let slot = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(3 * 24))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .at(10, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::UTC)
             .unwrap()
-            .and_utc()
-            .to_rfc3339();
+            .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
         let body = json!({
             "start": slot,
             "email": "guest@example.org",

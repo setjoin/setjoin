@@ -4,7 +4,7 @@
 //! digit where the layout allows it, the weekday is not checked, and a zone
 //! abbreviation the process does not know carries a zero offset, so the wall
 //! clock is read as UTC whatever the abbreviation says.
-use chrono::{NaiveDate, TimeZone, Utc};
+use jiff::{civil::Date, tz::Offset};
 
 /// Seconds and microseconds since the epoch.
 pub type Instant = (i64, u32);
@@ -234,9 +234,19 @@ fn finish(
         return None;
     }
     // Go checks the day against the month's length.
-    let date = NaiveDate::from_ymd_opt(year as i32, month as u32, u32::try_from(day).ok()?)?;
-    let at = date.and_hms_opt(hour as u32, minute as u32, second as u32)?;
-    Some((Utc.from_utc_datetime(&at).timestamp(), micros))
+    let date = Date::new(
+        i16::try_from(year).ok()?,
+        i8::try_from(month).ok()?,
+        i8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let at = date.at(
+        i8::try_from(hour).ok()?,
+        i8::try_from(minute).ok()?,
+        i8::try_from(second).ok()?,
+        0,
+    );
+    Some((Offset::UTC.to_timestamp(at).ok()?.as_second(), micros))
 }
 
 /// `http.ParseTime`.

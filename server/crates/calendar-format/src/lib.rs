@@ -5,7 +5,7 @@
 //! legacy file imports. Matching order, case rules and parse failures follow Go
 //! (a prefix compares upper-cased while the strip is case-sensitive, a value that
 //! fails its layout leaves the field unset).
-use chrono::NaiveDate;
+use jiff::{civil::Date, tz::Offset, Timestamp};
 
 const ZERO_UNIX: i64 = -62_135_596_800;
 
@@ -23,7 +23,7 @@ pub struct Event {
     pub rrule: String,
     pub sequence: i32,
     pub component: String,
-    pub migration: serde_json::Map<String,serde_json::Value>,
+    pub migration: serde_json::Map<String, serde_json::Value>,
     pub attendees: Vec<serde_json::Value>,
     pub exdates: Vec<i64>,
     pub recurrence_id: Option<i64>,
@@ -200,7 +200,9 @@ pub fn parse_objects(data: &str) -> Result<Vec<Event>, &'static str> {
     let Some(first) = objects.first() else {
         return Err("no VEVENT/VTODO/VJOURNAL component found");
     };
-    if first.uid.is_empty() {return Err("missing UID");}
+    if first.uid.is_empty() {
+        return Err("missing UID");
+    }
     Ok(objects)
 }
 
@@ -246,39 +248,87 @@ fn component_line(ev: &mut Event, line: &str) {
     } else if is("EXDATE") {
         ev.exdates.extend(recurrence_dates(line));
     } else if is("RECURRENCE-ID") {
-        ev.recurrence_id=recurrence_dates(line).into_iter().next();
+        ev.recurrence_id = recurrence_dates(line).into_iter().next();
     } else if is("RDATE") {
-        let values=recurrence_dates(line);
-        ev.migration.insert("rdate".into(),serde_json::json!(values.iter().map(|v|rfc3339(*v)).collect::<Vec<_>>()));
+        let values = recurrence_dates(line);
+        ev.migration.insert(
+            "rdate".into(),
+            serde_json::json!(values.iter().map(|v| rfc3339(*v)).collect::<Vec<_>>()),
+        );
     } else if is("ATTENDEE") {
-        if let Some((name,value))=line.split_once(':') {
-            let email=value.strip_prefix("mailto:").unwrap_or(value);
-            let (mut cn,mut role,mut status,mut rsvp)=(String::new(),String::new(),"needs-action".to_owned(),true);
+        if let Some((name, value)) = line.split_once(':') {
+            let email = value.strip_prefix("mailto:").unwrap_or(value);
+            let (mut cn, mut role, mut status, mut rsvp) = (
+                String::new(),
+                String::new(),
+                "needs-action".to_owned(),
+                true,
+            );
             for param in name.split(';') {
-                if let Some((key,value))=param.split_once('=') {
+                if let Some((key, value)) = param.split_once('=') {
                     match go_upper(key).as_str() {
-                        "CN"=>cn=value.to_owned(),
-                        "ROLE"=>role=match go_lower(value).as_str() {"req-participant"=>"required".into(),"opt-participant"=>"optional".into(),_=>go_lower(value)},
-                        "PARTSTAT"=>status=go_lower(value),
-                        "RSVP"=>rsvp=go_upper(value)=="TRUE",
-                        _=>{},
+                        "CN" => cn = value.to_owned(),
+                        "ROLE" => {
+                            role = match go_lower(value).as_str() {
+                                "req-participant" => "required".into(),
+                                "opt-participant" => "optional".into(),
+                                _ => go_lower(value),
+                            }
+                        }
+                        "PARTSTAT" => status = go_lower(value),
+                        "RSVP" => rsvp = go_upper(value) == "TRUE",
+                        _ => {}
                     }
                 }
             }
             ev.attendees.push(serde_json::json!({"email":email,"name":cn,"role":role,"participationStatus":status,"expectReply":rsvp}));
         }
     } else if is("ORGANIZER") {
-        if let Some((name,value))=line.split_once(':') {
-            ev.migration.insert("organizer_email".into(),serde_json::json!(value.strip_prefix("mailto:").unwrap_or(value)));
-            for param in name.split(';') {if let Some(cn)=param.strip_prefix("CN="){ev.migration.insert("organizer_name".into(),serde_json::json!(cn));}}
+        if let Some((name, value)) = line.split_once(':') {
+            ev.migration.insert(
+                "organizer_email".into(),
+                serde_json::json!(value.strip_prefix("mailto:").unwrap_or(value)),
+            );
+            for param in name.split(';') {
+                if let Some(cn) = param.strip_prefix("CN=") {
+                    ev.migration
+                        .insert("organizer_name".into(), serde_json::json!(cn));
+                }
+            }
         }
     } else if is("PRIORITY:") || is("PERCENT-COMPLETE:") {
-        if let Some((key,value))=line.split_once(':') {if let Ok(n)=value.parse::<i64>(){ev.migration.insert(if key=="PRIORITY"{"priority"}else{"percent_complete"}.into(),serde_json::json!(n));}}
+        if let Some((key, value)) = line.split_once(':') {
+            if let Ok(n) = value.parse::<i64>() {
+                ev.migration.insert(
+                    if key == "PRIORITY" {
+                        "priority"
+                    } else {
+                        "percent_complete"
+                    }
+                    .into(),
+                    serde_json::json!(n),
+                );
+            }
+        }
     } else if is("COMPLETED:") {
-        if let Some(t)=parse_date_time(strip(line,"COMPLETED:")){ev.migration.insert("completed_at".into(),serde_json::json!(rfc3339(t)));}
+        if let Some(t) = parse_date_time(strip(line, "COMPLETED:")) {
+            ev.migration
+                .insert("completed_at".into(), serde_json::json!(rfc3339(t)));
+        }
     } else if is("DUE") {
-        let t=if is("DUE;VALUE=DATE:"){ev.all_day=true;parse_date(strip(line,"DUE;VALUE=DATE:"))}else if is("DUE;TZID="){line.split_once(':').and_then(|(name,value)|parse_in(value,&load_location(strip(name,"DUE;TZID="))))}else{parse_date_time(strip(line,"DUE:"))};
-        if let Some(t)=t{ev.migration.insert("due_at".into(),serde_json::json!(rfc3339(t)));}
+        let t = if is("DUE;VALUE=DATE:") {
+            ev.all_day = true;
+            parse_date(strip(line, "DUE;VALUE=DATE:"))
+        } else if is("DUE;TZID=") {
+            line.split_once(':')
+                .and_then(|(name, value)| parse_in(value, &load_location(strip(name, "DUE;TZID="))))
+        } else {
+            parse_date_time(strip(line, "DUE:"))
+        };
+        if let Some(t) = t {
+            ev.migration
+                .insert("due_at".into(), serde_json::json!(rfc3339(t)));
+        }
     } else if is("DTSTART;VALUE=DATE:") {
         ev.all_day = true;
         if let Some(t) = parse_date(strip(line, "DTSTART;VALUE=DATE:")) {
@@ -342,7 +392,9 @@ impl Cursor<'_> {
     }
     /// Go accepts a fraction after the seconds even when the layout has none.
     fn fraction(&mut self) -> Option<()> {
-        if matches!(self.s.get(self.at), Some(b'.' | b',')) && self.s.get(self.at + 1)?.is_ascii_digit() {
+        if matches!(self.s.get(self.at), Some(b'.' | b','))
+            && self.s.get(self.at + 1)?.is_ascii_digit()
+        {
             self.at += 1;
             while self.s.get(self.at).is_some_and(u8::is_ascii_digit) {
                 self.at += 1;
@@ -353,11 +405,19 @@ impl Cursor<'_> {
 }
 
 fn civil(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
-    if !(1..=12).contains(&mo) || !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&s) {
-        return None;
-    }
-    let date = NaiveDate::from_ymd_opt(i32::try_from(y).ok()?, u32::try_from(mo).ok()?, u32::try_from(d).ok()?)?;
-    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp() + h * 3600 + mi * 60 + s)
+    let dt = Date::new(
+        i16::try_from(y).ok()?,
+        i8::try_from(mo).ok()?,
+        i8::try_from(d).ok()?,
+    )
+    .ok()?
+    .at(
+        i8::try_from(h).ok()?,
+        i8::try_from(mi).ok()?,
+        i8::try_from(s).ok()?,
+        0,
+    );
+    Some(Offset::UTC.to_timestamp(dt).ok()?.as_second())
 }
 
 /// `20060102` plus an optional time: `(date, h, m, s)` fields in order.
@@ -372,13 +432,19 @@ fn fields(c: &mut Cursor<'_>, with_time: bool) -> Option<i64> {
 }
 
 fn parse_date(text: &str) -> Option<i64> {
-    let mut c = Cursor { s: text.as_bytes(), at: 0 };
+    let mut c = Cursor {
+        s: text.as_bytes(),
+        at: 0,
+    };
     let t = fields(&mut c, false)?;
     c.done().then_some(t)
 }
 
 fn layout_z(text: &str) -> Option<i64> {
-    let mut c = Cursor { s: text.as_bytes(), at: 0 };
+    let mut c = Cursor {
+        s: text.as_bytes(),
+        at: 0,
+    };
     let t = fields(&mut c, true)?;
     c.fraction()?;
     c.byte(b'Z')?;
@@ -386,7 +452,10 @@ fn layout_z(text: &str) -> Option<i64> {
 }
 
 fn layout_offset(text: &str) -> Option<i64> {
-    let mut c = Cursor { s: text.as_bytes(), at: 0 };
+    let mut c = Cursor {
+        s: text.as_bytes(),
+        at: 0,
+    };
     let t = fields(&mut c, true)?;
     c.fraction()?;
     let sign = match c.s.get(c.at)? {
@@ -403,7 +472,10 @@ fn layout_offset(text: &str) -> Option<i64> {
 }
 
 fn layout_bare(text: &str) -> Option<i64> {
-    let mut c = Cursor { s: text.as_bytes(), at: 0 };
+    let mut c = Cursor {
+        s: text.as_bytes(),
+        at: 0,
+    };
     let t = fields(&mut c, true)?;
     c.fraction()?;
     c.done().then_some(t)
@@ -433,7 +505,10 @@ fn strip_fraction(value: &str) -> String {
 
 /// `time.ParseInLocation("20060102T150405", value, loc)`.
 fn parse_in(value: &str, zone: &Zone) -> Option<i64> {
-    let mut c = Cursor { s: value.as_bytes(), at: 0 };
+    let mut c = Cursor {
+        s: value.as_bytes(),
+        at: 0,
+    };
     let t = fields(&mut c, true)?;
     c.fraction()?;
     c.done().then(|| zone.to_utc(t))
@@ -520,16 +595,16 @@ pub fn split_and_parse(data: &[u8]) -> (Vec<Event>, usize) {
 }
 
 fn rfc3339(unix: i64) -> String {
-    let t = chrono::DateTime::from_timestamp(unix, 0).unwrap_or_default().naive_utc();
-    use chrono::{Datelike, Timelike};
+    let ts = Timestamp::from_second(unix).unwrap_or(Timestamp::UNIX_EPOCH);
+    let dt = Offset::UTC.to_datetime(ts);
     format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        t.year(),
-        t.month(),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
     )
 }
 
@@ -555,7 +630,12 @@ pub fn events_to_json(events: &[Event]) -> String {
             let status = go_lower(trim_space(&e.status));
             if matches!(
                 status.as_str(),
-                "confirmed" | "tentative" | "cancelled" | "needs-action" | "in-progress" | "completed"
+                "confirmed"
+                    | "tentative"
+                    | "cancelled"
+                    | "needs-action"
+                    | "in-progress"
+                    | "completed"
             ) {
                 m.push_str(&format!(",\"status\":{}", s(&status)));
             }
@@ -573,46 +653,89 @@ pub fn events_to_json(events: &[Event]) -> String {
 
 // Go's parseDateTimeIn for RECURRENCE-ID and EXDATE. Kept out of the feed JSON.
 fn recurrence_dates(line: &str) -> Vec<i64> {
-    let Some((name,value))=line.split_once(':') else {return vec![]};
-    if name.to_ascii_uppercase().starts_with("RECURRENCE-ID") && value.contains(',') {return vec![];}
-    let (mut form,mut timezone)=(None,None);
+    let Some((name, value)) = line.split_once(':') else {
+        return vec![];
+    };
+    if name.to_ascii_uppercase().starts_with("RECURRENCE-ID") && value.contains(',') {
+        return vec![];
+    }
+    let (mut form, mut timezone) = (None, None);
     for parameter in name.split(';').skip(1) {
-        if let Some((key,value))=parameter.split_once('=') {
-            let value=value.trim();
-            let value=if value.len()>=2 && value.starts_with('"') && value.ends_with('"') {&value[1..value.len()-1]} else {value};
-            if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {form=Some(value);}
-            if timezone.is_none() && key.trim().eq_ignore_ascii_case("TZID") {timezone=Some(value);}
+        if let Some((key, value)) = parameter.split_once('=') {
+            let value = value.trim();
+            let value = if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+                &value[1..value.len() - 1]
+            } else {
+                value
+            };
+            if form.is_none() && key.trim().eq_ignore_ascii_case("VALUE") {
+                form = Some(value);
+            }
+            if timezone.is_none() && key.trim().eq_ignore_ascii_case("TZID") {
+                timezone = Some(value);
+            }
         }
     }
-    let date_only=form.is_some_and(|value|value.eq_ignore_ascii_case("DATE"));
-    let zone=load_location(timezone.unwrap_or(""));
-    value.split(',').filter_map(|value| {
-        let value=strip_fraction(value.trim());
-        if date_only {parse_date(&value).map(|t|zone.to_utc(t))}
-        else if value.ends_with('Z') {layout_z(&value)}
-        else {layout_offset(&value).or_else(||parse_in(&value,&zone))}
-    }).collect()
+    let date_only = form.is_some_and(|value| value.eq_ignore_ascii_case("DATE"));
+    let zone = load_location(timezone.unwrap_or(""));
+    value
+        .split(',')
+        .filter_map(|value| {
+            let value = strip_fraction(value.trim());
+            if date_only {
+                parse_date(&value).map(|t| zone.to_utc(t))
+            } else if value.ends_with('Z') {
+                layout_z(&value)
+            } else {
+                layout_offset(&value).or_else(|| parse_in(&value, &zone))
+            }
+        })
+        .collect()
 }
 
 fn go_string(value: &str) -> String {
- serde_json::to_string(value).expect("string JSON").replace('<',"\\u003c").replace('>',"\\u003e").replace('&',"\\u0026").replace('\u{2028}',"\\u2028").replace('\u{2029}',"\\u2029")
+    serde_json::to_string(value)
+        .expect("string JSON")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 /// Frozen Go ParseITIP: duplicate METHOD rejects; the first VEVENT is used.
 pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
- let (mut method,mut seen,mut inside,mut lines)=(String::new(),false,false,Vec::new());
- for line in unfold(data) {let line=trim_space(&line);
-  if go_upper(line).starts_with("METHOD:") {
-   if seen {return Err("duplicate METHOD")} seen=true;
-   method=go_upper(line.strip_prefix("METHOD:").unwrap_or(line));
-   if !matches!(method.as_str(),"REQUEST"|"REPLY"|"CANCEL"|"COUNTER") {return Err("unsupported METHOD")}
-   continue;
-  }
-  if line=="BEGIN:VEVENT" {inside=true;lines.push(line.to_owned());continue}
-  if line=="END:VEVENT" {lines.push(line.to_owned());inside=false;continue}
-  if inside {lines.push(line.to_owned())}
- }
- if method.is_empty()||lines.is_empty(){return Err("missing METHOD or VEVENT")}
- Ok((method,parse_component(&lines.join("\n"))?))
+    let (mut method, mut seen, mut inside, mut lines) = (String::new(), false, false, Vec::new());
+    for line in unfold(data) {
+        let line = trim_space(&line);
+        if go_upper(line).starts_with("METHOD:") {
+            if seen {
+                return Err("duplicate METHOD");
+            }
+            seen = true;
+            method = go_upper(line.strip_prefix("METHOD:").unwrap_or(line));
+            if !matches!(method.as_str(), "REQUEST" | "REPLY" | "CANCEL" | "COUNTER") {
+                return Err("unsupported METHOD");
+            }
+            continue;
+        }
+        if line == "BEGIN:VEVENT" {
+            inside = true;
+            lines.push(line.to_owned());
+            continue;
+        }
+        if line == "END:VEVENT" {
+            lines.push(line.to_owned());
+            inside = false;
+            continue;
+        }
+        if inside {
+            lines.push(line.to_owned())
+        }
+    }
+    if method.is_empty() || lines.is_empty() {
+        return Err("missing METHOD or VEVENT");
+    }
+    Ok((method, parse_component(&lines.join("\n"))?))
 }
 
 /// Validate that an RFC 5545 RRULE uses only supported frequencies
@@ -717,7 +840,10 @@ mod tests {
             "FREQ=DAILY;\tBYHOUR=9",
         ] {
             let err = validate_rrule(rule).unwrap_err();
-            assert!(err.contains("BYHOUR"), "expected BYHOUR in error for {rule}: {err}");
+            assert!(
+                err.contains("BYHOUR"),
+                "expected BYHOUR in error for {rule}: {err}"
+            );
         }
 
         for part in [

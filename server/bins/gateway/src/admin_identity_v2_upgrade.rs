@@ -849,10 +849,10 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
                     else {
                         return bare(500, "identity diagnostic status is invalid", &c, &id);
                     };
-                    let Ok(expires) = chrono::DateTime::parse_from_rfc3339(&expires) else {
+                    let Ok(expires) = expires.parse::<jiff::Timestamp>() else {
                         return bare(500, "identity diagnostic expiry is invalid", &c, &id);
                     };
-                    if state == "expired" || expires <= chrono::Utc::now() {
+                    if state == "expired" || expires <= jiff::Timestamp::now() {
                         return bare(410, "identity diagnostic bundle has expired", &c, &id);
                     }
                     if state != "completed" {

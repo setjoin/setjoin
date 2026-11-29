@@ -159,9 +159,10 @@ impl Default for Opts {
     }
 }
 pub fn instant(t: i64) -> String {
-    chrono::DateTime::from_timestamp(t, 0)
+    jiff::Timestamp::from_second(t)
         .unwrap()
-        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 pub fn esc(s: &str) -> String {

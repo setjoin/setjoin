@@ -139,8 +139,8 @@ pub async fn run_fault(action: &str, kind: &str, fault: Option<&str>) -> Result<
         let mut normalized_body=raw.replace(&format!("\"id\":{profile}"),"\"id\":\"<profile>\"").replace(&format!("/{profile}\""),"/<profile>\"");
         for n in &new{normalized_body=normalized_body.replace(&format!("\"id\":{n}"),"\"id\":\"<created-profile>\"");}
         normalized_body=normalized_body.replace(&format!("\"hostDomainId\":{}",a.domain),"\"hostDomainId\":\"<domain>\"");
-        if let Ok(parsed)=serde_json::from_str::<Value>(&raw){for key in ["createdAt","updatedAt"]{if let Some(value)=parsed[key].as_str(){chrono::DateTime::parse_from_rfc3339(value)?;if !value.starts_with("2026-10-01T12:00:00"){normalized_body=normalized_body.replace(&serde_json::to_string(value)?,"\"<timestamp>\"");}}}}
-        if let Some(date)=headers.get_mut("date"){chrono::DateTime::parse_from_rfc2822(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}
+        if let Ok(parsed)=serde_json::from_str::<Value>(&raw){for key in ["createdAt","updatedAt"]{if let Some(value)=parsed[key].as_str(){value.parse::<jiff::Timestamp>()?;if !value.starts_with("2026-10-01T12:00:00"){normalized_body=normalized_body.replace(&serde_json::to_string(value)?,"\"<timestamp>\"");}}}}
+        if let Some(date)=headers.get_mut("date"){jiff::fmt::rfc2822::parse(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}
         if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("bad wire length".into())}*length=json!([normalized_body.len().to_string()]);}
         let mut notify=vec![];for event in revoked.drain(&owner).await?{notify.push(json!({"channel":"session_revoke","payload":serde_json::from_str::<Value>(&event)?}));}
         let effects=json!([{"table":"guest_profiles","before":before,"after":after},{"table":"mailbox_state","before":before_states,"after":after_states}]);
@@ -277,7 +277,7 @@ fn normalize(
         }
         Value::String(s) => {
             if matches!(key, "created_at" | "updated_at" | "occurred_at") {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 if !s.starts_with("2026-10-01T12:00:00") {
                     *s = "<timestamp>".into();
                 }

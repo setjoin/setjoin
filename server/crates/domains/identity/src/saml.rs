@@ -243,7 +243,7 @@ impl Registry {
                             {
                                 return Err("SAML metadata destination is not public".into());
                             }
-                            let request = openidconnect::http::Request::builder()
+                            let request = http::Request::builder()
                                 .uri(url.as_str())
                                 .body(Vec::new())
                                 .map_err(|_| "SAML metadata request")?;
@@ -415,15 +415,25 @@ impl Registration {
             id.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         let relay = URL_SAFE_NO_PAD.encode(relay);
-        let now: chrono::DateTime<chrono::Utc> = std::time::SystemTime::now().into();
-        let mut instant = now.format("%Y-%m-%dT%H:%M:%S").to_string();
-        if now.timestamp_subsec_millis() != 0 {
+        let now = jiff::Timestamp::now();
+        let dt = jiff::tz::Offset::UTC.to_datetime(now);
+        let mut instant = format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second()
+        );
+        let millis = now.subsec_nanosecond() / 1_000_000;
+        if millis != 0 {
             instant.push('.');
-            instant.push_str(format!("{:03}", now.timestamp_subsec_millis()).trim_end_matches('0'));
+            instant.push_str(format!("{millis:03}").trim_end_matches('0'));
         }
         instant.push('Z');
         let xml=format!("<samlp:AuthnRequest xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"{id}\" Version=\"2.0\" IssueInstant=\"{instant}\" Destination=\"{}\" AssertionConsumerServiceURL=\"{}\" ProtocolBinding=\"{POST}\"><saml:Issuer Format=\"urn:oasis:names:tc:SAML:2.0:nameid-format:entity\">{}</saml:Issuer><samlp:NameIDPolicy AllowCreate=\"true\"/></samlp:AuthnRequest>",escape(&self.destination),escape(self.acs.as_str()),escape(self.issuer.as_str()));
-        let tracked=self.key.jwt(json!({"iss":self.root,"sub":relay,"aud":[self.root],"exp":now.timestamp()+90,"nbf":now.timestamp(),"iat":now.timestamp(),"id":id,"uri":uri,"saml-authn-request":true,"purpose":purpose,"reg":self.id,"flow":flow}))?;
+        let tracked=self.key.jwt(json!({"iss":self.root,"sub":relay,"aud":[self.root],"exp":now.as_second()+90,"nbf":now.as_second(),"iat":now.as_second(),"id":id,"uri":uri,"saml-authn-request":true,"purpose":purpose,"reg":self.id,"flow":flow}))?;
         let cookie = format!(
             "saml_{relay}={tracked}; Path={}; Max-Age=90; HttpOnly; SameSite=None; Secure",
             self.acs.path()
@@ -482,25 +492,64 @@ fn html_attribute(raw: &str) -> String {
         .replace('\'', "&#39;")
         .replace('+', "&#43;")
 }
-struct RequestSigner(Arc<Key>);
-impl kryptering::Signer for RequestSigner {
-    fn algorithm(&self) -> kryptering::SignatureAlgorithm {
-        kryptering::SignatureAlgorithm::RsaPkcs1v15(kryptering::HashAlgorithm::Sha256)
-    }
-    fn sign(&self, data: &[u8]) -> kryptering::Result<Vec<u8>> {
-        self.0.sign(data).map_err(kryptering::Error::Crypto)
+fn remove_subtree(
+    doc: &bergshamra_xml::uppsala::Document<'_>,
+    id: bergshamra_xml::uppsala::NodeId,
+    set: &mut bergshamra_xml::NodeSet,
+) {
+    set.remove_id(id);
+    for child in doc.children(id) {
+        remove_subtree(doc, child, set);
     }
 }
 impl Registration {
     fn sign_post(&self, xml: &str, id: &str) -> Result<String, String> {
+        use bergshamra_c14n::{canonicalize_doc, C14nMode};
+        use bergshamra_xml::{uppsala, NodeSet, XmlDocument};
+        use sha2::{Digest, Sha256};
+
+        const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
         // All XML here is constructed by this profile, escaped before parsing.
         // The sole reference is this new request's ID, never a URL or file.
-        let signature=format!("<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>",STANDARD.encode(&self.key.certificate));
+        let signature = format!("<ds:Signature xmlns:ds=\"{DS}\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"{RSA_SHA256}\"/><ds:Reference URI=\"#{id}\"><ds:Transforms><ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/></ds:Transforms><ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/><ds:DigestValue/></ds:Reference></ds:SignedInfo><ds:SignatureValue/><ds:KeyInfo><ds:X509Data><ds:X509Certificate>{}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></ds:Signature>", STANDARD.encode(&self.key.certificate));
         let template = xml.replacen("</saml:Issuer>", &format!("</saml:Issuer>{signature}"), 1);
-        let ctx = bergshamra_dsig::DsigContext::new(bergshamra_keys::KeysManager::new())
-            .with_hsm_signer(Box::new(RequestSigner(self.key.clone())));
-        bergshamra_dsig::sign::sign(&ctx, &template)
-            .map_err(|e| format!("SAML request signature: {e}"))
+
+        let doc = uppsala::Parser::new()
+            .with_forbid_dtd(true)
+            .parse(&template)
+            .map_err(|e| format!("SAML request XML parse: {e}"))?;
+        let root = doc
+            .document_element()
+            .ok_or_else(|| "SAML request root missing".to_owned())?;
+        let sig_node = XmlDocument::find_element(&doc, DS, "Signature")
+            .ok_or_else(|| "SAML request signature missing".to_owned())?;
+        let mut set = NodeSet::tree_without_comments(root, &doc);
+        remove_subtree(&doc, sig_node, &mut set);
+        let c14n = canonicalize_doc(&doc, C14nMode::Exclusive, Some(&set), &[] as &[&str])
+            .map_err(|e| format!("SAML request canonicalization: {e}"))?;
+        let digest_b64 = STANDARD.encode(Sha256::digest(&c14n));
+
+        let with_digest = template.replacen(
+            "<ds:DigestValue/>",
+            &format!("<ds:DigestValue>{digest_b64}</ds:DigestValue>"),
+            1,
+        );
+        let doc2 = uppsala::Parser::new()
+            .with_forbid_dtd(true)
+            .parse(&with_digest)
+            .map_err(|e| format!("SAML signed XML parse: {e}"))?;
+        let si_node = XmlDocument::find_element(&doc2, DS, "SignedInfo")
+            .ok_or_else(|| "SAML SignedInfo missing".to_owned())?;
+        let si_set = NodeSet::tree_without_comments(si_node, &doc2);
+        let si_c14n = canonicalize_doc(&doc2, C14nMode::Exclusive, Some(&si_set), &[] as &[&str])
+            .map_err(|e| format!("SAML SignedInfo canonicalization: {e}"))?;
+        let sig_b64 = STANDARD.encode(self.key.sign(&si_c14n)?);
+
+        Ok(with_digest.replacen(
+            "<ds:SignatureValue/>",
+            &format!("<ds:SignatureValue>{sig_b64}</ds:SignatureValue>"),
+            1,
+        ))
     }
 }
 
@@ -704,4 +753,170 @@ fn config_change(raw: &str) -> Option<String> {
         .ok()?;
     d.end().ok()?;
     fields.get("key").and_then(Value::as_str).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bergshamra_c14n::{canonicalize_doc, C14nMode};
+    use bergshamra_xml::{uppsala, NodeSet, XmlDocument};
+    use sha2::{Digest, Sha256};
+
+    fn test_registration(destination: &str, acs: &str, issuer: &str) -> (Registration, Vec<u8>) {
+        let cert_pem = include_bytes!("../../../../tests/conformance/identity-saml/sp-cert.pem");
+        let key_pem = include_bytes!("../../../../tests/conformance/identity-saml/sp-key.pem");
+        let pkey = openssl::pkey::PKey::private_key_from_pem(key_pem).unwrap();
+        let rsa = pkey.rsa().unwrap();
+        let cert = openssl::x509::X509::from_pem(cert_pem).unwrap();
+        let signer = SpSigner::Ring(
+            ring::signature::RsaKeyPair::from_der(&rsa.private_key_to_der().unwrap()).unwrap(),
+        );
+        let key = Arc::new(Key {
+            signer,
+            certificate: cert.to_der().unwrap(),
+        });
+        let public =
+            include_bytes!("../../../../tests/conformance/identity-saml/sp-public.der").to_vec();
+        let reg = Registration {
+            id: 1,
+            root: "https://auth.example.test".into(),
+            acs: url::Url::parse(acs).unwrap(),
+            issuer: url::Url::parse(issuer).unwrap(),
+            destination: destination.into(),
+            binding: POST.into(),
+            key,
+            entity: "idp".into(),
+            pins: Vec::new(),
+            audiences: vec![issuer.into()],
+            jit: false,
+            idp_initiated: false,
+            group_attribute: String::new(),
+            attribute_map: BTreeMap::new(),
+            mappings: Vec::new(),
+        };
+        (reg, public)
+    }
+
+    fn verify_signed_authn_request(
+        xml: &str,
+        expected_id: &str,
+        sp_public_der: &[u8],
+    ) -> Result<(), String> {
+        const DS: &str = "http://www.w3.org/2000/09/xmldsig#";
+        let doc = uppsala::Parser::new()
+            .with_forbid_dtd(true)
+            .parse(xml)
+            .map_err(|e| format!("parse error: {e}"))?;
+        let root = doc.document_element().ok_or("no root")?;
+        if doc.get_attribute(root, "ID") != Some(expected_id) {
+            return Err("ID mismatch".into());
+        }
+        let sig_node = XmlDocument::find_element(&doc, DS, "Signature").ok_or("no Signature")?;
+        let si_node = XmlDocument::find_element(&doc, DS, "SignedInfo").ok_or("no SignedInfo")?;
+        let dv_node = XmlDocument::find_element(&doc, DS, "DigestValue").ok_or("no DigestValue")?;
+        let sv_node =
+            XmlDocument::find_element(&doc, DS, "SignatureValue").ok_or("no SignatureValue")?;
+        let ref_node = XmlDocument::find_element(&doc, DS, "Reference").ok_or("no Reference")?;
+        if doc.get_attribute(ref_node, "URI") != Some(&format!("#{expected_id}")) {
+            return Err("Reference URI mismatch".into());
+        }
+
+        let mut set = NodeSet::tree_without_comments(root, &doc);
+        remove_subtree(&doc, sig_node, &mut set);
+        let c14n = canonicalize_doc(&doc, C14nMode::Exclusive, Some(&set), &[] as &[&str])
+            .map_err(|e| format!("c14n: {e}"))?;
+        let digest = Sha256::digest(&c14n);
+        let dv_text: String = doc
+            .children_iter(dv_node)
+            .filter_map(|c| doc.text_content(c))
+            .collect();
+        let expected_digest = STANDARD
+            .decode(dv_text.trim())
+            .map_err(|_| "bad digest b64")?;
+        if &digest[..] != expected_digest.as_slice() {
+            return Err("digest mismatch".into());
+        }
+
+        let si_set = NodeSet::tree_without_comments(si_node, &doc);
+        let si_c14n = canonicalize_doc(&doc, C14nMode::Exclusive, Some(&si_set), &[] as &[&str])
+            .map_err(|e| format!("si c14n: {e}"))?;
+        let sv_text: String = doc
+            .children_iter(sv_node)
+            .filter_map(|c| doc.text_content(c))
+            .collect();
+        let sig_bytes = STANDARD.decode(sv_text.trim()).map_err(|_| "bad sig b64")?;
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            sp_public_der,
+        )
+        .verify(&si_c14n, &sig_bytes)
+        .map_err(|_| "signature invalid".to_owned())
+    }
+
+    #[test]
+    fn sign_post_preserves_template_and_verifies_round_trip() {
+        let (reg, public) = test_registration(
+            "https://idp.example.test/sso",
+            "https://auth.example.test/auth/saml/idp/acs",
+            "https://auth.example.test/saml/metadata",
+        );
+        let id = "id-0123456789abcdef0123456789abcdef01234567";
+        let unsigned = format!(
+            "<samlp:AuthnRequest xmlns:saml=\"urn:oasis:names:tc:SAML:2.0:assertion\" xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" ID=\"{id}\" Version=\"2.0\" IssueInstant=\"2026-11-29T00:00:00Z\" Destination=\"{}\" AssertionConsumerServiceURL=\"{}\" ProtocolBinding=\"{POST}\"><saml:Issuer Format=\"urn:oasis:names:tc:SAML:2.0:nameid-format:entity\">{}</saml:Issuer><samlp:NameIDPolicy AllowCreate=\"true\"/></samlp:AuthnRequest>",
+            escape(&reg.destination),
+            escape(reg.acs.as_str()),
+            escape(reg.issuer.as_str()),
+        );
+        let signed = reg.sign_post(&unsigned, id).unwrap();
+        assert!(signed.contains("<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\"><ds:SignedInfo><ds:CanonicalizationMethod Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/><ds:SignatureMethod Algorithm=\"http://www.w3.org/2001/04/xmldsig-more#rsa-sha256\"/>"));
+        assert!(signed.contains("<ds:Transform Algorithm=\"http://www.w3.org/2000/09/xmldsig#enveloped-signature\"/><ds:Transform Algorithm=\"http://www.w3.org/2001/10/xml-exc-c14n#\"/>"));
+        assert!(signed
+            .contains("<ds:DigestMethod Algorithm=\"http://www.w3.org/2001/04/xmlenc#sha256\"/>"));
+        verify_signed_authn_request(&signed, id, &public).unwrap();
+
+        let tampered_body = signed.replace(
+            "https://idp.example.test/sso",
+            "https://evil.example.test/sso",
+        );
+        assert!(verify_signed_authn_request(&tampered_body, id, &public).is_err());
+
+        let tampered_si = signed.replace("xml-exc-c14n#", "xml-c14n11#");
+        assert!(verify_signed_authn_request(&tampered_si, id, &public).is_err());
+
+        let dv_start = signed.find("<ds:DigestValue>").unwrap() + "<ds:DigestValue>".len();
+        let mut tampered_dv = signed.clone();
+        tampered_dv.replace_range(dv_start..dv_start + 4, "AAAA");
+        assert!(verify_signed_authn_request(&tampered_dv, id, &public).is_err());
+
+        let sv_start = signed.find("<ds:SignatureValue>").unwrap() + "<ds:SignatureValue>".len();
+        let mut tampered_sv = signed.clone();
+        tampered_sv.replace_range(sv_start..sv_start + 4, "AAAA");
+        assert!(verify_signed_authn_request(&tampered_sv, id, &public).is_err());
+    }
+
+    #[test]
+    fn sign_post_round_trips_xml_special_characters_in_urls() {
+        let (reg, public) = test_registration(
+            "https://idp.example.test/sso?a=1&b=\"quoted\"&c=<x>",
+            "https://auth.example.test/auth/saml/idp/acs?foo=bar&baz=1",
+            "https://auth.example.test/saml/metadata?tenant=a&b=2",
+        );
+        let auth = reg.authorization("/apps", "login", None).unwrap();
+        let html = auth.post.unwrap();
+        let marker = "name=\"SAMLRequest\" value=\"";
+        let start = html.find(marker).unwrap() + marker.len();
+        let end = start + html[start..].find('"').unwrap();
+        let decoded_attr = html[start..end]
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&#34;", "\"")
+            .replace("&#39;", "'")
+            .replace("&#43;", "+");
+        let xml = String::from_utf8(STANDARD.decode(decoded_attr).unwrap()).unwrap();
+        let id_start = xml.find(" ID=\"").unwrap() + 5;
+        let id_end = id_start + xml[id_start..].find('"').unwrap();
+        let id = &xml[id_start..id_end];
+        verify_signed_authn_request(&xml, id, &public).unwrap();
+    }
 }

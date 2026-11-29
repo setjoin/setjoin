@@ -333,10 +333,52 @@ impl Config {
     }
 }
 fn duration(raw: &str) -> Result<i64, String> {
-    // Go config accepts compound hours/minutes/seconds. Use the maintained parser.
-    humantime::parse_duration(raw)
-        .map(|d| d.as_secs() as i64)
-        .map_err(|_| "invalid JWT duration".into())
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("invalid JWT duration".into());
+    }
+    let mut rest = s;
+    let mut total_secs: u64 = 0;
+    let mut total_nanos: u64 = 0;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (num_str, after_num) = rest.split_at(num_end);
+        let value: u64 = num_str.parse().map_err(|_| "invalid JWT duration")?;
+        let unit_end = after_num
+            .find(|c: char| c.is_ascii_digit() || c.is_whitespace())
+            .unwrap_or(after_num.len());
+        let (unit, tail) = after_num.split_at(unit_end);
+        let (secs, nanos_mul) = match unit {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => (0, 1),
+            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => (0, 1_000),
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => (0, 1_000_000),
+            "s" | "sec" | "secs" | "second" | "seconds" => (1, 0),
+            "m" | "min" | "mins" | "minute" | "minutes" => (60, 0),
+            "h" | "hr" | "hrs" | "hour" | "hours" => (3600, 0),
+            "d" | "day" | "days" => (86_400, 0),
+            "w" | "wk" | "wks" | "week" | "weeks" => (7 * 86_400, 0),
+            _ => return Err("invalid JWT duration".into()),
+        };
+        if secs > 0 {
+            total_secs = value
+                .checked_mul(secs)
+                .and_then(|v| total_secs.checked_add(v))
+                .ok_or_else(|| "invalid JWT duration".to_owned())?;
+        } else {
+            total_nanos = value
+                .checked_mul(nanos_mul)
+                .and_then(|v| total_nanos.checked_add(v))
+                .ok_or_else(|| "invalid JWT duration".to_owned())?;
+            total_secs = total_secs
+                .checked_add(total_nanos / 1_000_000_000)
+                .ok_or_else(|| "invalid JWT duration".to_owned())?;
+            total_nanos %= 1_000_000_000;
+        }
+        rest = tail.trim_start();
+    }
+    i64::try_from(total_secs).map_err(|_| "invalid JWT duration".into())
 }
 
 fn go_bool(raw: &str) -> bool {

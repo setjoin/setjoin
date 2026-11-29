@@ -18,8 +18,8 @@
 //!    and transparently degrading to Tier-1 PG when leader stops.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::Utc;
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use setjoin_authz::groups::GroupResolver;
 use setjoin_authz::legacy_jwt::LegacyKeys;
 use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, ProtocolSurface};
@@ -55,7 +55,7 @@ static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn next_tag() -> i64 {
     let seq = SEED_SEQ.fetch_add(1, Ordering::SeqCst);
-    (Utc::now().timestamp_micros() & 0x0FFF_FFFF).saturating_add(seq)
+    (Timestamp::now().as_microsecond() & 0x0FFF_FFFF).saturating_add(seq)
 }
 
 fn swap_dsn_user(dsn: &str, new_user: &str) -> String {
@@ -92,7 +92,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn mint_hs256_jwt(secret: &[u8], user_id: i64, email: &str) -> String {
     type HmacSha256 = Hmac<Sha256>;
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"authserver-hmac-1"}"#);
-    let now_s = Utc::now().timestamp();
+    let now_s = Timestamp::now().as_second();
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
             "iss": "mailserver",
@@ -279,7 +279,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .await
         .expect("live mail");
     let live_mail_id: i64 = live_mail_row.try_get(0).expect("id");
-    let live_mail_ts: chrono::DateTime<Utc> = live_mail_row.try_get(1).expect("ts");
+    let live_mail_ts: Timestamp = live_mail_row.try_get(1).expect("ts");
 
     let held_mail_row = owner
         .query_one(
@@ -292,7 +292,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .await
         .expect("held mail");
     let held_mail_id: i64 = held_mail_row.try_get(0).expect("id");
-    let held_mail_ts: chrono::DateTime<Utc> = held_mail_row.try_get(1).expect("ts");
+    let held_mail_ts: Timestamp = held_mail_row.try_get(1).expect("ts");
 
     let ch_id: i64 = owner
         .query_one(
@@ -615,11 +615,11 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .expect("begin aligned bootstrap");
     let _ = staging.add_batch(&[]).expect("empty batch");
     let boot_m = engine
-        .commit_rebuild(staging, Some(Utc::now()))
+        .commit_rebuild(staging, Some(Timestamp::now()))
         .expect("commit aligned bootstrap");
     if boot_m.generation < wm_gen as u64 {
         let _ = engine
-            .rebuild_epoch(&[], wm_gen as u64, Some(Utc::now()))
+            .rebuild_epoch(&[], wm_gen as u64, Some(Timestamp::now()))
             .expect("bump generation to watermark");
     }
 
@@ -642,7 +642,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .await
         .expect("ed_m1");
     let ed_m1_id: i64 = ed_m1.try_get(0).expect("id1");
-    let ed_m1_ts: chrono::DateTime<Utc> = ed_m1.try_get(1).expect("ts1");
+    let ed_m1_ts: Timestamp = ed_m1.try_get(1).expect("ts1");
 
     // Seed 6 attachments covering ALL 6 ExtractionStatusSummary buckets!
     let statuses = [
@@ -751,7 +751,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .await
         .expect("smime msg");
     let smime_id: i64 = smime_row.try_get(0).expect("smime id");
-    let smime_ts: chrono::DateTime<Utc> = smime_row.try_get(1).expect("smime ts");
+    let smime_ts: Timestamp = smime_row.try_get(1).expect("smime ts");
     let smime_sha = sha256_hex(format!("edisc558-smime-{tag}").as_bytes());
     owner
         .execute(
@@ -887,7 +887,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
         .await
         .expect("seed purge msg");
     let p_id: i64 = p_row.try_get(0).expect("pid");
-    let p_ts: chrono::DateTime<Utc> = p_row.try_get(1).expect("pts");
+    let p_ts: Timestamp = p_row.try_get(1).expect("pts");
 
     pipeline
         .run_batch(&SearchIndexBatchPayload {
@@ -1025,7 +1025,7 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
                             ts.as_deref(),
                             sig.as_deref(),
                             body_bytes,
-                            Utc::now().timestamp(),
+                            Timestamp::now().as_second(),
                         ).is_err() {
                             let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}").await;
                             return;

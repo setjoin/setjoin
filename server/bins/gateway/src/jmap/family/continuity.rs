@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -147,7 +147,7 @@ fn is_valid_uuid(value: &str) -> bool {
             .all(|(index, byte)| matches!(index, 8 | 13 | 18 | 23) || byte.is_ascii_hexdigit())
 }
 
-fn validate_token_claims(claims: &TokenClaims) -> Option<DateTime<Utc>> {
+fn validate_token_claims(claims: &TokenClaims) -> Option<Timestamp> {
     if claims.v != VERSION
         || !is_valid_uuid(&claims.installation_id)
         || !is_valid_uuid(&claims.boot_epoch)
@@ -160,9 +160,12 @@ fn validate_token_claims(claims: &TokenClaims) -> Option<DateTime<Utc>> {
     {
         return None;
     }
-    let parsed = DateTime::parse_from_rfc3339(&claims.issued_at).ok()?;
-    let utc = parsed.with_timezone(&Utc);
-    if claims.issued_at != utc.to_rfc3339_opts(SecondsFormat::Secs, true) {
+    let utc = claims.issued_at.parse::<Timestamp>().ok()?;
+    let canonical = utc
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    if claims.issued_at != canonical {
         return None;
     }
     Some(utc)
@@ -174,7 +177,7 @@ fn sign_token(
     generation: &str,
     watermark: &str,
     boot_epoch: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     signer: &ContinuitySigner,
 ) -> Option<String> {
     if !valid_identifier(signer.key_id(), 1, 64) {
@@ -186,7 +189,10 @@ fn sign_token(
         account_id: account_id.to_owned(),
         timeline_generation: generation.to_owned(),
         state_watermark: watermark.to_owned(),
-        issued_at: now.to_rfc3339_opts(SecondsFormat::Secs, true),
+        issued_at: now
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         boot_epoch: boot_epoch.to_owned(),
         key_id: signer.key_id().to_owned(),
     };
@@ -207,7 +213,7 @@ fn sign_token(
 
 fn decode_compact_parts(
     compact: &str,
-) -> Result<(Vec<u8>, Vec<u8>, TokenClaims, DateTime<Utc>), VerifyError> {
+) -> Result<(Vec<u8>, Vec<u8>, TokenClaims, Timestamp), VerifyError> {
     if compact.is_empty() || compact.len() > MAX_COMPACT_BYTES {
         return Err(VerifyError::Malformed);
     }
@@ -236,16 +242,16 @@ fn decode_compact_parts(
 fn verify_token(
     compact: &str,
     signer: &ContinuitySigner,
-    now: DateTime<Utc>,
+    now: Timestamp,
     expected_installation_id: &str,
     expected_account_id: &str,
-) -> Result<(TokenClaims, DateTime<Utc>), VerifyError> {
+) -> Result<(TokenClaims, Timestamp), VerifyError> {
     let (payload, signature, claims, issued_at) = decode_compact_parts(compact)?;
     if claims.key_id != signer.key_id() {
         return Err(VerifyError::UnknownKey);
     }
-    let skew = Duration::seconds(CLOCK_SKEW_SECS);
-    let max_age = Duration::seconds(MAX_AGE_SECS);
+    let skew = SignedDuration::from_secs(CLOCK_SKEW_SECS);
+    let max_age = SignedDuration::from_secs(MAX_AGE_SECS);
     if issued_at > now + skew {
         return Err(VerifyError::Expired);
     }
@@ -303,7 +309,7 @@ fn get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
             &current.timeline_generation,
             &current.state_watermark,
             boot_epoch,
-            Utc::now(),
+            Timestamp::now(),
             signer,
         )
         .ok_or_else(|| MethodError::new("serverFail", "continuity token signing failed"))?;
@@ -350,7 +356,7 @@ fn present<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let (claims, _) = match verify_token(
             token,
             signer,
-            Utc::now(),
+            Timestamp::now(),
             &current.installation_id,
             account_id,
         ) {

@@ -41,9 +41,11 @@ impl Fixture {
             root,
             metadata: String::new(),
             upload_metadata: String::new(),
-            expiry: (chrono::Utc::now()
-                + chrono::Duration::hours(if mode == "expired" { -1 } else { 24 }))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            expiry: (jiff::Timestamp::now()
+                + jiff::SignedDuration::from_hours(if mode == "expired" { -1 } else { 24 }))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         };
         std::fs::create_dir(fixture.root.join("store"))?;
         let key =
@@ -94,7 +96,9 @@ impl Fixture {
         std::fs::write(fixture.root.join("store/linux-amd64_bundle.bin"), PAYLOAD)?;
         let modified = std::time::UNIX_EPOCH
             + std::time::Duration::from_secs(
-                chrono::DateTime::parse_from_rfc3339("2026-10-01T00:00:00Z")?.timestamp() as u64,
+                "2026-10-01T00:00:00Z"
+                    .parse::<jiff::Timestamp>()?
+                    .as_second() as u64,
             );
         std::fs::File::options()
             .write(true)
@@ -171,11 +175,13 @@ impl Fixture {
                     if file.metadata()?.permissions().mode() & 0o777 != 0o640 {
                         return Err("published metadata is not0640".into());
                     }
-                    let uploaded = chrono::DateTime::parse_from_rfc3339(
-                        value["uploaded_at"].as_str().ok_or("missing upload time")?,
-                    )?;
-                    if (uploaded.with_timezone(&chrono::Utc) - chrono::Utc::now())
-                        .num_seconds()
+                    let uploaded = value["uploaded_at"]
+                        .as_str()
+                        .ok_or("missing upload time")?
+                        .parse::<jiff::Timestamp>()?;
+                    if uploaded
+                        .duration_since(jiff::Timestamp::now())
+                        .as_secs()
                         .abs()
                         > 120
                     {

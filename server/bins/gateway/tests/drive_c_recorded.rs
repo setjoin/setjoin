@@ -512,7 +512,7 @@ async fn build(w: &World, spec: &Route, case: &str) -> Result<Req, BoxError> {
         "lock_list" => (path(&format!("/drive/spaces/{s}/locks")), String::new()),
         "watch_put" => (path(&format!("/drive/nodes/{f}/watch")), json!({"ops":["create","rename"]}).to_string()),
         "watch_delete" => (path(&format!("/drive/nodes/{f}/watch")), String::new()),
-        "asof" => (path(&format!("/drive/spaces/{s}/asof?at=AT")).replace("AT", &chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()), String::new()),
+        "asof" => (path(&format!("/drive/spaces/{s}/asof?at=AT")).replace("AT", &jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()), String::new()),
         "watches" => (path("/drive/watches"), String::new()),
         _ => return Err("unregistered oracle route".into()),
     };

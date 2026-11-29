@@ -14,7 +14,7 @@
 //!   batch on fresh uninitialized index, `> 16 MiB` batch chunking, spoofed Drive `content_sha256`
 //!   tenant isolation, and production write-capture trigger -> outbox -> `work_items` E2E.
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
 use setjoin_search::{
     chat_revision_doc_id, enqueue_outbox, ensure_search_watermarks_initialized, extract_bytes,
@@ -39,7 +39,7 @@ static DB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn next_tag() -> i64 {
     let seq = SEED_SEQ.fetch_add(1, Ordering::SeqCst);
-    (Utc::now().timestamp_micros() & 0x0FFF_FFFF).saturating_add(seq)
+    (Timestamp::now().as_microsecond() & 0x0FFF_FFFF).saturating_add(seq)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -202,9 +202,9 @@ async fn seed_message(
     subject: &str,
     body_text: &str,
     crypto_type: Option<&str>,
-) -> (i64, chrono::DateTime<Utc>) {
+) -> (i64, Timestamp) {
     let msg_id = format!("<msg557-{}@example.test>", next_tag());
-    let received_at = Utc::now() - Duration::seconds(5);
+    let received_at = Timestamp::now() - SignedDuration::from_secs(5);
     let row = owner
         .query_one(
             "INSERT INTO public.messages ( \
@@ -234,7 +234,7 @@ async fn seed_message(
 async fn seed_blob_and_attachment(
     owner: &tokio_postgres::Client,
     msg_id: i64,
-    received_at: chrono::DateTime<Utc>,
+    received_at: Timestamp,
     sha: &str,
     size_bytes: i64,
     filename: &str,
@@ -881,7 +881,7 @@ async fn ac3_full_domain_mail_chat_revisions_scheduled_and_drive_monotonic_water
 
     let sched_mail_payload = format!(
         r#"{{"message_id": {m_sched_draft}, "received_at": "{}"}}"#,
-        ts_sched_draft.to_rfc3339()
+        ts_sched_draft.to_string()
     );
     let sched_mail_uuid: String = owner
         .query_one(

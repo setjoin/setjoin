@@ -1,6 +1,5 @@
-//! CalDAV HTTP compatibility layer over dav-server (#426).
+//! CalDAV HTTP compatibility layer (#426).
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use dav_server::DavMethod;
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::ScopedExecutor;
@@ -227,7 +226,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 );
                 return report::handle(&tx, &auth, &user_principal, &mut r, &c, id).await;
             }
-            if matches!(DavMethod::try_from(r.method()), Ok(DavMethod::Options)) {
+            if r.method() == hyper::Method::OPTIONS {
                 let id = crate::jmap::reply::request_id(
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),
@@ -245,7 +244,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 );
                 return response;
             }
-            if matches!(DavMethod::try_from(r.method()), Ok(DavMethod::PropFind)) {
+            if r.method().as_str() == "PROPFIND" {
                 let id = crate::jmap::reply::request_id(
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),

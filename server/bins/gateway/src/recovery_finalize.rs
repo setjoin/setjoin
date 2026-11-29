@@ -297,17 +297,16 @@ fn parse_message(raw: &[u8], eligibility: &str) -> Option<Value> {
     if from_addr.is_empty() || from_addr.len() > 320 {
         return None;
     }
-    let now = chrono::Utc::now();
-    let received = chrono::DateTime::parse_from_rfc2822(&header(&text, "Date"))
+    let now = jiff::Timestamp::now();
+    let min_received = now
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .checked_sub(jiff::Span::new().months(240))
+        .map(|z| z.timestamp())
+        .unwrap_or(now);
+    let received = jiff::fmt::rfc2822::parse(&header(&text, "Date"))
         .ok()
-        .filter(|d| {
-            *d < now + chrono::Duration::minutes(5)
-                && *d
-                    > now
-                        .checked_sub_months(chrono::Months::new(240))
-                        .unwrap_or(now)
-        })
-        .map(|v| v.with_timezone(&chrono::Utc))
+        .map(|d| d.timestamp())
+        .filter(|d| *d < now + jiff::SignedDuration::from_secs(5 * 60) && *d > min_received)
         .unwrap_or(now);
     let content_type = header(&text, "Content-Type");
     let multipart = content_type.to_lowercase().contains("multipart");
@@ -331,7 +330,7 @@ fn parse_message(raw: &[u8], eligibility: &str) -> Option<Value> {
     truncate_bytes(&mut plain, 64 << 10);
     truncate_bytes(&mut html, 64 << 10);
     Some(
-        json!({"messageId":header(&text,"Message-ID"),"subject":header(&text,"Subject"),"fromAddr":from_addr,"fromName":from_name,"toAddrs":addresses(&header(&text,"To")),"ccAddrs":addresses(&header(&text,"Cc")),"bccAddrs":addresses(&header(&text,"Bcc")),"inReplyTo":header(&text,"In-Reply-To"),"references":header(&text,"References"),"bodyText":plain,"bodyHtml":html,"receivedAt":received.format("%Y-%m-%dT%H:%M:%SZ").to_string(),"eligibility":eligibility}),
+        json!({"messageId":header(&text,"Message-ID"),"subject":header(&text,"Subject"),"fromAddr":from_addr,"fromName":from_name,"toAddrs":addresses(&header(&text,"To")),"ccAddrs":addresses(&header(&text,"Cc")),"bccAddrs":addresses(&header(&text,"Bcc")),"inReplyTo":header(&text,"In-Reply-To"),"references":header(&text,"References"),"bodyText":plain,"bodyHtml":html,"receivedAt":received.to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),"eligibility":eligibility}),
     )
 }
 fn header(raw: &str, name: &str) -> String {

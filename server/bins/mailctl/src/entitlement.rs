@@ -319,10 +319,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public)
         .verify(canonical.as_bytes(), &signature)
         .map_err(|_| "invalid entitlement signature")?;
-    let now = chrono::Utc::now();
-    let from = chrono::DateTime::parse_from_rfc3339(&e.valid_from).unwrap();
-    let until = chrono::DateTime::parse_from_rfc3339(&e.valid_until).unwrap();
-    let grace = chrono::DateTime::parse_from_rfc3339(&e.grace_until).unwrap();
+    let now = jiff::Timestamp::now();
+    let from: jiff::Timestamp = e.valid_from.parse().unwrap();
+    let until: jiff::Timestamp = e.valid_until.parse().unwrap();
+    let grace: jiff::Timestamp = e.grace_until.parse().unwrap();
     if now < from {
         return Err("entitlement is not yet valid".into());
     }

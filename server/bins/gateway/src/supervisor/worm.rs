@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_pg::{ListenEvent, Type};
 use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, WorkItem, WorkQueue, WorkQueueError, WORK_WAKEUP_CHANNEL,
@@ -257,10 +257,9 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
         );
 
         // Never shorten an existing lock: effective_until = max(payload.retain_until, now + retain_days).
-        let now_plus_days = Utc::now() + chrono::Duration::days(live_worm.days);
-        let payload_dt = DateTime::parse_from_rfc3339(&payload.retain_until)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc));
+        let now_plus_days =
+            Timestamp::now() + SignedDuration::from_hours(live_worm.days.saturating_mul(24));
+        let payload_dt = payload.retain_until.parse::<Timestamp>().ok();
         let effective_dt = payload_dt
             .map(|dt| dt.max(now_plus_days))
             .unwrap_or(now_plus_days);
@@ -316,9 +315,7 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
                 let observed_sufficient =
                     match self.store.object_retention(&payload.object_key).await {
                         Ok(Some(existing)) => {
-                            let existing_dt = DateTime::parse_from_rfc3339(&existing.retain_until)
-                                .ok()
-                                .map(|dt| dt.with_timezone(&Utc));
+                            let existing_dt = existing.retain_until.parse::<Timestamp>().ok();
                             if existing.mode.eq_ignore_ascii_case(&payload.mode)
                                 && existing_dt.is_some_and(|dt| dt >= required_dt)
                             {

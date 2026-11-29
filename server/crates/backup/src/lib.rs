@@ -99,7 +99,10 @@ pub fn seal_dump(path: &Path, key: &str, secret: &[u8]) -> Result<Vec<u8>, Strin
         size_bytes: size as i64,
         sha256: hash,
         algorithm: "hmac-sha256".into(),
-        created_at: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at: jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         hmac_sha256: String::new(),
     };
     e.hmac_sha256 = hex(&hmac(secret, json(&e).as_bytes()));
@@ -146,7 +149,7 @@ pub fn verify_dump(path: &Path, key: &str, secret: &[u8], sidecar: &[u8]) -> Res
     if e.size_bytes < 0 || !digest_shape(&e.sha256) || !digest_shape(&e.hmac_sha256) {
         return Err("dump authentication sidecar envelope is malformed".into());
     }
-    if chrono::DateTime::parse_from_rfc3339(&e.created_at).is_err() {
+    if e.created_at.parse::<jiff::Timestamp>().is_err() {
         return Err(format!(
             "dump authentication sidecar timestamp is not RFC 3339: {:?}",
             e.created_at

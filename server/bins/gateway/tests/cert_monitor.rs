@@ -1,4 +1,4 @@
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use setjoin_gateway::cert_monitor::{CertMonitor, Certificate};
 use setjoin_pg::cert_monitor::CertMonitorDatabase;
@@ -42,15 +42,16 @@ async fn cert_monitor_matches_frozen_go_health_rows() {
             .await
             .unwrap()
             .get(0);
-        let now = Utc::now();
+        let now = Timestamp::now();
         let subject = format!("gofree-t10-rust-{name}.invalid");
-        let not_after = now + Duration::days(days) + Duration::hours(12);
+        let not_after =
+            now + SignedDuration::from_hours(days * 24) + SignedDuration::from_hours(12);
         let certs = if no_cert {
             vec![]
         } else {
             vec![
                 Certificate {
-                    not_after: now + Duration::days(100),
+                    not_after: now + SignedDuration::from_hours(100 * 24),
                     common_name: "later.invalid".into(),
                     dns_names: vec![],
                 },
@@ -119,9 +120,13 @@ async fn cert_monitor_matches_frozen_go_health_rows() {
             .expect("worker did not record health")
             .expect("database observation failed");
         let details: String = row.get(5);
-        let normalized = details
-            .replace(&subject, "SUBJECT")
-            .replace(&not_after.format("%Y-%m-%d").to_string(), "DATE");
+        let normalized = details.replace(&subject, "SUBJECT").replace(
+            &not_after
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%d")
+                .to_string(),
+            "DATE",
+        );
         let got = serde_json::json!({"case": name, "check_name": row.get::<_,String>(1), "status": row.get::<_,String>(2), "value": row.get::<_,i32>(3), "threshold": row.get::<_,i32>(4), "details": normalized});
         let want = golden.iter().find(|value| value["case"] == name).unwrap();
         assert_eq!(&got, want, "{name}");
@@ -156,7 +161,7 @@ async fn shutdown_cancels_in_flight_health_record() {
             .run_until(
                 || {
                     vec![Certificate {
-                        not_after: Utc::now() + Duration::days(90),
+                        not_after: Timestamp::now() + SignedDuration::from_hours(90 * 24),
                         common_name: subject.into(),
                         dns_names: vec![],
                     }]

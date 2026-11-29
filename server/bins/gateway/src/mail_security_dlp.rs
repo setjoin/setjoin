@@ -77,11 +77,16 @@ async fn worker_antiphish_put(
 
 /// Go's `time.Time.Format(time.RFC3339)` in the process's local zone.
 fn local_rfc3339(epoch: i64) -> String {
-    use chrono::{Local, SecondsFormat, TimeZone};
-    Local
-        .timestamp_opt(epoch, 0)
-        .single()
-        .map(|t| t.to_rfc3339_opts(SecondsFormat::Secs, true))
+    jiff::Timestamp::from_second(epoch)
+        .ok()
+        .map(|ts| {
+            let z = ts.to_zoned(jiff::tz::TimeZone::system());
+            if z.offset().seconds() == 0 {
+                format!("{}Z", z.strftime("%Y-%m-%dT%H:%M:%S"))
+            } else {
+                z.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+            }
+        })
         .unwrap_or_default()
 }
 
@@ -202,13 +207,14 @@ pub(crate) async fn handle(
                         400,
                     );
                 };
-                let utc = parsed.with_timezone(&chrono::Utc);
+                let utc = parsed.utc();
                 // A zero `time.Time` (0001-01-01T00:00:00Z) adds no filter.
-                if utc.timestamp() != -62_135_596_800 || utc.timestamp_subsec_nanos() != 0 {
+                if utc.as_second() != -62_135_596_800 || utc.subsec_nanosecond() != 0 {
                     since = Some(format!(
                         "{}.{:06}Z",
-                        utc.format("%Y-%m-%dT%H:%M:%S"),
-                        utc.timestamp_subsec_micros()
+                        utc.to_zoned(jiff::tz::TimeZone::UTC)
+                            .strftime("%Y-%m-%dT%H:%M:%S"),
+                        utc.subsec_nanosecond() / 1000
                     ));
                 }
             }

@@ -1,7 +1,6 @@
-//! CardDAV HTTP compatibility over dav-server's method model (#427).
+//! CardDAV HTTP compatibility layer (#427).
 use crate::caldav::{read_body, reply};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
-use dav_server::DavMethod;
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_pg::ScopedExecutor;
@@ -154,7 +153,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     id,
                 );
             }
-            if matches!(DavMethod::try_from(r.method()), Ok(DavMethod::Options)) {
+            if r.method() == hyper::Method::OPTIONS {
                 let mut response = reply(200, String::new(), None, c.identity.proto, id);
                 response.headers_mut().insert(
                     "dav",
@@ -221,7 +220,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 }
                 return response;
             }
-            if matches!(DavMethod::try_from(r.method()), Ok(DavMethod::PropFind)) {
+            if r.method().as_str() == "PROPFIND" {
                 let bytes = match read_body(&mut r, 1 << 20).await {
                     Ok(b) => b,
                     Err(status) => return body_error(status, &r, &c, id),
@@ -250,28 +249,29 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     }
                     let principal_href = format!("/carddav/principals/{user_id}/");
                     let email = auth.context().email();
-                    let responses = vec![xml::properties(&principal_href, req.as_deref(), |name| {
-                        Some(Some(match name {
-                            "resourcetype" => xml::node(
-                                name,
-                                vec![xml::text("collection", ""), xml::text("principal", "")],
-                            ),
-                            "displayname" => {
-                                if email.is_empty() {
-                                    return Some(None);
+                    let responses =
+                        vec![xml::properties(&principal_href, req.as_deref(), |name| {
+                            Some(Some(match name {
+                                "resourcetype" => xml::node(
+                                    name,
+                                    vec![xml::text("collection", ""), xml::text("principal", "")],
+                                ),
+                                "displayname" => {
+                                    if email.is_empty() {
+                                        return Some(None);
+                                    }
+                                    xml::text(name, email)
                                 }
-                                xml::text(name, email)
-                            }
-                            "addressbook-home-set" => {
-                                xml::node(name, vec![xml::text("href", "/carddav/")])
-                                    .attr("xmlns", xml::CARD)
-                            }
-                            "principal-URL" | "current-user-principal" => {
-                                xml::node(name, vec![xml::text("href", &principal_href)])
-                            }
-                            _ => return None,
-                        }))
-                    })];
+                                "addressbook-home-set" => {
+                                    xml::node(name, vec![xml::text("href", "/carddav/")])
+                                        .attr("xmlns", xml::CARD)
+                                }
+                                "principal-URL" | "current-user-principal" => {
+                                    xml::node(name, vec![xml::text("href", &principal_href)])
+                                }
+                                _ => return None,
+                            }))
+                        })];
                     return reply(
                         207,
                         xml::multistatus(responses, None),

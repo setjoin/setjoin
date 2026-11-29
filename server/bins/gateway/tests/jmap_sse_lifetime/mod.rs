@@ -61,7 +61,7 @@ pub async fn run() -> Result<(), BoxError> {
   let server=tokio::spawn(gateway.serve(listener));
   let observed=async {
    let mut frames=Vec::new();let mut streams=Vec::new();
-   for (account,extra,query) in [(&member,json!({"exp":chrono::Utc::now().timestamp()+3}),""),(&admin,json!({}),""),(&guest,json!({"acct":"guest"}),"")] {
+   for (account,extra,query) in [(&member,json!({"exp":jiff::Timestamp::now().as_second()+3}),""),(&admin,json!({}),""),(&guest,json!({"acct":"guest"}),"")] {
     let response=common::send(address,Request::builder().uri(format!("http://{address}/jmap/eventsource?{query}")).header("authorization",format!("Bearer {}",common::recovery_token_with(account.user,extra))).body(common::full(""))?).await;
     if response.status()!=200{return Err(format!("revalidation stream failed: {}",response.status()).into())}
     let mut stream=Frames{body:response.into_body(),buffer:Vec::new()};

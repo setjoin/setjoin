@@ -9,11 +9,10 @@ use setjoin_contracts::ids::MailboxId;
 use std::collections::HashSet;
 
 fn instant(value: &str) -> String {
-    chrono::NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%SZ")
-        .map(|t| {
-            t.and_utc()
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-        })
+    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", value)
+        .ok()
+        .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt).ok())
+        .map(|ts| ts.to_string())
         .unwrap_or_default()
 }
 
@@ -358,8 +357,9 @@ pub(super) async fn handle(
             if let Ok(Some(raw)) = setjoin_calendar::dav::event(tx, user, href_cal, &uid).await {
                 if let Ok(event) = serde_json::from_str::<Value>(&raw) {
                     let item_href = format!("/{href_cal}/{uid}.ics");
-                    responses
-                        .push(super::event_props(tx, user, &item_href, req.as_deref(), &event).await);
+                    responses.push(
+                        super::event_props(tx, user, &item_href, req.as_deref(), &event).await,
+                    );
                 }
             }
         }

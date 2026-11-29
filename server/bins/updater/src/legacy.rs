@@ -48,7 +48,7 @@ impl Event {
                 && self.evidence.get().starts_with('{'),
             "invalid Go journal event"
         );
-        chrono::DateTime::parse_from_rfc3339(&self.occurred_at)?;
+        self.occurred_at.parse::<jiff::Timestamp>()?;
         ensure!(
             matches!(
                 self.state.as_str(),

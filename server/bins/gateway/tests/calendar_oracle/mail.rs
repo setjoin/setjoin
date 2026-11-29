@@ -88,8 +88,8 @@ fn hex(bytes: &[u8]) -> String {
 /// `Date`, `Message-ID`, the boundary, DTSTAMP, the UID and the token vary per run.
 fn normalize(text: &str, d: &str, names: &dyn Fn(&str) -> String) -> String {
     let compact = d.replace('-', "");
-    let long = chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d")
-        .map(|day| day.format("%A, %B %-d, %Y").to_string())
+    let long = jiff::civil::Date::strptime("%Y-%m-%d", d)
+        .map(|day| day.strftime("%A, %B %-d, %Y").to_string())
         .unwrap_or_default();
     let mut out = String::new();
     for (i, line) in text.split("\r\n").enumerate() {

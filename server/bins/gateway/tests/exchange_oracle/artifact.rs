@@ -249,10 +249,12 @@ fn verify_receipt(fx: &Fx, v: &Value) -> Result<Vec<u8>, BoxError> {
         return Err("receipt claims mismatch".into());
     }
     let time = c["issuedAt"].as_str().ok_or("issuedAt")?;
-    let parsed = chrono::DateTime::parse_from_rfc3339(time)?;
-    if time.len() != 20
-        || !time.ends_with('Z')
-        || (chrono::Utc::now() - parsed.to_utc()).num_seconds().abs() > 120
+    let parsed: jiff::Timestamp = time.parse()?;
+    if parsed.as_second() == 0
+        || (jiff::Timestamp::now().duration_since(parsed))
+            .as_secs()
+            .abs()
+            > 120
     {
         return Err("receipt issuance time".into());
     }

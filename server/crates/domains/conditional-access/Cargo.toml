@@ -18,12 +18,11 @@ setjoin-sql-catalog = { path = "../../sql-catalog" }
 serde_json = { version = "=1.0.145", features = ["raw_value"] }
 sha2 = "=0.10.9"
 
-chrono = "=0.4.45"
-chrono-tz = "=0.10.4"
 ipnet = "=2.12.2"
 tokio = { version = "=1.54.1", features = ["sync", "time"] }
 
 [dev-dependencies]
+jiff = "=0.2.39"
 setjoin-conformance = { path = "../../../tests/conformance" }
 tokio-postgres = "=0.7.18"
 

@@ -270,7 +270,7 @@ async fn run_inner(
         ids.extend(default_ids(&c,&a,&b).await?);
         let mut body:Value=if bytes.is_empty(){Value::Null}else{serde_json::from_slice(&bytes)?};
         if case=="partial-rows"&&body["calendarGrants"].as_array().ok_or("partial rows")?.len()!=1{return Err(format!("partial row fault did not discriminate: {body}").into())}
-        if route=="audit"&&status==200{for(i,row)in body.as_array_mut().ok_or("audit array")?.iter_mut().enumerate(){let audit_id=row["id"].as_i64().ok_or("audit id")?;let action:String=c.query_one("SELECT action FROM admin_audit_log WHERE id=$1",&[&audit_id]).await?.get(0);if row["action"]!=action{return Err("audit id/action mismatch".into())}chrono::DateTime::parse_from_rfc3339(row["occurredAt"].as_str().ok_or("audit timestamp")?)?;row["id"]=json!(format!("<audit-{}>",i+1));row["occurredAt"]="<time>".into();}}
+        if route=="audit"&&status==200{for(i,row)in body.as_array_mut().ok_or("audit array")?.iter_mut().enumerate(){let audit_id=row["id"].as_i64().ok_or("audit id")?;let action:String=c.query_one("SELECT action FROM admin_audit_log WHERE id=$1",&[&audit_id]).await?.get(0);if row["action"]!=action{return Err("audit id/action mismatch".into())}row["occurredAt"].as_str().ok_or("audit timestamp")?.parse::<jiff::Timestamp>()?;row["id"]=json!(format!("<audit-{}>",i+1));row["occurredAt"]="<time>".into();}}
         if case!="invalid"{normalize_request_path(&mut body,&actual_path,canonical);}
         normalize_defaults(&mut body,&ids,&a,&b);normalize(&mut body,"",&a,&b);
         let (mut effects,mut audit,notify)=if route=="overview"{(json!({}),json!([]),json!([]))}else{let effects=snapshot(&c,&a,&b,full_effects).await?; let audit=audit_rows(&c,before).await?;let mut notify=Vec::new();for(channel,events)in [("owner",listener.drain(&c).await?),("foreign",foreign_listener.drain(&c).await?)]{for event in events{notify.push(json!({"channel":channel,"payload":serde_json::from_str::<Value>(&event)?}));}}(effects,audit,json!(notify))};
@@ -466,7 +466,7 @@ fn normalize(v: &mut Value, key: &str, a: &Principal, b: &Principal) {
         }
         Value::String(s) => {
             if key == "outbound_day" {
-                chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").expect("date");
+                jiff::civil::Date::strptime("%Y-%m-%d", &*s).expect("date");
                 *s = "<date>".into();
                 return;
             }
@@ -475,8 +475,7 @@ fn normalize(v: &mut Value, key: &str, a: &Principal, b: &Principal) {
                 "granted_at" | "created_at" | "updated_at" | "updatedAt"
             ) {
                 assert!(
-                    s.len() >= 10
-                        && chrono::NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").is_ok(),
+                    s.len() >= 10 && jiff::civil::Date::strptime("%Y-%m-%d", &s[..10]).is_ok(),
                     "timestamp {s}"
                 );
                 *s = "<time>".into();

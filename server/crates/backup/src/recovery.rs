@@ -50,17 +50,8 @@ pub struct Envelope {
     pub manifest_sha256: String,
     pub hmac_sha256: String,
 }
-pub fn time(t: chrono::DateTime<chrono::Utc>) -> String {
-    let fraction = format!("{:09}", t.timestamp_subsec_nanos());
-    format!(
-        "{}{}Z",
-        t.format("%Y-%m-%dT%H:%M:%S"),
-        if t.timestamp_subsec_nanos() == 0 {
-            String::new()
-        } else {
-            format!(".{}", fraction.trim_end_matches('0'))
-        }
-    )
+pub fn time(t: jiff::Timestamp) -> String {
+    t.to_string()
 }
 fn digest_shape(s: &str) -> bool {
     s.len() == 64
@@ -114,14 +105,14 @@ fn validate(m: &Manifest) -> Result<(), String> {
             return Err(msg.into());
         }
     }
-    let created = chrono::DateTime::parse_from_rfc3339(&m.created_at).ok();
-    let expires = chrono::DateTime::parse_from_rfc3339(&m.expires_at).ok();
+    let created = m.created_at.parse::<jiff::Timestamp>().ok();
+    let expires = m.expires_at.parse::<jiff::Timestamp>().ok();
     if !stable(&m.source_release_id)
         || m.schema_version <= 0
         || created.is_none()
         || expires.is_none()
         || expires <= created
-        || expires.unwrap() - created.unwrap() > chrono::Duration::hours(24)
+        || expires.unwrap().duration_since(created.unwrap()) > jiff::SignedDuration::from_hours(24)
     {
         return Err("invalid recovery set identity or freshness".into());
     }
@@ -330,15 +321,11 @@ pub async fn load_verified(
         &signature,
     )
     .map_err(|_| "recovery set HMAC mismatch")?;
-    let now = chrono::Utc::now();
-    let created = chrono::DateTime::parse_from_rfc3339(&e.manifest.created_at)
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    let expires = chrono::DateTime::parse_from_rfc3339(&e.manifest.expires_at)
-        .unwrap()
-        .with_timezone(&chrono::Utc);
-    if created > now + chrono::Duration::minutes(1)
-        || now - created > chrono::Duration::hours(24)
+    let now = jiff::Timestamp::now();
+    let created: jiff::Timestamp = e.manifest.created_at.parse().unwrap();
+    let expires: jiff::Timestamp = e.manifest.expires_at.parse().unwrap();
+    if created > now + jiff::SignedDuration::from_secs(60)
+        || now.duration_since(created) > jiff::SignedDuration::from_hours(24)
         || now >= expires
     {
         return Err("recovery set is stale".into());

@@ -6,14 +6,14 @@
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use futures_util::{SinkExt, StreamExt};
-use livekit_protocol as lk;
-use livekit_protocol::signal_request::Message as Req;
-use livekit_protocol::signal_response::Message as Resp;
 use prost::Message as _;
 use rtc::media_stream::MediaStreamTrack;
 use rtc::rtp_transceiver::rtp_sender::{
     RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
 };
+use setjoin_asrbot::lk_proto as lk;
+use setjoin_asrbot::lk_proto::signal_request::Message as Req;
+use setjoin_asrbot::lk_proto::signal_response::Message as Resp;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

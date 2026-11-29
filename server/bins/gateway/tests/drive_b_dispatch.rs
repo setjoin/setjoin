@@ -1,7 +1,7 @@
 //! Real executable: native B dispatch, exact rollback requests, identity signer.
-use crate::common::boot::CommandBootExt;
-use crate::common::boot::Child;
 use crate::common;
+use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 use crate::office_fixture;
 use common::BoxError;
 use futures_util::FutureExt;
@@ -113,7 +113,7 @@ async fn run(kill: bool, rollback: bool, future: bool) -> Result<(), BoxError> {
 ("POST","/api/drive/files/bad/branches","{",400u16),
 ("GET","/api/drive/search?space=bad","{",400u16),
 ("GET","/api/drive/spaces/bad/activity","{",400u16)];if future{requests=vec![("POST","/api/drive/native-token","{\"lifetime\":123}",200u16)];}
-  for(index,(method,path,body,status))in requests.iter().enumerate(){let uri=format!("{path}{}probe={index}",if path.contains('?'){"&"}else{"?"});let response=common::send(address,Request::builder().method(*method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",if future {setjoin_authz::legacy_jwt::sign_hs256(b"idlogin1-fixture-secret-at-least-32-bytes",&json!({"uid":a.user,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"exp":chrono::Utc::now().timestamp()+3600,"iat":chrono::Utc::now().timestamp()}).to_string())}else{office_fixture::token(a.user,false)})).header("x-drive-probe",index.to_string()).header("content-type","application/json").body(common::full(*body))?).await;let got=response.status().as_u16();let bytes=common::body_bytes(response).await;
+  for(index,(method,path,body,status))in requests.iter().enumerate(){let uri=format!("{path}{}probe={index}",if path.contains('?'){"&"}else{"?"});let response=common::send(address,Request::builder().method(*method).uri(&uri).header("host","mail.test").header("origin","http://mail.test").header("authorization",format!("Bearer {}",if future {setjoin_authz::legacy_jwt::sign_hs256(b"idlogin1-fixture-secret-at-least-32-bytes",&json!({"uid":a.user,"typ":"access","iss":"mailserver","aud":["mailserver-gateway"],"exp":jiff::Timestamp::now().as_second()+3600,"iat":jiff::Timestamp::now().as_second()}).to_string())}else{office_fixture::token(a.user,false)})).header("x-drive-probe",index.to_string()).header("content-type","application/json").body(common::full(*body))?).await;let got=response.status().as_u16();let bytes=common::body_bytes(response).await;
    if kill||rollback{if got!=218{return Err(format!("forward {uri}: {got}").into())}let observed:Value=serde_json::from_slice(&bytes)?;if observed!=json!({"method":method,"uri":uri,"body":body,"probe":index.to_string()}){return Err(format!("changed forwarded request: {observed}").into())}}else if got!=*status{return Err(format!("native {uri}: {got} {}",String::from_utf8_lossy(&bytes)).into())}
   }
   let expected=if kill||rollback{requests.len()}else{0};if hits.load(Ordering::SeqCst)!=expected{return Err("unexpected upstream requests".into())}

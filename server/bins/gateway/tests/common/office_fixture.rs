@@ -309,7 +309,7 @@ fn normalize_rows(value: &mut serde_json::Value, s: &Seed) -> Result<(), BoxErro
                     || key.ends_with("_at")
                     || matches!(key, "createdAt" | "expiresAt" | "updatedAt" | "observedAt") =>
             {
-                chrono::DateTime::parse_from_rfc3339(text)?;
+                text.parse::<jiff::Timestamp>()?;
                 *text = "<timestamp>".into()
             }
             serde_json::Value::String(text) if key == "_checksum" => {

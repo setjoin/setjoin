@@ -569,11 +569,10 @@ fn escape(s: &str) -> String {
 }
 fn datetime(v: &Value) -> String {
     let input = s(v, "dateTime");
-    let parsed = chrono::NaiveDateTime::parse_from_str(input, "%Y-%m-%dT%H:%M:%S%.f");
-    let Ok(t) = parsed else {
+    let Ok(t) = input.parse::<jiff::civil::DateTime>() else {
         return String::new();
     };
-    let time = t.format("%Y%m%dT%H%M%S");
+    let time = t.strftime("%Y%m%dT%H%M%S");
     let zone = s(v, "timeZone");
     if zone.is_empty() || zone == "UTC" {
         format!("{time}Z")

@@ -296,7 +296,7 @@ impl<K: KeySource> JmapCommands<K> {
         if authorized.token_id().is_empty() || parent.iat.is_none() {
             return fail(401, "session cannot mint attachment transfer");
         }
-        let iat = chrono::Utc::now().timestamp();
+        let iat = jiff::Timestamp::now().as_second();
         let exp = iat + 300;
         let Some(jti) = super::http::uuid() else {
             return fail(500, "attachment transfer unavailable");
@@ -330,9 +330,10 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let result = Reply {
             token,
-            expires_at: chrono::DateTime::from_timestamp(exp, 0)
+            expires_at: jiff::Timestamp::from_second(exp)
                 .unwrap()
-                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string(),
             path: format!("/mail-attachment/{}", args.hash),
             etag: format!("\"{}\"", args.hash),

@@ -30,25 +30,22 @@ metadata routes answered 404. Rust implements both a verified ACS (#546,
 `SPSSODescriptor` XML (`application/samlmetadata+xml`, `Cache-Control: no-store`,
 #315). Both divergences are hash-pinned in `identity-saml/divergences.json`.
 
-New XML dependencies are pinned to unmodified `bergshamra-dsig`/keys 0.11.1
-and `kryptering` 0.7.0, with default features disabled. The complete dependency
-graph passes the repository's cargo-deny policy. The in-house reachable-profile review below accompanies the signed POST seam.
+XML canonicalization and DOM parsing use pinned `bergshamra-c14n` and
+`bergshamra-xml` 0.11.1 (`bergshamra-dsig`, `bergshamra-keys`, and `kryptering`
+were removed in `#449`). The complete dependency graph passes the repository's
+cargo-deny policy.
 
-In-house profile/source review (2026-11-06): the outgoing POST template has one
-new random `ID`, one same-document `Reference`, exclusive C14N without comments,
-enveloped-signature transform and SHA-256 digest. `bergshamra-dsig::sign` checks
-ID uniqueness and dispatches through its external `Signer` interface, including
-an algorithm/URI cross-check (`src/sign.rs:273`). Our adapter reports only
-RSA-PKCS1v1.5/SHA-256 and calls the startup-bound signer; the normal profile uses ring and existing
-out-of-profile Go keys use the audited OpenSSL fallback. The KeysManager is empty and no RustCrypto
-private-key loader/sign/decrypt API is called. The public certificate is copied
-from the already matched startup pair. All variable XML text/attributes are
-escaped before the library parses our generated document. Metadata parsing is
-separate from signing; inbound assertion XML is never passed to either parser.
-This review covers the outgoing AuthnRequest profile only. Inbound assertion XML never
-reaches the signing path; it has its own parser gate, canonicalization and pinned-key
-verification (ACS.md). Source:
-[bergshamra 0.11.1](https://docs.rs/crate/bergshamra-dsig/0.11.1/source/src/sign.rs).
+Outgoing POST `AuthnRequest` signing is implemented directly in
+`saml.rs::Registration::sign_post`: one new random `ID`, one same-document
+`Reference`, DTD-forbidden `bergshamra_xml::uppsala` parsing, exclusive C14N
+without comments (`bergshamra_c14n`), enveloped-signature exclusion of
+`<ds:Signature>`, SHA-256 digest (`sha2`), and in-situ exclusive C14N signing of
+`<ds:SignedInfo>` through the startup-bound signer (`ring` RSA-PKCS1v1.5/SHA-256
+for supported keys, audited OpenSSL fallback for existing out-of-profile Go
+keys). The public certificate is copied from the already matched startup pair,
+and all variable XML text/attributes are escaped before parsing. Metadata parsing
+is separate from signing; inbound assertion XML has its own parser gate,
+canonicalization, and pinned-key verification (ACS.md).
 
 The immutable Go POST capture is checked with a trusted-key-only strict DSig
 verifier, one locally verified root reference, and full normalized XML/HTML/CSP

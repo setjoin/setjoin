@@ -627,7 +627,7 @@ fn new_meeting(fields: &crate::chat::Fields) -> Result<setjoin_meet::NewMeeting,
             let b = text.as_bytes();
             let strict =
                 b.get(10) == Some(&b'T') && !text.contains(['t', 'z']) && !text.contains(":60");
-            if !strict || chrono::DateTime::parse_from_rfc3339(text).is_err() {
+            if !strict || text.parse::<jiff::Timestamp>().is_err() {
                 return Err(());
             }
         }
