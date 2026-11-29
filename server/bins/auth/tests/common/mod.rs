@@ -47,10 +47,12 @@ pub fn security_expectation(baseline: &std::path::Path) -> serde_json::Value {
         .find(|e| e["baseline"] == relative)
         .expect("reviewed security divergence");
     assert_eq!(entry["reviewed"], true);
-    assert!(entry["reason"]
-        .as_str()
-        .unwrap()
-        .contains("owner-approved security fix 2026-11-05"));
+    let reason = entry["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("owner-approved security fix 2026-11-05")
+            || reason.contains("owner-approved Wave 5B fix 2026-11-29"),
+        "{relative}: unexpected divergence reason: {reason}"
+    );
     assert_eq!(
         entry["sha256"],
         format!("{:x}", Sha256::digest(std::fs::read(baseline).unwrap()))

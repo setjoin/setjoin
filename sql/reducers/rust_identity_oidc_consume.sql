@@ -6,7 +6,7 @@
 CREATE OR REPLACE FUNCTION rust_identity_oidc_consume(p_user_id bigint,p_code_hash bytea,p_client_id text)
 RETURNS TABLE(id text,client_id text,redirect_uri text,state text,nonce text,
               code_challenge text,scopes text[],user_id bigint,done boolean,
-              auth_time timestamptz,acr text,amr text[])
+              auth_time timestamptz,acr text,amr text[],code_challenge_method text)
 LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_row oidc_auth_requests%ROWTYPE;
 BEGIN
@@ -22,6 +22,7 @@ BEGIN
      WHERE r.id=v_row.id AND r.user_id=p_user_id AND r.code_hash=p_code_hash AND r.client_id=p_client_id;
     RETURN QUERY SELECT v_row.id,v_row.client_id,v_row.redirect_uri,v_row.state,
         v_row.nonce,v_row.code_challenge,v_row.scopes,v_row.user_id,v_row.done,
-        COALESCE(v_row.auth_time,v_row.created_at),COALESCE(v_row.acr,''),v_row.amr;
+        COALESCE(v_row.auth_time,v_row.created_at),COALESCE(v_row.acr,''),v_row.amr,
+        COALESCE(v_row.code_challenge_method,'');
 END;
 $$;

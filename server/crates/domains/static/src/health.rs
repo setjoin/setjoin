@@ -30,6 +30,22 @@ pub enum Outcome {
     Defer,
 }
 
+/// Cached detailed admin verdict stored alongside [`Outcome`] so `/health` and
+/// `/admin/health` share one 5 s cache, token bucket, and evaluation lock (#295).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CachedAdmin {
+    Json { status: u16, body: String },
+    Internal,
+}
+
+/// Cold-start flood fallback for `/admin/health`.
+pub fn throttled_admin() -> CachedAdmin {
+    CachedAdmin::Json {
+        status: 503,
+        body: "{\"checks\":[],\"status\":\"error\"}\n".into(),
+    }
+}
+
 /// Runs the live component probes (Go's registered `sfu`, `egress` and `asr`) and
 /// answers whether any of them failed: the public verdict names no checks.
 pub type Probes = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -63,11 +79,13 @@ impl Bucket {
     }
 }
 
+type CacheSlot = (Instant, Outcome, Option<CachedAdmin>);
+
 pub struct HealthGate {
     /// SFU, egress or ASR probes would be registered in this deployment.
     probes_configured: bool,
     bucket: Mutex<Bucket>,
-    cache: Mutex<Option<(Instant, Outcome)>>,
+    cache: Mutex<Option<CacheSlot>>,
     evaluating: tokio::sync::Mutex<()>,
     alerts: Option<Alerts>,
     probes: Option<Probes>,
@@ -109,7 +127,8 @@ impl HealthGate {
         self
     }
 
-    /// `PublicCheck`: the redacted verdict.
+    /// `PublicCheck`: the redacted verdict, sharing the cache, bucket, and lock with
+    /// [`HealthGate::admin`].
     pub async fn public(&self, factory: &TxFactory) -> Outcome {
         if self.probes_configured && self.probes.is_none() {
             return Outcome::Defer;
@@ -117,7 +136,7 @@ impl HealthGate {
         let admitted = self.bucket.lock().expect("bucket").allow(Instant::now());
         let _one = self.evaluating.lock().await;
         let cached = self.cache.lock().expect("cache").clone();
-        if let Some((at, outcome)) = cached {
+        if let Some((at, outcome, _)) = cached {
             if !admitted || at.elapsed() < EVAL_TTL {
                 return outcome;
             }
@@ -139,8 +158,34 @@ impl HealthGate {
         )
         .await
         .unwrap_or(Outcome::Internal);
-        *self.cache.lock().expect("cache") = Some((Instant::now(), outcome.clone()));
+        *self.cache.lock().expect("cache") = Some((Instant::now(), outcome.clone(), None));
         outcome
+    }
+
+    /// Detailed admin verdict (`GET /admin/health`), sharing the same 5 s cache, token
+    /// bucket, and evaluation lock as [`HealthGate::public`] (#295). A fresh admin
+    /// evaluation also seeds the public outcome so `/health` replays it without re-probing.
+    pub async fn admin<F, Fut>(&self, eval: F) -> CachedAdmin
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = (Outcome, CachedAdmin)>,
+    {
+        let admitted = self.bucket.lock().expect("bucket").allow(Instant::now());
+        let _one = self.evaluating.lock().await;
+        let cached = self.cache.lock().expect("cache").clone();
+        if let Some((at, _, Some(admin))) = cached {
+            if !admitted || at.elapsed() < EVAL_TTL {
+                return admin;
+            }
+        }
+        if !admitted {
+            return throttled_admin();
+        }
+        let (outcome, admin) = tokio::time::timeout(EVAL_TIMEOUT, eval())
+            .await
+            .unwrap_or((Outcome::Internal, CachedAdmin::Internal));
+        *self.cache.lock().expect("cache") = Some((Instant::now(), outcome, Some(admin.clone())));
+        admin
     }
 }
 
@@ -230,5 +275,58 @@ mod tests {
         };
         assert_eq!(fold_boot_posture("ok", Some(&err)), "error");
         assert_eq!(fold_boot_posture("warn", Some(&err)), "error");
+    }
+
+    #[tokio::test]
+    async fn shared_health_gate_caches_admin_and_public_together_295() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = HealthGate::new(false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        let first = gate
+            .admin(|| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                (
+                    Outcome::Json {
+                        status: 200,
+                        overall: "warn",
+                    },
+                    CachedAdmin::Json {
+                        status: 200,
+                        body: "{\"checks\":[],\"status\":\"warn\"}\n".into(),
+                    },
+                )
+            })
+            .await;
+        assert_eq!(
+            first,
+            CachedAdmin::Json {
+                status: 200,
+                body: "{\"checks\":[],\"status\":\"warn\"}\n".into(),
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Second admin call hits the shared 5 s cache without re-evaluating.
+        let calls_ref2 = calls.clone();
+        let second = gate
+            .admin(|| async move {
+                calls_ref2.fetch_add(1, Ordering::SeqCst);
+                (Outcome::Internal, CachedAdmin::Internal)
+            })
+            .await;
+        assert_eq!(second, first);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // The cached public outcome is populated by the admin evaluation as well.
+        let cached = gate.cache.lock().expect("cache").clone();
+        assert_eq!(
+            cached.map(|(_, outcome, _)| outcome),
+            Some(Outcome::Json {
+                status: 200,
+                overall: "warn",
+            })
+        );
     }
 }

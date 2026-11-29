@@ -839,7 +839,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
             record(&file, &json!({"format":1,"route":route_name,"case":label,"go_source":source,"observation":observation}))?;
             record(&row_file, &json!({"format":1,"route":route_name,"case":format!("{label}-row-effects"),"go_source":source,"effects":observation["effects"]}))?;
         } else {
-            let mut expected: Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+            let mut expected: Value = common::golden_doc(&file, "observation", &observation);
             if let Some(body) = expected["observation"]["response"]["body"].as_str() {
                 expected["observation"]["response"]["body"] = json!(mask_stamps(&pin_load_values(body), &["createdAt", "updatedAt", "lastChecked"]));
             }
@@ -859,7 +859,7 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
                 return Ok(());
             }
             compared?;
-            let expected: Value = serde_json::from_slice(&std::fs::read(row_file)?)?;
+            let expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");
         }

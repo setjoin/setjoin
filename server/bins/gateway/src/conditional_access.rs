@@ -420,9 +420,20 @@ impl<K: KeySource + 'static> Intercept for ConditionalAccessRoute<K> {
                     if body.name.is_empty() {
                         return bare(400, "name is required", &c, &id);
                     }
-                    // F6: the policy document shape is validated before the reducer.
+                    // #249: reject out-of-range priorities before PostgreSQL integer cast (22003 -> 500).
+                    if body.priority.is_some_and(|p| i32::try_from(p).is_err()) {
+                        return bare(400, "priority must be a 32-bit integer", &c, &id);
+                    }
+                    // F6 + #249: validate policy document shape before the reducer; reject explicit
+                    // JSON `null` for conditions/actions rather than failing a DB NOT NULL/object CHECK.
                     let parse = |raw: &Option<Box<RawValue>>| match raw {
-                        Some(raw) if !raw.get().is_empty() => policy::parse_object(raw.get()),
+                        Some(raw) if !raw.get().is_empty() => {
+                            if raw.get().trim() == "null" {
+                                Err(())
+                            } else {
+                                policy::parse_object(raw.get())
+                            }
+                        }
                         _ => Ok(None),
                     };
                     let Ok(conditions) = parse(&body.conditions) else {

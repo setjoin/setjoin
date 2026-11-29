@@ -1357,7 +1357,7 @@ pub const DEPARTMENTS_TREE: SqlContract = SqlContract {
     id: "admin_identity.departments_tree",
     domain: "admin-identity",
     sql: "SELECT d.id, d.name, d.parent_id, d.path, d.ldap_ou, d.sort_order, \
-          (SELECT COUNT(*) FROM users WHERE department_id = d.id) FROM departments d ORDER BY d.sort_order, d.name",
+          (SELECT COUNT(*) FROM users WHERE department_id = d.id) FROM departments d ORDER BY d.sort_order, d.name, d.id",
     params: &[],
     columns: &[
         ColumnSpec::named("id", Type::INT8),

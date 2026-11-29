@@ -1202,7 +1202,7 @@ async fn ca_351_webauthn_gate_none_before_mfa_and_device_claim() -> Result<(), E
     let secret = master_secret();
     let codec = setjoin_identity::webauthn::CookieCipher::new(secret.as_bytes());
     let make_cookies = || -> Result<String, Err> {
-        let sess = json!({"challenge": vec0["challenge"], "rpId": "localhost", "user_id": STANDARD.encode(&handle), "allowed_credentials": [STANDARD.encode(&cred_id)], "expires": "0001-01-01T00:00:00Z"});
+        let sess = json!({"challenge": vec0["challenge"], "rpId": "localhost", "user_id": STANDARD.encode(&handle), "allowed_credentials": [STANDARD.encode(&cred_id)], "expires": "2099-01-01T00:00:00Z"});
         Ok(format!(
             "wa_login_sess={}; wa_login_uid={}",
             codec.seal(sess.to_string().as_bytes())?,
@@ -1537,11 +1537,15 @@ async fn ca_351_oidc_rp_settled_groups_step_up_and_block() -> Result<(), Err> {
         let server3 = AuthServer::load_with_rp_http(exec, mk_cfg(), fake_idp.clone()).await?;
         let (st_ok, hdrs_ok, raw_ok) =
             start_oidc_flow(&server3, &fake_idp, ip, &email, vec![]).await?;
-        check_eq!(st_ok, 200, "oidc allow: {raw_ok}");
+        check_eq!(st_ok, 303, "oidc allow: {raw_ok}");
         check_eq!(ca_log_count(&c, a.user).await?, 4);
-        check!(access_cookie_headers(&hdrs_ok)[0].contains(&format!("Max-Age={access_secs}")));
-        let vo: Value = serde_json::from_str(&raw_ok)?;
-        let ac = jwt_claims(vo["access_token"].as_str().unwrap())?;
+        let access_cookie = access_cookie_headers(&hdrs_ok)[0].clone();
+        check!(access_cookie.contains(&format!("Max-Age={access_secs}")));
+        let token = access_cookie
+            .strip_prefix("access_token=")
+            .and_then(|s| s.split(';').next())
+            .ok_or("missing access_token cookie value")?;
+        let ac = jwt_claims(token)?;
         check!(ac.get("sif").is_none());
         check_eq!(ac["device"]["trust_tier"], json!("compliant"));
         Ok(())
@@ -1591,7 +1595,7 @@ async fn ca_351_saml_acs_decisions_session_cookie_and_503_flag_fault() -> Result
     let metadata = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example.test/metadata\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example.test/sso\"/></IDPSSODescriptor></EntityDescriptor>";
     let reg_id: i64 = c
         .query_one(
-            "INSERT INTO saml_sp_registrations(idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,'https://ignored.invalid/sso',pgp_sym_encrypt($3,$4),'https://sp.example.test/ignored/path','https://ignored.invalid/acs','[]',false,false) RETURNING id",
+            "INSERT INTO saml_sp_registrations(idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,'',pgp_sym_encrypt($3,$4),'https://sp.example.test/ignored/path','','[]',false,false) RETURNING id",
             &[&saml_support::IDP, &metadata, &saml_support::rsa_idp().cert_pem, &SAML_ENC],
         )
         .await?

@@ -168,16 +168,20 @@ manager GUID lookups in chunks of 100). `SystemResolver` is hickory-resolver on
 Go's handler-built worker always runs the identity-source pipeline (`SetIdentitySourceStore`
 binds `legacy:ad` to every worker), so `ad/sync.go`'s legacy upsert path (departments,
 proxy aliases, `ad_sync_last_usn`, `source='ad'` log rows) is unreachable from the routes and
-is not ported; `ad::runtime::AdConnector` is `ad.normalizedConnector` (label `AD`, usn
-cursor `{"usn":"<n>"}`, no preflight, duplicate subjects are not rejected by the engine).
-`ldap::normalized::Connector` and `sync_with` are the shared engine; the LDAP connector is the
-other implementation. Every effect is a reducer call; ownership is the source row and lease.
+is not ported; `ad::runtime::AdConnector` is `ad.normalizedConnector` (label `AD`, usn cursor `{"usn":"<n>"}`,
+no preflight, duplicate subjects rejected before `identity_source_batch_begin`, #183).
+`ldap::normalized::Connector` and `sync_with` are the shared engine (paused/busy lease returns
+a populated `duration`, #183); the LDAP connector is the other implementation. Every effect is
+a reducer call; ownership is the source row and lease (worker pool `DB_WORKER_DSN`).
 
-State: nothing cached. `AdRuntime::reload` is Go's `ReloadConfig` on demand: not enabled means
-no worker; no `ad_sync_%` rows means the worker `NewADHandler` builds from `AD_SYNC_*`
-(domain, bind DN, password, host, interval); a row set without `ad_sync_domain` means no
-worker; discovery failure means no worker plus an error (`PUT config` answers `500 saved AD
-config but could not activate it`). The key pattern is `LIKE 'ad\_sync\_%' ESCAPE '\'` (#159; underscores escaped). Enabled is Go's resolved `feature.ad_sync`, which `main.go` pins to
+State: nothing cached. `AdRuntime::reload` runs on demand (no stale worker cache and SRV retried
+per request/tick): not enabled means no worker; no `ad_sync_` rows (matched literally with
+`LIKE 'ad\_sync\_%' ESCAPE '\'`, #159/#183) falls back to `AD_SYNC_*` env vars with
+`AD_SYNC_PASSWORD_ENC` decrypted via `ConfigSecretCodec` when sealed as `EK01` (fail-closed if
+undecryptable, #183); a row set without `ad_sync_domain` means no worker; discovery failure means
+no worker plus an error (`PUT config` answers `500 saved AD config but could not activate it`).
+Unparsable `uSNChanged` (logged and skipped) and `userAccountControl` (logged fail-closed error)
+include the entry DN (#183). Enabled is Go's resolved `feature.ad_sync`, which pins to
 `ad.sync_enabled` (env `AD_SYNC_ENABLED`) so the database toggle never matters.
 The gateway resolves YAML/environment before wiring it (#414), and keeps disabled
 handlers native; their worker is absent, as in Go.

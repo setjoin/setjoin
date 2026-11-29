@@ -393,33 +393,15 @@ fn nonempty(value: String) -> Option<String> {
     }
 }
 
-// Literal destinations and URL credentials are rejected before using the safe
-// client. DNS answers are checked by the production client's resolver.
+// Literal destinations, malformed path/fragment escapes, and URL credentials
+// are rejected before using the safe client. DNS answers are checked by the
+// production client's resolver.
 fn valid_fetch_url(raw: &str) -> bool {
-    // Go url.Parse validates escaped path/fragment, but retains RawQuery.
-    let (resource, fragment) = raw
-        .split_once('#')
-        .map_or((raw, None), |(head, tail)| (head, Some(tail)));
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || !valid_escapes(resource.split('?').next().unwrap_or(resource))
-        || fragment.is_some_and(|value| !valid_escapes(value))
-    {
-        return false;
-    }
     crate::ssrf::valid_url(raw)
         && raw.split_once("://").is_some_and(|(_, rest)| {
             let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
             !authority.contains(['@', '\\'])
         })
-}
-fn valid_escapes(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.iter().enumerate().all(|(at, value)| {
-        *value != b'%'
-            || bytes
-                .get(at + 1..at + 3)
-                .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
-    })
 }
 
 // Go's transport decodes gzip before the page/image LimitReader. Bound the

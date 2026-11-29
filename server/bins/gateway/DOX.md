@@ -597,7 +597,8 @@ proves its queue write is denied with SQLSTATE 25006. Direct-listener assertions
 worker's `session_revoke` subscription from Identity's `config_changed` listener.
 #333: `link_protect` re-exports its existing Go net/url authority parser from
 `setjoin-authz::go_url`. `ssrf::blocked` re-exports the same literal-IP policy from
-shared authz; gateway `ssrf::valid_url` keeps its existing URL parser unchanged.
+shared authz; gateway `ssrf::valid_url` validates ASCII control bytes and path/fragment
+percent-escapes while keeping query parsing lenient (#295).
 This lets authserver admission reuse the foundation without importing a binary.
 
 #333: Native Drive token issuance is a separate adapter before the Drive router.

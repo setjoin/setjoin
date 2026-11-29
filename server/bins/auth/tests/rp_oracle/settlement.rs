@@ -96,13 +96,13 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
         if kind=="cross-tenant"{request_headers.push(("x-user-id",&foreign));request_headers.push(("authorization","Bearer foreign"));}
         if kind=="repeat"{
             let first=request(env.gw.addr,"GET",&path,String::new(),&request_headers).await?;
-            if first.0!=200{return Err(format!("repeat setup did not mint: {} {}",first.0,first.2).into());}
+            if first.0!=303{return Err(format!("repeat setup did not mint: {} {}",first.0,first.2).into());}
             before=effects(&env.c,a.user,b.user).await?;env.idp.state.calls.lock().unwrap().clear();
         }
         if mutant{env.mutation.store(true,std::sync::atomic::Ordering::SeqCst);}
         let response=request(env.gw.addr,"GET",&path,String::new(),&request_headers).await?;
         let mut actor=a.user;
-        if kind.starts_with("jit")&&response.0==200{
+        if kind.starts_with("jit")&&response.0==303{
             // The asserted address no longer rewrites a linked account (#547): `jit` signs the
             // existing actor in, so no row carries the asserted address.
             actor=env.c.query_opt("SELECT id FROM users WHERE email=$1",&[&email]).await?.map_or(a.user,|r|r.get(0));
@@ -111,38 +111,43 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
             let mut row=a.clone();row.user=actor;row.mailbox=mailbox;row.domain=0;if actor!=a.user{created=Some(row);}
         }
         let mut claims=Value::Null;
-        let mut headers=response.1;let mut text=response.2;
-        if response.0==200||mutant {
-            let tokens:Value=serde_json::from_str(&text)?;
-            let access=tokens["access_token"].as_str().ok_or("missing access")?;
-            let refresh=tokens["refresh_token"].as_str().ok_or("missing refresh")?;
+        let mut headers=response.1;let text=response.2;
+        if response.0==303||mutant {
+            if !mutant {
+                if !text.is_empty() {
+                    return Err(format!("OIDC callback 303 must not leak body tokens: {text}").into());
+                }
+                if headers["location"].as_str() != Some("/apps") {
+                    return Err(format!("OIDC callback must redirect to /apps, got {:?}", headers["location"]).into());
+                }
+            }
+            let access = headers["set-cookie"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .find_map(|c| c.strip_prefix("access_token=").and_then(|s| s.split(';').next()))
+                .ok_or("missing access_token cookie on 303 callback")?
+                .to_owned();
             let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
             let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
             let legacy=setjoin_authz::legacy_jwt::LegacyKeys::from_pem(fixture()["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).map_err(|e|e.to_owned())?;
-            let mut all=json!({});
-            for(name,token)in [("access",access),("refresh",refresh)]{
-                let verified=setjoin_identity::session::Session::verify(token,Some(&keys),&legacy,"mailserver").ok_or("first-party signature/profile failed")?;
-                let header:Value=serde_json::from_slice(&B64.decode(token.split('.').next().unwrap())?)?;
-                if header["alg"]!="ES256"||header["kid"]!=fixture()["kid"]||verified.user()!=actor||verified.text("typ")!=name{return Err("first-party principal/profile differs".into());}
-                all[name]=Value::Object(verified.claims().clone());
-            }
-            if all["access"]["fam"]!=all["refresh"]["fam"]{return Err("family link differs".into());}
-            let hash=Sha256::digest(refresh.as_bytes()).to_vec();
-            let row=env.c.query_one("SELECT family_id::text FROM oauth_tokens WHERE user_id=$1 AND token_hash=$2 AND token_type='refresh'",&[&actor,&hash]).await?;
-            if row.get::<_,String>(0)!=all["refresh"]["fam"].as_str().unwrap(){return Err("persisted anchor differs".into());}
+            let verified=setjoin_identity::session::Session::verify(&access,Some(&keys),&legacy,"mailserver").ok_or("first-party signature/profile failed")?;
+            let header:Value=serde_json::from_slice(&B64.decode(access.split('.').next().unwrap())?)?;
+            if header["alg"]!="ES256"||header["kid"]!=fixture()["kid"]||verified.user()!=actor||verified.text("typ")!="access"{return Err("first-party principal/profile differs".into());}
+            let mut access_claims = Value::Object(verified.claims().clone());
+            let fam = access_claims["fam"].as_str().ok_or("missing fam")?.to_owned();
+            let anchor_ok: bool = env.c.query_one("SELECT EXISTS(SELECT 1 FROM oauth_tokens WHERE user_id=$1 AND family_id=$2::text::uuid AND token_type='refresh')",&[&actor,&fam]).await?.get(0);
+            if !anchor_ok {return Err("persisted refresh anchor missing for session family".into());}
             let hash=Sha256::digest(access.as_bytes()).to_vec();
             let row=env.c.query_one("SELECT id FROM sessions WHERE user_id=$1 AND token_hash=$2",&[&actor,&hash]).await?;
-            if row.get::<_,String>(0)!=all["access"]["jti"].as_str().unwrap(){return Err("session/access binding differs".into());}
-            for name in ["access","refresh"]{
-                let v=&mut all[name];
-                let now=v["iat"].as_i64().ok_or("missing iat")?;
-                let exp=v["exp"].as_i64().ok_or("missing exp")?;
-                if v["nbf"]!=now||exp-now!=if name=="access"{3600}else{2592000}{return Err("token lifetime differs".into());}
-                v["uid"]=json!("_actor");v["sub"]=json!("_actor");v["email"]=json!("_email");v["iat"]=json!("_now");v["nbf"]=json!("_now");v["exp"]=json!(exp-now);v["fam"]=json!("_family");v["jti"]=json!(format!("_{name}_jti"));
-            }
-            claims=all;
-            text=text.replace(access,"_access").replace(refresh,"_refresh");
-            let h=serde_json::to_string(&headers)?.replace(access,"_access");headers=serde_json::from_str(&h)?;
+            if row.get::<_,String>(0)!=access_claims["jti"].as_str().unwrap(){return Err("session/access binding differs".into());}
+            let now=access_claims["iat"].as_i64().ok_or("missing iat")?;
+            let exp=access_claims["exp"].as_i64().ok_or("missing exp")?;
+            if access_claims["nbf"]!=now||exp-now!=3600{return Err("token lifetime differs".into());}
+            access_claims["uid"]=json!("_actor");access_claims["sub"]=json!("_actor");access_claims["email"]=json!("_email");access_claims["iat"]=json!("_now");access_claims["nbf"]=json!("_now");access_claims["exp"]=json!(exp-now);access_claims["fam"]=json!("_family");access_claims["jti"]=json!("_access_jti");
+            claims=json!({"access": access_claims});
+            let h=serde_json::to_string(&headers)?.replace(&access,"_access");headers=serde_json::from_str(&h)?;
         }
         let mut after=effects(&env.c,actor,b.user).await?;
         if kind.starts_with("groups-")&&after["actor"]["department"].is_number(){after["actor"]["department"]=json!("_department");}
@@ -162,7 +167,7 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
         }
         golden::compare(&expected,&actual)?;
         super::observation::replay(&actual,env.recording)?;
-        if actual["observation"]["response"]["status"]!=match kind{"address-collision"|"profile-invalid"|"groups-failure"=>409,"disabled"|"repeat"=>401,_=>200}{return Err(format!("SSO did not succeed: {actual}").into());}
+        if actual["observation"]["response"]["status"]!=match kind{"address-collision"|"profile-invalid"|"groups-failure"=>409,"disabled"|"repeat"=>401,_=>303}{return Err(format!("SSO did not succeed: {actual}").into());}
         println!("GOLDEN-REPLAY: GET /auth/oidc/callback :: callback-{kind}");Ok::<(),Err>(())
     }.await;
     env.c.batch_execute("DROP TRIGGER IF EXISTS gofree_idfed2_fence_change ON users;DROP FUNCTION IF EXISTS gofree_idfed2_fence_change()").await?;

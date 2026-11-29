@@ -52,8 +52,8 @@ struct Form {
     cert: Option<Vec<u8>>,
 }
 
-/// `http.MaxBytesReader(1 MiB)` + `ParseMultipartForm(1 MiB)`. `Err` is Go's "failed to
-/// parse form". Query values come first in `r.Form`, so a `label` in the query wins.
+/// `http.MaxBytesReader(1 MiB)` + `ParseMultipartForm(1 MiB)`. `Err` is "failed to parse
+/// form". Multipart body `label` takes precedence over any URL query `label` (#247).
 async fn parse_form(r: &mut Request<Body>) -> Result<Form, ()> {
     use http_body_util::BodyExt;
     const CAP: usize = 1 << 20;
@@ -93,8 +93,8 @@ async fn parse_form(r: &mut Request<Body>) -> Result<Form, ()> {
     if bad_query(r.uri().query().unwrap_or("")) {
         return Err(());
     }
-    if let Some(value) = crate::admin_identity_input::query(r.uri(), "label") {
-        label = Some(value);
+    if label.is_none() {
+        label = crate::admin_identity_input::query(r.uri(), "label");
     }
     Ok(Form { label, cert })
 }

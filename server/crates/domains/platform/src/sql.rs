@@ -91,7 +91,7 @@ pub const ALERTS_LIST: SqlContract = SqlContract {
 pub const ALERTS_CONFIG_GET: SqlContract = SqlContract {
     id: "platform.alerts_config_get",
     domain: "platform",
-    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'hc_%' OR key LIKE 'alert_%' ORDER BY key",
+    sql: "SELECT key, value::text FROM system_config WHERE key LIKE 'hc\\_%' ESCAPE '\\' OR key LIKE 'alert\\_%' ESCAPE '\\' ORDER BY key",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),
@@ -413,7 +413,10 @@ pub const DNS_SCOPE_NAME: SqlContract = SqlContract {
 pub const DNS_SELECTORS_ONE: SqlContract = SqlContract {
     id: "platform.dns_selectors_one",
     domain: "platform",
-    sql: "SELECT selector FROM domain_signing_keys WHERE false AND $1::text <> '' LIMIT 1",
+    sql: "SELECT k.selector FROM domain_signing_keys k \
+          JOIN domains d ON d.id = k.domain_id \
+          WHERE lower(d.name) = lower($1::text) AND k.active = true \
+          ORDER BY k.created_at DESC, k.id DESC LIMIT 1",
     params: &[Type::TEXT],
     columns: &[ColumnSpec::named("selector", Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -424,7 +427,10 @@ pub const DNS_SELECTORS_ONE: SqlContract = SqlContract {
 pub const DNS_SELECTORS_ALL: SqlContract = SqlContract {
     id: "platform.dns_selectors_all",
     domain: "platform",
-    sql: "SELECT selector FROM domain_signing_keys WHERE false AND $1::text <> ''",
+    sql: "SELECT k.selector FROM domain_signing_keys k \
+          JOIN domains d ON d.id = k.domain_id \
+          WHERE lower(d.name) = lower($1::text) AND k.active = true \
+          ORDER BY k.selector ASC, k.id ASC",
     params: &[Type::TEXT],
     columns: &[ColumnSpec::named("selector", Type::TEXT)],
     scope: SqlScope::AdminRead,
@@ -947,7 +953,7 @@ pub const MONITOR_VOLUME_BYTES: SqlContract = SqlContract {
 pub const MONITOR_THREATS_AUTH: SqlContract = SqlContract {
     id: "platform.monitor_threats_auth",
     domain: "platform",
-    sql: "SELECT COUNT(*) FROM message_trace WHERE event = 'auth_failure' AND occurred_at >= now() - interval '24 hours'",
+    sql: "SELECT COUNT(*) FROM auth_event_log WHERE event = 'login_failed' AND occurred_at >= now() - interval '24 hours'",
     params: &[],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,
@@ -958,7 +964,12 @@ pub const MONITOR_THREATS_AUTH: SqlContract = SqlContract {
 pub const MONITOR_THREATS_RBL: SqlContract = SqlContract {
     id: "platform.monitor_threats_rbl",
     domain: "platform",
-    sql: "SELECT COUNT(*) FROM message_trace WHERE event = 'rbl_block' AND occurred_at >= now() - interval '24 hours'",
+    sql: "SELECT (\
+          (SELECT COUNT(*) FROM message_trace WHERE event = 'spam_filtered' AND occurred_at >= now() - interval '24 hours') + \
+          (SELECT COUNT(*) FROM messages WHERE received_at >= now() - interval '24 hours' \
+            AND spam_headers IS NOT NULL AND jsonb_typeof(spam_headers) = 'array' \
+            AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(spam_headers) s WHERE s LIKE 'RBL\\_%' ESCAPE '\\'))\
+          )::bigint",
     params: &[],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::AdminRead,

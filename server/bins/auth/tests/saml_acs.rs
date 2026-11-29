@@ -164,7 +164,7 @@ impl World {
             .await?;
         cleanup_sources(&c).await?;
         c.execute(
-            "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,$3,'https://ignored.invalid/sso',pgp_sym_encrypt($4,$5),'https://sp.example.test/ignored/path','https://ignored.invalid/acs','[]',$6,$7)",
+            "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,$3,'',pgp_sym_encrypt($4,$5),'https://sp.example.test/ignored/path','','[]',$6,$7)",
             &[&REG, &IDP, &o.metadata, &o.cert, &ENC, &o.jit, &o.idp_initiated],
         )
         .await?;

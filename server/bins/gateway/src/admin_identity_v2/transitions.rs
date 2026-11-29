@@ -86,6 +86,7 @@ async fn list(r: Request<Body>, call: &Call<'_>) -> Response<Body> {
     {
         Ok(body) => raw_json(
             setjoin_admin_identity::go_escape(&body),
+            r.method(),
             r.headers().get("if-none-match"),
             c,
             id,
@@ -154,6 +155,7 @@ async fn read(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
         raw.unwrap_or_default(),
         200,
         Some(generation),
+        r.method(),
         r.headers().get("if-none-match"),
         c,
         id,
@@ -171,7 +173,15 @@ async fn report(r: &Request<Body>, call: &Call<'_>) -> Response<Body> {
             Ok(None) => return bare(404, "identity transition not found", c, id),
             Err(e) => return bare(500, &e.detail, c, id),
         };
-    let mut response = raw_json_as(raw, 200, Some(etag), r.headers().get("if-none-match"), c, id);
+    let mut response = raw_json_as(
+        raw,
+        200,
+        Some(etag),
+        r.method(),
+        r.headers().get("if-none-match"),
+        c,
+        id,
+    );
     response.headers_mut().insert(
         "content-disposition",
         format!("attachment; filename=\"identity-transition-{transition}.json\"")
@@ -280,6 +290,7 @@ fn outcome(
                 raw,
                 status,
                 Some(version),
+                r.method(),
                 r.headers().get("if-none-match"),
                 c,
                 id,
@@ -742,6 +753,7 @@ async fn preview(r: &mut Request<Body>, call: &Call<'_>) -> Response<Body> {
                 raw,
                 200,
                 Some(digest),
+                r.method(),
                 r.headers().get("if-none-match"),
                 call.c,
                 call.id,

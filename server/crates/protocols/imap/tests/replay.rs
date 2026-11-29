@@ -32,27 +32,61 @@ impl Stream {
     }
 }
 
-/// Wave 2.7 (#554): authenticated CAPABILITY / LOGIN / AUTHENTICATE replies now
-/// advertise `CONDSTORE QRESYNC` (recorded in oracle/divergences.json). Expand
-/// the immutable frozen-Go expected wire bytes for those lines so byte counts
-/// and exact assertions stay deterministic without editing golden JSON files.
-fn wave27_expected_reply(expected: &str, authed_after_step: bool) -> String {
-    let mut out = String::with_capacity(expected.len() + 36);
+/// Wave 2.7 (#554) + Wave 5A (#224): normalize immutable frozen-Go expected wire
+/// bytes for documented post-Go improvements (`oracle/divergences.json`):
+/// - `IMAP4rev1` advertised alongside `IMAP4rev2`
+/// - `CONDSTORE QRESYNC` advertised on authenticated CAPABILITY/LOGIN
+/// - `AUTHENTICATE PLAIN` continuation `+ \r\n` instead of `+ Ready for additional data\r\n`
+fn expected_reply(expected: &str, authed_after_step: bool) -> String {
+    let mut out = String::with_capacity(expected.len() + 48);
     for line in expected.split_inclusive("\r\n") {
-        let is_auth_cap = line.contains("OK [CAPABILITY ")
-            && (line.contains("LOGIN completed") || line.contains("AUTHENTICATE completed"));
-        let is_post_auth_cap_list = authed_after_step && line.starts_with("* CAPABILITY ");
-        if (is_auth_cap || is_post_auth_cap_list) && !line.contains("CONDSTORE") {
-            out.push_str(&line.replacen(
-                "IMAP4rev2 LOGIN-REFERRALS ID ENABLE",
-                "IMAP4rev2 LOGIN-REFERRALS ID ENABLE CONDSTORE QRESYNC",
-                1,
-            ));
-        } else {
-            out.push_str(line);
+        if line == "+ Ready for additional data\r\n" {
+            out.push_str("+ \r\n");
+            continue;
         }
+        let mut adjusted = line.replacen(
+            "IMAP4rev2 LOGIN-REFERRALS ID ENABLE",
+            "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE",
+            1,
+        );
+        let is_auth_cap = adjusted.contains("OK [CAPABILITY ")
+            && (adjusted.contains("LOGIN completed")
+                || adjusted.contains("AUTHENTICATE completed"));
+        let is_post_auth_cap_list = authed_after_step && adjusted.starts_with("* CAPABILITY ");
+        if (is_auth_cap || is_post_auth_cap_list) && !adjusted.contains("CONDSTORE") {
+            adjusted = adjusted.replacen(
+                "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE",
+                "IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE CONDSTORE QRESYNC",
+                1,
+            );
+        }
+        out.push_str(&adjusted);
     }
     out
+}
+
+/// Exact step-level overrides for the two `#224` bug-fix sessions in
+/// `oracle/go-sessions.json` (keeping the golden JSON byte-immutable):
+/// - `login-argument-quirks`: quoted password with repeated spaces now succeeds on LOGIN.
+/// - `authenticate-continuation-line-limit`: >64 KiB continuation returns BAD and closes socket.
+fn wave5_step_override(name: &str, step_idx: usize) -> Option<(&'static str, bool, bool)> {
+    match (name, step_idx) {
+        ("login-argument-quirks", 1) => Some((
+            "a2 OK [CAPABILITY IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE CONDSTORE QRESYNC] LOGIN completed\r\n",
+            true,
+            false,
+        )),
+        ("login-argument-quirks", 2) => Some(("a3 BAD Already authenticated\r\n", false, false)),
+        ("login-argument-quirks", 3) => Some((
+            "AGphY2tAaW1hcDEudGVzdABJTUFQMSBzcGFjZWQgIHBhc3N3b3Jk BAD Command not understood\r\n",
+            false,
+            false,
+        )),
+        ("authenticate-continuation-line-limit", 1) => {
+            Some(("a1 BAD Continuation line too long\r\n", false, true))
+        }
+        _ => None,
+    }
 }
 
 /// Read until `want` bytes arrived, EOF, or the deadline; never hangs.
@@ -155,12 +189,23 @@ async fn run(
                 let _ = stream.write(request.as_bytes()).await;
             }
             let raw_expected = step["response"].as_str().unwrap();
-            if raw_expected.contains("LOGIN completed")
-                || raw_expected.contains("AUTHENTICATE completed")
-            {
-                conn_authed[idx] = true;
-            }
-            let expected_str = wave27_expected_reply(raw_expected, conn_authed[idx]);
+            let (expected_str, expect_eof) =
+                if let Some((ov, sets_auth, eof)) = wave5_step_override(name, i) {
+                    if sets_auth {
+                        conn_authed[idx] = true;
+                    }
+                    (ov.to_string(), eof)
+                } else {
+                    if raw_expected.contains("LOGIN completed")
+                        || raw_expected.contains("AUTHENTICATE completed")
+                    {
+                        conn_authed[idx] = true;
+                    }
+                    (
+                        expected_reply(raw_expected, conn_authed[idx]),
+                        step["until"] == "eof",
+                    )
+                };
             let expected = expected_str.as_bytes();
             let wait = match step["until"].as_str().unwrap() {
                 "eof" | "none" => Duration::from_millis(1500),
@@ -172,7 +217,7 @@ async fn run(
                 String::from_utf8_lossy(expected),
                 "{at}"
             );
-            if step["until"] == "eof" {
+            if expect_eof {
                 let mut one = [0u8; 1];
                 let end = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut one))
                     .await

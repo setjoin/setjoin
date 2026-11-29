@@ -957,7 +957,7 @@ async fn mfa_completions_and_webpush_device_proof_parity() -> Result<(), Err> {
             "rpId": "localhost",
             "user_id": STANDARD.encode(&handle),
             "allowed_credentials": [STANDARD.encode(&cred_id)],
-            "expires": "0001-01-01T00:00:00Z"
+            "expires": "2099-01-01T00:00:00Z"
         });
         let wa_cookies = format!(
             "wa_login_sess={}; wa_login_uid={}",
@@ -1106,7 +1106,7 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
     let metadata = "<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example.test/metadata\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"https://idp.example.test/sso\"/></IDPSSODescriptor></EntityDescriptor>";
     let saml_reg_id: i64 = c
         .query_one(
-            "INSERT INTO saml_sp_registrations(idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,'https://ignored.invalid/sso',pgp_sym_encrypt($3,$4),'https://sp.example.test/ignored/path','https://ignored.invalid/acs','[]',false,false) RETURNING id",
+            "INSERT INTO saml_sp_registrations(idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings,jit_enabled,allow_idp_initiated) VALUES($1,$2,'',pgp_sym_encrypt($3,$4),'https://sp.example.test/ignored/path','','[]',false,false) RETURNING id",
             &[&saml_support::IDP, &metadata, &saml_support::rsa_idp().cert_pem, &SAML_ENC],
         )
         .await?
@@ -1179,7 +1179,7 @@ async fn sso_oidc_callback_and_saml_acs_device_proof_parity() -> Result<(), Err>
                 &hdrs_oidc,
             )?)
             .await;
-        check_eq!(r_cb.status().as_u16(), 200);
+        check_eq!(r_cb.status().as_u16(), 303);
         check_eq!(nonce_count(&c, dev_a, nonce_oidc_dev).await?, 1);
 
         // 2. POST /auth/saml/{idp}/acs: staged form POST body bytes consume nonce without 503.

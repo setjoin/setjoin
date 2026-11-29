@@ -8,12 +8,16 @@ pub struct Authorization {
     pub(super) state: String,
     pub(super) nonce: String,
     pub(super) challenge: String,
+    pub(super) challenge_method: String,
     pub(super) scopes: Vec<String>,
     pub(super) user: Option<i64>,
     pub(super) done: bool,
     pub(super) auth_time: std::time::SystemTime,
     pub(super) acr: String,
     pub(super) amr: Vec<String>,
+    pub(super) prompt: String,
+    pub(super) max_age: Option<i64>,
+    pub(super) created_at: std::time::SystemTime,
 }
 impl Authorization {
     pub fn id(&self) -> &str {
@@ -38,6 +42,15 @@ impl Authorization {
     pub fn done(&self) -> bool {
         self.done
     }
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+    pub fn max_age(&self) -> Option<i64> {
+        self.max_age
+    }
+    pub fn created_at(&self) -> std::time::SystemTime {
+        self.created_at
+    }
     pub(super) fn decode(row: &setjoin_pg::Row) -> Result<Self, StatementFailure> {
         let invalid = || StatementFailure {
             sqlstate: None,
@@ -49,6 +62,14 @@ impl Authorization {
                 row.try_get($i).map_err(|_| invalid())?
             };
         }
+        let challenge_method = if row.len() > 12 { g!(12) } else { String::new() };
+        let prompt = if row.len() > 13 { g!(13) } else { String::new() };
+        let max_age = if row.len() > 14 { g!(14) } else { None };
+        let created_at = if row.len() > 15 {
+            g!(15)
+        } else {
+            std::time::UNIX_EPOCH
+        };
         Ok(Self {
             id: g!(0),
             client: g!(1),
@@ -56,12 +77,16 @@ impl Authorization {
             state: g!(3),
             nonce: g!(4),
             challenge: g!(5),
+            challenge_method,
             scopes: g!(6),
             user: g!(7),
             done: g!(8),
             auth_time: g!(9),
             acr: g!(10),
             amr: g!(11),
+            prompt,
+            max_age,
+            created_at,
         })
     }
 }

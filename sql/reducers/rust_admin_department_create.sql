@@ -1,9 +1,7 @@
--- Frozen Go's DepartmentsHandler.Create after the edge validation: the OU scope
--- check, the parent path lookup and the INSERT, as one transaction (Go runs them as
--- separate autocommit statements; no audit row, as in Go). Returns {status,detail,id}:
--- 200, 403 (outside the actor's scope) or 400 (parent not found). A non-positive
--- parent is not a parent for the scope check but IS bound to the INSERT, where the
--- foreign key refuses it (SQLSTATE 23505/23503 propagate for the adapter's 500).
+-- DepartmentsHandler.Create after edge validation: OU scope check, SECFIX4
+-- org-wide guard, parentId validation (<=0 returns 400; #184), parent path
+-- lookup and INSERT in one transaction (no audit row). Returns {status,detail,id}:
+-- 200, 403 (outside the actor's scope) or 400 (invalid parentId / parent not found).
 CREATE OR REPLACE FUNCTION rust_admin_department_create(
  p_actor bigint,p_name text,p_parent bigint,p_ldap_ou text,p_grant_domain bigint
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
@@ -23,7 +21,10 @@ BEGIN
     AND admin_perm_unconfined(p_actor,ARRAY['users.create']) THEN
   RETURN jsonb_build_object('status',403,'detail','department not within your administrative scope');
  END IF;
- IF p_parent IS NOT NULL AND p_parent > 0 THEN
+ IF p_parent IS NOT NULL AND p_parent <= 0 THEN
+  RETURN jsonb_build_object('status',400,'detail','invalid parentId');
+ END IF;
+ IF p_parent IS NOT NULL THEN
   SELECT path INTO v_parent_path FROM departments WHERE id=p_parent;
   IF NOT FOUND THEN RETURN jsonb_build_object('status',400,'detail','parent not found'); END IF;
   v_path := v_parent_path || '/' || p_name;

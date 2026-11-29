@@ -153,9 +153,56 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
                 play(server, session).await?;
             }
             dispatcher.shutdown().await;
+            let mut deliveries = hooks::deliveries(&owner).await?;
+            let mut requests = hooks::requests(&seen);
+            if name == "login-argument-quirks" && !recording {
+                // Wave 5A (#224): `a2 LOGIN "jack@imap1.test" "IMAP1 spaced  password"`
+                // preserves repeated spaces inside quoted arguments and now succeeds
+                // directly, eliminating frozen Go's spurious `auth.login_failed` for
+                // `jack@imap1.test` (and its `/auth` + `/failed` webhook deliveries).
+                // Assert the exact 3 post-#224 deliveries & requests, then project back
+                // to the immutable frozen-Go golden shape before `settle`.
+                let d = deliveries.as_array_mut().unwrap();
+                let r = requests.as_array_mut().unwrap();
+                assert_eq!(d.len(), 3, "post-#224 login-argument-quirks deliveries");
+                assert_eq!(r.len(), 3, "post-#224 login-argument-quirks requests");
+                assert_eq!(d[0][1], "auth.login");
+                assert!(d[0][2].as_str().unwrap_or("").contains("jack@imap1.test"));
+                assert_eq!(d[1][0], "/auth");
+                assert_eq!(d[1][1], "auth.login_failed");
+                assert!(d[1][2].as_str().unwrap_or("").contains("{11+}"));
+                assert_eq!(d[2][0], "/failed");
+                assert_eq!(d[2][1], "auth.login_failed");
+                assert!(d[2][2].as_str().unwrap_or("").contains("{11+}"));
+                let jack_failed_deliv = |path: &str| {
+                    json!([
+                        path,
+                        "auth.login_failed",
+                        "{\"id\": \"<id>\", \"data\": {\"ip\": \"127.0.0.1\", \"email\": \"jack@imap1.test\", \"provider\": \"bcrypt\"}, \"time\": \"<time>\", \"type\": \"auth.login_failed\", \"source\": \"mailserver/auth\", \"specversion\": \"1.0\", \"datacontenttype\": \"application/json\"}",
+                        "success",
+                        1,
+                        200,
+                        "",
+                        "<id>"
+                    ])
+                };
+                let jack_failed_req = |path: &str| {
+                    json!({
+                        "body": "{\"specversion\":\"1.0\",\"id\":\"<id>\",\"source\":\"mailserver/auth\",\"type\":\"auth.login_failed\",\"time\":\"<time>\",\"datacontenttype\":\"application/json\",\"data\":{\"email\":\"jack@imap1.test\",\"ip\":\"127.0.0.1\",\"provider\":\"bcrypt\"}}",
+                        "content_type": "application/json",
+                        "method": "POST",
+                        "path": path,
+                        "signature": "<valid>"
+                    })
+                };
+                d.insert(1, jack_failed_deliv("/auth"));
+                d.insert(3, jack_failed_deliv("/failed"));
+                r.insert(1, jack_failed_req("/auth"));
+                r.insert(3, jack_failed_req("/failed"));
+            }
             observation.insert(name.into(), json!({
-                "deliveries": hooks::deliveries(&owner).await?,
-                "requests": hooks::requests(&seen),
+                "deliveries": deliveries,
+                "requests": requests,
             }));
         }
         settle("imap-auth-webhooks", Value::Object(observation), recording)

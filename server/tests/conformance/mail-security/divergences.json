@@ -231,6 +231,33 @@
     ]
   },
   {
+    "baseline": "goldens/smime-list-null-bounds.json",
+    "sha256": "4994ac7ec1836aba77e60031d5c2c454d7a0bceaab2bbb17400c239bbd7b0ef2",
+    "expectation": "security/smime-list-null-bounds.json",
+    "reason": "post-Go fix 2026-11-28 (#247: GET /admin/smime/trust-anchors renders NULL not_before/not_after as JSON null instead of aborting iteration and dropping older rows)",
+    "issue": "#247",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/smime-import-label-in-query.json",
+    "sha256": "51c9a73f83b1ea40a13a1d3900e78e70b21635a85ef2ec656080a8aa8a5af5e5",
+    "expectation": "security/smime-import-label-in-query.json",
+    "reason": "post-Go fix 2026-11-28 (#247: POST /admin/smime/trust-anchors prefers the multipart body label over any URL query label parameter)",
+    "issue": "#247",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/smime-import-label-in-query-row-effects.json",
+    "sha256": "7f4915156a697961429e470d85a2353a5131dd9a7aad382885546a674b4c834c",
+    "expectation": "security/smime-import-label-in-query-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#247: POST /admin/smime/trust-anchors prefers the multipart body label over any URL query label parameter)",
+    "issue": "#247",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
     "id": "D-230-1",
     "route": "GET /quarantine, GET /admin/quarantine, POST /quarantine/{id}/reject, POST /admin/quarantine/{id}/reject",
     "case": "wave3c-quarantine-list-items-and-reject-guards",

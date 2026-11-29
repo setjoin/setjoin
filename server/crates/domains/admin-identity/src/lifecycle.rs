@@ -171,6 +171,9 @@ pub fn validate_password(
     if password.is_empty() {
         return Err("password must not be empty");
     }
+    if password.bytes().any(|b| b == 0) {
+        return Err("password must not contain NUL bytes");
+    }
     if password.len() > 72 {
         return Err("password exceeds 72 UTF-8 bytes");
     }
@@ -672,6 +675,15 @@ mod tests {
         assert_eq!(
             validate_password("Xbob!Passw0rd9", &p, "\"bob\"@corp.example"),
             Err("password must not contain your email address")
+        );
+    }
+
+    #[test]
+    fn password_with_nul_byte_is_rejected_with_validation_error() {
+        let p = policy();
+        assert_eq!(
+            validate_password("Str0ng!\0Passw0rd", &p, ""),
+            Err("password must not contain NUL bytes")
         );
     }
 

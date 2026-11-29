@@ -7,13 +7,15 @@
 -- frozen authserverd runs as setjoin_app and never sets the user GUC.
 
 -- Refresh grant anchor: the row a presented refresh hash names, with its spent
--- and live flags (family lifetime included, #523).
+-- and live flags (family lifetime included, #523) and authentication context (#306).
 CREATE OR REPLACE FUNCTION rust_identity_oidc_refresh_anchor(p_hash text)
-RETURNS TABLE(id text,client_id text,user_id bigint,scopes text[],spent boolean,live boolean)
+RETURNS TABLE(id text,client_id text,user_id bigint,scopes text[],spent boolean,live boolean,
+              auth_time timestamptz,acr text,amr text[])
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, public AS $$
     SELECT t.id,t.client_id,t.user_id,t.scopes,t.revoked_at IS NOT NULL,
            t.refresh_expires_at>now()
-           AND COALESCE(t.refresh_family_expires_at,t.created_at+interval '90 days')>now()
+           AND COALESCE(t.refresh_family_expires_at,t.created_at+interval '90 days')>now(),
+           t.auth_time,COALESCE(t.acr,''),COALESCE(t.amr,'{}'::text[])
       FROM public.oidc_tokens t WHERE t.refresh_token_hash=p_hash LIMIT 1;
 $$;
 SELECT apply_worker_ownership('rust_identity_oidc_refresh_anchor(text)'::regprocedure);

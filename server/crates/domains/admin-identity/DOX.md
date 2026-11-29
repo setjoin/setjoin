@@ -186,10 +186,8 @@ guard `inventory_guard::admin_identity_slice_ownership_is_exhaustive_and_disjoin
 `GET .../v2/jobs/{id}` and `/results`, `GET .../v2/sources/{key}` and `/export`; writes `POST .../sources/{key}/{pause,resume,retire,activate}`,
 `POST .../jobs/{id}/cancel`, `POST .../conflicts/{id}/decision`, `POST .../sources` (create), `PUT .../sources/{key}`, `POST .../sources/plan`,
 `PUT .../sources/{key}/secrets/{name}`, `POST .../secrets/{name}/rotate`, `POST .../sources/{key}/dry-run`.
-`PUT /admin/identity/group-mappings/{type}/{id}` runs Go's whole transaction (roles.manage, authority fence, per-label Rule A and scope arm,
-SAML update or OIDC merge, mint-authority refresh) as the new mirroring reducer `rust_admin_group_mappings_put` on the request pool; body
-decode, bounds and `{status,detail}` verdicts stay in `idv2_writes.rs` (Go iterates role labels in map order, the reducer sorts them; the
-OIDC merge is a jsonb `||` where Go round-trips floats; follow-up: retire Go's copy).
+`PUT /admin/identity/group-mappings/{type}/{id}` runs the whole transaction (roles.manage, authority fence, per-label Rule A and scope arm in sorted label order,
+SAML update returning 404 on unknown idp (#180) or OIDC jsonb `||` merge preserving >2^53 integers without float64 loss (#180), and mint-authority refresh replacing legacy V244 `authorized_by: null` entries with `p_actor` on save) as `rust_admin_group_mappings_put` (pgTAP: `sql/tests/rust_admin_group_mappings_put.pg`). Body decode, bounds and `{status,detail}` verdicts stay in `idv2_writes.rs`.
 
 `idv2.rs` (database/parsing) plus gateway adapter `admin_identity_v2.rs` (own `Intercept`, reads run on a
 worker executor built from `DB_WORKER_DSN`, as Go's `workerPool`). Gates: live `users.read` (events:
@@ -214,7 +212,7 @@ from the verified context (`$2`): lifecycle is Go's single `identity_source_life
 read-then-mutate (kind permission, owner, candidate reach) into the same statement (404/403 verdict before the reducer). Reducer
 refusals BZ228..BZ240 are classified like `reducererr.WriteClassified` (full problem with `code`, `remediation` from the HINT).
 Bodies: strict, 64 KiB (`413 identity request body exceeds 65536 bytes`), unknown fields and wrong types 400, `null` is the zero value;
-ETag of a lifecycle/decision answer is the generation (`If-None-Match` match gives 304 even for POST); `Retry-After: 2` on a
+ETag of a lifecycle/decision answer is the generation (`If-None-Match` 304 is evaluated ONLY on `GET`/`HEAD`, never turning successful write responses into body-less 304s, #180); `Retry-After: 2` on a
 non-terminal job; bodies over 2 KiB are chunked (net/http's buffer). Source detail opens `config_envelope` with `setjoin-config-secret`
 (`SourceSecrets`: process env keyring plus `identity.deployment_id`); an undecryptable document is Go's 500. Goldens `idv2-<action>-<label>`
 (+ `-row-effects` for writes: before/after of sources, events, operations, candidates, decisions, links, jobs). Family mutant `no-notify`
@@ -231,8 +229,7 @@ Apply and secret writes seal `{"document":<canonical>,"secrets":{..}}` with `set
 read-modify-write guarded by `expectedGeneration` inside the reducer (`identity_source_config_apply`, `identity_source_secret_set`); the
 oracle decrypts every `config_envelope` in its before/after snapshot, so a Rust seal is compared with Go's plaintext. Go quirks kept:
 a second `POST /sources` for an existing key is an update (needs `If-Match`), so an identical repeat is 409 (BZ240); `PUT`, secret and
-dry-run repeats are 412 (the first call bumps the generation); the secret route reads the reason from `X-Identity-Reason` and requires it to equal
-`X-Audit-Reason`; with several unsupported spec fields Go names a random one (the golden uses one). Plan is read-only, so it is a
+dry-run repeats are 412 (the first call bumps the generation); `POST /sources/{key}/dry-run` validates path `sourceKey` before DB lookup (#180); the binary secret routes accept `X-Audit-Reason` directly when `X-Identity-Reason` is omitted and require exact equality when `X-Identity-Reason` is also supplied (#180); spec-field and capability validation uses `BTreeMap` for deterministic sorted error order (#180). Plan is read-only, so it is a
 non-mutator route in the inventory.
 ## Slice `user-lifecycle` (#282)
 
@@ -267,10 +264,11 @@ event goes to organization subscriptions and the subject's own self subscription
 (`DispatchForUser`). The former forward-to-Go (`delivery_needed`) is gone. CSV import never
 dispatches.
 
+Post-parity fixes (#177): `DELETE /admin/users/{id}` returns 404 for missing user ids for both global and domain-scoped admins (consistent with Update); `POST /admin/users` and `POST /admin/users/import` resolve the local domain from the canonicalized email address (so `Name <a@b.test>` succeeds); `DELETE /admin/users/{userId}/app-passwords/{apId}` returns 404 only for missing rows and 500 for database errors; passwords containing NUL bytes are rejected with 400 validation errors before bcrypt hashing.
 Go behaviors preserved: update ignores an empty display name and answers 400 only after the
 reach check; the guest 409 precedes JSON decoding; password reset runs the guest check after the
-privacy-preserving 404s; sign-ins/secure/app-password use the bare problem shape and answer 404
-`not found` for any lookup failure (revoke also for database errors); import answers 200 with
+privacy-preserving 404s; sign-ins/secure use the bare problem shape and answer 404
+`not found` for any lookup failure; import answers 200 with
 `failed:null` when every row succeeds, names each failure (CSV parse errors carry an empty email)
 and treats a bad `is_local_admin`, `department_id` or `quota_bytes` cell as absent.
 
@@ -279,11 +277,8 @@ and treats a bad `is_local_admin`, `department_id` or `quota_bytes` cell as abse
 - Go writes the `app_password_revoke` audit after the UPDATE in a second autocommit; the reducer
   writes both in one transaction (identical rows on success; an audit failure now fails the request).
 - Update's reducer is not Go's UpdateBuilder statement but names the same columns.
-- A password containing a NUL byte is refused by the bcrypt crate (Go hashes it); answered as
-  Go's 500 `password hashing failed`.
 - Multipart parsing uses `multer`; Go's `mime/multipart` accepts a few malformed forms it rejects.
-- A request that needs webhook delivery is served by Go (see above); no Rust effect, no oracle case
-  (the forwarding is tested with a fake upstream).
+- Reviewed post-parity fixes (#177) are pinned in `tests/conformance/admin-identity/divergences.json`.
 
 ## Slice `idv2-transitions` (#370, all 14 ON)
 
@@ -350,26 +345,26 @@ required-reason policy, so there is no audit row. The actor's own domain scope (
 reducers as Go's `grantDomainFromContext`.
 
 Writes carry the foundation receipt (`F01`). Department create/update/delete/assign-user call
-`rust_admin_department_*` (Go runs scope check, lookups and write as separate autocommit statements; the reducer
-runs them in Go's order in one transaction and answers `{status,detail[,id]}`, any refusal rolls back).
-Reorder is `rust_admin_eap_reorder` (a PL/pgSQL loop, so the enabled-priority unique index sees Go's
-intermediate states: swapping two enabled policies is a 500, as in Go). Policy create/update/delete/apply are
-Go's single statement run under the receipt (create folds the auto-priority SELECT into the INSERT).
-Follow-up (not filed here): Go keeps its own calls until deletion.
+`rust_admin_department_*` in one transaction each (`{status,detail[,id]}`, any non-success refusal
+rolls back completely). Post-parity fixes (#184): `create` and `update` validate `parentId <= 0` up
+front (400 instead of FK 500); `update` also validates empty field sets, self/descendant parent
+moves, and int4 `sortOrder` bounds before any subtree path rewrite so failed updates never leave
+rewritten paths behind; `rust_admin_eap_reorder` performs a two-phase priority swap inside one
+transaction so swapping two enabled policies succeeds with 204 instead of colliding on
+`eap_priority_unique_idx` (and maps unlisted priority collisions to 409); `POST .../preview` validates
+positive IDs (400) and maps `BZ076` to 422 / `BZ075` to 409 / `22*` to 400; `POST .../match-count`
+validates `condDomainIds` and `condMailboxType` (400) and maps `22*` to 400. Policy
+create/update/delete/apply are single statements under the receipt. Reviewed post-parity fixes (#184)
+are pinned in `tests/conformance/admin-identity/divergences.json`.
 
-Go quirks kept: a non-positive `parentId` is not a parent for the scope check but is bound to the INSERT/UPDATE
-(foreign key, 500); department update commits the subtree path rewrite before the field UPDATE, so an empty
-field set, a non-positive parent or an out-of-range `sortOrder` answers 500 with the rewrite kept (the one
-committed non-success reducer verdict); delete of a missing department is 204; assign-user of an unknown user
-the actor can reach is 204; a domain-scoped admin passes the department scope check (only OU-confined
-assignments are refused, tested as `foreign-ou`); policy arrays are NULL when empty and JSON `null` elements
+Go quirks kept: delete of a missing department is 204; assign-user of an unknown user
+the actor can reach is 204; policy arrays are NULL when empty and JSON `null` elements
 become zero values; `duplicateResolution` other than `numeric_suffix` (including `""`) is a CHECK 500; preview of
-an unknown policy is `null`; preview and match-count fold every database error into a 500; apply only enqueues
-(the Go job runner still consumes `eap_apply_jobs`); `createdAt` is `created_at::text`.
+an unknown policy is `null`; apply only enqueues; `createdAt` is `created_at::text`.
 
-Divergence (reviewed): `GET /admin/departments/tree` in Go attaches children from a Go map walk, so sibling
-order is random and a child copied before its own children loses them; Rust renders query order, fully nested.
-Goldens only use shapes where Go is deterministic (single child per parent, depth 2).
+Divergence (reviewed): `GET /admin/departments/tree` renders deterministically in `(sort_order, name, id)`
+order with cycle-safe recursive parent-child linking so siblings are never randomized and deep
+descendants are never lost (#184).
 
 Oracle: `tests/admin_org_policies.rs` (`SERIAL`), goldens `org-policies-<action>-<label>.json`; helpers outside
 the repo in the job notes. Fixture ids are fixed (departments 94000x, policies 95000x, jobs 96000x, groups 97000x).

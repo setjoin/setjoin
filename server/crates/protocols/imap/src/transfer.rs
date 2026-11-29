@@ -145,7 +145,7 @@ async fn transfer_in_tx(
                 "SELECT m.id, {uid_column}, m.received_at::text, m.is_deleted FROM messages m \
                  JOIN message_tags mt ON mt.message_id = m.id AND mt.received_at = m.received_at \
                  WHERE mt.tag_id = $1 AND m.mailbox_id = $2 AND mt.is_primary = TRUE \
-                 ORDER BY {uid_column}"
+                 ORDER BY {uid_column} NULLS LAST, m.id"
             ),
             &[(&tag_id, Type::INT8), (&mailbox, Type::INT8)],
         )
@@ -153,19 +153,19 @@ async fn transfer_in_tx(
     // Frozen Go resolves COPY/MOVE targets over non-deleted rows, while RFC 9051
     // `* <seq> EXPUNGE` sequence numbers are 1-based over ALL messages in the
     // selected folder (including unexpunged \Deleted rows, matching SELECT/FETCH).
+    // A NULL imap_uid no longer fails the entire mailbox (#227); it decodes as 0.
     let mut selectable = Vec::with_capacity(rows.len());
     let mut recvs = Vec::with_capacity(rows.len());
     let mut full_seqs = Vec::with_capacity(rows.len());
     for (full_idx, row) in rows.iter().enumerate() {
-        // Any row pgx cannot scan (NULL UID) fails and rolls back the command.
-        let (Ok(id), Some(uid), Ok(recv), Ok(deleted)) = (
+        let (Ok(id), Ok(recv), Ok(deleted)) = (
             row.try_get::<_, i64>(0),
-            row.try_get::<_, Option<i64>>(1).ok().flatten(),
             row.try_get::<_, String>(2),
             row.try_get::<_, bool>(3),
         ) else {
             return Err(Abort::Failed);
         };
+        let uid = row.try_get::<_, Option<i64>>(1).ok().flatten().unwrap_or(0);
         if deleted {
             continue;
         }
