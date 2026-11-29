@@ -48,7 +48,7 @@ for ((i=0; i<attempts; i++)); do
   fi
   # The startup message confirms that this process bound the port, so an
   # unrelated listener cannot satisfy the probe after a bind failure.
-  if grep -Fq "listening on 127.0.0.1:$port," "$log"; then
+  if grep -Eq "listening on 127\.0\.0\.1:${port}([ ,]|$)" "$log"; then
     response=$(curl --noproxy '*' --max-time 2 -fsS -w '%{http_code}' "http://127.0.0.1:$port/_gateway/healthz" 2>/dev/null || true)
     if [[ "$response" == $'ok\n200' ]] && kill -0 "$pid" 2>/dev/null; then
       echo 'gateway health: ok'
