@@ -5,11 +5,11 @@ mod directory;
 mod filter;
 mod tls;
 mod wire;
-pub use tls::server_config as production_tls;
 use futures_util::{SinkExt, StreamExt};
 use ldap3_proto::{proto::*, LdapCodec};
 use setjoin_authz::principals::{MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal};
 use std::{io, sync::Arc};
+pub use tls::server_config as production_tls;
 use tokio_util::codec::Framed;
 pub(crate) fn result(code: LdapResultCode) -> LdapResult {
     LdapResult {
@@ -86,6 +86,12 @@ impl Server {
 
     pub fn tx_factory_wired(&self) -> bool {
         self.tx_factory.is_some()
+    }
+
+    /// Number of constant-time dummy password verifications spent on unknown,
+    /// disabled, hash-less, or TOTP-refused accounts (#393 F7/N3).
+    pub fn dummy_verifications(&self) -> usize {
+        self.passwords.dummy_verifications()
     }
 
     pub fn with_session_registry(
@@ -245,18 +251,21 @@ impl Server {
             }
         }
         let result = self.credential(&email, password).await;
+        if let Some((_, app_password)) = result {
+            meta.app_password = app_password;
+        }
         if let ThreatPolicy::Enforced(gate) = &self.threat {
-            gate.record_result(&meta, result.is_some(), result.unwrap_or(0))
+            gate.record_result(&meta, result.is_some(), result.map_or(0, |(u, _)| u))
                 .await;
             #[cfg(not(feature = "oracle-mutants"))]
-            if let Some(user) = result {
+            if let Some((user, _)) = result {
                 meta.user_id = user;
                 if gate.evaluate_post_auth(&mut meta).await.0 == ThreatAction::Reject {
                     return None;
                 }
             }
         }
-        let user = result?;
+        let (user, _) = result?;
         let db = self.db.as_ref()?;
         let tx_factory = self.tx_factory.as_ref()?;
         setjoin_authz::policy_gate::check_protocol_post_auth(
@@ -286,16 +295,18 @@ impl Server {
             mailbox,
         })
     }
-    async fn credential(&self, email: &str, password: String) -> Option<i64> {
+    async fn credential(&self, email: &str, password: String) -> Option<(i64, bool)> {
         let auth_db = self.auth_db.as_ref().or(self.db.as_ref())?;
         let policy = setjoin_authz::policy_gate::ProtocolSurface::Ldap
             .basic_policy()
             .expect("ldap basic policy");
         match setjoin_authz::basic::verify(auth_db, &self.passwords, email, &password, policy).await
         {
-            setjoin_authz::basic::Verdict::AccountPassword(verified) => Some(verified.user_id),
-            setjoin_authz::basic::Verdict::AppPassword(_)
-            | setjoin_authz::basic::Verdict::Refused => None,
+            setjoin_authz::basic::Verdict::AppPassword(verified) => Some((verified.user_id, true)),
+            setjoin_authz::basic::Verdict::AccountPassword(verified) => {
+                Some((verified.user_id, false))
+            }
+            setjoin_authz::basic::Verdict::Refused => None,
         }
     }
     async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(

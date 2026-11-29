@@ -540,10 +540,12 @@ async fn arc_seal_authenticates_the_incoming_chain_and_uses_the_receiving_domain
     );
     reset(&owner).await;
     // A genuinely sealed message verifies at the next hop: i=2 cv=pass.
+    // Stored blobs are LF-normalized by framing::data; re-transmit with wire CRLF.
+    let wire_first = first.replace("\r\n", "\n").replace('\n', "\r\n");
     let live = start(&db.dsn, dns.clone(), features).await;
     let replies = talk(
         live.addr,
-        &envelope(from, "alice@smtp1.test", first.as_bytes()),
+        &envelope(from, "alice@smtp1.test", wire_first.as_bytes()),
     )
     .await;
     assert!(replies[5].starts_with("250"), "{replies:?}");

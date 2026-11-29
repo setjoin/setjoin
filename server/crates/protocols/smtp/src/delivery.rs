@@ -1,12 +1,45 @@
 //! Reducer-backed inbound storage after configured mail authentication and ARC.
 //! #526 ports the enabled security pipeline. The baseline corpus retains its
 //! frozen-Go all-disabled configuration alongside the enabled recordings.
-use futures_util::future::BoxFuture;
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::{json, Value};
 use setjoin_mime as mime;
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{
+    workers::{WorkerConnection, WorkerDatabase},
+    Type,
+};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+
+/// Resolve a recipient email to `(mailbox_id, user_id)` using the same 3-step
+/// precedence as `deliver()`: alias -> direct mailbox -> domain catch-all
+/// (#271 item 6, #325 item 3).
+pub(crate) async fn resolve_recipient_mailbox(
+    conn: &WorkerConnection,
+    to: &str,
+) -> Option<(i64, Option<i64>)> {
+    for sql in [
+        "SELECT m.id, m.user_id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id \
+         WHERE lower(a.email)=lower($1) \
+         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
+        "SELECT m.id, m.user_id FROM mailboxes m \
+         WHERE lower(m.email)=lower($1) \
+         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
+        "SELECT m.id, m.user_id FROM mailboxes m JOIN domains d ON d.catch_all_mailbox_id=m.id \
+         WHERE lower(d.name)=lower(split_part($1,'@',2)) \
+         AND mailbox_lifecycle_delivery_mode(m.id)<>'rejecting' LIMIT 1",
+    ] {
+        if let Ok(rows) = conn.query(sql, &[(&to, Type::TEXT)]).await {
+            if let Some(row) = rows.first() {
+                if let Ok(mb_id) = row.try_get::<_, i64>(0) {
+                    let user_id = row.try_get::<_, Option<i64>>(1).ok().flatten();
+                    return Some((mb_id, user_id));
+                }
+            }
+        }
+    }
+    None
+}
 
 #[derive(Clone, Default)]
 pub struct DeliveryFeatures {
@@ -48,15 +81,265 @@ pub(crate) struct Delivery {
     pub events: Option<Arc<dyn DeliveryEvents>>,
     pub blobs: Option<Arc<dyn RawBlobs>>,
 }
+struct Prepared {
+    to: String,
+    from: String,
+    sender: String,
+    mailbox_id: i64,
+    dkim: crate::mail_auth::DkimVerification,
+    raw_ref: String,
+    data: Vec<u8>,
+    body_message: Vec<u8>,
+    params: String,
+    moderation: bool,
+    condemned: Vec<u8>,
+}
+
+enum PrepareOutcome {
+    Ready(Box<Prepared>),
+    PhishDrop,
+}
+
 impl Delivery {
-    pub async fn receive(
+    /// Atomic multi-recipient delivery (#270 item 4):
+    /// 1. Run all pre-commit authentication, security, scoring, AV/sandbox,
+    ///    link-protection, and blob upload work (up to 8 in parallel).
+    /// 2. If ANY recipient fails, return the failure before opening any DB
+    ///    delivery transaction.
+    /// 3. Commit ALL recipients inside ONE PostgreSQL transaction (sorted by
+    ///    resolved mailbox_id for canonical lock order); any failure rolls back
+    ///    every recipient so no committed delivery survives a non-250 reply.
+    /// 4. Run post-commit blob re-PUT fence, webhook events, and iMIP.
+    pub async fn deliver_all(
+        &self,
+        from: &[u8],
+        helo: &str,
+        ip: &str,
+        data: &[u8],
+    ) -> Result<(), Failure> {
+        let mut rcpts = self.recipients.iter();
+        let mut tasks = FuturesUnordered::new();
+        for recipient in rcpts.by_ref().take(8) {
+            tasks.push(self.prepare(from, recipient, helo, ip, data));
+        }
+        let mut first_err: Option<Failure> = None;
+        let mut phish_dropped = false;
+        let mut prepared = Vec::with_capacity(self.recipients.len());
+        while let Some(outcome) = tasks.next().await {
+            let outcome = match outcome {
+                Ok(PrepareOutcome::PhishDrop) => {
+                    phish_dropped = true;
+                    // #544 (owner-approved security fix 2026-11-05): an
+                    // anti-phish rejection is a refusal, never a 250 that
+                    // silently drops the mail (the mutant restores Go's).
+                    if crate::mutants::on("smtp-phish-silent-drop") {
+                        Ok(None)
+                    } else {
+                        Err(Failure::AntiPhishRejected)
+                    }
+                }
+                Ok(PrepareOutcome::Ready(p)) => Ok(Some(*p)),
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Ok(Some(p)) => prepared.push(p),
+                Ok(None) => {}
+                Err(err) => {
+                    if first_err.is_none()
+                        || matches!(err, Failure::DmarcRejected)
+                        || (matches!(err, Failure::GroupRejected)
+                            && !matches!(first_err, Some(Failure::DmarcRejected)))
+                    {
+                        first_err = Some(err);
+                    }
+                }
+            }
+            if let Some(recipient) = rcpts.next() {
+                tasks.push(self.prepare(from, recipient, helo, ip, data));
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(if phish_dropped && matches!(err, Failure::DmarcRejected) {
+                Failure::DmarcAntiPhishRejected
+            } else {
+                err
+            });
+        }
+        if prepared.is_empty() {
+            return Ok(());
+        }
+        // Canonical lock ordering across mailboxes to prevent deadlocks.
+        prepared.sort_by_key(|p| (p.mailbox_id, p.to.clone()));
+        let db = self
+            .db
+            .as_ref()
+            .ok_or("SMTP worker database is not configured")?;
+        let conn = db.connect_session().await.map_err(|e| e.to_string())?;
+        conn.batch("BEGIN").await?;
+        let mut raw_refs: Vec<&str> = prepared.iter().map(|p| p.raw_ref.as_str()).collect();
+        raw_refs.sort_unstable();
+        raw_refs.dedup();
+        for raw_ref in raw_refs {
+            if let Err(err) = conn
+                .query(
+                    "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
+                    &[(&raw_ref, Type::TEXT)],
+                )
+                .await
+            {
+                let _ = conn.batch("ROLLBACK").await;
+                return Err(err.into());
+            }
+        }
+        let features = &self.features;
+        for (name, enabled) in [
+            ("app.skip_rules", features.rules),
+            ("app.skip_vacation", features.vacation),
+            ("app.skip_journaling", features.journaling),
+            ("app.skip_retention", features.retention),
+            ("app.skip_fts", features.full_text_search),
+            ("app.skip_audit", features.audit),
+            (
+                "app.skip_external_sender_first_time",
+                features.external_first_time,
+            ),
+        ] {
+            if !enabled || name == "app.skip_fts" {
+                let value = if enabled { "false" } else { "true" };
+                if let Err(err) = conn
+                    .query(
+                        "SELECT set_config($1,$2,true)",
+                        &[(&name, Type::TEXT), (&value, Type::TEXT)],
+                    )
+                    .await
+                {
+                    let _ = conn.batch("ROLLBACK").await;
+                    return Err(err.into());
+                }
+            }
+        }
+        struct Committed {
+            prepared: Prepared,
+            delivered_id: Option<i64>,
+            subject_user_id: Option<i64>,
+            subject_mailbox_id: Option<i64>,
+            enrolled: bool,
+        }
+        let mut committed = Vec::with_capacity(prepared.len());
+        for p in prepared {
+            let rows = if !p.condemned.is_empty() || p.moderation {
+                conn.query_detailed(
+                    "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome \
+                     FROM rust_smtp_inbound_security($1::jsonb,$2,$3,$4,convert_from($5::bytea,'UTF8'))",
+                    &[
+                        (&p.params, Type::TEXT),
+                        (&p.from, Type::TEXT),
+                        (&p.to, Type::TEXT),
+                        (&p.moderation, Type::BOOL),
+                        (&p.condemned, Type::BYTEA),
+                    ],
+                )
+                .await
+                .map_err(Failure::Database)
+            } else {
+                conn.query_detailed(
+                    "SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,'delivered'::text \
+                     FROM smtp_inbound_deliver($1::jsonb,$2,$3)",
+                    &[(&p.params, Type::TEXT), (&p.from, Type::TEXT), (&p.to, Type::TEXT)],
+                )
+                .await
+                .map_err(Failure::Database)
+            };
+            let rows = match rows {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let _ = conn.batch("ROLLBACK").await;
+                    return Err(err);
+                }
+            };
+            let Some(row) = rows.first() else {
+                let _ = conn.batch("ROLLBACK").await;
+                return Err(Failure::Other);
+            };
+            let outcome = row
+                .try_get::<_, String>(4)
+                .unwrap_or_else(|_| "deferred".to_owned());
+            match outcome.as_str() {
+                "rejected" => {
+                    let _ = conn.batch("ROLLBACK").await;
+                    return Err(Failure::GroupRejected);
+                }
+                "deferred" => {
+                    let _ = conn.batch("ROLLBACK").await;
+                    return Err(Failure::Other);
+                }
+                _ => {}
+            }
+            committed.push(Committed {
+                prepared: p,
+                delivered_id: row.try_get::<_, Option<i64>>(0).unwrap_or(None),
+                subject_user_id: row.try_get::<_, Option<i64>>(1).unwrap_or(None),
+                subject_mailbox_id: row.try_get::<_, Option<i64>>(2).unwrap_or(None),
+                enrolled: row.try_get::<_, bool>(3).unwrap_or(false),
+            });
+        }
+        // Never acknowledge a lost commit. Connection drop rolls back pre-commit errors.
+        conn.batch("COMMIT").await?;
+        for item in committed {
+            let p = item.prepared;
+            // Post-commit fence (#551): if an orphan cleaner raced between initial PUT and
+            // acquiring the commit advisory lock, re-PUT from memory now that the live row is committed.
+            if let Some(blobs) = &self.blobs {
+                let needs_reput = match blobs.exists(&p.raw_ref).await {
+                    Ok(true) => false,
+                    Ok(false) | Err(_) => true,
+                };
+                if needs_reput {
+                    // #303 item 2: the DB transaction already committed; log a re-PUT error
+                    // instead of returning 451 and triggering duplicate retry delivery.
+                    if let Err(err) = blobs.put(&p.raw_ref, &p.data).await {
+                        eprintln!(
+                            "setjoin-smtp: post-commit blob re-PUT failed for {} (tx already committed): {err}",
+                            p.raw_ref
+                        );
+                    }
+                }
+            }
+            if item.delivered_id.is_some() && !item.enrolled {
+                if let (Some(events), Some(user), Some(mailbox)) =
+                    (&self.events, item.subject_user_id, item.subject_mailbox_id)
+                {
+                    events.received(user, mailbox, &p.from, &p.to).await;
+                }
+            }
+            if item.delivered_id.is_some() {
+                crate::inbound::imip::process(
+                    &self.inbound,
+                    &conn,
+                    &p.body_message,
+                    crate::inbound::imip::Transport {
+                        envelope: &p.from,
+                        from: &p.sender,
+                        spf: self.spf == "pass",
+                        dkim: &p.dkim,
+                        recipients: &self.recipients,
+                        to: &p.to,
+                    },
+                )
+                .await;
+            }
+        }
+        Ok(())
+    }
+
+    async fn prepare(
         &self,
         from: &[u8],
         to: &str,
         helo: &str,
         ip: &str,
         data: &[u8],
-    ) -> Result<Accepted, Failure> {
+    ) -> Result<PrepareOutcome, Failure> {
         let db = self
             .db
             .as_ref()
@@ -127,6 +410,9 @@ impl Delivery {
         }
         let conn = db.connect_session().await.map_err(|e| e.to_string())?;
         let enabled = |key: &str| self.flags.as_ref().is_some_and(|f| f.enabled(key));
+        let resolved_rcpt = resolve_recipient_mailbox(&conn, to).await;
+        let resolved_mailbox_id = resolved_rcpt.map_or(0, |(mb, _)| mb);
+        let resolved_user_id = resolved_rcpt.and_then(|(_, u)| u);
         let smime = if enabled("feature.smime_verify") && !crate::mutants::on("inbound-no-smime") {
             self.inbound.smime(&conn, to, &sender, &message, true).await
         } else {
@@ -136,10 +422,16 @@ impl Delivery {
             || crate::mutants::on("inbound-smime-mutate-valid");
         let (phish, evidence) = self
             .inbound
-            .phish(&conn, self.flags.as_deref(), &sender_name, &sender)
+            .phish(
+                &conn,
+                self.flags.as_deref(),
+                resolved_mailbox_id,
+                &sender_name,
+                &sender,
+            )
             .await;
         if phish == crate::inbound::Verdict::Reject {
-            return Ok(Accepted::PhishDrop);
+            return Ok(PrepareOutcome::PhishDrop);
         }
         let warned = (mutate_body
             && phish == crate::inbound::Verdict::Warn
@@ -231,7 +523,8 @@ impl Delivery {
                 spam_score += 1.0;
                 spam_symbols.push("HTML_ONLY".into());
             }
-            let subject = mime::go_lossy(&mime::to_lower(&mime::extract_header(data, "Subject")));
+            let raw_subject = mime::go_lossy(&mime::extract_header(data, "Subject"));
+            let subject = mime::go_lossy(&mime::to_lower(raw_subject.as_bytes()));
             if [
                 "viagra",
                 "cialis",
@@ -248,8 +541,15 @@ impl Delivery {
                 spam_score += 1.5;
                 spam_symbols.push("SUSPICIOUS_SUBJECT".into());
             }
-            // Frozen Go lowercases the subject before counting uppercase ASCII;
-            // its ALL_CAPS rule can never fire.
+            // #325: evaluate ALL_CAPS on the original (non-lowercased) subject.
+            let caps = raw_subject
+                .chars()
+                .filter(|c| c.is_ascii_uppercase())
+                .count();
+            if !raw_subject.is_empty() && (caps as f64) / (raw_subject.len() as f64) > 0.7 {
+                spam_score += 1.0;
+                spam_symbols.push("ALL_CAPS".into());
+            }
         }
         if enabled("feature.spam_ml_detectors") && !crate::mutants::on("inbound-no-ml-detectors") {
             let (score, symbols) = crate::inbound::scoring::detectors(
@@ -290,7 +590,8 @@ impl Delivery {
                     if let Some(row) = rows.first().filter(|row| row.get::<_, bool>(0)) {
                         if let Some((malicious, name)) = cape.analyze(data).await {
                             if malicious && row.get::<_, String>(1) == "reject" {
-                                return Err(Failure::Other);
+                                // #325: sandbox reject returns 550 permanent reject, not 451.
+                                return Err(Failure::SandboxRejected);
                             }
                             condemned = format!(
                                 "Sandbox:{}{name}",
@@ -314,12 +615,11 @@ impl Delivery {
                 .as_ref()
                 .filter(|k| !k.key.is_empty())
             {
-                let mailbox = conn.query("SELECT m.id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id WHERE a.email=lower($1) AND m.enabled=TRUE LIMIT 1", &[(&to,Type::TEXT)]).await.ok().and_then(|r|r.first().map(|r|r.get::<_,i64>(0))).unwrap_or(0);
                 match links.rewrite(
                     data,
                     &self.inbound.config.internal_domains,
                     &message_id,
-                    mailbox,
+                    resolved_mailbox_id,
                 ) {
                     Ok((bytes, count)) if count > 0 => linked = Some(bytes),
                     Err(_)
@@ -339,16 +639,16 @@ impl Delivery {
             rebuilt.extend_from_slice(bytes);
             rebuilt
         });
-        let body_message = rewritten_message.as_deref().unwrap_or(&message);
-        let data = linked.as_deref().unwrap_or(data);
-        let raw_ref = format!("inbound/{}", hex(&Sha256::digest(data)));
+        let body_message = rewritten_message.as_deref().unwrap_or(&message).to_vec();
+        let data = linked.as_deref().unwrap_or(data).to_vec();
+        let raw_ref = format!("inbound/{}", hex(&Sha256::digest(&data)));
         let mut params = json!({
          "p_raw_ref":raw_ref,"p_message_id":message_id,"p_from_addr":sender,"p_from_name":sender_name,"p_rcpt_addr":to,
          "p_to_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"To"))).unwrap(),
          "p_cc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Cc"))).unwrap(),
          "p_bcc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Bcc"))).unwrap(),
          "p_subject":h("Subject"),"p_in_reply_to":h("In-Reply-To"),"p_references_hdr":h("References"),
-         "p_body_text":mime::go_lossy(&mime::extract_body_text(body_message)),"p_body_html":mime::go_lossy(&mime::extract_body_html(body_message)),
+         "p_body_text":mime::go_lossy(&mime::extract_body_text(&body_message)),"p_body_html":mime::go_lossy(&mime::extract_body_html(&body_message)),
          "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.to_rfc3339(),
          "p_spf_result":self.spf,"p_dkim_result":dkim.result,"p_dmarc_result":dmarc.result,"p_spam_score":spam_score,"p_spam_headers":if spam_symbols.is_empty(){Value::Null}else{json!(spam_symbols)},
          "p_vote_response":h("X-Mailserver-Vote-Response"),"p_crypto_type":crypto_type(&h("Content-Type")),
@@ -368,51 +668,44 @@ impl Delivery {
                 }
             }
         }
-        // Frozen Go resolves a per-user sender list through aliases only. A mailbox
-        // without an alias (including catch-all resolution) skips these checks.
-        let users = conn.query(
-            "SELECT m.user_id FROM mailboxes m JOIN aliases a ON a.mailbox_id=m.id WHERE a.email=lower($1) AND m.enabled=TRUE LIMIT 1",
-            &[(&to, Type::TEXT)],
-        ).await;
-        if let Ok(rows) = users {
-            if let Some(user) = rows
-                .first()
-                .and_then(|row| row.try_get::<_, Option<i64>>(0).ok().flatten())
-            {
-                let mut listed = false;
-                for (kind, symbol) in [("blocked", "USER_BLOCKED"), ("safe", "USER_SAFE")] {
-                    let entries = conn.query(
+        // #271 item 6, #325 item 3: apply per-user sender lists and FTRL across
+        // alias, direct mailbox, and catch-all recipients.
+        if let Some(user) = resolved_user_id {
+            let mut listed = false;
+            for (kind, symbol) in [("blocked", "USER_BLOCKED"), ("safe", "USER_SAFE")] {
+                let entries = conn
+                    .query(
                         "SELECT EXISTS(SELECT 1 FROM user_sender_list WHERE user_id=$1 AND sender=$2 AND list_type=$3)",
                         &[(&user, Type::INT8), (&sender, Type::TEXT), (&kind, Type::TEXT)],
-                    ).await;
-                    if entries.ok().is_some_and(|rows| {
-                        rows.first()
-                            .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false))
-                    }) {
-                        listed = true;
-                        let score = params["p_spam_score"].as_f64().unwrap_or(0.0);
-                        params["p_spam_score"] = json!(if kind == "blocked" {
-                            score.max(10.0)
-                        } else {
-                            score.min(1.0)
-                        });
-                        append_symbol(&mut params, symbol);
-                        break;
-                    }
+                    )
+                    .await;
+                if entries.ok().is_some_and(|rows| {
+                    rows.first()
+                        .is_some_and(|r| r.try_get::<_, bool>(0).unwrap_or(false))
+                }) {
+                    listed = true;
+                    let score = params["p_spam_score"].as_f64().unwrap_or(0.0);
+                    params["p_spam_score"] = json!(if kind == "blocked" {
+                        score.max(10.0)
+                    } else {
+                        score.min(1.0)
+                    });
+                    append_symbol(&mut params, symbol);
+                    break;
                 }
-                if !listed && enabled("feature.ml_spam") && !crate::mutants::on("inbound-no-ftrl") {
-                    if let Some(batch) = &self.spam_batch {
-                        if let Ok(score) = batch
-                            .lock()
-                            .await
-                            .score(user, data, enabled("feature.spam_model_batch_load"))
-                            .await
-                        {
-                            if score > 0.7 {
-                                params["p_spam_score"] =
-                                    json!(params["p_spam_score"].as_f64().unwrap_or(0.0).max(7.0));
-                                append_symbol(&mut params, "FTRL_SPAM");
-                            }
+            }
+            if !listed && enabled("feature.ml_spam") && !crate::mutants::on("inbound-no-ftrl") {
+                if let Some(batch) = &self.spam_batch {
+                    if let Ok(score) = batch
+                        .lock()
+                        .await
+                        .score(user, &data, enabled("feature.spam_model_batch_load"))
+                        .await
+                    {
+                        if score > 0.7 {
+                            params["p_spam_score"] =
+                                json!(params["p_spam_score"].as_f64().unwrap_or(0.0).max(7.0));
+                            append_symbol(&mut params, "FTRL_SPAM");
                         }
                     }
                 }
@@ -424,38 +717,7 @@ impl Delivery {
             params["p_dmarc_result"] = json!("fail");
         }
         if let Some(blobs) = &self.blobs {
-            blobs.put(&raw_ref, data).await?
-        }
-        conn.batch("BEGIN").await?;
-        // Lock-safe raw_ref publish protocol (#551): take a shared advisory lock so
-        // concurrent multi-recipient deliveries of the same raw_ref run in parallel
-        // while still mutually excluding the orphan cleaner's exclusive lock.
-        conn.query(
-            "SELECT pg_catalog.pg_advisory_xact_lock_shared(public.blob_gc_lock_key($1))",
-            &[(&raw_ref, Type::TEXT)],
-        )
-        .await?;
-        let features = &self.features;
-        for (name, enabled) in [
-            ("app.skip_rules", features.rules),
-            ("app.skip_vacation", features.vacation),
-            ("app.skip_journaling", features.journaling),
-            ("app.skip_retention", features.retention),
-            ("app.skip_fts", features.full_text_search),
-            ("app.skip_audit", features.audit),
-            (
-                "app.skip_external_sender_first_time",
-                features.external_first_time,
-            ),
-        ] {
-            if !enabled || name == "app.skip_fts" {
-                let value = if enabled { "false" } else { "true" };
-                conn.query(
-                    "SELECT set_config($1,$2,true)",
-                    &[(&name, Type::TEXT), (&value, Type::TEXT)],
-                )
-                .await?;
-            }
+            blobs.put(&raw_ref, &data).await?
         }
         // Go's encoding/json emits integral float64 scores without `.0`.
         // The verbatim moderation replay payload exposes that representation.
@@ -463,7 +725,6 @@ impl Delivery {
         if score.fract() == 0.0 && score.abs() < (1u64 << 53) as f64 {
             params["p_spam_score"] = json!(score as i64);
         }
-        let params = params.to_string();
         let moderation =
             enabled("approval.group_moderation") && !crate::mutants::on("inbound-no-moderation");
         let condemned = if crate::mutants::on("inbound-no-condemnation") {
@@ -471,71 +732,19 @@ impl Delivery {
         } else {
             condemned
         };
-        let rows = if !condemned.is_empty() || moderation {
-            conn.query_detailed("SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,outcome FROM rust_smtp_inbound_security($1::jsonb,$2,$3,$4,convert_from($5::bytea,'UTF8'))",&[(&params,Type::TEXT),(&from,Type::TEXT),(&to,Type::TEXT),(&moderation,Type::BOOL),(&condemned,Type::BYTEA)]).await.map_err(Failure::Database)?
-        } else {
-            conn.query_detailed("SELECT message_id,subject_user_id,subject_mailbox_id,publication_enrolled,'delivered'::text FROM smtp_inbound_deliver($1::jsonb,$2,$3)",&[(&params,Type::TEXT),(&from,Type::TEXT),(&to,Type::TEXT)]).await.map_err(Failure::Database)?
-        };
-        let Some(row) = rows.first() else {
-            let _ = conn.batch("ROLLBACK").await;
-            return Err(Failure::Other);
-        };
-        let outcome = row
-            .try_get::<_, String>(4)
-            .unwrap_or_else(|_| "deferred".to_owned());
-        match outcome.as_str() {
-            "rejected" => {
-                conn.batch("ROLLBACK").await?;
-                return Err(Failure::GroupRejected);
-            }
-            "deferred" => {
-                conn.batch("ROLLBACK").await?;
-                return Err(Failure::Other);
-            }
-            _ => {}
-        }
-        // Never acknowledge a lost commit. Connection drop rolls back pre-commit errors.
-        conn.batch("COMMIT").await?;
-        // Post-commit fence (#551): if an orphan cleaner raced between initial PUT and
-        // acquiring the commit advisory lock, re-PUT from memory now that the live row is committed.
-        // Never treat a failed HEAD as "object exists" and never silently discard a re-PUT failure.
-        if let Some(blobs) = &self.blobs {
-            let needs_reput = match blobs.exists(&raw_ref).await {
-                Ok(true) => false,
-                Ok(false) | Err(_) => true,
-            };
-            if needs_reput {
-                blobs.put(&raw_ref, data).await?;
-            }
-        }
-        let delivered_id = row.try_get::<_, Option<i64>>(0).unwrap_or(None);
-        let enrolled = row.try_get::<_, bool>(3).unwrap_or(false);
-        if delivered_id.is_some() && !enrolled {
-            if let (Some(events), Some(user), Some(mailbox)) = (
-                &self.events,
-                row.try_get::<_, Option<i64>>(1).unwrap_or(None),
-                row.try_get::<_, Option<i64>>(2).unwrap_or(None),
-            ) {
-                events.received(user, mailbox, from, to).await;
-            }
-        }
-        if delivered_id.is_some() {
-            crate::inbound::imip::process(
-                &self.inbound,
-                &conn,
-                body_message,
-                crate::inbound::imip::Transport {
-                    envelope: from,
-                    from: &sender,
-                    spf: self.spf == "pass",
-                    dkim: &dkim,
-                    recipients: &self.recipients,
-                    to,
-                },
-            )
-            .await;
-        }
-        Ok(Accepted::Normal)
+        Ok(PrepareOutcome::Ready(Box::new(Prepared {
+            to: to.to_owned(),
+            from: from.to_owned(),
+            sender,
+            mailbox_id: resolved_mailbox_id,
+            dkim,
+            raw_ref,
+            data,
+            body_message,
+            params: params.to_string(),
+            moderation,
+            condemned,
+        })))
     }
 }
 fn append_symbol(params: &mut Value, symbol: &str) {
@@ -551,7 +760,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 fn crypto_type(ct: &str) -> &'static str {
     let ct = ct.to_lowercase();
-    if ct.contains("application/pkcs7-mime") {
+    if ct.contains("application/pkcs7-mime") || ct.contains("application/x-pkcs7-mime") {
         if ct.contains("smime-type=signed-data") {
             return "smime-signed";
         }
@@ -559,6 +768,7 @@ fn crypto_type(ct: &str) -> &'static str {
     }
     for (needle, kind) in [
         ("application/pkcs7-signature", "smime-signed"),
+        ("application/x-pkcs7-signature", "smime-signed"),
         ("application/pgp-encrypted", "pgp-encrypted"),
         ("application/pgp-signature", "pgp-signed"),
     ] {
@@ -568,15 +778,12 @@ fn crypto_type(ct: &str) -> &'static str {
     }
     "none"
 }
-pub(crate) enum Accepted {
-    Normal,
-    PhishDrop,
-}
 pub(crate) enum Failure {
     GroupRejected,
     DmarcAntiPhishRejected,
     AntiPhishRejected,
     DmarcRejected,
+    SandboxRejected,
     Database(setjoin_pg::StatementFailure),
     Other,
 }
@@ -599,6 +806,7 @@ pub(crate) fn failure(error: &Failure) -> &'static str {
             "550 Message rejected per anti-phishing policy\r\n"
         }
         Failure::DmarcRejected => "550 Message rejected per DMARC policy\r\n",
+        Failure::SandboxRejected => "550 5.7.1 Message rejected by malware sandbox policy\r\n",
         Failure::Database(error) => crate::reducer_reply::project(error),
         Failure::Other => crate::reducer_reply::TEMPORARY,
     }

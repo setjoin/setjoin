@@ -23,7 +23,9 @@ for name, port in [("plain", plain_port), ("tls", tls_port)]:
         assert client.esmtp_features["size"] == "157286400"
         assert "pipelining" in client.esmtp_features
         assert "auth" not in client.esmtp_features
-        assert ("starttls" in client.esmtp_features) == (name == "tls")
+        # #271 item 3: neither the plain listener (no STARTTLS configured) nor
+        # the implicit-TLS listener (already encrypted) advertises STARTTLS.
+        assert "starttls" not in client.esmtp_features
         try:
             client.sendmail(
                 "sender@remote.test", ["relay@remote.test"], "Subject: refused\n\nbody"

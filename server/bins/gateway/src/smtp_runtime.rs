@@ -295,7 +295,12 @@ pub fn start_with_trust_cache(
     };
     let mut inbound_listeners = Vec::new();
     if let Some(socket) = inbound {
-        inbound_listeners.push((Arc::new(inbound_server()), socket));
+        let mut srv = inbound_server();
+        // #309 item 3: offer opportunistic STARTTLS on :25 when a TLS cert pair is configured.
+        if let Some((cert, key)) = pair.clone() {
+            srv = srv.with_starttls_files(cert, key)?;
+        }
+        inbound_listeners.push((Arc::new(srv), socket));
     }
     if let Some(socket) = implicit {
         let Some((cert, key)) = pair.clone() else {

@@ -11,7 +11,6 @@ pub mod smime;
 pub mod submission;
 mod tls;
 pub use delivery::{DeliveryEvents, DeliveryFeatures, RawBlobs};
-use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::{io, sync::Arc, time::Duration};
 pub use submission::Submission;
 use tokio::{
@@ -30,6 +29,7 @@ pub struct Server {
     greylisting: bool,
     max_connections: usize,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    starttls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     enforce: bool,
     db: Option<setjoin_pg::workers::WorkerDatabase>,
     large: Arc<tokio::sync::Semaphore>,
@@ -48,6 +48,7 @@ impl Default for Server {
             greylisting: false,
             max_connections: 100,
             tls: None,
+            starttls: None,
             enforce: false,
             large: Arc::new(tokio::sync::Semaphore::new(4)),
             features: DeliveryFeatures::default(),
@@ -101,6 +102,20 @@ impl Server {
         self.tls = Some(tls::server_config(&cert, &key)?);
         Ok(self)
     }
+    /// Opportunistic STARTTLS on a plaintext inbound listener (:25, #309 item 3).
+    pub fn with_starttls(mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) -> Self {
+        self.starttls = Some(tls);
+        self
+    }
+    /// Opportunistic STARTTLS backed by `setjoin_tls::ReloadingPem` (#309 item 3).
+    pub fn with_starttls_files(
+        mut self,
+        cert: std::path::PathBuf,
+        key: std::path::PathBuf,
+    ) -> Result<Self, String> {
+        self.starttls = Some(tls::server_config(&cert, &key)?);
+        Ok(self)
+    }
     /// Per-session feature flags (`feature_toggles`): greylisting, mail
     /// authentication and the delivery GUCs follow the live registry like Go's
     /// `toggles.IsEnabled` instead of a startup snapshot.
@@ -111,8 +126,11 @@ impl Server {
     fn tls_config(&self) -> io::Result<Option<Arc<tokio_rustls::rustls::ServerConfig>>> {
         Ok(self.tls.clone())
     }
-    fn has_tls(&self) -> bool {
-        self.tls.is_some()
+    fn starttls_config(&self) -> io::Result<Option<Arc<tokio_rustls::rustls::ServerConfig>>> {
+        Ok(self.starttls.clone())
+    }
+    fn has_starttls(&self) -> bool {
+        self.starttls.is_some()
     }
     fn effective(&self) -> Effective {
         let Some(flags) = &self.flags else {
@@ -197,7 +215,7 @@ impl Server {
                     continue;
                 };
                 let id=admission::session_id(&ip);
-                admission::open(&self,&id,&ip).await;
+                admission::open(&self,&id,&ip,self.tls.is_some()).await;
                 let server=self.clone();let sid=id.clone();
                 let task=sessions.spawn(async move {
                     let _slot=slot;
@@ -236,24 +254,26 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
         .spam_store
         .as_ref()
         .map(|store| Arc::new(tokio::sync::Mutex::new(store.batch())));
-    let stream: BoxStream = if let Some(tls) = server.tls_config()? {
+    // #271 item 3: an implicit-TLS listener starts already encrypted, so
+    // TLS enforcement is satisfied and nested STARTTLS is rejected.
+    let (stream, mut upgraded): (BoxStream, bool) = if let Some(tls) = server.tls_config()? {
         let tls = tokio::time::timeout(
             Duration::from_secs(300),
             tokio_rustls::TlsAcceptor::from(tls.clone()).accept(socket),
         )
         .await
         .map_err(io::Error::other)??;
-        Box::new(tls)
+        (Box::new(tls), true)
     } else {
-        Box::new(socket)
+        (Box::new(socket), false)
     };
     let mut io = BufReader::new(stream);
-    let mut upgraded = false;
     io.get_mut().write_all(b"220 mailserver ESMTP\r\n").await?;
     let mut phase = Phase::Greeting;
     let mut from = Vec::new();
     let mut spf = "none";
     let mut helo = String::new();
+    let mut bytes_received: i64 = 0;
 
     let mut recipients = Vec::new();
     let mut database = None;
@@ -299,7 +319,19 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
             "EHLO" => {
                 phase = Phase::Ehlo;
                 helo = arg.to_string();
-                if server.has_tls() {
+                admission::update(
+                    &server,
+                    session_id,
+                    "ehlo",
+                    Some(&helo),
+                    None,
+                    &recipients,
+                    upgraded,
+                    None,
+                    bytes_received,
+                )
+                .await;
+                if !upgraded && server.has_starttls() {
                     "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250-STARTTLS\r\n250 SIZE 157286400\r\n"
                 } else {
                     "250-mailserver\r\n250-PIPELINING\r\n250-8BITMIME\r\n250-ENHANCEDSTATUSCODES\r\n250 SIZE 157286400\r\n"
@@ -308,6 +340,18 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
             "HELO" => {
                 phase = Phase::Ehlo;
                 helo = arg.to_string();
+                admission::update(
+                    &server,
+                    session_id,
+                    "ehlo",
+                    Some(&helo),
+                    None,
+                    &recipients,
+                    upgraded,
+                    None,
+                    bytes_received,
+                )
+                .await;
                 "250 mailserver\r\n"
             }
             "MAIL" => {
@@ -326,6 +370,19 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         "none"
                     };
                     phase = Phase::Mail;
+                    let from_str = String::from_utf8_lossy(&from);
+                    admission::update(
+                        &server,
+                        session_id,
+                        "mail_from",
+                        Some(&helo),
+                        Some(&from_str),
+                        &recipients,
+                        upgraded,
+                        Some(spf),
+                        bytes_received,
+                    )
+                    .await;
                     "250 OK\r\n"
                 }
             }
@@ -334,9 +391,10 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "501 Syntax error\r\n"
                 } else if phase != Phase::Mail && phase != Phase::Rcpt {
                     "503 Bad sequence of commands\r\n"
-                } else if from.is_empty() {
-                    "503 Need MAIL before RCPT\r\n"
                 } else {
+                    // #271 item 1: RFC 5321 §4.5.5 allows an empty reverse path
+                    // (`MAIL FROM:<>`) for bounces/DSNs; `phase` already enforces
+                    // that MAIL preceded RCPT.
                     phase = Phase::Rcpt;
                     let recipient =
                         String::from_utf8(setjoin_mime::extract_addr(&raw_arg[3..])).ok();
@@ -356,6 +414,19 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                             "450 Greylisted — please retry in a few minutes\r\n"
                         } else {
                             recipients.push(recipient);
+                            let from_str = String::from_utf8_lossy(&from);
+                            admission::update(
+                                &server,
+                                session_id,
+                                "rcpt_to",
+                                Some(&helo),
+                                Some(&from_str),
+                                &recipients,
+                                upgraded,
+                                Some(spf),
+                                bytes_received,
+                            )
+                            .await;
                             "250 OK\r\n"
                         }
                     } else {
@@ -372,6 +443,19 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                     "554 5.5.1 No valid recipients\r\n"
                 } else {
                     phase = Phase::Data;
+                    let from_str = String::from_utf8_lossy(&from).into_owned();
+                    admission::update(
+                        &server,
+                        session_id,
+                        "data",
+                        Some(&helo),
+                        Some(&from_str),
+                        &recipients,
+                        upgraded,
+                        Some(spf),
+                        bytes_received,
+                    )
+                    .await;
                     io.get_mut()
                         .write_all(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
                         .await?;
@@ -392,6 +476,7 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                         }
                         Err(_) | Ok(Err(framing::DataError::Io)) => "451 Error reading message\r\n",
                         Ok(Ok(body)) => {
+                            bytes_received = bytes_received.saturating_add(body.bytes.len() as i64);
                             if body.bytes.len() > framing::MAX_MESSAGE {
                                 "552 Message size exceeds fixed maximum message size\r\n"
                             } else if let Some(error) = framing::long_line(&body.bytes) {
@@ -410,72 +495,8 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                                     events: server.events.clone(),
                                     blobs: server.blobs.clone(),
                                 };
-                                // Go waits for every recipient, limits fanout to eight,
-                                // and retains the first completed failure. Never cancel
-                                // siblings after an independently committed delivery.
-                                let result = {
-                                    let mut recipients = recipients.iter();
-                                    let mut deliveries = FuturesUnordered::new();
-                                    for recipient in recipients.by_ref().take(8) {
-                                        deliveries.push(service.receive(
-                                            &from,
-                                            recipient,
-                                            &helo,
-                                            &ip,
-                                            &body.bytes,
-                                        ));
-                                    }
-                                    let mut first = Ok(());
-                                    let mut phish_dropped = false;
-                                    while let Some(delivered) = deliveries.next().await {
-                                        let delivered = match delivered {
-                                            Ok(delivery::Accepted::PhishDrop) => {
-                                                phish_dropped = true;
-                                                // #544 (owner-approved security fix 2026-11-05): an
-                                                // anti-phish rejection is a refusal, never a 250 that
-                                                // silently drops the mail (the mutant restores Go's).
-                                                if crate::mutants::on("smtp-phish-silent-drop") {
-                                                    Ok(())
-                                                } else {
-                                                    Err(delivery::Failure::AntiPhishRejected)
-                                                }
-                                            }
-                                            Ok(delivery::Accepted::Normal) => Ok(()),
-                                            Err(error) => Err(error),
-                                        };
-                                        if first.is_ok()
-                                            || matches!(
-                                                &delivered,
-                                                Err(delivery::Failure::DmarcRejected)
-                                            )
-                                            || (matches!(
-                                                &delivered,
-                                                Err(delivery::Failure::GroupRejected)
-                                            ) && !matches!(
-                                                &first,
-                                                Err(delivery::Failure::DmarcRejected)
-                                            ))
-                                        {
-                                            first = delivered;
-                                        }
-                                        if let Some(recipient) = recipients.next() {
-                                            deliveries.push(service.receive(
-                                                &from,
-                                                recipient,
-                                                &helo,
-                                                &ip,
-                                                &body.bytes,
-                                            ));
-                                        }
-                                    }
-                                    if phish_dropped
-                                        && matches!(first, Err(delivery::Failure::DmarcRejected))
-                                    {
-                                        Err(delivery::Failure::DmarcAntiPhishRejected)
-                                    } else {
-                                        first
-                                    }
-                                };
+                                let result =
+                                    service.deliver_all(&from, &helo, &ip, &body.bytes).await;
                                 let reply = result
                                     .as_ref()
                                     .map(|_| "250 OK\r\n")
@@ -483,6 +504,18 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                                 from.clear();
                                 recipients.clear();
                                 phase = Phase::Ehlo;
+                                admission::update(
+                                    &server,
+                                    session_id,
+                                    "ehlo",
+                                    Some(&helo),
+                                    None,
+                                    &recipients,
+                                    upgraded,
+                                    None,
+                                    bytes_received,
+                                )
+                                .await;
                                 reply
                             }
                         }
@@ -493,42 +526,79 @@ async fn session(server: Arc<Server>, socket: TcpStream, session_id: &str) -> io
                 from.clear();
                 recipients.clear();
                 if phase != Phase::Greeting {
-                    phase = Phase::Ehlo
-                };
+                    phase = Phase::Ehlo;
+                    admission::update(
+                        &server,
+                        session_id,
+                        "ehlo",
+                        Some(&helo),
+                        None,
+                        &recipients,
+                        upgraded,
+                        None,
+                        bytes_received,
+                    )
+                    .await;
+                }
                 "250 OK\r\n"
             }
             "NOOP" => "250 OK\r\n",
             "STARTTLS" => {
                 if upgraded {
                     "503 TLS already active\r\n"
-                } else if server.has_tls() {
+                } else if let Some(tls) = server.starttls_config()? {
                     io.get_mut()
                         .write_all(b"220 Ready to start TLS\r\n")
                         .await?;
-                    let tls = server
-                        .tls_config()?
-                        .ok_or_else(|| io::Error::other("TLS configuration vanished"))?;
-                    // Go replaces its textproto reader, discarding pipelined bytes.
+                    // Discard any pipelined bytes buffered prior to TLS upgrade.
                     let stream = io.into_inner();
                     let tls = tokio::time::timeout(
                         Duration::from_secs(300),
-                        tokio_rustls::TlsAcceptor::from(tls.clone()).accept(stream),
+                        tokio_rustls::TlsAcceptor::from(tls).accept(stream),
                     )
                     .await
                     .map_err(io::Error::other)??;
                     io = BufReader::new(Box::new(tls) as BoxStream);
                     upgraded = true;
+                    // #271 item 4: RFC 3207 §4.2 requires discarding all prior
+                    // SMTP session state (including EHLO/HELO) after STARTTLS.
+                    phase = Phase::Greeting;
+                    helo.clear();
                     from.clear();
                     recipients.clear();
-                    if phase != Phase::Greeting {
-                        phase = Phase::Ehlo
-                    }
+                    spf = "none";
+                    admission::update(
+                        &server,
+                        session_id,
+                        "greeting",
+                        None,
+                        None,
+                        &recipients,
+                        upgraded,
+                        None,
+                        bytes_received,
+                    )
+                    .await;
                     continue;
                 } else {
                     "503 STARTTLS not available\r\n"
                 }
             }
-            "QUIT" => "221 Bye\r\n",
+            "QUIT" => {
+                admission::update(
+                    &server,
+                    session_id,
+                    "quit",
+                    (!helo.is_empty()).then_some(helo.as_str()),
+                    None,
+                    &recipients,
+                    upgraded,
+                    None,
+                    bytes_received,
+                )
+                .await;
+                "221 Bye\r\n"
+            }
             _ => "500 Command not recognized\r\n",
         };
         io.get_mut().write_all(reply.as_bytes()).await?;

@@ -831,5 +831,556 @@
   "reason": "Wave 1.4 PLAN-542 Rev 2: SMTP submission fixes the frozen-Go re-AUTH ConnTracker slot leak (releasing any prior slot before try_acquire instead of std::mem::forget), refuses guest app passwords and TOTP account passwords, and enforces durable session_revocations, feature.device_lockdown, check_user_app_entitlement('mail'), and mailbox_lifecycle_access_allowed.",
   "review": "Wave 1.4 PLAN-542 Rev 2",
   "secure_test": "submission::reauth_releases_previous_conn_tracker_slot + policy_gate_db::surface_matrix_enforces_revocation_lockdown_guest_entitlement_and_lifecycle"
+ },
+ {
+  "case": "audit-state-notifications",
+  "corpus": [
+   "effects-go.json"
+  ],
+  "baseline": "effects-go.json",
+  "issue": "#271",
+  "go_replay": "pinned",
+  "expectation": "security/audit-state-notifications.json",
+  "sha256": "bfe7f0d89e5ba7c1cb26bdd5d97c7195ba1a6f8622b303082794bfdc6e570a8c",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go accepted the audit flag without recording baseline mailbox_audit_log rows on delivery. Rust delivers via sql/reducers/smtp_inbound_deliver.sql which writes a message_delivered mailbox_audit_log row unless app.skip_audit='true'.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "session::audit_and_notifications_match_frozen_go + secfix_wave6a::inbound_audit_flag_writes_baseline_delivery_rows",
+  "mutant": "session::oracle_rejects_missing_notify / oracle_rejects_double_state_bump / oracle_rejects_cross_recipient_delivery"
+ },
+ {
+  "case": "sequence",
+  "corpus": [
+   "commands-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go treated empty reverse path MAIL FROM:<> as no-MAIL and refused RCPT with 503. RFC 5321 \u00a74.5.5 requires bounce/DSN null senders to proceed to RCPT.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::null_reverse_path_proceeds_to_rcpt_and_delivers",
+  "mutant": "none: RFC 5321 state-machine phase transition covered by secfix_wave6a"
+ },
+ {
+  "case": "bare-lf-empty-body-is-not-a-terminator-with-recipient",
+  "corpus": [
+   "secfix-data.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go left DotState::Begin on a bare LF blank line, hiding a following .<LF> terminator until EOF (451). Rust stays in DotState::Begin on bare LF and rejects the bare-LF terminator with 500 5.5.2 Bare LF not allowed.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::bare_lf_blank_line_does_not_hide_dot_terminator",
+  "mutant": "none: framing state-machine unit and live session tests"
+ },
+ {
+  "case": "implicit-and-nested-starttls",
+  "corpus": [
+   "tls-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go left upgraded=false on implicit TLS, advertising STARTTLS and allowing a nested TLS upgrade. Rust marks implicit TLS sessions upgraded from connect, omits STARTTLS in EHLO, and refuses nested STARTTLS with 503.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo",
+  "mutant": "none: live TLS session test verifies implicit TLS and RFC 3207 reset"
+ },
+ {
+  "case": "tls-enforce-ignores-implicit-tls",
+  "corpus": [
+   "tls-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go ignored implicit TLS under tls_enforce and failed to reset EHLO state after STARTTLS (RFC 3207 \u00a74.2). Rust treats implicit TLS as satisfying tls_enforce and resets SMTP state to Greeting on STARTTLS.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::implicit_tls_hides_starttls_satisfies_enforce_and_starttls_resets_ehlo",
+  "mutant": "none: live TLS session test verifies implicit TLS and RFC 3207 reset"
+ },
+ {
+  "case": "expired-counter-retains-count",
+  "corpus": [
+   "admission-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's rate_limit_counters upsert incremented count even when window_start was expired, locking out IPs indefinitely. Rust resets count = 1 when window_start < now() - 1 minute.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::expired_rate_window_resets_counter",
+  "mutant": "none: DB-backed admission rate window test"
+ },
+ {
+  "case": "active-session-is-always-greeting",
+  "corpus": [
+   "monitor-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go left smtp_sessions.state at 'greeting' and bytes_received at 0 for the whole session. Rust updates smtp_sessions across EHLO/MAIL/RCPT/DATA with real bytes_received.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::session_monitoring_tracks_state_and_bytes_received",
+  "mutant": "none: DB-backed smtp_sessions monitoring test"
+ },
+ {
+  "case": "user-blocked-list-only-applies-through-alias",
+  "corpus": [
+   "resolution-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go only looked up aliases when resolving user sender lists, so direct-mailbox recipients bypassed blocked-sender lists. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox delivery test"
+ },
+ {
+  "case": "user-safe-list-only-applies-through-alias",
+  "corpus": [
+   "resolution-go.json"
+  ],
+  "issue": "#271",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go only looked up aliases when resolving user sender lists, so direct-mailbox recipients bypassed safe-sender lists. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox delivery test"
+ },
+ {
+  "case": "partial-quota-failure-still-delivers-other-recipient",
+  "corpus": [
+   "resolution-go.json"
+  ],
+  "issue": "#270",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go committed each recipient independently, so a global DATA failure left earlier recipients delivered while telling the sender the message failed (duplicating mail on retry). Rust commits all recipients in one atomic transaction sorted by mailbox_id and rolls back all on failure.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::multi_recipient_data_rolls_back_atomically_on_failure",
+  "mutant": "none: DB-backed multi-recipient rollback test"
+ },
+ {
+  "case": "first-completed-BZ001-precedes-XX000-slow-bob@smtp1-other.test",
+  "corpus": [
+   "fanout-go.json"
+  ],
+  "issue": "#270",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go ran recipient deliveries in parallel independent transactions, letting the fastest error win while leaving completed recipients committed. Rust prepares in parallel then executes all DB commits in one atomic transaction ordered by mailbox_id, rolling back every recipient if any fails.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::multi_recipient_data_rolls_back_atomically_on_failure",
+  "mutant": "none: DB-backed multi-recipient rollback test"
+ },
+ {
+  "case": "first-completed-XX000-precedes-BZ001-slow-bob@smtp1-other.test",
+  "corpus": [
+   "fanout-go.json"
+  ],
+  "issue": "#270",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go ran recipient deliveries in parallel independent transactions, letting the fastest error win while leaving completed recipients committed. Rust prepares in parallel then executes all DB commits in one atomic transaction ordered by mailbox_id, rolling back every recipient if any fails.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::multi_recipient_data_rolls_back_atomically_on_failure",
+  "mutant": "none: DB-backed multi-recipient rollback test"
+ },
+ {
+  "case": "first-completed-BZ001-precedes-XX000-slow-alice@smtp1.test",
+  "corpus": [
+   "fanout-go.json"
+  ],
+  "issue": "#270",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go ran recipient deliveries in parallel independent transactions, letting the fastest error win while leaving completed recipients committed. Rust prepares in parallel then executes all DB commits in one atomic transaction ordered by mailbox_id, rolling back every recipient if any fails.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::multi_recipient_data_rolls_back_atomically_on_failure",
+  "mutant": "none: DB-backed multi-recipient rollback test"
+ },
+ {
+  "case": "first-completed-XX000-precedes-BZ001-slow-alice@smtp1.test",
+  "corpus": [
+   "fanout-go.json"
+  ],
+  "issue": "#270",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go ran recipient deliveries in parallel independent transactions, letting the fastest error win while leaving completed recipients committed. Rust prepares in parallel then executes all DB commits in one atomic transaction ordered by mailbox_id, rolling back every recipient if any fails.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::multi_recipient_data_rolls_back_atomically_on_failure",
+  "mutant": "none: DB-backed multi-recipient rollback test"
+ },
+ {
+  "case": "html-suspicious",
+  "corpus": [
+   "security-scoring-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go evaluated the ALL_CAPS spam rule against a lowercased subject so 'Subject: WINNER ACT NOW' never fired ALL_CAPS. Rust checks raw subject case.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::all_caps_subject_fires_spam_rule",
+  "mutant": "none: DB-backed spam scoring test"
+ },
+ {
+  "case": "direct-mailbox-skips-lists",
+  "corpus": [
+   "security-scoring-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go skipped user sender lists for direct-mailbox recipients without an alias. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox delivery test"
+ },
+ {
+  "case": "ftrl-direct-skips-model",
+  "corpus": [
+   "security-ftrl-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go skipped personal FTRL spam models for direct-mailbox recipients without an alias. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed FTRL direct-mailbox test"
+ },
+ {
+  "case": "ftrl-batch-reuse",
+  "corpus": [
+   "security-ftrl-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's FTRL Batch left Hits at 0 on cache reuse and decremented ResidentModels only once when releasing multiple models. Rust increments hits on reuse and subtracts models.len() on reset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "setjoin_spam::tests::batch_stats_tracks_hits_and_multi_model_release",
+  "mutant": "none: unit test asserts exact hits and resident_models gauges"
+ },
+ {
+  "case": "phish-fuzzy-warn",
+  "corpus": [
+   "security-phish-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go searched only for CRLF+CRLF when injecting anti-phish warnings, corrupting LF-only messages by prepending X-AntiPhish with a blank line above From:. Rust handles both CRLF+CRLF and LF+LF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: unit and live session LF warning injection tests"
+ },
+ {
+  "case": "phish-lookalike-warn",
+  "corpus": [
+   "security-phish-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go corrupted LF-only messages during anti-phish warning insertion. Rust handles both CRLF+CRLF and LF+LF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: unit and live session LF warning injection tests"
+ },
+ {
+  "case": "phish-contact-skips-unresolved-mailbox",
+  "corpus": [
+   "security-phish-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go left recipient MailboxID at 0, silently disabling contact-graph display-name impersonation detection. Rust passes the resolved mailbox_id to the contact-graph anti-phish check.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: DB-backed contact-graph anti-phish test"
+ },
+ {
+  "case": "av-closed-cache-next-message-reconnects",
+  "corpus": [
+   "security-av-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go did not retry when a cached PING connection was remotely closed before INSTREAM, condemning the next clean message. Rust retries once on a fresh dial when a cached clamd socket fails.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::clamav_retries_once_after_remotely_closed_cached_ping",
+  "mutant": "none: live mock clamd test verifies clean delivery after closed PING socket"
+ },
+ {
+  "case": "av-eof",
+  "corpus": [
+   "security-av-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Because Rust retries once on a fresh dial when a cached clamd connection returns EOF (fixing #325), pipeline_io records the retry INSTREAM before still condemning the message on repeated EOF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::clamav_retries_once_after_remotely_closed_cached_ping",
+  "mutant": "none: live mock clamd test verifies both recovery and persistent-EOF fail-closed"
+ },
+ {
+  "case": "sandbox-reject-tempfails",
+  "corpus": [
+   "security-sandbox-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go answered sandbox reject policy with SMTP 451 tempfail instead of 550 permanent rejection. Rust returns 550 5.7.1 Message rejected by malware sandbox policy.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::sandbox_reject_returns_550_and_non_2xx_view_fails_closed",
+  "mutant": "none: live mock CAPE sandbox test"
+ },
+ {
+  "case": "sandbox-view-status-ignored",
+  "corpus": [
+   "security-sandbox-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go decoded JSON from /apiv2/tasks/view/<built-in function id> even on HTTP 500/non-2xx responses. Rust rejects any non-2xx HTTP status before decoding JSON.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::sandbox_reject_returns_550_and_non_2xx_view_fails_closed",
+  "mutant": "none: live mock CAPE sandbox test"
+ },
+ {
+  "case": "smime-direct-skips-harvest",
+  "corpus": [
+   "security-smime-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go skipped S/MIME sender certificate harvesting for direct-mailbox recipients without an alias. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox S/MIME harvest test"
+ },
+ {
+  "case": "smime-x-protocol",
+  "corpus": [
+   "security-smime-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go set crypto_type='none' for application/x-pkcs7-signature and application/x-pkcs7-mime despite valid S/MIME badges. Rust sets crypto_type='smime-signed'/'smime-encrypted' for x-pkcs7 types too.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::smime_x_pkcs7_trailing_cms_and_second_san_imip",
+  "mutant": "none: DB-backed S/MIME x-pkcs7 test"
+ },
+ {
+  "case": "smime-untrusted-injects-actual-warning",
+  "corpus": [
+   "security-smime-mutations-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go corrupted LF-only messages during anti-phish warning insertion. Rust handles both CRLF+CRLF and LF+LF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: LF anti-phish warning injection test"
+ },
+ {
+  "case": "smime-invalid-injects-actual-warning",
+  "corpus": [
+   "security-smime-mutations-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go corrupted LF-only messages during anti-phish warning insertion. Rust handles both CRLF+CRLF and LF+LF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: LF anti-phish warning injection test"
+ },
+ {
+  "case": "smime-cms-trailing-octet-invalid",
+  "corpus": [
+   "security-smime-framing-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go accepted trailing octets after the outer ASN.1 CMS ContentInfo element as a valid signature. Rust enforces single-element ASN.1 framing and grades trailing octets invalid.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::smime_x_pkcs7_trailing_cms_and_second_san_imip + smime::tests",
+  "mutant": "none: unit and live S/MIME trailing-octet tests"
+ },
+ {
+  "case": "link-direct-recipient-has-zero-mailbox",
+  "corpus": [
+   "security-link-v2-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go bound link-protection tokens to mailbox_id=0 for direct-mailbox recipients without an alias. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox link-protection test"
+ },
+ {
+  "case": "link-warning-rebuilds-only-body",
+  "corpus": [
+   "security-link-composition-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go corrupted LF-only messages during anti-phish warning insertion. Rust handles both CRLF+CRLF and LF+LF.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::contact_graph_and_lf_anti_phish_warning_work",
+  "mutant": "none: LF anti-phish warning injection test"
+ },
+ {
+  "case": "mime-cte-decoded-stored-bodies",
+  "corpus": [
+   "security-link-v2-go.json",
+   "security-link-encodings-go.json",
+   "security-link-qp-framing-go.json"
+  ],
+  "baseline": "security-link-v2-go.json",
+  "issue": "#325",
+  "go_replay": "unchanged",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go stored raw base64/quoted-printable Content-Transfer-Encoding bytes in messages.body_text/body_html. Rust decodes CTE before charset decoding in setjoin-mime while preserving exact raw blobs; session.rs deterministically projects decoded body_text/body_html onto CTE cases so all 20 raw-blob QP/base64 link-rewriting cases continue to replay.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "setjoin_mime::tests::decodes_base64_and_qp_body_fields + secfix_wave6a::cte_encoded_bodies_are_decoded_on_storage"
+ },
+ {
+  "case": "request-first",
+  "corpus": [
+   "security-imip-requests-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's iMIP REQUEST import dropped organizer_email, is_meeting, event_attendees, and exdate (and ignored calendar charset on ISO-8859-1 parts). Rust persists organizer, attendees, is_meeting, and exdate via rust_smtp_imip_request_apply and decodes text/calendar CTE + charset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::imip_request_preserves_organizer_attendees_exdate_and_charset",
+  "mutant": "none: DB-backed iMIP REQUEST & pgTAP tests"
+ },
+ {
+  "case": "request-dedup",
+  "corpus": [
+   "security-imip-requests-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's iMIP REQUEST import dropped organizer_email, is_meeting, event_attendees, and exdate (and ignored calendar charset on ISO-8859-1 parts). Rust persists organizer, attendees, is_meeting, and exdate via rust_smtp_imip_request_apply and decodes text/calendar CTE + charset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::imip_request_preserves_organizer_attendees_exdate_and_charset",
+  "mutant": "none: DB-backed iMIP REQUEST & pgTAP tests"
+ },
+ {
+  "case": "request-rate-blocked",
+  "corpus": [
+   "security-imip-requests-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's iMIP REQUEST import dropped organizer_email, is_meeting, event_attendees, and exdate (and ignored calendar charset on ISO-8859-1 parts). Rust persists organizer, attendees, is_meeting, and exdate via rust_smtp_imip_request_apply and decodes text/calendar CTE + charset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::imip_request_preserves_organizer_attendees_exdate_and_charset",
+  "mutant": "none: DB-backed iMIP REQUEST & pgTAP tests"
+ },
+ {
+  "case": "request-unknown-occurrence-creates",
+  "corpus": [
+   "security-imip-roles-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's iMIP REQUEST import dropped organizer_email, is_meeting, event_attendees, and exdate (and ignored calendar charset on ISO-8859-1 parts). Rust persists organizer, attendees, is_meeting, and exdate via rust_smtp_imip_request_apply and decodes text/calendar CTE + charset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::imip_request_preserves_organizer_attendees_exdate_and_charset",
+  "mutant": "none: DB-backed iMIP REQUEST & pgTAP tests"
+ },
+ {
+  "case": "imip-signed-8bit-pristine",
+  "corpus": [
+   "security-imip-bytes-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go's iMIP REQUEST import dropped organizer_email, is_meeting, event_attendees, and exdate (and ignored calendar charset on ISO-8859-1 parts). Rust persists organizer, attendees, is_meeting, and exdate via rust_smtp_imip_request_apply and decodes text/calendar CTE + charset.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::imip_request_preserves_organizer_attendees_exdate_and_charset",
+  "mutant": "none: DB-backed iMIP REQUEST & pgTAP tests"
+ },
+ {
+  "case": "cancel-occurrence-direct-no-alias",
+  "corpus": [
+   "security-imip-roles-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go skipped iMIP occurrence CANCEL for direct-mailbox recipients without an alias. Rust resolves alias -> direct mailbox -> catch-all.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::direct_mailbox_recipient_applies_sender_lists_and_security_pipeline",
+  "mutant": "none: DB-backed direct-mailbox iMIP cancel test"
+ },
+ {
+  "case": "smime-cancel-second-san",
+  "corpus": [
+   "security-imip-smime-go.json"
+  ],
+  "issue": "#325",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go only compared the first SAN rfc822Name on an S/MIME signer certificate against the organizer/attendee identity, rejecting valid multi-SAN signers. Rust checks every SAN email on the verified signer certificate.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "secfix_wave6a::smime_x_pkcs7_trailing_cms_and_second_san_imip",
+  "mutant": "none: unit and DB-backed multi-SAN S/MIME iMIP test"
+ },
+ {
+  "case": "auth-failures",
+  "corpus": [
+   "submission-go.json"
+  ],
+  "issue": "#309",
+  "go_replay": "skipped",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): Frozen Go answered AUTH PLAIN without a trailing space and lowercase 'auth plain <b64>' with 501 Invalid base64. Rust issues 334 continuation for bare AUTH PLAIN and accepts case-insensitive auth plain <b64>.",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "submission::auth_plain_parsing_and_mail_from_reset",
+  "mutant": "none: live submission test verifies bare AUTH PLAIN, lowercase auth plain, and invalid cases"
+ },
+ {
+  "case": "totp-app-password-and-dummy-hash-submission",
+  "corpus": [
+   "submission-go.json"
+  ],
+  "baseline": "submission-go.json",
+  "issue": "#393",
+  "go_replay": "unchanged",
+  "reviewed": true,
+  "reason": "Wave 6A (#270 #271 #309 #325 #393): SMTP submission routes AUTH PLAIN/LOGIN through shared setjoin_authz::basic::verify_with_dummy with ProtocolSurface::SmtpSubmission.basic_policy() (Accept::AppPasswordThenAccountPassword, GuestAppPasswords::Refuse, TotpAccountPassword::Refuse) and spends a constant-time dummy hash on TOTP account-password refusal (F7/N3).",
+  "review": "Wave 6A (#270 #271 #309 #325 #393)",
+  "secure_test": "submission::totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_password"
  }
 ]
