@@ -19,3 +19,5 @@ DELETE FROM rate_limit_counters WHERE key='smtp:conn:127.0.0.1';
 DELETE FROM smtp_sessions WHERE remote_ip='127.0.0.1';
 DELETE FROM greylist WHERE recipient LIKE '%@smtp1.test' OR recipient LIKE '%@smtp1-other.test';
 DELETE FROM greylist_whitelist WHERE entry_type='domain' AND entry_value='whitelist.smtp1.test';
+DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE;
+DELETE FROM tls_rpt_sessions;

@@ -54,7 +54,11 @@ impl RuntimeTasks {
                 .map_or_else(|| line.split_once(' ').map_or(line, |v| v.0), |v| v.0)
                 .trim();
             if !cidr.is_empty() && cidr.contains('/') {
-                cidrs.push(cidr.to_owned());
+                if is_valid_cidr(cidr) {
+                    cidrs.push(cidr.to_owned());
+                } else {
+                    eprintln!("threat feed: skipping invalid CIDR {cidr:?}");
+                }
             }
         }
         if cidrs.is_empty() {
@@ -75,7 +79,18 @@ impl RuntimeTasks {
     pub async fn cleanup_tick(&self) -> Result<(), Error> {
         let rotated = async { self.db.connect().await?.execute("DELETE FROM oauth_tokens WHERE rotated_at IS NOT NULL AND rotated_at < now() - make_interval(secs => $1)", &[(&60_i64, Type::INT8)]).await.map_err(Error::from) }.await;
         let oidc = async { self.db.connect().await?.execute("DELETE FROM oidc_tokens WHERE expires_at < now() - interval '5 minutes' AND (refresh_expires_at IS NULL OR refresh_expires_at < now()) AND (revoked_at IS NULL OR revoked_at < now() - interval '5 minutes')", &[]).await.map_err(Error::from) }.await;
-        let webauthn_replays = async { self.db.connect().await?.execute("SELECT rust_identity_webauthn_replays_prune($1)", &[(&3600_i32, Type::INT4)]).await.map_err(Error::from) }.await;
+        let webauthn_replays = async {
+            self.db
+                .connect()
+                .await?
+                .execute(
+                    "SELECT rust_identity_webauthn_replays_prune($1)",
+                    &[(&3600_i32, Type::INT4)],
+                )
+                .await
+                .map_err(Error::from)
+        }
+        .await;
         rotated?;
         oidc?;
         webauthn_replays?;
@@ -153,5 +168,46 @@ pub struct RuntimeHandle(pub tokio::task::JoinHandle<()>);
 impl Drop for RuntimeHandle {
     fn drop(&mut self) {
         self.0.abort()
+    }
+}
+
+fn is_valid_cidr(cidr: &str) -> bool {
+    let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+        return false;
+    };
+    let Ok(ip) = ip_str.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(_) => prefix <= 32,
+        std::net::IpAddr::V6(_) => prefix <= 128,
+    }
+}
+
+#[cfg(test)]
+mod cidr_tests {
+    use super::is_valid_cidr;
+
+    #[test]
+    fn validates_ipv4_and_ipv6_cidrs_and_rejects_malformed() {
+        assert!(is_valid_cidr("198.51.100.0/24"));
+        assert!(is_valid_cidr("192.0.2.1/32"));
+        assert!(is_valid_cidr("0.0.0.0/0"));
+        assert!(is_valid_cidr("2001:db8::/32"));
+        assert!(is_valid_cidr("::1/128"));
+        assert!(!is_valid_cidr("198.51.100.0/33"));
+        assert!(!is_valid_cidr("2001:db8::/129"));
+        assert!(!is_valid_cidr("999.999.999.999/24"));
+        assert!(!is_valid_cidr("not-an-ip/24"));
+        assert!(!is_valid_cidr("198.51.100.0/+24"));
+        assert!(!is_valid_cidr("198.51.100.0/-1"));
+        assert!(!is_valid_cidr("198.51.100.0/"));
+        assert!(!is_valid_cidr("198.51.100.0"));
     }
 }

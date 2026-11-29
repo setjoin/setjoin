@@ -307,7 +307,18 @@ async fn replay_fixture(
     let mut expected = recorded["receipts"].as_array().unwrap().clone();
     expected.sort_by_key(Value::to_string);
     if let Some(sql) = case["teardown_sql"].as_str().filter(|s| !s.is_empty()) {
-        owner.batch_execute(sql).await.unwrap();
+        // V306 (#244) made `tls_rpt_sessions` a permanent schema table; preserve it on shared
+        // test databases without modifying immutable frozen-Go oracle JSON files.
+        let sanitized = sql
+            .replace(
+                "DROP TABLE IF EXISTS tls_rpt_sessions",
+                "DROP TRIGGER IF EXISTS gofree_smtp4_report_failure ON tls_rpt_sessions; DELETE FROM tls_rpt_sessions",
+            )
+            .replace(
+                "DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure()",
+                "DROP FUNCTION IF EXISTS public.gofree_smtp4_report_failure() CASCADE",
+            );
+        owner.batch_execute(&sanitized).await.unwrap();
     }
     owner
         .batch_execute(include_str!("../../oracle/outbound-cleanup.sql"))
@@ -392,7 +403,11 @@ fn assert_and_normalize_fixed_case(
 ) {
     match name {
         "future-backlog-alert" => {
-            assert_eq!(alerts.len(), 1, "{name}: backlog pg_notify must succeed (#278)");
+            assert_eq!(
+                alerts.len(),
+                1,
+                "{name}: backlog pg_notify must succeed (#278)"
+            );
             let payload: Value = serde_json::from_str(&alerts[0]).unwrap();
             assert_eq!(payload, json!({"type": "queue_backlog", "depth": 1001}));
             alerts.clear();
@@ -421,7 +436,11 @@ fn assert_and_normalize_fixed_case(
         | "pool-plaintext-cannot-serve-new-dane"
         | "pool-session-without-a-matching-record-is-not-reused" => {
             let row = &observed["queue"][0];
-            assert_eq!(row["status"], json!("deferred"), "{name}: partial acceptance must not mark queue delivered (#278)");
+            assert_eq!(
+                row["status"],
+                json!("deferred"),
+                "{name}: partial acceptance must not mark queue delivered (#278)"
+            );
             assert_eq!(row["delivered"], json!(false));
             assert_eq!(row["backoff_minutes"], json!(1));
             assert!(
@@ -456,8 +475,7 @@ fn assert_and_normalize_fixed_case(
             observed["queue"][0] = expected_effects["queue"][0].clone();
             observed["traces"] = expected_effects["traces"].clone();
         }
-        "cached-invalid-version-is-not-revalidated"
-        | "cached-null-slice-clears-earlier-value" => {
+        "cached-invalid-version-is-not-revalidated" | "cached-null-slice-clears-earlier-value" => {
             assert_eq!(
                 observed["queue"][0]["status"],
                 json!("delivered"),
@@ -527,8 +545,7 @@ fn assert_and_normalize_fixed_case(
                 json!(""),
                 "{name}: malformed v=TLSRPTv1junk TXT must be rejected (#282)"
             );
-            observed["tls_sessions"][0]["uri"] =
-                expected_effects["tls_sessions"][0]["uri"].clone();
+            observed["tls_sessions"][0]["uri"] = expected_effects["tls_sessions"][0]["uri"].clone();
         }
         _ => {}
     }

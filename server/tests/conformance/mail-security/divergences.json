@@ -408,5 +408,50 @@
     "tests": [
       "smtp_inbound_dashboard::inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit"
     ]
+  },
+  {
+    "id": "D-244-1",
+    "route": "PUT /admin/tls/config",
+    "case": "secret, success, repeat",
+    "field": "/response, /effects, /audit, /notify",
+    "from": "Frozen Go wired TLS ConfigStore without a secrets codec (returning 500 on tls_*_enc) and marshalled all JSON numbers through float64 (truncating 64-bit integers like 12345678901234567890)",
+    "to": "Rust wires lazy retryable ConfigSecretCodec on MailSecurityRoute to seal tls_*_enc keys (returning 204, failing closed only when no codec is configured) and preserves exact 64-bit integers in go_marshal",
+    "reason": "Issue #244: enable encrypted TLS config secret writes and preserve integer precision.",
+    "reviewer": "wave8e (#244)",
+    "reviewed": true,
+    "tests": [
+      "mailsec_tls::config_put_secret",
+      "mailsec_tls::config_put_success",
+      "mailsec_tls::config_put_repeat"
+    ]
+  },
+  {
+    "id": "D-244-2",
+    "route": "GET /admin/tls/config",
+    "case": "success, ignored-query",
+    "field": "/response/body (tlsx_wild excluded)",
+    "from": "Frozen Go queried WHERE key LIKE 'tls_%' with unescaped '_', leaking unrelated keys like tlsx_wild",
+    "to": "Rust escapes the underscore (WHERE key LIKE 'tls\\_%' ESCAPE '\\') so only true tls_* keys are returned",
+    "reason": "Issue #244: prevent LIKE wildcard leakage on GET /admin/tls/config.",
+    "reviewer": "wave8e (#244)",
+    "reviewed": true,
+    "tests": [
+      "mailsec_tls::config_get_success",
+      "mailsec_tls::config_get_ignored_query"
+    ]
+  },
+  {
+    "id": "D-244-3",
+    "route": "POST /admin/tls/import-cert",
+    "case": "audit rollback and private key file permissions (fault only)",
+    "field": "/response/status and file mode",
+    "from": "Frozen Go opened files with 0o666 before chmod, ignored write/chmod errors, and answered 200 even when import_audit rolled back",
+    "to": "Rust opens certificate/key files with mode 0o600 directly, propagates write/sync/chmod errors as 500, and returns 500 when import_audit rolls back",
+    "reason": "Issue #244: harden TLS private key file permissions and fail closed on write/audit failures.",
+    "reviewer": "wave8e (#244)",
+    "reviewed": true,
+    "tests": [
+      "mailsec_tls::import_cert_audit_rollback_returns_500_and_enforces_0600_mode"
+    ]
   }
 ]

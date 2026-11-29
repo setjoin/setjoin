@@ -4,8 +4,9 @@
 //! Rust worker's `tick()` must leave the same rows and POST the same requests (method, path,
 //! content type, exact body bytes) to a loopback TLS receiver.
 //!
-//! The current schema has no `tls_rpt_sessions` table (only the archived 035 migration), so the
-//! oracle creates it from that DDL and drops it afterwards; `table-missing` runs without it.
+//! `V306__tls_rpt_sessions.sql` adds `tls_rpt_sessions` to the active schema (#244); tests
+//! clean rows via `DELETE FROM tls_rpt_sessions` (never `DROP TABLE`) and `table-missing`
+//! runs the worker against a restricted `search_path=pg_catalog` connection.
 //!
 //! Record: `GOFREE_RECORD_DRAIN=all|case,case` (+ `GOFREE_GO_SOURCE`); replay needs no Go.
 use crate::drain_oracle;
@@ -322,7 +323,7 @@ async fn tls_rpt_seed_plus_one_tick() -> Result<(), BoxError> {
         let result = run_case(&db, &owner, &case, &label, recording).await;
         let _ = owner
             .batch_execute(
-                "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+                "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
             )
             .await;
         if let Err(error) = result {
@@ -343,12 +344,10 @@ async fn run_case(
 ) -> Result<(), BoxError> {
     owner
         .batch_execute(
-            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+            "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
         )
         .await?;
-    if case.table {
-        owner.batch_execute(DDL).await?;
-    }
+    let _ = DDL;
     let receiver = receiver().await?;
     let uri = |u: Uri| -> Option<String> {
         match u {
@@ -385,7 +384,13 @@ async fn run_case(
         }
         .run_replacing(&[("tlsrpt.go", "tls_rpt_source.go.txt")])?;
     } else {
-        let database = WorkerDatabase::new(&db.dsn)?;
+        let worker_dsn = if case.table {
+            db.dsn.clone()
+        } else {
+            let sep = if db.dsn.contains('?') { '&' } else { '?' };
+            format!("{}{sep}options=-csearch_path%3Dpg_catalog", db.dsn)
+        };
+        let database = WorkerDatabase::new(&worker_dsn)?;
         let worker = if case.guard {
             TlsRptReport::new(database, HOST.into())
         } else {
@@ -443,7 +448,11 @@ async fn run_case(
         match label {
             "tls-rpt-post-success-deletes" => {
                 // #282 item 7: mailto: RUA now enqueues an RFC 8460 report email and deletes the row.
-                assert_eq!(queued.len(), 1, "{label}: mailto report must be enqueued (#282)");
+                assert_eq!(
+                    queued.len(),
+                    1,
+                    "{label}: mailto report must be enqueued (#282)"
+                );
                 assert_eq!(queued[0].get::<_, Vec<String>>(0), vec!["x@other.test"]);
                 let raw = queued[0].get::<_, String>(1);
                 assert!(
@@ -451,7 +460,10 @@ async fn run_case(
                         && raw.contains("Content-Type: application/tlsrpt+gzip"),
                     "{label}: unexpected mailto MIME: {raw}"
                 );
-                assert!(rows.is_empty(), "{label}: mailto session row must be deleted after enqueue");
+                assert!(
+                    rows.is_empty(),
+                    "{label}: mailto session row must be deleted after enqueue"
+                );
                 rows.push(json!({
                     "domain": "other.test",
                     "mx": "mx1.remote.test",
@@ -473,20 +485,19 @@ async fn run_case(
             "tls-rpt-non-https-keeps-rows" => {
                 // #282 item 7: mailto: entries (including !10m limit and fallback after failed https)
                 // enqueue reports and delete their session rows; http/ftp/null/empty stay queued.
-                let mut rcpts: Vec<Vec<String>> = queued
-                    .iter()
-                    .map(|r| r.get::<_, Vec<String>>(0))
-                    .collect();
+                let mut rcpts: Vec<Vec<String>> =
+                    queued.iter().map(|r| r.get::<_, Vec<String>>(0)).collect();
                 rcpts.sort();
                 assert_eq!(
                     rcpts,
-                    vec![vec!["ops@f3.test".to_string()], vec!["ops@f4.test".to_string()]],
+                    vec![
+                        vec!["ops@f3.test".to_string()],
+                        vec!["ops@f4.test".to_string()]
+                    ],
                     "{label}: mailto URIs must enqueue reports (#282)"
                 );
-                let remaining: Vec<&str> = rows
-                    .iter()
-                    .map(|r| r["domain"].as_str().unwrap())
-                    .collect();
+                let remaining: Vec<&str> =
+                    rows.iter().map(|r| r["domain"].as_str().unwrap()).collect();
                 assert_eq!(remaining, vec!["f1.test", "f2.test", "f5.test", "f6.test"]);
                 rows.insert(
                     2,
@@ -563,10 +574,9 @@ async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> R
     let owner = db.connect().await?;
     owner
         .batch_execute(
-            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+            "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
         )
         .await?;
-    owner.batch_execute(DDL).await?;
     let recv = receiver().await?;
     let ok_uri = format!("https://127.0.0.1:{}/ok", recv.port);
     let fail_uri = format!("https://127.0.0.1:{}/five", recv.port);
@@ -604,11 +614,14 @@ async fn rua_comma_separated_prefers_https_and_falls_back_only_on_failure() -> R
 
     owner
         .batch_execute(
-            "DROP TABLE IF EXISTS tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
+            "DELETE FROM tls_rpt_sessions; DELETE FROM outbound_queue WHERE from_addr = 'tls-rpt@mx.oracle.test'",
         )
         .await?;
 
-    assert_eq!(remaining, 0, "all 3 domains must succeed via primary or fallback");
+    assert_eq!(
+        remaining, 0,
+        "all 3 domains must succeed via primary or fallback"
+    );
     // Only p2.test should enqueue a mailto report; p1.test succeeded via primary https://!
     assert_eq!(
         queued,

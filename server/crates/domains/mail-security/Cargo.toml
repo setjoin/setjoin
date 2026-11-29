@@ -14,6 +14,7 @@ oracle-mutants = ["setjoin-contracts/oracle-mutants", "setjoin-certificates/orac
 setjoin-spam = { path = "../../spam" }
 setjoin-certificates = { path = "../../certificates" }
 setjoin-authz = { path = "../../authz" }
+setjoin-config-secret = { path = "../../config-secret" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 setjoin-pg = { path = "../../pg" }

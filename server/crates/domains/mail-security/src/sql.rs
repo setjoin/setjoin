@@ -1399,8 +1399,7 @@ pub const TLS_POLICY_SET: SqlContract = SqlContract {
 pub const TLS_CONFIG_GET: SqlContract = SqlContract {
     id: "mail_security.tls_config_get",
     domain: "mail-security",
-    sql:
-        "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'tls_%' ORDER BY key",
+    sql: "SELECT key, value::text, encrypted FROM system_config WHERE key LIKE 'tls\\_%' ESCAPE '\\' ORDER BY key",
     params: &[],
     columns: &[
         ColumnSpec::named("key", Type::TEXT),

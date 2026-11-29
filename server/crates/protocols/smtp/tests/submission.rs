@@ -258,7 +258,11 @@ async fn replay(corpus: &str) {
                     .collect();
                 if matches!(
                     name,
-                    "threat-feed" | "threat-ip" | "threat-lockout" | "threat-rate" | "threat-policy"
+                    "threat-feed"
+                        | "threat-ip"
+                        | "threat-lockout"
+                        | "threat-rate"
+                        | "threat-policy"
                 ) {
                     assert!(
                         v303_rows > 0,
@@ -283,6 +287,14 @@ async fn replay(corpus: &str) {
                     serde_json::Value::Array(filtered),
                     serde_json::Value::Array(expected_filtered),
                     "effects.{key} of {name}"
+                );
+            } else if key == "audit" && name == "threat-device_country_null" {
+                // #296 item 5: existing device_registry rows with NULL country are no longer
+                // treated as new devices by rust_threat_device (`v_new := NOT FOUND`).
+                assert_eq!(
+                    got[key],
+                    serde_json::json!([]),
+                    "effects.{key} of {name}: existing device with NULL country must not emit device_new (#296)"
                 );
             } else {
                 assert_eq!(&got[key], want, "effects.{key} of {name}");

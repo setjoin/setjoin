@@ -51,8 +51,11 @@ is emitted. Mixed-case `Cn=` extraction also preserves the Go failure.
 The third corpus (`LDAP_ORACLE_VARIANT=edges-`) records unsupported filters,
 read-only writes, empty extended requests, SM3 and legacy password upgrades.
 These cases also compare normalized hash-upgrade effects and auth-event counts.
-Go passes `RemoteAddr.String()` (host:port) to the INET auth-log column, so normal
-LDAP success/failure events are silently dropped; the corpus records zero rows.
+Frozen Go passed `RemoteAddr.String()` (host:port) to the INET auth-log column,
+so its corpus recorded zero rows; Rust (`#296`, `oracle/divergences.json`
+`ldap-bind-auth-event-log`) calls `setjoin_authz::basic::record_event` with the
+bare canonical peer IP (`provider = 'ldap'`) on Bind success (`login`) and Bind
+failure (`login_failed`), persisting real INET `auth_event_log` rows.
 The staged authenticator uses the shared authz format verifier and pg's bounded,
 identity-and-old-hash CAS. It currently supports the standard upgrade profile;
 production profile selection remains with the shared admission provider.

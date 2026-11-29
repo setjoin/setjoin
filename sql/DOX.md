@@ -2584,3 +2584,7 @@ audit rows persist instead of failing check-constraint validation. Proof:
 ## Exchange assessment runs generation uniqueness (`V301__exchange_runs_drop_project_generation_unique.sql`, #216)
 
 `V301__exchange_runs_drop_project_generation_unique.sql` drops `exchange_assessment_runs_project_id_generation_key` (`UNIQUE (project_id, generation)`). `generation` is a per-run optimistic-concurrency counter incremented on every `exchange_assessment_run_transition`, so a project-wide uniqueness constraint caused a `23505` collision whenever an earlier run transitioned past a newer run's initial generation. Proof: `tests/exchange_assessment_reducers.pg` and `exchange::transition_generation_clash`.
+
+## TLS-RPT session aggregation (`V306__tls_rpt_sessions.sql`, #244)
+
+`V306__tls_rpt_sessions.sql` promotes `public.tls_rpt_sessions` (and its three indexes `tls_rpt_sessions_date_idx`, `tls_rpt_sessions_domain_idx`, `tls_rpt_sessions_uniq_idx`) from archived `035_tls_rpt.sql` into the active schema with worker-only `system_only` `ENABLE` + `FORCE ROW LEVEL SECURITY` (zero policies, `OWNER TO setjoin_owner`, `REVOKE ALL FROM PUBLIC, setjoin_app`, `SELECT/INSERT/UPDATE/DELETE` + sequence `USAGE/SELECT` granted to `setjoin_worker`, restated in `scripts/provision-roles.sql`). Proof: `tests/V306__tls_rpt_sessions.pg`, `setjoin-gateway::tls_rpt_recorded`, and `setjoin-smtp::transport`.

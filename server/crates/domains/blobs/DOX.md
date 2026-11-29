@@ -64,13 +64,11 @@ owns quota, charge and reclamation arming. `BLOB_RECLAIM_GRACE_MINUTES` defaults
 to 1440 for nonpositive/invalid input; `BLOB_USER_QUOTA_BYTES` defaults to zero.
 Cross-user dedup succeeds in Go and preserves the first uploader's charge.
 `WORM_MODE` (`governance|compliance`, `WORM_RETENTION_DAYS` default 2557) arms Object
-Lock retention on the canonical key after the upload (`blob_retention.rs`, Go's
-`ApplyAll`): a refused retention is non-fatal (201) and joins a bounded process-local
-ledger that the `blob-cleanup` tick drains. A configuration Go would refuse to start
-with (bad mode or days) is checked after `deny::admit` + `deny::answer` and keeps
-PUT on Go pending the startup validation owned by #197 / #415. There is no database retention marker in frozen Go: admission, charge
-and reclamation remain the single `blob_upload_account` reducer call; retention
-is the later S3 operation.
+Lock retention on the canonical key durably via the PostgreSQL `WorkQueue` (`blob.worm_arm`
+enqueued before `blob_upload_account`, fast-pathed inline after promote, and retried by
+`WormArmConsumer` across restarts — `#549`/`#551`, replacing frozen Go's volatile
+process-local ledger). A configuration Go would refuse to start with (bad mode or days)
+fails closed with `500 upload failed` without storing the object (`D-357f-2`).
 
 Chunks accept Go's canonical signed-64-bit Content-Range grammar and at most
 256 KiB. Reads constrain session/item/chunk to the sealed uploading actor.
@@ -103,9 +101,10 @@ buffer once (falling back to streaming if the buffered read fails after `head_ob
 10-minute TTL, 512 MiB bound and replacement accounting. Larger objects stream
 with bounded reads and response-owned cancellation; HEAD emits no body.
 All conditional and range forms are native (#419). Go emits no ETag here.
-Its first small non-ranged read bypasses validators entirely (including failed
-If-Match), while cached reads use unspecified modification time. Streamed reads
-use S3 Last-Modified with Go's HTTP date layouts and validator precedence.
+Both cold and cached small reads now flow through `serve_ranges` with cached S3
+`Last-Modified` metadata (`#296`), so `If-Match`, `If-Unmodified-Since`, `If-None-Match`,
+`If-Modified-Since`, and `Range` apply consistently on cold, cached, and streamed reads.
+Streamed reads use S3 Last-Modified with Go's HTTP date layouts and validator precedence.
 Single/suffix/open/multipart ranges, malformed and disjoint 416, HEAD, empty
 objects, zero suffix and Go's excessive-range fallback have frozen recordings.
 Sandbox and content metadata follow the recordings; response-owned S3 parts

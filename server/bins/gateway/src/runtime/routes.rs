@@ -333,6 +333,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     .with_import_dir(Some(crate::mail_security_tls::import_dir_from_settings(
         settings,
     )))
+    .with_secrets(crate::admin_identity_v2::SourceSecrets::from_process_env())
     .with_trace(trace_config);
     let rules = crate::rules::RulesRoute {
         exec: exec.clone(),

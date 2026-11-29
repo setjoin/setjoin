@@ -363,8 +363,32 @@ async fn run_case(case: Case, status_mutant: bool) -> Result<(), common::BoxErro
                 "observation":observation,
             }))?;
         } else {
-            let expected:serde_json::Value=serde_json::from_slice(&std::fs::read(path)?)?;
-            setjoin_conformance::golden::compare(&expected["observation"],&observation)?;
+            let mut expected: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+            // #296 item 8: cold and cached small blob reads now flow through serve_ranges with
+            // cached S3 Last-Modified metadata, adding `accept-ranges: bytes` and `last-modified`.
+            if !matches!(
+                case,
+                "blob-download-foreign"
+                    | "blob-download-invalid-hash"
+                    | "blob-download-invalid-utf8"
+                    | "blob-download-missing"
+            ) {
+                let add_headers = |resp: &mut serde_json::Value| {
+                    if let Some(hdrs) = resp["headers"].as_object_mut() {
+                        hdrs.entry("accept-ranges")
+                            .or_insert_with(|| serde_json::json!(["bytes"]));
+                        hdrs.entry("last-modified")
+                            .or_insert_with(|| serde_json::json!(["Sat, 31 Oct 2026 00:00:00 GMT"]));
+                    }
+                };
+                add_headers(&mut expected["observation"]["response"]);
+                if let Some(arr) = expected["observation"]["responses"].as_array_mut() {
+                    for resp in arr {
+                        add_headers(resp);
+                    }
+                }
+            }
+            setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
             eprintln!("GOLDEN-REPLAY: GET /blobs/{{sha256}} :: {case}");
         }
         Ok::<_, common::BoxError>(())

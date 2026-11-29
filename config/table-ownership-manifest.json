@@ -3592,6 +3592,12 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "tls_rpt_sessions": {
+      "owner": "mail-security",
+      "security_class": "system_only",
+      "rls_posture": "enforced",
+      "read_contracts": []
+    },
     "totp_counter_claims": {
       "owner": "identity",
       "security_class": "user_scoped",

@@ -181,7 +181,10 @@ pub async fn seed(
                     }
                     match l {
                         "enabled-cert" => std::fs::write(cache_file(&dir, "a.test"), CERT)?,
-                        l if l.starts_with("cert-strict-") => std::fs::write(cache_file(&dir, "a.test"), super::certificates::pem(&l[12..]))?,
+                        l if l.starts_with("cert-strict-") => std::fs::write(
+                            cache_file(&dir, "a.test"),
+                            super::certificates::pem(&l[12..]),
+                        )?,
                         "cert-garbage" => {
                             std::fs::write(cache_file(&dir, "a.test"), "not a certificate")?
                         }
@@ -553,5 +556,122 @@ pub fn normalize_issue322_expected(action: &str, label: &str, expected: &mut Val
         obs["response"]["body"] = json!(body);
         obs["response"]["headers"]["content-type"] = json!(["application/problem+json"]);
         obs["response"]["headers"]["content-length"] = json!([body.len().to_string()]);
+    }
+}
+
+/// #244 divergences against immutable frozen-Go TLS goldens:
+/// - `config-get` (`success`, `ignored-query`): `LIKE 'tls\_%' ESCAPE '\'` excludes `tlsx_wild`.
+/// - `config-put` (`success`, `repeat`): `go_marshal` preserves 64-bit integer precision (`tls_big`).
+/// - `config-put` (`secret`): `ConfigSecretCodec` seals `tls_*_enc` values and returns 204.
+pub fn normalize_issue244_expected(action: &str, label: &str, expected: &mut Value) {
+    match (action, label) {
+        ("config-get", "success" | "ignored-query") => {
+            if let Some(obs) = expected.get_mut("observation") {
+                if let Some(body) = obs["response"]["body"].as_str() {
+                    let fixed = body.replace(",\"tlsx_wild\":\"wildcard\"", "");
+                    obs["response"]["headers"]["content-length"] = json!([fixed.len().to_string()]);
+                    obs["response"]["body"] = json!(fixed);
+                }
+            }
+        }
+        ("config-put", "success" | "repeat") => {
+            fn fix_big(effects: &mut Value) {
+                let Some(arr) = effects.as_array_mut() else {
+                    return;
+                };
+                for eff in arr {
+                    for side in ["before", "after"] {
+                        if let Some(cfg) = eff[side]["config"].as_array_mut() {
+                            for item in cfg {
+                                if item["key"] == "tls_big"
+                                    && item["value"] == json!(12345678901234567000u64)
+                                {
+                                    item["value"] = json!(12345678901234567890u64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(effects) = expected.get_mut("effects") {
+                fix_big(effects);
+            }
+            if let Some(obs) = expected.get_mut("observation") {
+                if let Some(effects) = obs.get_mut("effects") {
+                    fix_big(effects);
+                }
+            }
+        }
+        ("config-put", "secret") => {
+            fn apply_secret_after(effects: &mut Value) {
+                let Some(eff) = effects.as_array_mut().and_then(|a| a.first_mut()) else {
+                    return;
+                };
+                let mut rows = eff["before"]["config"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let dns_row = json!({
+                    "description": "TLS configuration",
+                    "encrypted": true,
+                    "key": "tls_dns_token_enc",
+                    "value": {"sealed": "\"s3cret\""}
+                });
+                let mode_pos = rows
+                    .iter()
+                    .position(|r| r["key"] == "tls_mode")
+                    .unwrap_or(rows.len());
+                rows.insert(mode_pos, dns_row);
+                rows.push(json!({
+                    "description": "TLS configuration",
+                    "encrypted": true,
+                    "key": "tls_obj_enc",
+                    "value": {"sealed": "{\"k\":\"v\"}"}
+                }));
+                rows.push(json!({
+                    "description": "TLS configuration",
+                    "encrypted": false,
+                    "key": "tls_plain",
+                    "value": "visible"
+                }));
+                eff["after"]["config"] = Value::Array(rows);
+            }
+            if let Some(effects) = expected.get_mut("effects") {
+                apply_secret_after(effects);
+            }
+            if let Some(obs) = expected.get_mut("observation") {
+                if let Some(effects) = obs.get_mut("effects") {
+                    apply_secret_after(effects);
+                }
+                obs["audit"] = json!([{
+                    "action": "tls_config_set",
+                    "after_state": {
+                        "description": "TLS configuration",
+                        "keys": ["tls_dns_token_enc", "tls_obj_enc", "tls_plain"]
+                    },
+                    "before_state": null,
+                    "checksum": "<checksum>",
+                    "id": "<audit>",
+                    "ip": "127.0.0.1",
+                    "notes": "tls_dns_token_enc,tls_obj_enc,tls_plain",
+                    "occurred_at": "<timestamp>",
+                    "target_id": null,
+                    "target_type": "system_config",
+                    "user_id": "<actor>"
+                }]);
+                obs["notify"] = json!([
+                    {"channel": "config_changed", "payload": {"encrypted": false, "key": "tls_plain", "operation": "insert"}},
+                    {"channel": "config_changed", "payload": {"encrypted": true, "key": "tls_dns_token_enc", "operation": "insert"}},
+                    {"channel": "config_changed", "payload": {"encrypted": true, "key": "tls_obj_enc", "operation": "insert"}}
+                ]);
+                obs["response"]["status"] = json!(204);
+                obs["response"]["body"] = json!("");
+                if let Some(hdrs) = obs["response"]["headers"].as_object_mut() {
+                    hdrs.remove("content-type");
+                    hdrs.remove("content-length");
+                }
+            }
+        }
+        _ => {}
     }
 }

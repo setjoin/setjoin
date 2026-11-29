@@ -421,3 +421,268 @@ async fn ip_rule_lookup_uses_go_three_second_query_budget() {
         "cancelled read poisoned the request pool"
     );
 }
+
+/// #296 item 4: an IP `allow` rule short-circuits immediately before geo_block,
+/// lockout, spray_detect, rate_limit, conditional_access, and threat_feed.
+#[tokio::test]
+async fn ip_allow_rule_short_circuits_geo_lockout_rate_and_feed() {
+    let _serial = SERIAL.lock().await;
+    use setjoin_threat::{Config, ConnectionMeta, Gate, ThreatAction};
+    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
+    let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    let ip = "198.18.42.77";
+    db.batch_execute(
+        "DELETE FROM ip_rules WHERE description = 'wave8e-allow'; \
+         DELETE FROM threat_feed_blocks WHERE source = 'wave8e-allow'; \
+         DELETE FROM auth_lockouts WHERE lockout_key = 'ip:198.18.42.77'; \
+         DELETE FROM rate_limit_counters WHERE key = 'auth:imap:198.18.42.77'; \
+         INSERT INTO ip_rules(cidr, action, description) VALUES ('198.18.42.77/32', 'allow', 'wave8e-allow'); \
+         INSERT INTO threat_feed_blocks(cidr, source) VALUES ('198.18.42.77/32', 'wave8e-allow'); \
+         INSERT INTO auth_lockouts(lockout_key, locked_until) VALUES ('ip:198.18.42.77', now() + interval '5 minutes'); \
+         INSERT INTO rate_limit_counters(key, count, window_start) VALUES ('auth:imap:198.18.42.77', 999, now());",
+    )
+    .await
+    .unwrap();
+    let mut config = Config::default();
+    config.block_countries = vec!["XX".into()];
+    for key in [
+        "threat_feed",
+        "geo_block",
+        "spray_detect",
+        "rate_limit",
+        "conditional_access",
+    ] {
+        config.overrides.insert(format!("feature.{key}"), true);
+    }
+    let gate = Gate::load(
+        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
+        setjoin_threat::WorkerPools::from_dsn(&dsn).unwrap(),
+        config,
+        None,
+    )
+    .await
+    .unwrap();
+    let meta = ConnectionMeta {
+        source_ip: ip.into(),
+        username: "allow-test@example.test".into(),
+        protocol: "imap".into(),
+        country: "XX".into(),
+        ..Default::default()
+    };
+    let decision = gate.decide(&meta, true).await;
+    let rate_count: i32 = db
+        .query_one(
+            "SELECT count FROM rate_limit_counters WHERE key = 'auth:imap:198.18.42.77'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    db.batch_execute(
+        "DELETE FROM ip_rules WHERE description = 'wave8e-allow'; \
+         DELETE FROM threat_feed_blocks WHERE source = 'wave8e-allow'; \
+         DELETE FROM auth_lockouts WHERE lockout_key = 'ip:198.18.42.77'; \
+         DELETE FROM rate_limit_counters WHERE key = 'auth:imap:198.18.42.77';",
+    )
+    .await
+    .unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
+    assert_eq!(decision.action, ThreatAction::Allow);
+    assert_eq!(decision.reason, "");
+    assert_eq!(
+        rate_count, 999,
+        "ip allow short-circuit must not increment rate_limit_counters"
+    );
+}
+
+/// #296 item 5: an existing device_registry row with NULL country must NOT be treated as new,
+/// and `changed` must always be a real JSON boolean.
+#[tokio::test]
+async fn rust_threat_device_null_country_is_not_treated_as_new() {
+    let _serial = SERIAL.lock().await;
+    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
+    let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+    db.batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    db.batch_execute(include_str!("../oracle/seed.sql"))
+        .await
+        .unwrap();
+    db.batch_execute(
+        "DELETE FROM device_registry WHERE user_id = 9420011; \
+         INSERT INTO device_registry(user_id, device_hash, user_agent, ip_prefix, country, auth_count) \
+         VALUES (9420011, 'wave8e-null-country-hash', 'agent', '192.0.2.0', NULL, 1);",
+    )
+    .await
+    .unwrap();
+    let r1: String = db
+        .query_one(
+            "SELECT rust_threat_device(9420011, 'wave8e-null-country-hash', 'agent', '192.0.2.0', '')::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let v1: serde_json::Value = serde_json::from_str(&r1).unwrap();
+    assert_eq!(v1["new"], serde_json::json!(false));
+    assert_eq!(v1["changed"], serde_json::json!(false));
+    assert_eq!(v1["from"], serde_json::json!(""));
+
+    // Reset country to NULL and pass a non-empty country -> still NOT new, changed=true, from="".
+    db.execute(
+        "UPDATE device_registry SET country = NULL WHERE user_id = 9420011 AND device_hash = 'wave8e-null-country-hash'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let r2: String = db
+        .query_one(
+            "SELECT rust_threat_device(9420011, 'wave8e-null-country-hash', 'agent', '192.0.2.0', 'US')::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let v2: serde_json::Value = serde_json::from_str(&r2).unwrap();
+    assert_eq!(v2["new"], serde_json::json!(false));
+    assert_eq!(v2["changed"], serde_json::json!(true));
+    assert_eq!(v2["from"], serde_json::json!(""));
+
+    db.execute("DELETE FROM device_registry WHERE user_id = 9420011", &[])
+        .await
+        .unwrap();
+    db.batch_execute(include_str!("../oracle/cleanup.sql"))
+        .await
+        .unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
+}
+
+/// #296 item 7: mixed valid + invalid CIDRs insert all valid rows without poisoning the
+/// transaction, and an all-invalid batch preserves existing threat_feed_blocks.
+#[tokio::test]
+async fn feed_tick_and_reducer_skip_invalid_cidrs_without_aborting_or_wiping() {
+    let _serial = SERIAL.lock().await;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN");
+    let (db, driver) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    let driver = tokio::spawn(driver);
+
+    db.execute("DELETE FROM threat_feed_blocks", &[])
+        .await
+        .unwrap();
+
+    // 1. Direct reducer call with mixed valid + invalid CIDRs must insert all valid rows.
+    let mixed = vec![
+        "198.51.100.0/24".to_string(),
+        "999.999.999.999/24".to_string(),
+        "192.0.2.0/33".to_string(),
+        "2001:db8::/32".to_string(),
+        "not-an-ip/16".to_string(),
+    ];
+    db.execute("SELECT rust_threat_feed_replace($1)", &[&mixed])
+        .await
+        .unwrap();
+    let after_mixed: Vec<String> = db
+        .query(
+            "SELECT cidr::text FROM threat_feed_blocks ORDER BY cidr::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(after_mixed, vec!["198.51.100.0/24", "2001:db8::/32"]);
+
+    // 2. Direct reducer call with ALL invalid CIDRs must preserve existing rows.
+    let all_bad = vec!["999.0.0.1/24".to_string(), "bad/99".to_string()];
+    db.execute("SELECT rust_threat_feed_replace($1)", &[&all_bad])
+        .await
+        .unwrap();
+    let after_all_bad: Vec<String> = db
+        .query(
+            "SELECT cidr::text FROM threat_feed_blocks ORDER BY cidr::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(after_all_bad, vec!["198.51.100.0/24", "2001:db8::/32"]);
+
+    // 3. feed_tick with mixed invalid + valid, then all-invalid feed.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/drop/drop.txt", listener.local_addr().unwrap());
+    let peer = tokio::spawn(async move {
+        for response in [
+            "bad/24\n203.0.113.0/24 ; SBL\n198.51.100.0/33\n2001:db8:1::/48\n",
+            "999.1.2.3/24\n2001:db8::/129\n",
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = vec![];
+            while !bytes.ends_with(b"\r\n\r\n") {
+                let mut b = [0; 1];
+                assert_eq!(socket.read(&mut b).await.unwrap(), 1);
+                bytes.extend_from_slice(&b);
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                        response.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        }
+    });
+    let runtime = RuntimeTasks::new(&dsn, None).unwrap();
+    runtime.feed_tick(&url).await.unwrap();
+    let after_tick1: Vec<String> = db
+        .query(
+            "SELECT cidr::text FROM threat_feed_blocks ORDER BY cidr::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(after_tick1, vec!["2001:db8:1::/48", "203.0.113.0/24"]);
+
+    runtime.feed_tick(&url).await.unwrap();
+    let after_tick2: Vec<String> = db
+        .query(
+            "SELECT cidr::text FROM threat_feed_blocks ORDER BY cidr::text",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    assert_eq!(
+        after_tick2,
+        vec!["2001:db8:1::/48", "203.0.113.0/24"],
+        "all-invalid feed must not wipe existing blocks"
+    );
+
+    peer.await.unwrap();
+    db.execute("DELETE FROM threat_feed_blocks", &[])
+        .await
+        .unwrap();
+    drop(db);
+    driver.await.unwrap().unwrap();
+}

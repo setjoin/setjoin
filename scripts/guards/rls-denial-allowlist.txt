@@ -344,3 +344,6 @@ search_leader_leases	COVERED	V299__search_ediscovery_purge_ha.pg	search_leader_l
 
 # ── V304 Rule templates & visibility overrides (#267). ───────────────────────
 rule_template_visibility	COVERED	rules_wave4c.pg	setjoin_app user cannot see another user visibility row	V304 (#267): user-scoped FORCE RLS (user_id IS NULL OR user_id = app.current_user_id for setjoin_app SELECT, admin-role-gated writes); SET LOCAL ROLE setjoin_app proves a non-admin user sees only global + own overrides and 0 foreign user rows.
+
+# ── V306 TLS-RPT daily session aggregates (#244). ────────────────────────────
+tls_rpt_sessions	COVERED	V306__tls_rpt_sessions.pg	setjoin_app direct SELECT on tls_rpt_sessions is denied	V306 (#244): worker-only system_only table with ENABLE+FORCE RLS, zero policies, and REVOKE ALL FROM PUBLIC/setjoin_app; SET LOCAL ROLE setjoin_app SELECT/INSERT raise 42501 while setjoin_worker CRUD succeeds.

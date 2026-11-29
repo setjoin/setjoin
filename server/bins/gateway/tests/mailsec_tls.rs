@@ -166,18 +166,27 @@ fault!(
 async fn status_strict_certificate_cases() -> Result<(), common::BoxError> {
     let mut errors = Vec::new();
     for c in mailsec_oracle::certificates::cases() {
-        if let Err(error) = mailsec_oracle::run("tls", "status", &format!("cert-strict-{}", c.name), None).await {
+        if let Err(error) =
+            mailsec_oracle::run("tls", "status", &format!("cert-strict-{}", c.name), None).await
+        {
             errors.push(format!("{}: {error}", c.name));
         }
     }
-    if !errors.is_empty() { return Err(errors.join("\n").into()); }
+    if !errors.is_empty() {
+        return Err(errors.join("\n").into());
+    }
     Ok(())
 }
 
 // Separately selectable when recording newly added boundary fixtures.
 #[tokio::test]
 async fn status_oid_boundary() -> Result<(), common::BoxError> {
-    for name in ["oversized-oid-extension", "valid-long-oid", "valid-p224", "invalid-p224"] {
+    for name in [
+        "oversized-oid-extension",
+        "valid-long-oid",
+        "valid-p224",
+        "invalid-p224",
+    ] {
         mailsec_oracle::run("tls", "status", &format!("cert-strict-{name}"), None).await?;
     }
     Ok(())
@@ -188,5 +197,237 @@ async fn status_policy_oid() -> Result<(), common::BoxError> {
     for name in ["valid-wide-policy", "nonminimal-policy-oid"] {
         mailsec_oracle::run("tls", "status", &format!("cert-strict-{name}"), None).await?;
     }
+    Ok(())
+}
+
+/// #244: writing a `tls_*_enc` secret without a configured codec fails closed with 500
+/// and leaves `system_config` unchanged.
+#[tokio::test]
+async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        admin_identity_v2::SourceSecrets, mail_security::MailSecurityRoute, Config, Gateway,
+        RouteTable, TrustedProxies,
+    };
+    use setjoin_pg::ScopedExecutor;
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("mailsec-tls-no-codec") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "mailsec-tls-nocodec").await?;
+    let role = format!("mailsec-tls-nocodec-role-{}", a.user);
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &vec!["security.write"]],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&a.user, &role],
+        )
+        .await?;
+
+    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let route = MailSecurityRoute::new(
+        exec,
+        worker,
+        Arc::new(common::recovery_keys()),
+        "mailserver".into(),
+    )
+    .with_secrets(SourceSecrets::new(|_| None));
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(route),
+    )?
+    .with_inventory(include_str!("../route-inventory.json"))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+
+    let resp = common::send(
+        address,
+        Request::builder()
+            .method("PUT")
+            .uri("/api/admin/tls/config")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "application/json")
+            .header(
+                "authorization",
+                format!("Bearer {}", mailsec_oracle::admin_token(a.user)),
+            )
+            .body(common::full(r#"{"tls_wave8e_missing_codec_enc":"secret"}"#))?,
+    )
+    .await;
+    let status = resp.status().as_u16();
+    server.abort();
+
+    let stored: i64 = owner
+        .query_one(
+            "SELECT COUNT(*) FROM system_config WHERE key = 'tls_wave8e_missing_codec_enc'",
+            &[],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id = $1",
+            &[&a.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name = $1", &[&role])
+        .await?;
+    fixture::remove(&owner, &a).await?;
+
+    assert_eq!(status, 500, "missing codec must fail closed with 500");
+    assert_eq!(stored, 0, "failed secret write must not store config row");
+    Ok(())
+}
+
+/// #244: `POST /admin/tls/import-cert` creates files with `0o600` directly and returns `500`
+/// when `import_audit` rolls back (instead of falling through to `200`).
+#[tokio::test]
+async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
+) -> Result<(), common::BoxError> {
+    use hyper::Request;
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{
+        mail_security::MailSecurityRoute, Config, Gateway, RouteTable, TrustedProxies,
+    };
+    use setjoin_pg::ScopedExecutor;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    const CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBvTCCAWOgAwIBAgIUeTsVydbKk2JhFxxWUH2SpAhMa9kwCgYIKoZIzj0EAwIw\nMzEXMBUGA1UECgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUu\ndGVzdDAgFw0yNjExMDMxMjU4MzBaGA8yMDk1MDQxNTEyNTgzMFowMzEXMBUGA1UE\nCgwOU2V0am9pbiBPcmFjbGUxGDAWBgNVBAMMD3Rscy1vcmFjbGUudGVzdDBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABFme8wfeFa3l6j63tPkbzV70HdtDxb1KVfhg\nQJYT8wRJB5xrpb8Gp9WJ3ivSJUKecfUrx/t5ABoLihU6g5a01xqjUzBRMB0GA1Ud\nDgQWBBRLDw9lvjbFwf8EVrrNPbuqx0F4hTAfBgNVHSMEGDAWgBRLDw9lvjbFwf8E\nVrrNPbuqx0F4hTAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIBGi\nSxI25ek6TMsn9qbHXjo6zsaEggo4Trl2UcNxx4obAiEA7D/adTkpQAambjZr/GEv\n3szZWVRFwOqP6f4Iq3S89i8=\n-----END CERTIFICATE-----";
+    const KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgC2pGDY0ZIGMQWFHg\nLCe8vS59NebOjL0n69B7ThNghzuhRANCAARZnvMH3hWt5eo+t7T5G81e9B3bQ8W9\nSlX4YECWE/MESQeca6W/BqfVid4r0iVCnnH1K8f7eQAaC4oVOoOWtNca\n-----END PRIVATE KEY-----";
+
+    let Some(db) = Db::for_case("mailsec-tls-import-rollback") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "mailsec-tls-rollback").await?;
+    let role = format!("mailsec-tls-rollback-role-{}", a.user);
+    owner
+        .execute(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,$2,NULL)",
+            &[&role, &vec!["security.write"]],
+        )
+        .await?;
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by,eligible) \
+             SELECT $1,id,$1,false FROM admin_role_groups WHERE name=$2",
+            &[&a.user, &role],
+        )
+        .await?;
+    let dir = std::env::temp_dir().join(format!("wave8e-tls-import-{}", a.user));
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema = format!("wave8e_tls_audit_fail_{}", a.user);
+    owner
+        .batch_execute(&format!(
+            "CREATE SCHEMA {schema}; \
+             CREATE FUNCTION {schema}.fail() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'forced audit failure'; END $$; \
+             CREATE TRIGGER {schema}_trg BEFORE INSERT ON admin_audit_log \
+             FOR EACH ROW EXECUTE FUNCTION {schema}.fail();"
+        ))
+        .await?;
+
+    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let route = MailSecurityRoute::new(
+        exec,
+        worker,
+        Arc::new(common::recovery_keys()),
+        "mailserver".into(),
+    )
+    .with_import_dir(Some(dir.display().to_string()));
+    let gateway = Gateway::new(
+        Config {
+            upstream: None,
+            trusted_proxies: TrustedProxies::parse("")?,
+            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(route),
+    )?
+    .with_inventory(include_str!("../route-inventory.json"))?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(gateway.serve(listener));
+
+    let body = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"cert\"; filename=\"c.pem\"\r\n\r\n{CERT}\r\n\
+         --B\r\nContent-Disposition: form-data; name=\"key\"; filename=\"k.pem\"\r\n\r\n{KEY}\r\n--B--\r\n"
+    );
+    let resp = common::send(
+        address,
+        Request::builder()
+            .method("POST")
+            .uri("/api/admin/tls/import-cert")
+            .header("host", "mail.test")
+            .header("origin", "http://mail.test")
+            .header("content-type", "multipart/form-data; boundary=B")
+            .header(
+                "authorization",
+                format!("Bearer {}", mailsec_oracle::admin_token(a.user)),
+            )
+            .body(common::full(body))?,
+    )
+    .await;
+    let status = resp.status().as_u16();
+    server.abort();
+
+    let cert_mode = std::fs::metadata(dir.join("custom.cert.pem"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let key_mode = std::fs::metadata(dir.join("custom.key.pem"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    owner
+        .batch_execute(&format!(
+            "DROP TRIGGER IF EXISTS {schema}_trg ON admin_audit_log; \
+             DROP SCHEMA IF EXISTS {schema} CASCADE;"
+        ))
+        .await?;
+    owner
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE user_id = $1",
+            &[&a.user],
+        )
+        .await?;
+    owner
+        .execute("DELETE FROM admin_role_groups WHERE name = $1", &[&role])
+        .await?;
+    fixture::remove(&owner, &a).await?;
+
+    assert_eq!(status, 500, "import_audit rollback must return 500");
+    assert_eq!(cert_mode, 0o600, "cert file must have mode 0o600");
+    assert_eq!(key_mode, 0o600, "key file must have mode 0o600");
     Ok(())
 }

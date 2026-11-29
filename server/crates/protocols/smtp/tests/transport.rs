@@ -427,7 +427,10 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
         .await
         .unwrap();
     owner
-        .execute("DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'", &[])
+        .execute(
+            "DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'",
+            &[],
+        )
         .await
         .unwrap();
     owner
@@ -491,7 +494,9 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
                     let cmd = line.trim_end_matches(['\r', '\n']).to_owned();
                     line.clear();
                     if cmd.starts_with("EHLO ") {
-                        let _ = io.write_all(b"250-mx1.wildcard.test\r\n250 PIPELINING\r\n").await;
+                        let _ = io
+                            .write_all(b"250-mx1.wildcard.test\r\n250 PIPELINING\r\n")
+                            .await;
                     } else if cmd == "DATA" {
                         let _ = io.write_all(b"354 go\r\n").await;
                         let mut part = Vec::new();
@@ -614,7 +619,10 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
     );
 
     owner
-        .execute("DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'", &[])
+        .execute(
+            "DELETE FROM mta_sts_policies WHERE domain = 'wildcard.test'",
+            &[],
+        )
         .await
         .unwrap();
     owner
@@ -653,7 +661,10 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
         .await
         .unwrap();
     owner
-        .execute("DELETE FROM mta_sts_policies WHERE domain = 'strict.test'", &[])
+        .execute(
+            "DELETE FROM mta_sts_policies WHERE domain = 'strict.test'",
+            &[],
+        )
         .await
         .unwrap();
     owner
@@ -752,7 +763,10 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
     worker.tick().await.unwrap();
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 1);
     let err1: String = owner
-        .query_one("SELECT last_error FROM outbound_queue WHERE id=9350011", &[])
+        .query_one(
+            "SELECT last_error FROM outbound_queue WHERE id=9350011",
+            &[],
+        )
         .await
         .unwrap()
         .get(0);
@@ -772,7 +786,10 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
     worker.tick().await.unwrap();
     assert_eq!(fetch.calls.load(Ordering::SeqCst), 2);
     let err2: String = owner
-        .query_one("SELECT last_error FROM outbound_queue WHERE id=9350012", &[])
+        .query_one(
+            "SELECT last_error FROM outbound_queue WHERE id=9350012",
+            &[],
+        )
         .await
         .unwrap()
         .get(0);
@@ -804,10 +821,16 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
         .await
         .unwrap()
         .get(0);
-    assert_eq!(persisted, 0, "mode: none must delete persisted mta_sts_policies row");
+    assert_eq!(
+        persisted, 0,
+        "mode: none must delete persisted mta_sts_policies row"
+    );
 
     owner
-        .execute("DELETE FROM mta_sts_policies WHERE domain = 'strict.test'", &[])
+        .execute(
+            "DELETE FROM mta_sts_policies WHERE domain = 'strict.test'",
+            &[],
+        )
         .await
         .unwrap();
     owner
@@ -822,7 +845,9 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
 async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     use futures_util::future::BoxFuture;
     use setjoin_pg::workers::WorkerDatabase;
-    use setjoin_smtp::outbound::{transport::TransportSecurity, Network, OutboundWorker, RawSource};
+    use setjoin_smtp::outbound::{
+        transport::TransportSecurity, Network, OutboundWorker, RawSource,
+    };
     use std::sync::Arc;
     use tokio::{
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -843,16 +868,7 @@ async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
         .await
         .unwrap();
     owner
-        .batch_execute(
-            "CREATE TABLE IF NOT EXISTS tls_rpt_sessions (\
-                id BIGSERIAL PRIMARY KEY, policy_domain TEXT NOT NULL, policy_type TEXT NOT NULL DEFAULT 'sts',\
-                mx_host TEXT NOT NULL, mx_ip TEXT, result TEXT NOT NULL, failure_reason TEXT,\
-                session_count INT NOT NULL DEFAULT 1, report_uri TEXT, report_date DATE NOT NULL,\
-                created_at TIMESTAMPTZ NOT NULL DEFAULT now());\
-             CREATE UNIQUE INDEX IF NOT EXISTS tls_rpt_sessions_uniq_idx \
-                ON tls_rpt_sessions(policy_domain, mx_host, mx_ip, result, report_date);\
-             DELETE FROM tls_rpt_sessions;",
-        )
+        .batch_execute("DELETE FROM tls_rpt_sessions;")
         .await
         .unwrap();
     owner
@@ -977,7 +993,7 @@ async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     assert_eq!(rows[0].get::<_, String>(1), "");
 
     owner
-        .batch_execute("DROP TABLE IF EXISTS tls_rpt_sessions")
+        .batch_execute("DELETE FROM tls_rpt_sessions")
         .await
         .unwrap();
     owner
