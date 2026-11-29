@@ -265,7 +265,25 @@ async fn replay(corpus: &str) {
                         "V303 (#224) expected persisted threat/rate_limit/conditional_access auth_event_log row for {name}"
                     );
                 }
-                assert_eq!(&serde_json::Value::Array(filtered), want, "effects.{key} of {name}");
+                // #224 + #393: shared setjoin_authz::basic::verify_with_dummy skips writing a
+                // spurious login_failed/app_password row when falling through to account password.
+                let expected_filtered: Vec<serde_json::Value> = want
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|row| {
+                        !(row.get("event").and_then(|v| v.as_str()) == Some("login_failed")
+                            && row.get("provider").and_then(|v| v.as_str()) == Some("app_password")
+                            && row.get("user_id").is_some_and(|v| v.is_null())
+                            && row.get("ip").is_some_and(|v| v.is_null()))
+                    })
+                    .collect();
+                assert_eq!(
+                    serde_json::Value::Array(filtered),
+                    serde_json::Value::Array(expected_filtered),
+                    "effects.{key} of {name}"
+                );
             } else {
                 assert_eq!(&got[key], want, "effects.{key} of {name}");
             }

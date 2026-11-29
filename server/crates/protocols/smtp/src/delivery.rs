@@ -295,7 +295,14 @@ impl Delivery {
                     Ok(false) | Err(_) => true,
                 };
                 if needs_reput {
-                    blobs.put(&p.raw_ref, &p.data).await?;
+                    // #303 item 2: the DB transaction already committed; log a re-PUT error
+                    // instead of returning 451 and triggering duplicate retry delivery.
+                    if let Err(err) = blobs.put(&p.raw_ref, &p.data).await {
+                        eprintln!(
+                            "setjoin-smtp: post-commit blob re-PUT failed for {} (tx already committed): {err}",
+                            p.raw_ref
+                        );
+                    }
                 }
             }
             if item.delivered_id.is_some() && !item.enrolled {
