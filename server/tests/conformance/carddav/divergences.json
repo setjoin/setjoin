@@ -1,7 +1,7 @@
 [
   {
     "baseline": "goldens/gal-query-hidden-manager.json",
-    "sha256": "8dab28b9ac3c18838b6d07cd2299f60480517415ff6168ab3501fd4e44c6f2c3",
+    "sha256": "3362cbfe4bbc465f4371c60591a2e19624e23a4d4391b2b7568831831625549d",
     "expectation": "security/gal-query-hidden-manager.json",
     "reason": "owner-approved security fix 2026-11-05 (#427/#512: the GAL shows a manager's name only when the manager is visible to the caller); post-Go fix 2026-11-28 (#304: mounted /carddav/gal/ hrefs)",
     "issue": "#427",
@@ -22,7 +22,7 @@
   },
   {
     "baseline": "goldens/get-success.json",
-    "sha256": "7134ec48770b129498c0c1b510f98fd194fafde85ce2ea2f4a08242f069913ef",
+    "sha256": "45d1f59f380864f1e917c1aca8d0fe451b187c48d70128768e7eda99c59162cf",
     "expectation": "security/get-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: vCard export emits single ROLE and NOTE lines without duplicates)",
     "issue": "#304",
@@ -32,7 +32,7 @@
   },
   {
     "baseline": "goldens/get-fold.json",
-    "sha256": "58d8cbdb46bbba16d93a3b7224222a0739339d20753db44ace33682e1d8059f9",
+    "sha256": "d1037ab2c0e264c22ceac1191adbd34d126a597de4f5cabd6f108e80bde07afa",
     "expectation": "security/get-fold.json",
     "reason": "post-Go fix 2026-11-28 (#304: vCard export emits single ROLE and NOTE lines without duplicates)",
     "issue": "#304",
@@ -62,7 +62,7 @@
   },
   {
     "baseline": "goldens/propfind-members.json",
-    "sha256": "fcfe70a7d8a8a93b21a67d332454b4d1270b6aa021ebeb0193667b3b290c1ddf",
+    "sha256": "5ba44452404d024923a62a7508b166d4f6e51417e5a7501ed1795e90ed4fd1a5",
     "expectation": "security/propfind-members.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs, resourcetype markers, valid supported-report-set XML, and single ROLE/NOTE)",
     "issue": "#304",
@@ -102,7 +102,7 @@
   },
   {
     "baseline": "goldens/propfind-resource.json",
-    "sha256": "92440902d22759f8929a5e35dc49ac92d5dbc65e7667063ce50732cde0bc600d",
+    "sha256": "7127c3ff21ef08585f35d75c19ba26f83ed5ef4f98d40d9278ea5b10c5788206",
     "expectation": "security/propfind-resource.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs, empty resourcetype in 200 OK, and single ROLE/NOTE)",
     "issue": "#304",
@@ -112,7 +112,7 @@
   },
   {
     "baseline": "goldens/query-success.json",
-    "sha256": "d4c6da7e712b1f4b0f9c1f77bce3311cad08b95d48fc91ae85ab53c68e51487d",
+    "sha256": "d112e8170fb661053d67766da864df6737cb3e4d219a78a43861868a9a8db85e",
     "expectation": "security/query-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-query emits mounted /carddav/ hrefs and single ROLE/NOTE)",
     "issue": "#304",
@@ -122,7 +122,7 @@
   },
   {
     "baseline": "goldens/query-filter.json",
-    "sha256": "043b220614b20a221d452ad5bb3c5895b3706fb7a40383481334d6a19f80dd61",
+    "sha256": "53b6292535ec490207eb89595cf5761aeae29efd1c01c094027ac4bf97c17e37",
     "expectation": "security/query-filter.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-query emits mounted /carddav/ hrefs and single ROLE/NOTE)",
     "issue": "#304",
@@ -132,7 +132,7 @@
   },
   {
     "baseline": "goldens/multiget-success.json",
-    "sha256": "7c5029178afe471e75c551b1c12eab545677e6228409d7cbb65c4fad0d9d81ab",
+    "sha256": "cafc47e9bb3d409f4ed1e98cfd8e52d3e1aa10f4ceacfec2fc8592e673b5ba7c",
     "expectation": "security/multiget-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-multiget emits mounted /carddav/ hrefs and single ROLE/NOTE)",
     "issue": "#304",
@@ -142,7 +142,7 @@
   },
   {
     "baseline": "goldens/multiget-uid-collision.json",
-    "sha256": "751bc1c16c1a260f2809ae22293ac4c7f21167a3af18d91d5925ab5841f9b320",
+    "sha256": "ff3645337a1940d9a542e817e097a32f1fb29a6e7713bee4c0b40e9d1f4f4cef",
     "expectation": "security/multiget-uid-collision.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-multiget enforces href collection match and refuses cross-book UID collision)",
     "issue": "#304",
@@ -322,7 +322,7 @@
   },
   {
     "baseline": "goldens/gal-propfind-success.json",
-    "sha256": "a57516349591fbd8a41eefa3b020a030d7b6e9cd59bb039960c1abeee5de98a1",
+    "sha256": "063b4c89d6ec472c30c2232d7c09586e852fab18909983556d084d8472a40fca",
     "expectation": "security/gal-propfind-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs and RFC 4918/6352 resourcetype markers)",
     "issue": "#304",
@@ -342,7 +342,7 @@
   },
   {
     "baseline": "goldens/gal-propfind-properties.json",
-    "sha256": "97d009db8c1f85cd84cc1610feb29d3d534978aa145ec309bdd87b1bc4773da2",
+    "sha256": "d39604ee9a18ddf41681bf33ca1ab0a6db437db94e56903d394b357ef13f7a54",
     "expectation": "security/gal-propfind-properties.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs, resourcetype markers, and valid supported-report-set XML)",
     "issue": "#304",
@@ -352,7 +352,7 @@
   },
   {
     "baseline": "goldens/gal-propfind-repeat.json",
-    "sha256": "1ac5ece385969d2b3f6ce2f37c246e65ed763e3846a0339266242bb9503a29a0",
+    "sha256": "df878060894a17ee772c02d584da65321a0d7958497c59218ab3fb1e9c1d3eff",
     "expectation": "security/gal-propfind-repeat.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs and RFC 4918/6352 resourcetype markers)",
     "issue": "#304",
@@ -362,7 +362,7 @@
   },
   {
     "baseline": "goldens/gal-query-success.json",
-    "sha256": "bcca6bad4ddf6325c8b1c88d68477aabd9dc59b9a2946f8391644d0d61c1f125",
+    "sha256": "8b0adeec49489d812c6ec118d6c4ca9a4b5776bf5c590577837a50ea39d41df0",
     "expectation": "security/gal-query-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -372,7 +372,7 @@
   },
   {
     "baseline": "goldens/gal-query-alias-filter.json",
-    "sha256": "a5af9b79f750082604c9c34abaf1774a84c01e6a3eecda1538522225acb855d1",
+    "sha256": "dc60cd35730228ada415700f56577a7ccc0df5e782545ce848f7a220999d06d2",
     "expectation": "security/gal-query-alias-filter.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -382,7 +382,7 @@
   },
   {
     "baseline": "goldens/gal-query-guest.json",
-    "sha256": "7774b26cad0bac09189128270afd26fe99056762ab264face65cf089281c950f",
+    "sha256": "512d49417fc23a6259c2f099e231314c188aef8a631bfd5456255a715b40a5a3",
     "expectation": "security/gal-query-guest.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -392,7 +392,7 @@
   },
   {
     "baseline": "goldens/gal-query-repeat.json",
-    "sha256": "69700514a003c15ea7991d591c76f72f57293fce936206197486d1be92e9bf0d",
+    "sha256": "515a3ffb56f86a645a5105a2d721fbe4001df4532496d3f22af1df13d6d7f8ff",
     "expectation": "security/gal-query-repeat.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -402,7 +402,7 @@
   },
   {
     "baseline": "goldens/gal-multiget-success.json",
-    "sha256": "440f4c908c27b7e2031204172c5f0bc688ea8b282b472a9bb2ab77b3de95e985",
+    "sha256": "a77d22ac768ad3264afdceb34bae19b4c2e1a6158594331db9ebb9f4b930d5dd",
     "expectation": "security/gal-multiget-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-multiget emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -412,7 +412,7 @@
   },
   {
     "baseline": "goldens/gal-multiget-repeat.json",
-    "sha256": "fed58d0b859f3a09805b03e9fd036284c0b1095945ae71c30742cba1a5d8993d",
+    "sha256": "7ad86521f219b20094bc2b6d36ac22fead02f0f4893510efb39f240e918a245c",
     "expectation": "security/gal-multiget-repeat.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-multiget emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -422,7 +422,7 @@
   },
   {
     "baseline": "goldens/gal-sync-success.json",
-    "sha256": "cff187f1f859e032a505d8629f74aefdbff80b6c099faed9e807cd037c830c84",
+    "sha256": "468b33670ad96f78d72292a0fe856bb8ffcff3a13f3e42761a0bc875d8ac2a5b",
     "expectation": "security/gal-sync-success.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -432,7 +432,7 @@
   },
   {
     "baseline": "goldens/gal-sync-cross-tenant.json",
-    "sha256": "094e7c3844a8c3a4b349079e77492b8cc8fd2fee28d45ffc68bb79e43adb6a5c",
+    "sha256": "386ec1e985dd8aef2f97a9bf58bdefbf3658810784b2ed09eb6b2d14d6fc3ea6",
     "expectation": "security/gal-sync-cross-tenant.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -442,7 +442,7 @@
   },
   {
     "baseline": "goldens/gal-sync-removed.json",
-    "sha256": "812a923e6d45a9fecde77d4a7d1400eb2e4ca786471c72c3105642fbc396e8b8",
+    "sha256": "2892b8e3f2cacc117661ec2b4da67f1dc5d31bef38788c0483c019dd8b9a239a",
     "expectation": "security/gal-sync-removed.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -452,7 +452,7 @@
   },
   {
     "baseline": "goldens/gal-sync-repeat.json",
-    "sha256": "704424e804d477dda24859b2653486ae7a938faa3d06c2681eb5ff2dd0bf7d48",
+    "sha256": "eafc55b97b9d971584b8aa73787f95ca6acfac0d9f7fa34a22c1485c831f3d6e",
     "expectation": "security/gal-sync-repeat.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
     "issue": "#304",
@@ -462,7 +462,7 @@
   },
   {
     "baseline": "goldens/gal-sync-future.json",
-    "sha256": "058ff058e24f791658a2fd4a6daae49e85705ea358272455dfbdd2d301166267",
+    "sha256": "c981eed2d0b4d01bca2e129fa9b8581fee4006d9b494b20f7041013e9738db94",
     "expectation": "security/gal-sync-future.json",
     "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection rejects future sync tokens with 403 valid-sync-token instead of 207)",
     "issue": "#304",
@@ -472,7 +472,7 @@
   },
   {
     "baseline": "goldens/vdirsyncer-sessions.json",
-    "sha256": "488cecd2d80389684dc439a64dad4eaaa0689a745351b218ab6f6d39b1f38e22",
+    "sha256": "d68646217a3a3d94d2936d194a867e2bee42852f88fef068ecd6fde57f6c8d80",
     "expectation": "security/vdirsyncer-sessions.json",
     "reason": "post-Go fix 2026-11-28 (#304: CardDAV emits mounted /carddav/ hrefs, RFC 4918/6352 resourcetype markers, canonical address code key, preserved FN, and single ROLE/NOTE)",
     "issue": "#304",

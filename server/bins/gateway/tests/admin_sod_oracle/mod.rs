@@ -132,7 +132,7 @@ fn mask(v: &mut Value, users: &[(i64, &str)]) {
         }
         Value::Array(xs) => xs.iter_mut().for_each(|x| mask(x, users)),
         Value::String(s) => {
-            if timestamp_like(s) && !s.starts_with("2026-10-01") && !s.starts_with("2031-") {
+            if timestamp_like(s) && !s.starts_with("2026-10-01") && !s.starts_with("2100-") {
                 *s = "<timestamp>".into();
             }
         }
@@ -153,7 +153,7 @@ fn masked(
 /// relative to now in whole minutes (an elapsed second never changes the ceiling).
 fn when(column: &str) -> String {
     format!(
-        "CASE WHEN {c} IS NULL THEN NULL WHEN {c} > '2030-01-01' OR {c} < '2026-10-02' THEN to_char({c} AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') ELSE 'in '||ceil(extract(epoch from {c}-now())/60)||' min' END",
+        "CASE WHEN {c} IS NULL THEN NULL WHEN {c} > '2099-01-01' OR {c} < '2026-10-02' THEN to_char({c} AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') ELSE 'in '||ceil(extract(epoch from {c}-now())/60)||' min' END",
         c = column
     )
 }
@@ -293,8 +293,8 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             ALPHA,
             a.user,
             true,
-            Some("2031-01-01T00:00:00.5Z"),
-            Some("2031-06-01T00:00:00Z"),
+            Some("2100-01-01T00:00:00.5Z"),
+            Some("2100-06-01T00:00:00Z"),
         ),
         (BETA, a.user, false, None, None),
         (GAMMA, a.user, true, None, Some("2026-10-01T00:00:00Z")),

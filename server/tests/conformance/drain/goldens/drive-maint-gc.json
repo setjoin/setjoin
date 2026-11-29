@@ -7,7 +7,7 @@
       "g|<gc-live>|rc=3|applied=-|ref=drive/g/<gc-live>",
       "g|<gc-dequeue>|rc=1|applied=-|ref=drive/g/<gc-dequeue>",
       "g|<gc-claimed>|rc=0|applied=-|ref=drive/g/<gc-claimed>",
-      "s9400002|<gc-retained>|rc=0|applied=2031-05-06T07:08:09.250000|ref=drive/s9400002/<gc-retained>"
+      "s9400002|<gc-retained>|rc=0|applied=2100-05-06T07:08:09.250000|ref=drive/s9400002/<gc-retained>"
     ],
     "claims": [
       "g|<gc-claimed>"
@@ -27,7 +27,7 @@
         {
           "body": {
             "mode": "COMPLIANCE",
-            "until": "2031-05-06T07:08:09.25Z"
+            "until": "2100-05-06T07:08:09.25Z"
           },
           "method": "PUT",
           "path": "/mailblobs/drive/s9400002/<gc-retained>",

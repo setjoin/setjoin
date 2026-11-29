@@ -192,7 +192,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "{\"userIds\":[<target>,<other>,<target>],\"expiresAt\":\"2031-01-01T00:00:00Z\",\"eligible\":true}",
+      "body": "{\"userIds\":[<target>,<other>,<target>],\"expiresAt\":\"2100-01-01T00:00:00Z\",\"eligible\":true}",
       "external_path": "/api/admin/roles/{id}/members:bulk",
       "method": "POST",
       "path": "/admin/roles/{id}/members:bulk"

@@ -26,7 +26,7 @@
             {
               "activated_until": null,
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"
@@ -121,7 +121,7 @@
             {
               "activated_until": null,
               "eligible": true,
-              "expires_at": "2031-06-01T00:00:00.000000Z",
+              "expires_at": "2100-06-01T00:00:00.000000Z",
               "granted_by": "<admin>",
               "role": 940001,
               "user_id": "<admin>"

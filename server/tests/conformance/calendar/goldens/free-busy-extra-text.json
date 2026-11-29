@@ -451,13 +451,13 @@
     ],
     "notify": [],
     "request": {
-      "body": "{\"user_ids\":[1],\"start\":\"2030-01-01T00:00:00Zjunk\",\"end\":\"2031-01-01T00:00:00Z\"}",
+      "body": "{\"user_ids\":[1],\"start\":\"2100-01-01T00:00:00Zjunk\",\"end\":\"2101-01-01T00:00:00Z\"}",
       "external_path": "/api/calendar/free-busy",
       "method": "POST",
       "path": "/calendar/free-busy"
     },
     "response": {
-      "body": "{\"error\":\"invalid start: parsing time \\\"2030-01-01T00:00:00Zjunk\\\": extra text: \\\"junk\\\"\"}\n",
+      "body": "{\"error\":\"invalid start: parsing time \\\"2100-01-01T00:00:00Zjunk\\\": extra text: \\\"junk\\\"\"}\n",
       "headers": {
         "cache-control": [
           "no-store"

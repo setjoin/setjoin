@@ -129,7 +129,7 @@
       "path": "/carddav/"
     },
     "response": {
-      "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\n  <sync-token>https://setjoin.invalid/ns/sync/gal/1925089446000000-2</sync-token>\n</multistatus>",
+      "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:carddav\">\n  <sync-token>https://setjoin.invalid/ns/sync/gal/4102542246000000-2</sync-token>\n</multistatus>",
       "headers": {
         "cache-control": [
           "no-store"

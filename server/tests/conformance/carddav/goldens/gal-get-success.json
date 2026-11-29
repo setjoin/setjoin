@@ -134,7 +134,7 @@
       "path": "/carddav/"
     },
     "response": {
-      "body": "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:setjoin-gal-u<user-b>\r\nFN:cal5-other\r\nN:Other;Bob;;;\r\nEMAIL;TYPE=INTERNET,WORK,PREF:cal5-other@oracle-bbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n bbbbb.test\r\nEMAIL;TYPE=INTERNET,WORK:alias@oracle-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.test\r\nTEL;TYPE=WORK:+15550101\r\nTITLE:Manager\r\nKIND:individual\r\nPRODID:-//Mailserver//CardDAV//EN\r\nREV:20310102T030406Z\r\nEND:VCARD\r\n",
+      "body": "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:setjoin-gal-u<user-b>\r\nFN:cal5-other\r\nN:Other;Bob;;;\r\nEMAIL;TYPE=INTERNET,WORK,PREF:cal5-other@oracle-bbbbbbbbbbbbbbbbbbbbbbbbbbb\r\n bbbbb.test\r\nEMAIL;TYPE=INTERNET,WORK:alias@oracle-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.test\r\nTEL;TYPE=WORK:+15550101\r\nTITLE:Manager\r\nKIND:individual\r\nPRODID:-//Mailserver//CardDAV//EN\r\nREV:21000102T030406Z\r\nEND:VCARD\r\n",
       "headers": {
         "cache-control": [
           "no-store"
@@ -155,7 +155,7 @@
           "<timestamp>"
         ],
         "etag": [
-          "\"u<user-b>-1925089446000000\""
+          "\"u<user-b>-4102542246000000\""
         ],
         "permissions-policy": [
           "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"

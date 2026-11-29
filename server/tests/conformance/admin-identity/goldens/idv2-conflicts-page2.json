@@ -13,7 +13,7 @@
       "query": "?filter=admin7&limit=1&cursor=<cursor>"
     },
     "response": {
-      "body": "{\"items\":[{\"createdAt\":\"2026-10-04T09:00:00Z\",\"evidenceClass\":\"soft\",\"expiresAt\":\"2031-01-01T00:00:00Z\",\"explanation\":\"admin7 soft name match\",\"generation\":\"3\",\"id\":\"95000000-0000-4000-8000-000000000002\",\"sourceKey\":\"admin7-alpha\",\"state\":\"deferred\"}],\"nextCursor\":\"<cursor {'binding':'<binding>','expires':'<expires>','id':'95000000-0000-4000-8000-000000000002','resource':'conflicts','time':'2026-10-04T09:00:00Z','v':1}>\"}",
+      "body": "{\"items\":[{\"createdAt\":\"2026-10-04T09:00:00Z\",\"evidenceClass\":\"soft\",\"expiresAt\":\"2100-01-01T00:00:00Z\",\"explanation\":\"admin7 soft name match\",\"generation\":\"3\",\"id\":\"95000000-0000-4000-8000-000000000002\",\"sourceKey\":\"admin7-alpha\",\"state\":\"deferred\"}],\"nextCursor\":\"<cursor {'binding':'<binding>','expires':'<expires>','id':'95000000-0000-4000-8000-000000000002','resource':'conflicts','time':'2026-10-04T09:00:00Z','v':1}>\"}",
       "headers": {
         "cache-control": [
           "no-store"

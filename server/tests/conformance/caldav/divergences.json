@@ -92,7 +92,7 @@
   },
   {
     "baseline": "goldens/put-recurrence-recurrence-parameters.json",
-    "sha256": "9929ab22adee8e527483fdff0ad4320dd40c53393f20ae0e50c39fc9a63cf0b5",
+    "sha256": "9d4ed32f114de9884ed2946558465c1e989ce0921a892b9539d1f23e2877ad4d",
     "expectation": "security/put-recurrence-recurrence-parameters.json",
     "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT returns the stored post-reconcile ETag)",
     "issue": "#302",
@@ -102,7 +102,7 @@
   },
   {
     "baseline": "goldens/put-recurrence-recurring.json",
-    "sha256": "68a1f9841f35858292aa4eac1f3b55e595ed1fbafa2cbcd73c730d882d259c36",
+    "sha256": "2e2a6cfe9f8b9c10824474bd4952387bd65fd53d71882432b2ec8c1c72d0bde0",
     "expectation": "security/put-recurrence-recurring.json",
     "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT returns the stored post-reconcile ETag)",
     "issue": "#302",
@@ -112,7 +112,7 @@
   },
   {
     "baseline": "goldens/put-create-repeat.json",
-    "sha256": "a95d2b2a839bb02c78df4eda2b311f3975df25402939a1d3af642f7343048265",
+    "sha256": "55e3656ff5066e45a4e58c83f0babf9bd3de85c8d24d713fd4878fd6bc5f228b",
     "expectation": "security/put-create-repeat.json",
     "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
     "issue": "#302",
@@ -122,7 +122,7 @@
   },
   {
     "baseline": "goldens/put-create-update.json",
-    "sha256": "7595812f4257a6c66d968bf425ce59cd6babae17ccac1d0822d48d5ad7084a48",
+    "sha256": "db69bef4648dd6475a5339a12b33017ecd9804034d81599547284fdd911c4ff8",
     "expectation": "security/put-create-update.json",
     "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
     "issue": "#302",
@@ -132,7 +132,7 @@
   },
   {
     "baseline": "goldens/python-client-sessions.json",
-    "sha256": "5ed9829823b25ba820e5a0225af5ea4ea266f8de573b1f1f5a2c3ae20cfe43c8",
+    "sha256": "d781baa516f46183f07cb3b3a3d5e372a6433bb9ae111562817cf8f607c97c4b",
     "expectation": "security/python-client-sessions.json",
     "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
     "issue": "#302",

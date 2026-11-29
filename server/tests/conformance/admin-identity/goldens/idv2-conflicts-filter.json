@@ -13,7 +13,7 @@
       "query": "?filter=composite"
     },
     "response": {
-      "body": "{\"items\":[{\"createdAt\":\"2026-10-04T09:00:00Z\",\"evidenceClass\":\"composite\",\"expiresAt\":\"2031-01-01T00:00:00Z\",\"explanation\":\"admin7 composite\",\"generation\":\"5\",\"id\":\"95000000-0000-4000-8000-000000000003\",\"sourceKey\":\"admin7-beta\",\"state\":\"pending\"}]}",
+      "body": "{\"items\":[{\"createdAt\":\"2026-10-04T09:00:00Z\",\"evidenceClass\":\"composite\",\"expiresAt\":\"2100-01-01T00:00:00Z\",\"explanation\":\"admin7 composite\",\"generation\":\"5\",\"id\":\"95000000-0000-4000-8000-000000000003\",\"sourceKey\":\"admin7-beta\",\"state\":\"pending\"}]}",
       "headers": {
         "cache-control": [
           "no-store"

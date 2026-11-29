@@ -393,13 +393,13 @@ fn spec(route: &str, label: &str, w: &World) -> Spec {
                     r#"{"user_ids":[1],"start":"2030-01-01T00:00:00Z","end":"2030-02-30T00:00:00Z"}"#,
                 ),
                 "extra-text" => same(
-                    r#"{"user_ids":[1],"start":"2030-01-01T00:00:00Zjunk","end":"2031-01-01T00:00:00Z"}"#,
+                    r#"{"user_ids":[1],"start":"2100-01-01T00:00:00Zjunk","end":"2101-01-01T00:00:00Z"}"#,
                 ),
                 "reversed" => same(
                     r#"{"user_ids":[1],"start":"2030-01-02T00:00:00Z","end":"2030-01-01T00:00:00Z"}"#,
                 ),
                 "window" => same(
-                    r#"{"user_ids":[1],"start":"2030-01-01T00:00:00Z","end":"2031-06-01T00:00:00Z"}"#,
+                    r#"{"user_ids":[1],"start":"2100-01-01T00:00:00Z","end":"2101-06-01T00:00:00Z"}"#,
                 ),
                 "type-error" => same(r#"{"user_ids":["a"]}"#),
                 "fractional-offset" => same(&format!(

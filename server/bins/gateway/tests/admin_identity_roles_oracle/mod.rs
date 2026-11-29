@@ -73,7 +73,7 @@ fn route(action: &str) -> (&'static str, &'static str) {
 }
 
 /// Postgres `timestamptz::text` values that differ per run become one token;
-/// fixed future instants (the 2031 request instants and the 2100 seeded role expiry) stay
+/// fixed future instants (the 2100 request instants and seeded role expiry) stay
 /// visible.
 fn scrub_timestamps(text: &str) -> String {
     let b = text.as_bytes();
@@ -87,7 +87,7 @@ fn scrub_timestamps(text: &str) -> String {
             && b[i + 10] == b' '
             && b[i + 13] == b':'
             && b[i + 16] == b':';
-        if shaped && !text[i..].starts_with("2031") && !text[i..].starts_with("2100") {
+        if shaped && !text[i..].starts_with("2100") {
             let mut j = i + 19;
             if b.get(j) == Some(&b'.') {
                 j += 1;
@@ -641,7 +641,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 "scoped-override" => json!({"userId":t.user,"domainOverride":t.domain}).to_string(),
                 "scoped-override-wrong" => json!({"userId":t.user,"domainOverride":b.domain}).to_string(),
                 "folded" => json!({"USERID":t.user,"ExpiresAt":""}).to_string() + " trailing",
-                "success" => json!({"userId":t.user,"expiresAt":"2031-01-01T00:00:00+02:00","eligible":true}).to_string(),
+                "success" => json!({"userId":t.user,"expiresAt":"2100-01-01T00:00:00+02:00","eligible":true}).to_string(),
                 _ => json!({"userId":t.user}).to_string(),
             },
             ("bulk-assign", l) => body = match l {
@@ -654,7 +654,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                 "scope-bad" => json!({"userIds":[t.user],"scopeType":"x"}).to_string(),
                 "scope-ou" => json!({"userIds":[t.user],"scopeType":"ou","scopeId":424244}).to_string(),
                 "folded" => format!("{{\"USERIDS\":[{}],\"Eligible\":null}} trailing", t.user),
-                _ => format!("{{\"userIds\":[{}],\"expiresAt\":\"2031-01-01T00:00:00Z\",\"eligible\":true}}", users(&[t.user, b.user, t.user])),
+                _ => format!("{{\"userIds\":[{}],\"expiresAt\":\"2100-01-01T00:00:00Z\",\"eligible\":true}}", users(&[t.user, b.user, t.user])),
             },
             ("bulk-revoke", l) => body = match l {
                 "bad-json" => "{".into(),

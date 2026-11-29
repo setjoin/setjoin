@@ -204,7 +204,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "{\"eligible\":true,\"expiresAt\":\"2031-01-01T00:00:00+02:00\",\"userId\":<target>}",
+      "body": "{\"eligible\":true,\"expiresAt\":\"2100-01-01T00:00:00+02:00\",\"userId\":<target>}",
       "external_path": "/api/admin/roles/{id}/members",
       "method": "POST",
       "path": "/admin/roles/{id}/members"

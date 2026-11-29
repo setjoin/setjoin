@@ -431,10 +431,10 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
     owner
         .execute(
             "INSERT INTO identity_match_candidates(id,source_id,external_subject,candidate_user_id,evidence_class,evidence_digest,redacted_explanation,status,generation,expires_at,created_at,decided_by,decided_at,decision_idempotency_key,decision_request_digest,decision_reason) VALUES \
-             ($1::text::uuid,$5,'admin7-ext-1',$7,'hard',decode(repeat('01',32),'hex'),'admin7 hard anchor <match>','pending',3,'2031-01-01T00:00:00Z','2026-10-04T08:00:00.5Z',NULL,NULL,NULL,NULL,NULL), \
-             ($2::text::uuid,$5,'admin7-ext-2',NULL,'soft',decode(repeat('02',32),'hex'),'admin7 soft name match','deferred',3,'2031-01-01T00:00:00Z','2026-10-04T09:00:00Z',$8,'2026-10-05T00:00:00Z',gen_random_uuid(),decode(repeat('0a',32),'hex'),'later'), \
-             ($3::text::uuid,$6,'admin7-ext-3',$8,'composite',decode(repeat('03',32),'hex'),'admin7 composite','pending',5,'2031-01-01T00:00:00Z','2026-10-04T09:00:00Z',NULL,NULL,NULL,NULL,NULL), \
-             ($4::text::uuid,$5,'admin7-ext-4',$9,'hard',decode(repeat('04',32),'hex'),'admin7 rejected','rejected',3,'2031-01-01T00:00:00Z','2026-10-04T10:00:00Z',$8,'2026-10-05T00:00:00Z',gen_random_uuid(),decode(repeat('0b',32),'hex'),'no')",
+             ($1::text::uuid,$5,'admin7-ext-1',$7,'hard',decode(repeat('01',32),'hex'),'admin7 hard anchor <match>','pending',3,'2100-01-01T00:00:00Z','2026-10-04T08:00:00.5Z',NULL,NULL,NULL,NULL,NULL), \
+             ($2::text::uuid,$5,'admin7-ext-2',NULL,'soft',decode(repeat('02',32),'hex'),'admin7 soft name match','deferred',3,'2100-01-01T00:00:00Z','2026-10-04T09:00:00Z',$8,'2026-10-05T00:00:00Z',gen_random_uuid(),decode(repeat('0a',32),'hex'),'later'), \
+             ($3::text::uuid,$6,'admin7-ext-3',$8,'composite',decode(repeat('03',32),'hex'),'admin7 composite','pending',5,'2100-01-01T00:00:00Z','2026-10-04T09:00:00Z',NULL,NULL,NULL,NULL,NULL), \
+             ($4::text::uuid,$5,'admin7-ext-4',$9,'hard',decode(repeat('04',32),'hex'),'admin7 rejected','rejected',3,'2100-01-01T00:00:00Z','2026-10-04T10:00:00Z',$8,'2026-10-05T00:00:00Z',gen_random_uuid(),decode(repeat('0b',32),'hex'),'no')",
             &[&C1, &C2, &C3, &C4, &alpha, &beta, &b.user, &a.user, &t.user],
         )
         .await?;
@@ -1006,7 +1006,7 @@ fn pattern_sort(action: &str) -> &'static str {
 }
 
 /// Instants taken from `now()` (user creation, last login) differ per run; the
-/// fixtures use only 2026-10-0x and 2031 instants.
+/// fixtures use only 2026-10-0x and 2100 instants.
 fn scrub_instants(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -1028,7 +1028,7 @@ fn scrub_instants(text: &str) -> String {
                 end += 1;
             }
             let stamp = &text[i..end];
-            if stamp.starts_with("2026-10-0") || stamp.starts_with("2031-") {
+            if stamp.starts_with("2026-10-0") || stamp.starts_with("2100-") {
                 out.push_str(stamp);
             } else {
                 out.push_str("<timestamp>");

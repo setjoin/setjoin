@@ -195,12 +195,12 @@ fn spec(route: &str, label: &str) -> Spec {
             "todo"=>s.body=s.body.replace("VEVENT","VTODO"),
             "journal"=>s.body=s.body.replace("VEVENT","VJOURNAL"),
             "attendees"=>s.body=s.body.replace("END:VEVENT","ATTENDEE;CN=Guest;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:guest@example.test\r\nEND:VEVENT"),
-            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:20310103\r\nEND:VTODO"),
+            "todo-date"=>s.body=s.body.replace("VEVENT","VTODO").replace("END:VTODO","DUE;VALUE=DATE:21000103\r\nEND:VTODO"),
             "recurrence-invalid"|"recurrence-parameters"=>{
-                let rid=if label=="recurrence-invalid" {"RECURRENCE-ID:20310103T100000Z,20310104T100000Z"} else {"RECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:20310103T100000Z"};
-                s.body=s.body.replace("END:VEVENT",&format!("RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\n{rid}\r\nDTSTART:20310103T120000Z\r\nDTEND:20310103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"));
+                let rid=if label=="recurrence-invalid" {"RECURRENCE-ID:21000103T100000Z,21000104T100000Z"} else {"RECURRENCE-ID;VALUE=DATE-TIME;VALUE=DATE:21000103T100000Z"};
+                s.body=s.body.replace("END:VEVENT",&format!("RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\n{rid}\r\nDTSTART:21000103T120000Z\r\nDTEND:21000103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"));
             },
-            "recurring"=>s.body=s.body.replace("END:VEVENT","RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:20310104T100000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nRECURRENCE-ID:20310103T100000Z\r\nDTSTART:20310103T120000Z\r\nDTEND:20310103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"),
+            "recurring"=>s.body=s.body.replace("END:VEVENT","RRULE:FREQ=DAILY;COUNT=3\r\nEXDATE:21000104T100000Z\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nRECURRENCE-ID:21000103T100000Z\r\nDTSTART:21000103T120000Z\r\nDTEND:21000103T130000Z\r\nSUMMARY:Changed occurrence\r\nEND:VEVENT"),
             _=>panic!("unknown PUT label {label}"),
         }
         return s;
@@ -270,7 +270,7 @@ fn spec(route: &str, label: &str) -> Spec {
         };
     }
     match route {
-        "put"=> Spec {method:"PUT",path:format!("/caldav/{CAL}/cal4-write.ics"),body:"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".into(),headers:vec![("content-type","text/calendar".into())],repeat:false,wanted:201},
+        "put"=> Spec {method:"PUT",path:format!("/caldav/{CAL}/cal4-write.ics"),body:"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cal4-write\r\nSUMMARY:CAL4 write\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n".into(),headers:vec![("content-type","text/calendar".into())],repeat:false,wanted:201},
         "get" => Spec { method:"GET",path:format!("/caldav/{CAL}/cal4-event.ics"),body:String::new(),headers:vec![],repeat:false,wanted:200 },
         "options" => Spec {
             method: "OPTIONS",
@@ -380,10 +380,10 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
     }
     if route=="delete" {
         let target=if label=="cross-tenant" {OTHER} else {CAL};
-        owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{target},'cal4-delete','Delete me','2031-01-02T10:00:00Z','2031-01-02T11:00:00Z','cal4-existing')")).await?;
+        owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{target},'cal4-delete','Delete me','2100-01-02T10:00:00Z','2100-01-02T11:00:00Z','cal4-existing')")).await?;
     }
     if route=="put" && matches!(label,"update"|"if-none"|"if-match") {
-        owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{CAL},'cal4-write','Existing event','2031-01-02T10:00:00Z','2031-01-02T11:00:00Z','cal4-existing')")).await?;
+        owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(9942690,{CAL},'cal4-write','Existing event','2100-01-02T10:00:00Z','2100-01-02T11:00:00Z','cal4-existing')")).await?;
     }
     if route=="get" && label=="cross-tenant" {
         owner.batch_execute(&format!("INSERT INTO calendar_events(id,calendar_id,uid,title,start_at,end_at,etag) VALUES(3,{OTHER},'cal4-event','Other owner event','2026-12-01T09:00:00Z','2026-12-01T10:00:00Z','other-etag')")).await?;

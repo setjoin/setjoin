@@ -218,7 +218,7 @@
           "session": "configured-calendar"
         },
         {
-          "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CAL4 Real Client//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Real client round trip\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nDTSTAMP:20310101T000000Z\r\nUID:cal4-client\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+          "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CAL4 Real Client//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Real client round trip\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nDTSTAMP:21000101T000000Z\r\nUID:cal4-client\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
           "headers": {
             "accept": "text/xml, text/calendar",
             "content-type": "text/calendar; charset=\"utf-8\"",
@@ -284,7 +284,7 @@
           "path": "/caldav/994261/cal4-client.ics",
           "query": "",
           "response": {
-            "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailserver//CalDAV//EN\r\nBEGIN:VEVENT\r\nDTSTAMP:<timestamp>\r\nSEQUENCE:0\r\nUID:cal4-client\r\nSUMMARY:Real client round trip\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Mailserver//CalDAV//EN\r\nBEGIN:VEVENT\r\nDTSTAMP:<timestamp>\r\nSEQUENCE:0\r\nUID:cal4-client\r\nSUMMARY:Real client round trip\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nSTATUS:CONFIRMED\r\nTRANSP:OPAQUE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
             "headers": {
               "cache-control": [
                 "no-store"
@@ -342,7 +342,7 @@
           "path": "/caldav/994261/",
           "query": "",
           "response": {
-            "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n  <response>\n    <href>/994261/cal4-client.ics</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;<etag:cal4-client:0>&#34;</getetag>\n        <calendar-data xmlns=\"urn:ietf:params:xml:ns:caldav\">BEGIN:VCALENDAR&#xD;&#xA;VERSION:2.0&#xD;&#xA;PRODID:-//Mailserver//CalDAV//EN&#xD;&#xA;BEGIN:VEVENT&#xD;&#xA;DTSTAMP:<timestamp>&#xD;&#xA;SEQUENCE:0&#xD;&#xA;UID:cal4-client&#xD;&#xA;SUMMARY:Real client round trip&#xD;&#xA;DTSTART:20310102T100000Z&#xD;&#xA;DTEND:20310102T110000Z&#xD;&#xA;STATUS:CONFIRMED&#xD;&#xA;TRANSP:OPAQUE&#xD;&#xA;END:VEVENT&#xD;&#xA;END:VCALENDAR&#xD;&#xA;</calendar-data>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n</multistatus>",
+            "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n  <response>\n    <href>/994261/cal4-client.ics</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;<etag:cal4-client:0>&#34;</getetag>\n        <calendar-data xmlns=\"urn:ietf:params:xml:ns:caldav\">BEGIN:VCALENDAR&#xD;&#xA;VERSION:2.0&#xD;&#xA;PRODID:-//Mailserver//CalDAV//EN&#xD;&#xA;BEGIN:VEVENT&#xD;&#xA;DTSTAMP:<timestamp>&#xD;&#xA;SEQUENCE:0&#xD;&#xA;UID:cal4-client&#xD;&#xA;SUMMARY:Real client round trip&#xD;&#xA;DTSTART:21000102T100000Z&#xD;&#xA;DTEND:21000102T110000Z&#xD;&#xA;STATUS:CONFIRMED&#xD;&#xA;TRANSP:OPAQUE&#xD;&#xA;END:VEVENT&#xD;&#xA;END:VCALENDAR&#xD;&#xA;</calendar-data>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n</multistatus>",
             "headers": {
               "cache-control": [
                 "no-store"
@@ -397,7 +397,7 @@
           "path": "/caldav/994261/",
           "query": "",
           "response": {
-            "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n  <response>\n    <href>/994261/cal4-client.ics</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;<etag:cal4-client:0>&#34;</getetag>\n        <calendar-data xmlns=\"urn:ietf:params:xml:ns:caldav\">BEGIN:VCALENDAR&#xD;&#xA;VERSION:2.0&#xD;&#xA;PRODID:-//Mailserver//CalDAV//EN&#xD;&#xA;BEGIN:VEVENT&#xD;&#xA;DTSTAMP:<timestamp>&#xD;&#xA;SEQUENCE:0&#xD;&#xA;UID:cal4-client&#xD;&#xA;SUMMARY:Real client round trip&#xD;&#xA;DTSTART:20310102T100000Z&#xD;&#xA;DTEND:20310102T110000Z&#xD;&#xA;STATUS:CONFIRMED&#xD;&#xA;TRANSP:OPAQUE&#xD;&#xA;END:VEVENT&#xD;&#xA;END:VCALENDAR&#xD;&#xA;</calendar-data>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n</multistatus>",
+            "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<multistatus xmlns=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\n  <response>\n    <href>/994261/cal4-client.ics</href>\n    <propstat>\n      <prop>\n        <getetag>&#34;<etag:cal4-client:0>&#34;</getetag>\n        <calendar-data xmlns=\"urn:ietf:params:xml:ns:caldav\">BEGIN:VCALENDAR&#xD;&#xA;VERSION:2.0&#xD;&#xA;PRODID:-//Mailserver//CalDAV//EN&#xD;&#xA;BEGIN:VEVENT&#xD;&#xA;DTSTAMP:<timestamp>&#xD;&#xA;SEQUENCE:0&#xD;&#xA;UID:cal4-client&#xD;&#xA;SUMMARY:Real client round trip&#xD;&#xA;DTSTART:21000102T100000Z&#xD;&#xA;DTEND:21000102T110000Z&#xD;&#xA;STATUS:CONFIRMED&#xD;&#xA;TRANSP:OPAQUE&#xD;&#xA;END:VEVENT&#xD;&#xA;END:VCALENDAR&#xD;&#xA;</calendar-data>\n      </prop>\n      <status>HTTP/1.1 200 OK</status>\n    </propstat>\n  </response>\n</multistatus>",
             "headers": {
               "cache-control": [
                 "no-store"
@@ -438,7 +438,7 @@
           "session": "configured-calendar"
         },
         {
-          "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CAL4 Real Client//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Real client updated\r\nDTSTART:20310102T100000Z\r\nDTEND:20310102T110000Z\r\nDTSTAMP:20310101T000000Z\r\nUID:cal4-client\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+          "body": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//CAL4 Real Client//EN\r\nBEGIN:VEVENT\r\nSUMMARY:Real client updated\r\nDTSTART:21000102T100000Z\r\nDTEND:21000102T110000Z\r\nDTSTAMP:21000101T000000Z\r\nUID:cal4-client\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
           "headers": {
             "accept": "text/xml, text/calendar",
             "content-type": "text/calendar; charset=\"utf-8\"",

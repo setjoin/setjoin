@@ -222,7 +222,7 @@ fn mask_numbers(text: &str) -> String {
     out
 }
 
-/// Instants taken from `now()` differ per run; the fixtures use 2026-10-0x and 2031.
+/// Instants taken from `now()` differ per run; the fixtures use 2026-10-0x and 2100.
 fn scrub_instants(text: &str) -> String {
     let b = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -244,7 +244,7 @@ fn scrub_instants(text: &str) -> String {
                 end += 1;
             }
             let stamp = &text[i..end];
-            if stamp.starts_with("2026-10-0") || stamp.starts_with("2031-") {
+            if stamp.starts_with("2026-10-0") || stamp.starts_with("2100-") {
                 out.push_str(stamp);
             } else {
                 out.push_str("<timestamp>");
@@ -398,7 +398,7 @@ async fn fixtures(
             a,
             Some(alpha),
             true,
-            "2031-01-05T00:00:00Z",
+            "2100-01-05T00:00:00Z",
         ),
         (
             J_QUEUED,
@@ -407,7 +407,7 @@ async fn fixtures(
             a,
             Some(alpha),
             false,
-            "2031-01-05T00:00:00Z",
+            "2100-01-05T00:00:00Z",
         ),
         (
             J_OTHER,
@@ -416,7 +416,7 @@ async fn fixtures(
             b,
             Some(alpha),
             true,
-            "2031-01-05T00:00:00Z",
+            "2100-01-05T00:00:00Z",
         ),
         (
             J_BACKFILL,
@@ -425,7 +425,7 @@ async fn fixtures(
             a,
             None,
             false,
-            "2031-01-05T00:00:00Z",
+            "2100-01-05T00:00:00Z",
         ),
         (
             J_EXPIRED,
@@ -434,7 +434,7 @@ async fn fixtures(
             a,
             Some(alpha),
             false,
-            "2031-01-05T00:00:00Z",
+            "2100-01-05T00:00:00Z",
         ),
         (
             J_PAST,
@@ -454,7 +454,7 @@ async fn fixtures(
             .execute(
                 "INSERT INTO identity_jobs(id,kind,state,actor_user_id,source_id,snapshot_id,idempotency_key,request_digest,request,progress,next_action,reason,cancel_requested,created_at,updated_at,completed_at,expires_at,artifact,artifact_sha256,artifact_manifest) \
                  VALUES($1::text::uuid,$2,$3,$4,$5,$1::text::uuid,('96200000-0000-4000-8000-00000000000'||$6::text)::uuid,decode(repeat('0e',32),'hex'),'{\"sinceSeconds\": 60}'::jsonb,'{\"failed\": 0, \"processed\": 7}'::jsonb,'wait','seeded',false,\
-                 CASE WHEN $7 LIKE '2031%' THEN '2031-01-01T00:00:00Z' ELSE '2026-10-01T00:00:00Z' END::timestamptz,CASE WHEN $7 LIKE '2031%' THEN '2031-01-01T00:00:00Z' ELSE '2026-10-01T00:00:00Z' END::timestamptz,CASE WHEN $3='queued' THEN NULL WHEN $7 LIKE '2031%' THEN '2031-01-02T00:00:00.5Z'::timestamptz ELSE '2026-10-02T00:00:00.5Z'::timestamptz END,$7::text::timestamptz,\
+                 CASE WHEN $7 LIKE '2100%' THEN '2100-01-01T00:00:00Z' ELSE '2026-10-01T00:00:00Z' END::timestamptz,CASE WHEN $7 LIKE '2100%' THEN '2100-01-01T00:00:00Z' ELSE '2026-10-01T00:00:00Z' END::timestamptz,CASE WHEN $3='queued' THEN NULL WHEN $7 LIKE '2100%' THEN '2100-01-02T00:00:00.5Z'::timestamptz ELSE '2026-10-02T00:00:00.5Z'::timestamptz END,$7::text::timestamptz,\
                  CASE WHEN $8 THEN convert_to(CASE WHEN $9 THEN repeat('admin9-bundle-',300) ELSE 'PK-admin9-bundle' END,'UTF8') END,\
                  CASE WHEN $8 THEN decode(repeat('0e',32),'hex') END,CASE WHEN $8 THEN '{\"manifestVersion\": \"7\"}'::jsonb END)",
                 &[&id, &kind, &state, &actor, &source, &((n + 1).to_string()), &expires, &artifact, &large],
