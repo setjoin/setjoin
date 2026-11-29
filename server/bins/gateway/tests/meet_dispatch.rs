@@ -186,7 +186,8 @@ async fn run(kill: bool, rollback: bool, livekit: bool, denied: bool) -> Result<
         ledger(&format!("Started gofree-meet1-gateway PID {}", child.0.id()))?;
         if kill || rollback {
             let mut exited = None;
-            for _ in 0..500 {
+            let exit_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            while tokio::time::Instant::now() < exit_deadline {
                 if let Some(status) = child.0.try_wait()? {
                     exited = Some(status);
                     break;

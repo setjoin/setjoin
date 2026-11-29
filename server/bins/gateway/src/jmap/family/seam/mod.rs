@@ -22,67 +22,16 @@ use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
 
 use super::Method;
 
+/// Parse strict RFC 3339 text into `(civil DateTime, fixed Offset, UTC Timestamp)` via seam.
+pub(super) fn parse_rfc3339_jiff(
+    raw: &str,
+) -> Option<(jiff::civil::DateTime, jiff::tz::Offset, jiff::Timestamp)> {
+    crate::go_time::parse_rfc3339_jiff(raw)
+}
+
 /// Validate and normalize an RFC 3339 timestamp while preserving its numeric offset.
 pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    if !raw.is_ascii() || b.len() < 20 {
-        return None;
-    }
-    let is_digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || !is_digits(&b[0..4])
-        || !is_digits(&b[5..7])
-        || !is_digits(&b[8..10])
-        || !is_digits(&b[11..13])
-        || !is_digits(&b[14..16])
-        || !is_digits(&b[17..19])
-    {
-        return None;
-    }
-    let mut at = 19;
-    if b.get(at) == Some(&b'.') {
-        at += 1;
-        let start = at;
-        while at < b.len() && b[at].is_ascii_digit() {
-            at += 1;
-        }
-        if at == start {
-            return None;
-        }
-    }
-    let tz_tail = &b[at..];
-    if !(tz_tail == b"Z"
-        || (tz_tail.len() == 6
-            && matches!(tz_tail[0], b'+' | b'-')
-            && is_digits(&tz_tail[1..3])
-            && tz_tail[3] == b':'
-            && is_digits(&tz_tail[4..6])))
-    {
-        return None;
-    }
-    let pieces = jiff::fmt::temporal::DateTimeParser::new()
-        .parse_pieces(raw)
-        .ok()?;
-    if pieces.time_zone_annotation().is_some() {
-        return None;
-    }
-    let offset = match pieces.offset()? {
-        jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
-        jiff::fmt::temporal::PiecesOffset::Numeric(n) => {
-            if n.offset().seconds() % 60 != 0 {
-                return None;
-            }
-            n.offset()
-        }
-        _ => return None,
-    };
-    let time = pieces.time()?;
-    let dt = jiff::civil::DateTime::from_parts(pieces.date(), time);
-    offset.to_timestamp(dt).ok()?;
+    let (dt, offset, _) = crate::go_time::parse_rfc3339_jiff(raw)?;
     let secs = offset.seconds();
     let sign = if secs < 0 { '-' } else { '+' };
     let abs = secs.abs();

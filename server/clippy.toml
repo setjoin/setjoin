@@ -1,0 +1,3 @@
+disallowed-methods = [
+  { path = "jiff::fmt::temporal::DateTimeParser::parse_pieces", reason = "Temporal parser accepts non-RFC3339 forms (annotations, space, missing seconds, sub-minute offsets); use setjoin_contracts::rfc3339::parse_strict instead." },
+]

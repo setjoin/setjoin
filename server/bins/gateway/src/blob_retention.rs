@@ -97,11 +97,22 @@ pub fn config() -> Config {
     )
 }
 
+/// Add `days` to `now`, saturating cleanly at `Timestamp::MIN` / `Timestamp::MAX` without panicking.
+pub(crate) fn add_days_clamped(now: jiff::Timestamp, days: i64) -> jiff::Timestamp {
+    days.checked_mul(86_400)
+        .and_then(|secs| now.checked_add(jiff::SignedDuration::from_secs(secs)).ok())
+        .unwrap_or_else(|| {
+            if days < 0 {
+                jiff::Timestamp::MIN
+            } else {
+                jiff::Timestamp::MAX
+            }
+        })
+}
+
 /// `time.Now().AddDate(0, 0, days)` rendered as `encoding/xml` renders a `time.Time`.
 pub fn retain_until(now: jiff::Timestamp, days: i64) -> String {
-    crate::admin_job_workers::go_rfc3339_nano(
-        now + jiff::SignedDuration::from_hours(days.saturating_mul(24)),
-    )
+    crate::admin_job_workers::go_rfc3339_nano(add_days_clamped(now, days))
 }
 
 /// Apply WORM retention using an explicit pre-computed `retain_until` timestamp.
@@ -143,5 +154,14 @@ mod tests {
         assert_eq!(parse(Some("compliance"), Some("0")), Config::Invalid);
         assert_eq!(parse(Some("legal"), Some("30")), Config::Invalid);
         assert_eq!(parse(Some("compliance"), Some("x")), Config::Invalid);
+    }
+
+    #[test]
+    fn retain_until_clamps_extreme_days_without_panicking() {
+        let now = jiff::Timestamp::UNIX_EPOCH;
+        assert!(!retain_until(now, i64::MAX).is_empty());
+        assert!(!retain_until(now, i64::MIN).is_empty());
+        assert_eq!(add_days_clamped(now, i64::MAX), jiff::Timestamp::MAX);
+        assert_eq!(add_days_clamped(now, i64::MIN), jiff::Timestamp::MIN);
     }
 }

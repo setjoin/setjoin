@@ -111,6 +111,8 @@ check "tracked __pycache__/.pyc" tracked_bytecode
 check "agent context budget" bash scripts/guards/check-agent-context-budget.sh
 check "conformance future dates selftest" bash scripts/guards/check-conformance-future-dates-selftest.sh
 check "conformance future dates" bash scripts/guards/check-conformance-future-dates.sh
+check "dox deleted crates selftest" bash scripts/guards/check-dox-deleted-crates-selftest.sh
+check "dox deleted crates" bash scripts/guards/check-dox-deleted-crates.sh
 
 # Changed test files -> nextest binary names (tests/<name>.rs). A file in a tests/<dir>/ module
 # directory resolves to every tests/*.rs that declares `mod <dir>;`; unresolvable ones are listed.

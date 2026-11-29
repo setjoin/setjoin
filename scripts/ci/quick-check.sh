@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Quick check for agent branches (.github/workflows/quick-check.yml); CI-side, so nobody compiles Rust locally.
 #   quick-check.sh plan   write the changed workspace packages to $LANE_QC_OUT/packages.txt
-#   quick-check.sh run    cargo clippy --all-targets (errors fail, lints warn) + cargo test --lib per package, cheap guards, rustfmt on added files
+#   quick-check.sh run    cargo clippy --all-targets (-D clippy::disallowed_methods; compiler errors & banned methods fail, other lints warn) + cargo test --lib per package, cheap guards, rustfmt on added files
 # Env: LANE_QC_PACKAGES (space-separated override), LANE_QC_TESTS (extra test name filters; option-like args rejected, zero executed tests = FAIL), LANE_QC_OUT (artifact dir).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -60,7 +60,7 @@ run() {
     for p in "${pkgs[@]}"; do
       clippy_args+=(-p "$p")
     done
-    step "cargo clippy --all-targets (${#pkgs[@]} pkgs)" bash -c 'cd server && cargo clippy --locked --all-targets "$@"' _ "${clippy_args[@]}"
+    step "cargo clippy --all-targets (${#pkgs[@]} pkgs)" bash -c 'cd server && cargo clippy --locked --all-targets "$@" -- -D clippy::disallowed_methods' _ "${clippy_args[@]}"
     for p in "${pkgs[@]}"; do
       # shellcheck disable=SC2086
       step "cargo test --lib -p $p ${LANE_QC_TESTS:-}" bash scripts/ci/quick-check-tests.sh run "$p" ${LANE_QC_TESTS:-}

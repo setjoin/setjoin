@@ -119,28 +119,20 @@ impl Target {
         {
             return Err("invalid offline target metadata".into());
         }
-        if !is_strict_rfc3339(&target.expires_at) {
-            return Err("offline target metadata is expired".into());
-        }
-        let pieces = jiff::fmt::temporal::DateTimeParser::new()
-            .parse_pieces(&target.expires_at)
-            .map_err(|_| "offline target metadata is expired".to_owned())?;
-        if pieces.time_zone_annotation().is_some() {
-            return Err("offline target metadata is expired".into());
-        }
-        let offset = match pieces.offset() {
-            Some(jiff::fmt::temporal::PiecesOffset::Zulu) => Offset::UTC,
-            Some(jiff::fmt::temporal::PiecesOffset::Numeric(n))
-                if n.offset().seconds() % 60 == 0 =>
-            {
-                n.offset()
-            }
-            _ => return Err("offline target metadata is expired".into()),
-        };
-        let time = pieces
-            .time()
+        let parts = setjoin_contracts::rfc3339::parse_strict(&target.expires_at)
             .ok_or_else(|| "offline target metadata is expired".to_owned())?;
-        let dt = jiff::civil::DateTime::from_parts(pieces.date(), time);
+        let offset = Offset::from_seconds(parts.offset_secs)
+            .map_err(|_| "offline target metadata is expired".to_owned())?;
+        let dt = jiff::civil::DateTime::new(
+            parts.year,
+            parts.month,
+            parts.day,
+            parts.hour,
+            parts.minute,
+            parts.second,
+            parts.nanosecond,
+        )
+        .map_err(|_| "offline target metadata is expired".to_owned())?;
         let expiry = offset
             .to_timestamp(dt)
             .map_err(|_| "offline target metadata is expired".to_owned())?;
@@ -151,45 +143,6 @@ impl Target {
         target.signature.clear();
         marshal_go(&target).map_err(|e| e.to_string())
     }
-}
-fn is_strict_rfc3339(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    if !raw.is_ascii() || b.len() < 20 {
-        return false;
-    }
-    let is_digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || !is_digits(&b[0..4])
-        || !is_digits(&b[5..7])
-        || !is_digits(&b[8..10])
-        || !is_digits(&b[11..13])
-        || !is_digits(&b[14..16])
-        || !is_digits(&b[17..19])
-    {
-        return false;
-    }
-    let mut at = 19;
-    if b.get(at) == Some(&b'.') {
-        at += 1;
-        let start = at;
-        while at < b.len() && b[at].is_ascii_digit() {
-            at += 1;
-        }
-        if at == start {
-            return false;
-        }
-    }
-    let tail = &b[at..];
-    tail == b"Z"
-        || (tail.len() == 6
-            && matches!(tail[0], b'+' | b'-')
-            && is_digits(&tail[1..3])
-            && tail[3] == b':'
-            && is_digits(&tail[4..6]))
 }
 
 pub fn valid_part(part: &str) -> bool {

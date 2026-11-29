@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use setjoin_pg::{ListenEvent, Type};
 use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, WorkItem, WorkQueue, WorkQueueError, WORK_WAKEUP_CHANNEL,
@@ -258,7 +258,7 @@ impl<S: ObjectStore + 'static> WormArmConsumer<S> {
 
         // Never shorten an existing lock: effective_until = max(payload.retain_until, now + retain_days).
         let now_plus_days =
-            Timestamp::now() + SignedDuration::from_hours(live_worm.days.saturating_mul(24));
+            crate::blob_retention::add_days_clamped(Timestamp::now(), live_worm.days);
         let payload_dt = payload.retain_until.parse::<Timestamp>().ok();
         let effective_dt = payload_dt
             .map(|dt| dt.max(now_plus_days))

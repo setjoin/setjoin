@@ -31,7 +31,7 @@ bash scripts/ci/quality.sh security   # dependency, secret and workflow authorit
 
 | Authored surface | Convention/correctness authority | Security authority | Runner |
 | --- | --- | --- | --- |
-| Rust (`server/`, `clients/`) | `rustfmt --check`, Clippy with warnings denied, family-isolation guard | `cargo deny --locked check` (RustSec advisories, licences, sources, bans) | macOS + Ubuntu |
+| Rust (`server/`, `clients/`) | `rustfmt --check`, Clippy (`-D clippy::disallowed_methods`; legacy lints warn until cleared), family-isolation guard | `cargo deny --locked check` (RustSec advisories, licences, sources, bans) | macOS + Ubuntu |
 | PL/pgSQL/SQL | schema load, PostgreSQL parser, project guards, pgTAP | R1-R4/RLS/reducer guards | Ubuntu + disposable PostgreSQL |
 | TypeScript/Svelte/CSS | strict TypeScript, `svelte-check`, ESLint, Stylelint | npm audit and project CSP/XSS tests | macOS + Ubuntu |
 | Electron TypeScript | TypeScript and Biome | npm audit and Electron security tests | macOS + Ubuntu/Windows packaging |
@@ -49,7 +49,7 @@ vendored reference code must not become a second lint authority.
 
 Beyond the toolchain gate above, Rust server (`server/`) and client (`clients/`) code follows these house rules:
 
-- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` clean.
+- `cargo fmt --check` clean; `scripts/ci/quick-check.sh` runs `cargo clippy --locked --all-targets -- -D clippy::disallowed_methods` (compiler errors and `server/clippy.toml` banned APIs fail; newly authored code must introduce zero Clippy warnings while pre-existing workspace warnings are cleaned incrementally).
 - Commit `Cargo.lock` and keep `--locked` reproducible builds.
 - Enforce domain-family isolation (`scripts/guards/check-rust-family-isolation.py`) and licence/advisory policy (`cargo deny --locked check`, `server/license-exception-reasons.toml`).
 - Multi-statement business logic belongs in PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) per [ARCH-028](../adr/ARCH-028-rust-replaces-go-reducers-stay.md) and [ARCH-031](../adr/ARCH-031-go-is-deleted.md).
@@ -92,7 +92,8 @@ Ruff is blocking. shfmt is addition-blocking with 147 registered legacy files.
 PSScriptAnalyzer 1.25.0 is clean locally and remains Windows-only for its platform
 gate. Gitleaks scans staged changes (`--pre-commit`); the stale full-history
 baseline was retired for the public release (#555). Actionlint is clean. Semgrep, OSV Scanner, Trivy, Zizmor, `plpgsql_check`,
-Hadolint, yamllint, cargo-deny and the unverified ArkTS Code Linter were removed
+Hadolint, yamllint and the unverified ArkTS Code Linter were removed
 from the active catalog on 2026-08-25: they did not have a deterministic,
 offline, clean and non-duplicative runner contract. Reconsidering one requires a
 new evidence-backed admission rather than carrying a non-running queue.
+`cargo-deny` (0.19.0) was subsequently admitted for `server/` with pinned offline/CI enforcement (`scripts/guards/check-server-rust.sh`, `scripts/ci/pre-ci.sh`).

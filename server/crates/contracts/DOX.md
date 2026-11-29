@@ -28,3 +28,7 @@ Its input adapter matches frozen `google/uuid.Parse`: compact, hyphenated,
 case-insensitive URN and 38-byte wrapped forms (Go ignores both wrapper bytes).
 Callers reject nil when their HTTP contract requires it. This pure format helper
 grants no authority and performs no I/O; recovery-admin HTTP goldens exercise it.
+
+## Strict RFC 3339 validation
+
+`rfc3339::parse_strict` validates strict ASCII RFC 3339 date-times without accepting Temporal annotations, short/sub-minute offsets, or space separators.

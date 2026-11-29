@@ -121,7 +121,7 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
             match label {
                 "missing-key"=>query=json!({}),
                 "bad-kql"=>query["kql"]=json!("("),
-                "fields"=>{query["fromAddr"]=json!("sender@example.test");query["dateFrom"]=json!("2026-01-01");query["dateTo"]=json!("2027-01-01");},
+                "fields"=>{query["fromAddr"]=json!("sender@example.test");query["dateFrom"]=json!("2026-01-01");query["dateTo"]=json!("2100-01-01");},
                 "mixed-mailboxes"=>query["mailboxIds"]=json!([a.mailbox,"bad",null,1.5]),
                 "huge-mailbox"=>query["mailboxIds"]=json!([9223372036854775807_i64]),
                 _=>{}
