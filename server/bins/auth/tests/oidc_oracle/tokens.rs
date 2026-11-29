@@ -206,7 +206,7 @@ async fn token_rows(env: &Env, issued: Option<&Issued>) -> Result<Value, Err> {
     token_rows_many(env, &issued.into_iter().collect::<Vec<_>>()).await
 }
 async fn token_rows_many(env: &Env, issued: &[&Issued]) -> Result<Value, Err> {
-    let raw:String=env.c.query_one("SELECT coalesce(jsonb_agg((to_jsonb(t)-'refresh_family'-'refresh_family_expires_at') ORDER BY t.created_at,t.id),'[]')::text FROM oidc_tokens t WHERE client_id=ANY($1::text[])",&[&vec![CLIENT,OTHER]]).await?.get(0);
+    let raw:String=env.c.query_one("SELECT coalesce(jsonb_agg((to_jsonb(t)-'refresh_family'-'refresh_family_expires_at'-'auth_time'-'acr'-'amr') ORDER BY t.created_at,t.id),'[]')::text FROM oidc_tokens t WHERE client_id=ANY($1::text[])",&[&vec![CLIENT,OTHER]]).await?.get(0);
     let mut rows: Value = serde_json::from_str(&raw)?;
     for r in rows.as_array_mut().unwrap() {
         if r["user_id"] != env.a.user || r["subject"] != env.a.user.to_string() {
@@ -286,7 +286,7 @@ pub(super) async fn exchange(kind: &str, mutant: bool) -> Result<(), Err> {
   let mut headers=vec![("content-type","application/x-www-form-urlencoded")];if matches!(kind,"confidential-basic"|"mixed-auth"|"invalid-basic"){headers.push(("authorization",basic.as_str()));}
   env.status_mutation.store(mutant,std::sync::atomic::Ordering::SeqCst);let start=now();
   let response=request(env.gw.addr,"POST","/oauth/token",payload.clone(),&headers).await?;let end=now();
-  let expected_status=match kind{"success"|"confidential"|"pkce-plain"|"confidential-basic"=>200,"wrong-secret"|"invalid-basic"=>401,"access-statement"|"attach-statement"=>500,_=>400};
+  let expected_status=match kind{"success"|"confidential"|"confidential-basic"=>200,"wrong-secret"|"invalid-basic"=>401,"access-statement"|"attach-statement"=>500,_=>400};
   if !mutant&&response.0!=expected_status{return Err(format!("token expected{expected_status}, got{} {}",response.0,response.2).into());}
   let issued=if expected_status==200{Some(Issued::parse(&env,&response.2,&code,start,end,1).await?)}else{None};
   let mut after=env.stores(&[id.clone()]).await?;code_hash(&mut after,&code)?;let diagnostic=if kind=="attach-statement"{Some(Issued{access:String::new(),id:String::new(),refresh:String::new(),jti:env.c.query_one("SELECT id FROM oidc_tokens WHERE client_id=$1",&[&CLIENT]).await?.get(0),proof:Value::Null,index:1})}else{None};

@@ -218,5 +218,2576 @@
     "issue": "#542",
     "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::migrate_get_scoped",
     "mutant": "storage-read-scoped-migrate-get"
+  },
+  {
+    "baseline": "goldens/system-admin-health-null-details.json",
+    "sha256": "ba7963310f6a4bd2f159e5cf91214509c1870c8ebf005cb0e485cac3ed54f5cf",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"checks\":[{\"check_name\":\"big\",\"status\":\"ok\",\"value\":12345678901234567000,\"threshold\":1e-7,\"details\":\"wide\",\"checked_at\":\"2026-10-01T12:00:00Z\"},{\"check_name\":\"db\",\"status\":\"warn\",\"value\":13,\"threshold\":20,\"details\":\"newer \\u003c\\u0026\\u003e\",\"checked_at\":\"2026-10-01T10:00:00.123456Z\"},{\"check_name\":\"disk\",\"status\":\"ok\",\"value\":0,\"threshold\":0,\"details\":\"\",\"checked_at\":\"2026-10-01T11:00:00Z\"},{\"check_name\":\"nulldetails\",\"status\":\"ok\",\"value\":1,\"details\":\"\",\"checked_at\":\"2026-10-01T11:00:00Z\"},{\"check_name\":\"queue\",\"status\":\"ok\",\"details\":\"idle\",\"checked_at\":\"2026-10-01T10:00:00Z\"}],\"status\":\"warn\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "606"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: GET /admin/health renders NULL health_history.details as empty string instead of 500)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-folded.json",
+    "sha256": "b8c1131c10c6658937fa9a726791ef28c916b79a6971f13580bf3cd6b1ce85b3",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "b plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 58,
+                "subject": "Hi plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-folded-row-effects.json",
+    "sha256": "ee3e868add11dbba9052564d4541196a8da98b98fc7aa046e6cb357fe65d12e9",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "b plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 58,
+                "subject": "Hi plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-placeholders.json",
+    "sha256": "3686ed13b785249198da583e676ad56f993b754c1e9369b2bdd9de3d4166eeb8",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "<b>plat1-admin</b> & co",
+                "body_text": "plat1-admin@host-a.test plat1-admin@host-a.test https://host-a.test {{displayname}}",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 205,
+                "subject": "Hi plat1-admin at host-a.test {{Nope}}"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test substitutes placeholders, delivers, and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-placeholders-row-effects.json",
+    "sha256": "6eaea5dd42ea44c24cd93bcf777d4ac7d94c9a6848ce690857cd7cd89204ed85",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "<b>plat1-admin</b> & co",
+                "body_text": "plat1-admin@host-a.test plat1-admin@host-a.test https://host-a.test {{displayname}}",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 205,
+                "subject": "Hi plat1-admin at host-a.test {{Nope}}"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test substitutes placeholders, delivers, and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-repeat.json",
+    "sha256": "ce6e75a75942d6491ca11c1cc638c6754538354d7576f8a23b1ed3664ebf632b",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              },
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers on repeat and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-repeat-row-effects.json",
+    "sha256": "e4f3a161f548ca5227c94234d54974cb2d2fe9627cfb46615b011b7ba3e51373",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              },
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers on repeat and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-scoped.json",
+    "sha256": "9652e81330301b4dacb08dd108ce96ee72a0505be3670732ed0de3044acafe19",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into scoped admin's own mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-scoped-row-effects.json",
+    "sha256": "f3a82902fcac6b4d1a9e034609e63a3edbc5cf9924005cec9dca710d085fa80b",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into scoped admin's own mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-success.json",
+    "sha256": "84b3739ef624e5e19d23ddc55dce7796cc44aeb8a5811619b5ccce1ac7ab648e",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 202
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": ""
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "0"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat1-oracle"
+          ]
+        }
+      },
+      {
+        "pointer": "/observation/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/system-welcome-test-success-row-effects.json",
+    "sha256": "acaa15d4e73aabd70a3c3d7303daeedfbc6a5dc65f4e1b352636683274153587",
+    "replace": [
+      {
+        "pointer": "/effects",
+        "value": [
+          {
+            "after": [
+              {
+                "body_html": "",
+                "body_text": "Body plat1-admin@host-a.test",
+                "from_addr": "noreply@<domain>",
+                "from_name": "SetJoin Team",
+                "has_attachments": false,
+                "message_id": "welcome-<user>-<nanos>@setjoin",
+                "raw_ref": "system:welcome:<user>",
+                "rcpt": "[{\"name\": \"\", \"email\": \"plat1-admin@<domain>\"}]",
+                "size_bytes": 61,
+                "subject": "Test plat1-admin"
+              }
+            ],
+            "before": [],
+            "table": "messages"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#236: POST /admin/system/welcome-email/test delivers into actor's primary mailbox and answers 202) (row effects)",
+    "issue": "#236",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-bad-paging.json",
+    "sha256": "12356cae9c32d0e8ed5245b377178473db4c75134f063241268af8571c399271",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-big-limit.json",
+    "sha256": "a6400b02bb91f22c14556a45a9e156b23ea7a66a326ce58b88cbcd133fbea3de",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-empty.json",
+    "sha256": "d7d31803082a7c161106920846663e7ae18549cdc70988d24100bb95365b5979",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "37"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns empty JSON array [] instead of null)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-huge-offset.json",
+    "sha256": "5695b18609ee407bfb7a342f920ce1167b4f4f3782f3ebcb5c86fa0bb46b47dd",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[],\"limit\":5,\"offset\":1000000}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "42"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns empty JSON array [] instead of null)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-ignored-query.json",
+    "sha256": "2c455083a979eb350bea671e2c3738c4d67209c020d3446a4247c7c188a98f2f",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-null-name.json",
+    "sha256": "144ad0a04bd915eb5015e046def16b3aa8f345ef8fb0e7904192fd80b3b2bbc0",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9102,\"name\":\"\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9103,\"name\":\"c\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "449"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices handles NULL device_name without truncating columns or rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-null-os.json",
+    "sha256": "dbc56bc572751ac8551c52a0f9f4cd9f7806f8f50d213b3fca1a9dc759e72eae",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "308"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices handles NULL os_version without truncating columns or rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-paging.json",
+    "sha256": "efb9df2e65b8f1a202d7f6bdd7a7b876bf71d366c55792609766a431d4f407b6",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"}],\"limit\":2,\"offset\":1}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "315"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-devices-success.json",
+    "sha256": "09880018dd0289e2e3f12002dfdfe8229ebcfa41104bcd6983cc37b448fe8136",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"devices\":[{\"id\":9103,\"name\":\"c\",\"platform\":\"macos\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-03T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9102,\"name\":\"b\",\"platform\":\"android\",\"os_version\":\"14.1\",\"app_version\":\"v2.0\",\"last_seen\":\"2026-10-02T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9101,\"name\":\"a\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"2026-10-01T10:00:00Z\",\"status\":\"up_to_date\"},{\"id\":9104,\"name\":\"d\",\"platform\":\"ios\",\"os_version\":\"14.1\",\"app_version\":\"v1.0\",\"last_seen\":\"\",\"status\":\"up_to_date\"}],\"limit\":50,\"offset\":0}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "574"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/devices returns all paged rows with real RFC3339 last_seen)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-history-null-downtime.json",
+    "sha256": "8ecaa12e19905f125b7a8036a5b7d2672d60aeca47309ec1addcac46fc578fa2",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":9201,\"from_version\":\"v1\",\"to_version\":\"v2\",\"mode\":\"hot_reload\",\"ddl_classification\":\"additive_only\",\"status\":\"success\",\"started_at\":\"2026-10-03T10:00:00Z\",\"completed_at\":\"2026-10-03T10:00:09Z\",\"downtime_ms\":0,\"error_message\":\"late\"},{\"id\":9202,\"from_version\":\"v0\",\"to_version\":\"v1\",\"mode\":\"full_restart\",\"ddl_classification\":\"has_breaking\",\"status\":\"failed\",\"started_at\":\"2026-10-02T10:00:00Z\",\"completed_at\":null,\"downtime_ms\":7,\"error_message\":\"older\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "463"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/system/upgrades/history handles NULL downtime_ms without truncating remaining fields/rows)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/updates-summary-null-platform.json",
+    "sha256": "44061e0b05c82257967e905277e29cce0817ab846d1b3ef6328c0800d14e5334",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"total_devices\":6,\"up_to_date\":6,\"outdated\":0,\"critical\":0,\"by_version\":[{\"version\":\"v1.0\",\"count\":4},{\"version\":\"v2.0\",\"count\":2}],\"by_platform\":[{\"platform\":\"ios\",\"count\":3},{\"platform\":\"unknown\",\"count\":2},{\"platform\":\"android\",\"count\":1}]}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "245"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#238: GET /admin/updates/summary coalesces NULL platform to unknown instead of truncating by_platform)",
+    "issue": "#238",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-delete-bad-id.json",
+    "sha256": "5e0f48f36c0c2914185568575f5dd3fb4c50c9a3b94f44c03d199779eff8ee69",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: DELETE /admin/webhooks/{id} rejects non-numeric id with 400 instead of silently parsing 0 -> 404)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-deliveries-bad-id.json",
+    "sha256": "ee00fea7fa0591ed1b9ccde4abc5f69e0c6b02ab6a15f3cb74682bc712f70286",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      },
+      {
+        "pointer": "/observation/response/headers/content-type",
+        "value": [
+          "application/problem+json"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: GET /admin/webhooks/{id}/deliveries rejects non-numeric id with 400 instead of silently returning [])",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-deliveries-other-owner.json",
+    "sha256": "d423f6bbbcd26fc785925a06eb16c18ecac0c9a1f9147da32945737baf534ff5",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "3"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks/{id}/deliveries filters self-scoped subscriptions by caller user_id)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-ignored-query.json",
+    "sha256": "c34703342fa258dc44822f0e44da943db35ba241d3cac2eb3745b00f3076304c",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-scoped.json",
+    "sha256": "35e3288ff73ab029cf13f94041728b2bd87a2e13e2790ccd40580260d1d87890",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-list-success.json",
+    "sha256": "b6107bd6b8c6ecc94eb37d9f86771d74af5860ef355efe7c39a16417e2f5fdf7",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"id\":\"<sub-d>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-d.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.deleted\",\"auth.login\"],\"scope\":\"organization\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:30:00Z\",\"updatedAt\":\"2026-10-01T10:30:00Z\"},{\"id\":\"<sub-b>\",\"url\":\"https://plat4-b.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"mail.received\"],\"scope\":\"organization\",\"isActive\":false,\"createdAt\":\"2026-10-01T10:02:00Z\",\"updatedAt\":\"2026-10-01T10:02:00Z\"},{\"id\":\"<sub-a>\",\"userId\":\"<admin>\",\"url\":\"https://plat4-a.example/hook?x=\\u003c\\u0026\\u003e\",\"eventTypes\":[\"user.created\",\"user.updated\"],\"scope\":\"self\",\"isActive\":true,\"createdAt\":\"2026-10-01T10:01:00Z\",\"updatedAt\":\"2026-10-01T10:01:00Z\"}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "704"
+        ]
+      }
+    ],
+    "reason": "owner-approved security fix 2026-11-28 (#240: GET /admin/webhooks returns only organization-scoped or caller-owned subscriptions)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/webhooks-rotate-bad-id.json",
+    "sha256": "bcf087bb099fb037b958da94cd1ebbddde1ede7ea3694bec699cc3c0b0ad41a4",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 400
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"invalid webhook id\",\"instance\":\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "102"
+        ]
+      }
+    ],
+    "reason": "owner-approved functional fix 2026-11-28 (#240: POST /admin/webhooks/{id}/rotate-secret rejects non-numeric id with 400 instead of silently parsing 0 -> 404)",
+    "issue": "#240",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-config-get-success.json",
+    "sha256": "2a83787ff9d5e5101cab1675ca1b448911eb5f9828031740235106c81460ed43",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"alert_email_addresses\":\"\\\"\\\"\",\"alert_min_consecutive\":\"\\\"3\\\"\",\"alert_plat5_bool\":\"true\",\"alert_plat5_null\":\"null\",\"alert_plat5_object\":\"{\\\"a\\\": \\\"\\u003cx\\u003e\\\", \\\"b\\\": [1, 2, {\\\"c\\\": null}]}\",\"hc_\":\"\\\"just-prefix\\\"\",\"hc_auth_fail_error\":\"\\\"200\\\"\",\"hc_auth_fail_warn\":\"\\\"50\\\"\",\"hc_consec_fail_window_min\":\"\\\"20\\\"\",\"hc_crash_window_min\":\"\\\"10\\\"\",\"hc_db_size_error_gb\":\"\\\"100\\\"\",\"hc_db_size_warn_gb\":\"\\\"100\\\"\",\"hc_dkim_expiry_error_days\":\"\\\"7\\\"\",\"hc_dkim_expiry_warn_days\":\"\\\"30\\\"\",\"hc_outbound_queue_age_error_min\":\"\\\"60\\\"\",\"hc_outbound_queue_age_warn_min\":\"\\\"15\\\"\",\"hc_outbound_queue_error\":\"\\\"500\\\"\",\"hc_outbound_queue_warn\":\"\\\"100\\\"\",\"hc_plat5_number\":\"12.50\",\"hc_plat5_string\":\"\\\"v\\\"\",\"hc_plat5_unicode\":\"\\\"é\\u2028\\\"\",\"hc_replication_lag_error_sec\":\"\\\"60\\\"\",\"hc_replication_lag_warn_sec\":\"\\\"30\\\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "805"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts/config escapes '_' in LIKE 'hc\\_%' and 'alert\\_%' so alertX*/hcX* keys do not leak)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-config-get-ignored-query.json",
+    "sha256": "5ea6083bbcabdebcd4a3f49a2ef161df0d003fd195b14afb28f6dd8ba39f29a1",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"alert_email_addresses\":\"\\\"\\\"\",\"alert_min_consecutive\":\"\\\"3\\\"\",\"alert_plat5_bool\":\"true\",\"alert_plat5_null\":\"null\",\"alert_plat5_object\":\"{\\\"a\\\": \\\"\\u003cx\\u003e\\\", \\\"b\\\": [1, 2, {\\\"c\\\": null}]}\",\"hc_\":\"\\\"just-prefix\\\"\",\"hc_auth_fail_error\":\"\\\"200\\\"\",\"hc_auth_fail_warn\":\"\\\"50\\\"\",\"hc_consec_fail_window_min\":\"\\\"20\\\"\",\"hc_crash_window_min\":\"\\\"10\\\"\",\"hc_db_size_error_gb\":\"\\\"100\\\"\",\"hc_db_size_warn_gb\":\"\\\"100\\\"\",\"hc_dkim_expiry_error_days\":\"\\\"7\\\"\",\"hc_dkim_expiry_warn_days\":\"\\\"30\\\"\",\"hc_outbound_queue_age_error_min\":\"\\\"60\\\"\",\"hc_outbound_queue_age_warn_min\":\"\\\"15\\\"\",\"hc_outbound_queue_error\":\"\\\"500\\\"\",\"hc_outbound_queue_warn\":\"\\\"100\\\"\",\"hc_plat5_number\":\"12.50\",\"hc_plat5_string\":\"\\\"v\\\"\",\"hc_plat5_unicode\":\"\\\"é\\u2028\\\"\",\"hc_replication_lag_error_sec\":\"\\\"60\\\"\",\"hc_replication_lag_warn_sec\":\"\\\"30\\\"\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "805"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts/config escapes '_' in LIKE 'hc\\_%' and 'alert\\_%' so alertX*/hcX* keys do not leak)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-list-success.json",
+    "sha256": "1cb9eac884fa05d7a5b8e112f16e06793e977b19521f509f7692c3c867dc5a30",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"checkName\":\"plat5-acked\",\"consecutive\":3,\"lastError\":\"a3\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T11:00:00Z\",\"suppressed\":true},{\"checkName\":\"plat5-empty\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-disk\",\"consecutive\":4,\"lastError\":\"disk \\u003cfull\\u003e \\u0026 \\u2028\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T10:30:00Z\",\"suppressed\":false},{\"checkName\":\"plat5-null\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "504"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts scans nullable details safely instead of truncating the alert list on NULL details)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-list-ignored-query.json",
+    "sha256": "c693b0e89f2f1bdb23aa9c2de79585c9639c143992e644b888e17440335fd570",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"checkName\":\"plat5-acked\",\"consecutive\":3,\"lastError\":\"a3\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T11:00:00Z\",\"suppressed\":true},{\"checkName\":\"plat5-empty\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-disk\",\"consecutive\":4,\"lastError\":\"disk \\u003cfull\\u003e \\u0026 \\u2028\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T10:30:00Z\",\"suppressed\":false},{\"checkName\":\"plat5-null\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "504"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts scans nullable details safely instead of truncating the alert list on NULL details)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-list-minio-streak.json",
+    "sha256": "4a42c60b1c1cfbfb16c769bb118ca828b79e7f49ee0f3eb0a446c0b433cdd3bb",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"checkName\":\"plat5-long\",\"consecutive\":3,\"lastError\":\"z\",\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-acked\",\"consecutive\":3,\"lastError\":\"a3\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T11:00:00Z\",\"suppressed\":true},{\"checkName\":\"plat5-empty\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-disk\",\"consecutive\":4,\"lastError\":\"disk \\u003cfull\\u003e \\u0026 \\u2028\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T10:30:00Z\",\"suppressed\":false},{\"checkName\":\"plat5-null\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "610"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts scans nullable details safely instead of truncating the alert list on NULL details)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-list-scan-failure-first.json",
+    "sha256": "57b33911a6086bc3c033955772657646797ba9d3f0cec2b5d24798ec269f6d9d",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"checkName\":\"plat5-null\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-acked\",\"consecutive\":3,\"lastError\":\"a3\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T11:00:00Z\",\"suppressed\":true},{\"checkName\":\"plat5-empty\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-disk\",\"consecutive\":4,\"lastError\":\"disk \\u003cfull\\u003e \\u0026 \\u2028\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T10:30:00Z\",\"suppressed\":false}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "504"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts scans nullable details safely instead of truncating the alert list on NULL details)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/alerts-list-scan-failure-middle.json",
+    "sha256": "16e2631e45092f789c4386c988f3f341922c83ff2cfd014e5aebf35ccb6d9a06",
+    "replace": [
+      {
+        "pointer": "/observation/response/body",
+        "value": "[{\"checkName\":\"plat5-acked\",\"consecutive\":3,\"lastError\":\"a3\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T11:00:00Z\",\"suppressed\":true},{\"checkName\":\"plat5-empty\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-null\",\"consecutive\":3,\"lastChecked\":\"<timestamp>\",\"suppressed\":false},{\"checkName\":\"plat5-disk\",\"consecutive\":4,\"lastError\":\"disk \\u003cfull\\u003e \\u0026 \\u2028\",\"lastChecked\":\"<timestamp>\",\"alertSentAt\":\"2026-10-01T10:30:00Z\",\"suppressed\":false}]\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "504"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/alerts scans nullable details safely instead of truncating the alert list on NULL details)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-success.json",
+    "sha256": "57b39ced0d647c7cb4fd0ea731398106ee1b5a36ecc3c9fa1d4d4a99ad71fedd",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-success-row-effects.json",
+    "sha256": "e08afa6309b186341a1370e4c6e7e992d17c2ca5e1a2dc88b8a137425334c2f2",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-scoped.json",
+    "sha256": "7c367aff786314b31016dcad9b9743cc77711e409727406be39b477b3a033712",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-scoped-row-effects.json",
+    "sha256": "2c042dff2b9dd8f566c56172c3653947ae9347a617798248fb57e586959b7e4f",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-repeat.json",
+    "sha256": "ae875972065d2b96f463b98e33ac15f3b2b486ea30febbbf97fa79c195128d83",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/before",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      },
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-repeat-row-effects.json",
+    "sha256": "dd8cbf9df9f5a1cad109d10740288b3793f21eff286985eafd5e36d54fd92a29",
+    "replace": [
+      {
+        "pointer": "/effects/0/before",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      },
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-bare.json",
+    "sha256": "aa82f23245fc25bb45bb36391c1ef783344d83339587d5ec08710ec89e8d92b9",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "Acme"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-bare-row-effects.json",
+    "sha256": "f57c2af106b9b536f16498cbe70e3a0061511288958f8829239650da106c4f6a",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "Acme"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-number.json",
+    "sha256": "bd14d8e0584d3f6dc49af1640c62af3b8af4698656e0ae4eaee6cf326bbd6059",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "42"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-number-row-effects.json",
+    "sha256": "807b2784643f055944244b3f47315deb98ddc7e8a07ea7a09946a33a2baed907",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "42"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-null.json",
+    "sha256": "43e5515de6d0d7e3a5cde2a612ac82837a65378c290f92f70d301e41fa026eec",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "null"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-null-row-effects.json",
+    "sha256": "6daa9351eae3cd07ee61e0d88ce4936fce0d08076a8b616fdc7768e9b2b3ba08",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "null"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-twice.json",
+    "sha256": "75a8c140370f22281b3b0506f7183f6f06495cc6662496576b4e171972b0434f",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"first\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-twice-row-effects.json",
+    "sha256": "227e2d24a040e395f5ea3e84b7dc789d1df8b3bdda3cd194a7d0a6e855faa9be",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"first\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-in-query.json",
+    "sha256": "3dc12b087633becdc56fdde02f38a43c50065e60cfa5c7904f9b2fdacaf87f30",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"fromquery\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-in-query-row-effects.json",
+    "sha256": "2109cba8f13ebfe30710a45329deaaac7ce3d444cc141b167ff23eac2a762b80",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"fromquery\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-query-only.json",
+    "sha256": "0b9b38e91f6d9da0bcb2418fc5545a21e2103d83a9f90162d2f2fbe05552004c",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"fromquery\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-query-only-row-effects.json",
+    "sha256": "15fd5b8cff28ed7ad0f104dbe2af397ac5e73acdf081374012d6d9c53d5902c4",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"fromquery\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-unicode.json",
+    "sha256": "9ca6975c8175cdbc2accee653e26938d53842fa890458f561315acd5dc4ef8ae",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Café 😀 <b>&\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-unicode-row-effects.json",
+    "sha256": "5c7f035e35326223a1e387302156aba1894a6f07d6b2db5671887cdc86277ab0",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Café 😀 <b>&\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-escaped.json",
+    "sha256": "f3e1a079d4c53b85ef2cbfff5b2f4859493b332385729825ad7bcc7f97786d0e",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"a\\u0000b\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-escaped-row-effects.json",
+    "sha256": "8ce2128df795cd4520fde61a661e6127779ac933e14645cd2a514f2c9387cb4b",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"a\\u0000b\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-overwrites.json",
+    "sha256": "50b7200154bfa2f25872e4b97a66d318a3ffae2696d489b0b99ef049098045f9",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "keep",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"New\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-name-overwrites-row-effects.json",
+    "sha256": "8651065581c717caebdc006ca9ea5854d9a3e6881094aefb90869cea1c134faa",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "keep",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"New\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo.json",
+    "sha256": "609dc0c546ae67fe551008ba3d9d3a98bfdd6b8838227f2aebbaa4c6dc077d7c",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-row-effects.json",
+    "sha256": "65acf41a5d15789bc57e84241cb60e3378cbe3fb9550d3606a1917eb6721b74e",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-default-type.json",
+    "sha256": "c492004d6c444beeb14f2f7f739c97680e2da322b7a204757cfed53afc080664",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-default-type-row-effects.json",
+    "sha256": "6e7eb7a02876bc3e2ea70ed90fb9352a74670814b1dd3486b3e26ac9d911f3ca",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-and-name.json",
+    "sha256": "da267d811287375f6bf3123b4575f45f5a03ec3c67160e2c07234ed6f4adef99",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          },
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-and-name-row-effects.json",
+    "sha256": "96b188e9d56467b71785258b4339d04db4b5a530460b38f6ff79d6b155f8c2c5",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          },
+          {
+            "description": "Brand display name",
+            "encrypted": false,
+            "key": "brand_name",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "\"Acme\""
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-empty.json",
+    "sha256": "3778d11bc7489c2ee8c776bdf34f12806c75eea46541770c32e05475abcc4970",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-empty-row-effects.json",
+    "sha256": "59cdc36356c0231046e26b890d5bbd6e4c894aeaca9733ba981fe8375f9e1285",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-twice.json",
+    "sha256": "4d45958365eae4d88cda778e579ab15c91a311f36d0e8876e4549b6acf60cb2c",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-logo-twice-row-effects.json",
+    "sha256": "8c70762c4f647c9302566100d6fcf6ff53014000f7a3f8cae4e4dd4ea4725a3d",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-just-under.json",
+    "sha256": "4ba334294df65c669dd47255618eb2b2e512e429832253265984402b09719358",
+    "replace": [
+      {
+        "pointer": "/observation/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/branding-set-just-under-row-effects.json",
+    "sha256": "40ae9820fe9349ef74355ba0e28f37e560ff40f24dae2e3f5d9a4ed1c06d9f1d",
+    "replace": [
+      {
+        "pointer": "/effects/0/after",
+        "value": [
+          {
+            "description": "Brand logo URL",
+            "encrypted": false,
+            "key": "brand_logo_url",
+            "updated_at": "<timestamp>",
+            "updated_by": null,
+            "value": "/blob/branding/logo"
+          }
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: POST /admin/branding JSON-encodes brand_name and brand_logo_url strings into system_config.value jsonb instead of binding raw text and ignoring errors)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-get-own-null-columns.json",
+    "sha256": "ebc66ac208624adb5c71e98988317583009f2c2910c390611dbf3e38de472e1c",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"id\":\"<domain-a>\",\"name\":\"host-a.test\",\"isPrimary\":false,\"isLocal\":true,\"dmarcPolicy\":\"none\",\"mtaStsPolicy\":\"none\",\"maxMessageBytes\":52428800,\"createdAt\":\"<timestamp>\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "170"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/domains/{id} scans nullable DNS text columns safely and answers 200 instead of 500)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-get-scoped-own.json",
+    "sha256": "27addaccb630a243e7a0bde46e29cbde112c7cea82b862f2b354e166dedd1323",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"id\":\"<domain-a>\",\"name\":\"host-a.test\",\"isPrimary\":false,\"isLocal\":true,\"dmarcPolicy\":\"none\",\"mtaStsPolicy\":\"none\",\"maxMessageBytes\":52428800,\"createdAt\":\"<timestamp>\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "170"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/domains/{id} scans nullable DNS text columns safely and answers 200 instead of 500)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-get-plain-null-columns.json",
+    "sha256": "e794b8683925a97f085d2361787a60ac05728fa081299519acded2abd0e4f176",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"id\":9302,\"name\":\"plain.test\",\"isPrimary\":false,\"isLocal\":false,\"dmarcPolicy\":\"none\",\"mtaStsPolicy\":\"none\",\"maxMessageBytes\":52428800,\"createdAt\":\"2026-10-01 11:00:00+00\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "173"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/domains/{id} scans nullable DNS text columns safely and answers 200 instead of 500)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-get-primary.json",
+    "sha256": "4dfc08a7e565d009af44619fd38ce1fff78ad5d88ab3d03b5c3b806840d89f16",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 200
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"id\":9303,\"name\":\"primary.test\",\"isPrimary\":true,\"isLocal\":true,\"dkimSelector\":\"sel2\",\"spfRecord\":\"v=spf1 -all\",\"dmarcPolicy\":\"reject\",\"mtaStsPolicy\":\"enforce\",\"maxMessageBytes\":52428800,\"createdAt\":\"2026-10-01 12:00:00+00\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-length": [
+            "226"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "content-type": [
+            "application/json"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: GET /admin/domains/{id} scans nullable DNS text columns safely and answers 200 instead of 500)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-delete-missing.json",
+    "sha256": "1833a740dbd82a7412f9343faf5204bf7718d1ee7ffb6e570f448985e3010735",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 404
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"domain not found\",\"instance\":\"/admin/domains/999999\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ],
+          "content-language": [
+            "en"
+          ],
+          "content-type": [
+            "application/problem+json"
+          ],
+          "content-length": [
+            "119"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: DELETE /admin/domains/{id} returns 404 Not Found when no domain row matches)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-delete-zero-id.json",
+    "sha256": "e26a916515b937529ca8dc213334a98b5d84140d3c8107d7d2e43d328e91b644",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 404
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"domain not found\",\"instance\":\"/admin/domains/0\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ],
+          "content-language": [
+            "en"
+          ],
+          "content-type": [
+            "application/problem+json"
+          ],
+          "content-length": [
+            "114"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: DELETE /admin/domains/{id} returns 404 Not Found when no domain row matches)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-delete-negative-id.json",
+    "sha256": "0ae3a872d380c16e488b1262b9fe7f17e4c18044e6363fcc83bc1761adb27188",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 404
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"domain not found\",\"instance\":\"/admin/domains/-3\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ],
+          "content-language": [
+            "en"
+          ],
+          "content-type": [
+            "application/problem+json"
+          ],
+          "content-length": [
+            "115"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: DELETE /admin/domains/{id} returns 404 Not Found when no domain row matches)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-delete-repeat.json",
+    "sha256": "0112aa93f170b0143e0af9a54a91c44a44106ce7956b38a77198b9cfe92c68a8",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 404
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Not Found\",\"status\":404,\"detail\":\"domain not found\",\"instance\":\"/admin/domains/9301\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers",
+        "value": {
+          "cache-control": [
+            "no-store"
+          ],
+          "content-security-policy": [
+            "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self'; connect-src 'self' wss: https: http:; media-src 'self' blob: http://127.0.0.1:*; object-src 'self' blob:; base-uri 'self'; form-action 'self'; frame-src 'self'; frame-ancestors 'none';"
+          ],
+          "cross-origin-opener-policy": [
+            "same-origin"
+          ],
+          "date": [
+            "<timestamp>"
+          ],
+          "permissions-policy": [
+            "camera=(self), microphone=(self), autoplay=(self), geolocation=(), payment=(), usb=(), magnetometer=(), gyroscope=(), accelerometer=()"
+          ],
+          "referrer-policy": [
+            "strict-origin-when-cross-origin"
+          ],
+          "x-content-type-options": [
+            "nosniff"
+          ],
+          "x-frame-options": [
+            "DENY"
+          ],
+          "x-request-id": [
+            "gofree-plat5-oracle"
+          ],
+          "content-language": [
+            "en"
+          ],
+          "content-type": [
+            "application/problem+json"
+          ],
+          "content-length": [
+            "117"
+          ]
+        }
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: DELETE /admin/domains/{id} returns 404 Not Found when no domain row matches)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-update-duplicate-name.json",
+    "sha256": "0079bc22893d4bd31a9287b6c3c3b6f4ee8e25e781fc0bee0b58cf76f8ead10d",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 409
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"domain already exists\",\"instance\":\"/admin/domains/9301\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "121"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: PUT /admin/domains/{id} maps SQLSTATE 23505 unique violations including second primary domain to 409 Conflict)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-update-primary.json",
+    "sha256": "87bc5e41b8b9aa4a45a0e8f1f1cee449c3057f4d4cbedd68cbbc6eb6b8db45d6",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 409
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"domain already exists\",\"instance\":\"/admin/domains/9301\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "121"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: PUT /admin/domains/{id} maps SQLSTATE 23505 unique violations including second primary domain to 409 Conflict)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/domains-update-primary-conflict.json",
+    "sha256": "0ff51a0448bb1b10a1296d73b39e3a75d109b18fb0aae24f21de201bf8492827",
+    "replace": [
+      {
+        "pointer": "/observation/response/status",
+        "value": 409
+      },
+      {
+        "pointer": "/observation/response/body",
+        "value": "{\"type\":\"about:blank\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"domain already exists\",\"instance\":\"/admin/domains/9302\"}\n"
+      },
+      {
+        "pointer": "/observation/response/headers/content-length",
+        "value": [
+          "121"
+        ]
+      }
+    ],
+    "reason": "owner-approved post-parity fix 2026-11-28 (#243: PUT /admin/domains/{id} maps SQLSTATE 23505 unique violations including second primary domain to 409 Conflict)",
+    "issue": "#243",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
   }
 ]

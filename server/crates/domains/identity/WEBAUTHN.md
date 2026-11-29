@@ -24,14 +24,17 @@ the stored-key verifier; it does not use core's authentication ceremony API.
 Registration likewise parses the envelope, extracts credential data and checks
 the session, advertised algorithms and authenticator flags in Setjoin code.
 The custom Serde CBOR visitor enforces Go's definite lengths, unique keys,
-no tags and four-container depth limit; Serde supplies decoding, not that policy.
+no tags and a 16-container depth limit (raised from 4 for WebAuthn Level 3
+`compound` attestations, #286); Serde supplies decoding, not that policy.
 
 Core supplies the assertion authenticator-data framing parser and supported
 COSE import/signature verification (ES256, ES384 and RS256 when importable).
 For packed attestation with x5c, TPM, Android Key, FIDO U2F and Apple,
-Setjoin calls core's `register_credential` and requires success. None attestation
-retains Go's advertised-algorithm checks even when the key is unusable: core is
-called when importable, but its result is deliberately non-authoritative there.
+Setjoin calls core's `register_credential` and requires success. `compound`
+attestation verifies each sub-statement recursively (≥2 non-none, non-compound
+sub-statements, #286). `none` attestation validates COSE key parameters and
+curve/RSA-size invariants (`validate_cose_key`, #286) rather than accepting
+unusable keys.
 Packed self-attestation is implemented in Setjoin, including its algorithm match
 and signed-message construction, using the same stored-key signature verifier.
 
@@ -64,17 +67,16 @@ Owner-approved security fix 2026-11-05: frozen Go accepts counter regression
 and repeated login assertions. Rust rechecks the live owned public key and
 advancing counter under the canonical identity fence, then atomically records
 the SHA-256 challenge claim and counter update. Counterless authenticators
-remain supported but cannot replay the same challenge. Legacy signed cookies
-have no expiry, so replay markers last until account deletion. Their dedicated
-table has forced per-user RLS. Independent login/mint tails retain Go ordering.
-Hash-pinned immutable captures, reviewed full security expectations and real
-bug-restoring SQL mutants document and test this divergence.
-
-Listing uses Go's live-only user predicate, descending creation order and struct
-field order. Naming is Go's single UPDATE, including its successful no-op for a
-foreign/missing/revoked target; it adds no audit, factor generation or notify.
-The user executor waits for COMMIT and keeps only opaque actor-bound receipt
-metadata. Unknown outcomes expose no success and require fresh authority.
+remain supported but cannot replay the same challenge. Login and registration session cookies carry a 300s RFC3339 `expires` timestamp
+enforced server-side (missing/zero/past expiries are refused, #286). Backup
+eligibility (`backup_eligible`, V302) is persisted at registration and enforced at
+login (`BS=1` requires `BE=1`, and `BE` cannot change on credentials with a
+stored flag, #286). `webauthn_login_replays` rows carry `created_at` (V302) and
+are pruned by the worker-only reducer `rust_identity_webauthn_replays_prune`
+from `setjoin-threat::RuntimeTasks::cleanup_tick` with an audit entry (#299).
+Passkey-first push challenges bind `session_id` to the initiating `mfa_token`,
+and `rust_identity_push_approval_finish` checks `FOUND` on `accepted` (#299).
+`list` fails closed on row-iteration/decode errors (#286).
 
 ## Verification-only RSA dependency
 

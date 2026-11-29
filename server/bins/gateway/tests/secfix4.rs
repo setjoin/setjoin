@@ -582,7 +582,7 @@ async fn departments_are_organization_wide_objects() -> Result<(), BoxError> {
         let made = w.worker_contract(&global_admin, &setjoin_admin_identity::sql::DEPARTMENT_CREATE, &[&w.global.user, &"secfix4-wide", &no_parent, &"ou=w", &no_dom], org_policies::parse_department_create).await;
         assert!(matches!(made, CommandOutcome::Committed(_)), "global create refused: {made:?}");
         let renamed = w.worker_contract(&global_admin, &setjoin_admin_identity::sql::DEPARTMENT_UPDATE, &[&w.global.user, &other, &"secfix4-renamed", &no_parent, &"", &no_sort, &no_dom], org_policies::parse_department_update).await;
-        assert!(matches!(renamed, CommandOutcome::Committed(204)), "global update refused: {renamed:?}");
+        assert!(matches!(renamed, CommandOutcome::Committed(())), "global update refused: {renamed:?}");
         let gone = w.worker_contract(&global_admin, &setjoin_admin_identity::sql::DEPARTMENT_DELETE, &[&w.global.user, &other, &no_dom], org_policies::parse_department_mut).await;
         assert!(matches!(gone, CommandOutcome::Committed(())), "global delete refused: {gone:?}");
         Ok::<_, BoxError>(())

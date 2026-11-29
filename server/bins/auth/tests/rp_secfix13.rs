@@ -153,7 +153,7 @@ async fn an_idp_asserted_address_never_rewrites_the_linked_account_email() {
         let w = World::start(mode).await;
         let moved = format!("moved@{}", w.domain);
         let (status, _, text) = w.callback(json!({"email": moved})).await;
-        assert_eq!(status, 200, "{text}");
+        assert_eq!(status, 303, "{text}");
         assert_eq!(w.email_of(w.a.user).await, w.email, "the IdP moved the mailbox address of a linked account");
         let holder: i64 = w.env.c.query_one("SELECT count(*) FROM users WHERE lower(email)=lower($1)", &[&moved]).await.unwrap().get(0);
         assert_eq!(holder, 0, "no account may carry the IdP-asserted address");
@@ -170,13 +170,13 @@ async fn a_jit_login_in_shadow_read_mode_creates_its_link_and_can_log_in_again()
     w.created.push(email.clone());
     let jit = || json!({"sub": "jit-subject-13", "email": email});
     let (status, _, text) = w.callback(jit()).await;
-    assert_eq!(status, 200, "a shadow-mode JIT login must succeed: {text}");
+    assert_eq!(status, 303, "a shadow-mode JIT login must succeed: {text}");
     let links: i64 = w.env.c
         .query_one("SELECT count(*) FROM user_identity_links l JOIN users u ON u.id=l.user_id WHERE u.email=$1 AND l.external_subject='jit-subject-13' AND l.state='active'", &[&email])
         .await.unwrap().get(0);
     assert_eq!(links, 1, "the created user must carry its authentication link (no orphan)");
     let (again, _, text) = w.callback(jit()).await;
-    assert_eq!(again, 200, "the retry must not fail against an orphan: {text}");
+    assert_eq!(again, 303, "the retry must not fail against an orphan: {text}");
     let users: i64 = w.env.c.query_one("SELECT count(*) FROM users WHERE email=$1", &[&email]).await.unwrap().get(0);
     assert_eq!(users, 1);
     w.finish().await;

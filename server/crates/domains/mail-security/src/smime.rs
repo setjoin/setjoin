@@ -22,8 +22,9 @@ pub use setjoin_certificates::{
 
 // ---- reads and writes ----
 
-/// `GET /admin/smime/trust-anchors`: `{"anchors":[...]}` newest first. A row whose validity
-/// bounds are NULL fails Go's `time.Time` scan, which ends the iteration there. `scope` 0 sees everything.
+/// `GET /admin/smime/trust-anchors`: `{"anchors":[...]}` newest first. Nullable validity
+/// bounds (`not_before`, `not_after`) render as JSON `null` without truncating older rows (#247).
+/// `scope` 0 sees everything.
 pub async fn list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -34,27 +35,25 @@ pub async fn list(
         .await?;
     let mut items = Vec::new();
     for row in &rows {
-        let (Ok(Some(not_before)), Ok(Some(not_after))) = (
-            row.try_get::<_, Option<String>>(5),
-            row.try_get::<_, Option<String>>(6),
-        ) else {
-            // pgx closes the result set on a failed `Scan`: this row and every later row are
-            // gone, and Go never looks at `rows.Err()`.
-            break;
-        };
+        let not_before = row
+            .try_get::<_, Option<String>>(5)
+            .map_err(|_| invalid())?
+            .map_or_else(|| "null".to_owned(), |v| s(&v));
+        let not_after = row
+            .try_get::<_, Option<String>>(6)
+            .map_err(|_| invalid())?
+            .map_or_else(|| "null".to_owned(), |v| s(&v));
         let domain = row
             .try_get::<_, Option<i64>>(4)
             .map_err(|_| invalid())?
             .map_or("null".to_owned(), |d| d.to_string());
         let text = |i: usize| row.try_get::<_, String>(i).map_err(|_| invalid());
         items.push(format!(
-            "{{\"id\":{},\"label\":{},\"subjectCn\":{},\"fingerprint\":{},\"domainId\":{domain},\"notBefore\":{},\"notAfter\":{},\"createdAt\":{}}}",
+            "{{\"id\":{},\"label\":{},\"subjectCn\":{},\"fingerprint\":{},\"domainId\":{domain},\"notBefore\":{not_before},\"notAfter\":{not_after},\"createdAt\":{}}}",
             row.try_get::<_, i64>(0).map_err(|_| invalid())?,
             s(&text(1)?),
             s(&text(2)?),
             s(&text(3)?),
-            s(&not_before),
-            s(&not_after),
             s(&text(7)?),
         ));
     }

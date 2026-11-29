@@ -247,7 +247,7 @@ pub const SUBSCRIPTION_COUNT_UNSCOPED_MUTANT: SqlContract = SqlContract {
 pub const SUBSCRIBE: SqlContract = SqlContract {
     id: "calendar.subscribe",
     domain: "calendar",
-    sql: "SELECT sub_id, calendar_id FROM rust_calendar_subscribe($1, $2, $3, $4)",
+    sql: "SELECT sub_id, calendar_id FROM calendar_subscription_create($1, $2, $3, $4)",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[
         ColumnSpec::named("sub_id", Type::INT8),
@@ -261,7 +261,7 @@ pub const SUBSCRIBE: SqlContract = SqlContract {
 pub const UNSUBSCRIBE: SqlContract = SqlContract {
     id: "calendar.unsubscribe",
     domain: "calendar",
-    sql: "SELECT rust_calendar_unsubscribe(0::bigint, $1, $2)",
+    sql: "SELECT calendar_subscription_delete(0::bigint, $1, $2)",
     params: &[Type::INT8, Type::INT8],
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,

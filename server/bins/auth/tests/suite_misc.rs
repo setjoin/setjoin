@@ -67,5 +67,7 @@ mod startup;
 mod token_faults;
 #[path = "token_recorded.rs"]
 mod token_recorded;
+#[path = "wave5b_auth_identity.rs"]
+mod wave5b_auth_identity;
 #[path = "webauthn_faults.rs"]
 mod webauthn_faults;

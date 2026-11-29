@@ -56,12 +56,15 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
   (409 blast-radius body when `would_block>0`, else 200 zeroed body), and with `confirm:true`
   calls `ca_policy_promote`.
 
-## Recorded Go facts (mirrored)
+## Post-Go fixes (#249) & recorded behavior
 
-- A domain-scoped admin is served everywhere (Go has no tenant filter; the `foreign` cases pin it).
-- A `priority` above int32 and `"conditions": null` / `"actions": null` reach SQL and are Go's 500
-  `request failed`; a priority clash with an `on` policy is the unique-index 500 too.
-- Condition keys are not case-folded (`Client_Type` is an unknown key) although body field names are.
+- Domain-scoped admins are confined by `#467`/`#510`/`#529` (see security sections below).
+- Explicit `"conditions": null` / `"actions": null` and `priority` outside `i32` are rejected
+  with 400 (`conditions|actions: invalid JSON object`, `priority must be a 32-bit integer`);
+  duplicate active policy priority (`23505`) maps to 409 `another active policy already uses this priority`
+  (pinned in `divergences.json` under `post-Go fix 2026-11-28`).
+- Condition keys remain exact snake_case (enforced by SQL `ca_validate_policy_document()` CHECK);
+  `serde_json::Map` (`BTreeMap`) guarantees deterministic multi-fault reporting order.
 - `ca_policy_impact` is read before `confirm` is looked at, so promote with `confirm:true` on a
   missing id is the reducer's BZ081 404, while a preview of a missing id is the zeroed 200.
 - Oracle: `tests/ca_policies_oracle/mod.rs`, target `ca_policies` (105 cases incl. status mutants
@@ -79,11 +82,13 @@ seam, with condition traces, scope/exclusions, grant combination, AAL and remedi
 - `simulate` (#405) is ON: request-credential, fresh `Snapshot::load`, Go body decoding and
   optional sign-in-log context, no runtime cache and no audit writes. The shared evaluator
   renders Go's exact ordered trace bytes (`SimulateWithPolicies`).
-- Mirrored Go facts: raw-write handlers (`impact`, `coverage`, `doctor`, `import`,
-  `templates instantiate`) carry no `Cache-Control`; `diff` answers `removed` in name order (Go ranges
-  a map); empty `cidrs` reach SQL as NULL; `resolve-principals?groups=` reads the absent table
-  `user_groups` and is Go's 500 `database error`; `why-lookup` unknown user is 404 `{"found":false}`;
-  `impact` 22023 is 400 `request failed`.
+- Mirrored Go facts and post-parity fixes (#253): raw-write handlers (`impact`, `coverage`, `doctor`,
+  `import`, `templates instantiate`) carry no `Cache-Control`; `diff` answers `removed` in name order
+  and canonicalizes JSON key order; `ca_named_location_set` coalesces NULL `cidrs`/`countries` to
+  `[]` and rejects malformed CIDRs/bare IPs with 400; `resolve-principals?groups=` resolves active
+  `directory_groups` and `user_group_members`; `ca_auth_strength_set` handles JSON null combinations
+  and partial updates; `signin`/`why` emit `null` for NULL `source_ip`; `why-lookup` unknown user is
+  404 `{"found":false}`; `impact` 22023 is 400 `request failed`.
 - Worker `user-risk` (`bins/gateway/src/user_risk_worker.rs`): `RUST_WORKERS_ON=user-risk` needs
   `GO_WORKERS_OFF=user-risk`; reads `feature.user_risk` from the DB row each tick. Oracle
   `tests/user_risk_worker.rs` (overlay `tests/conformance/conditional-access/user_risk_tick_test.go.txt`).

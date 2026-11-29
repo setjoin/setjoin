@@ -14,6 +14,8 @@ pub enum Value<'a> {
     Num(i64),
     /// An array's inner text, e.g. `"31","30"`.
     Array(&'a str),
+    /// Raw JSON value written verbatim (e.g. `{"123":null}` or `{}`).
+    Raw(&'a str),
 }
 
 /// `golden` with the first value of each `key` replaced. Panics (test only)
@@ -30,6 +32,7 @@ pub fn retarget(golden: &str, swaps: &[(&str, Value<'_>)]) -> String {
         let len = match rest.as_bytes()[0] {
             b'"' => rest[1..].find('"').expect("closing quote") + 2,
             b'[' => rest.find(']').expect("closing bracket") + 1,
+            b'{' => rest.find('}').expect("closing brace") + 1,
             _ => rest
                 .find(|c: char| !(c.is_ascii_digit() || c == '-'))
                 .expect("number end"),
@@ -38,6 +41,7 @@ pub fn retarget(golden: &str, swaps: &[(&str, Value<'_>)]) -> String {
             Value::Str(s) => format!("\"{s}\""),
             Value::Num(n) => n.to_string(),
             Value::Array(inner) => format!("[{inner}]"),
+            Value::Raw(raw) => (*raw).to_owned(),
         };
         out.replace_range(at..at + len, &new);
     }

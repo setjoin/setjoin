@@ -308,7 +308,11 @@ async fn run_mode(route: &str, kind: &str, mutation: Option<&str>) -> Result<(),
     // observations are replaced by reviewed expectations (identity-token/divergences.json).
     let protected = matches!(
         (route, kind),
-        ("bootstrap", "revoked") | ("bootstrap", "bound") | ("impersonate", "domain-scope")
+        ("bootstrap", "revoked")
+            | ("bootstrap", "bound")
+            | ("impersonate", "domain-scope")
+            | ("webpush", "http")
+            | ("webpush", "repeat")
     );
     let _serial = SERIAL.lock().await;
     let db = Db::for_case("IDLOGIN3-http").expect("database required");

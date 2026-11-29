@@ -4,7 +4,7 @@ use super::{command, deadline, done, envelope, invalid, s, sql};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory, UserPrincipal};
 use setjoin_pg::{CommandOutcome, StatementFailure};
 
-fn render(row: &setjoin_pg::Row, strict: bool) -> Result<String, StatementFailure> {
+fn render(row: &setjoin_pg::Row) -> Result<String, StatementFailure> {
     let bad = |_| invalid();
     let id: i64 = row.try_get(0).map_err(bad)?;
     let name: String = row.try_get(1).map_err(bad)?;
@@ -12,11 +12,7 @@ fn render(row: &setjoin_pg::Row, strict: bool) -> Result<String, StatementFailur
     let local: bool = row.try_get(3).map_err(bad)?;
     let catch_all: Option<i64> = row.try_get(4).map_err(bad)?;
     let text = |index: usize| -> Result<Option<String>, StatementFailure> {
-        let value: Option<String> = row.try_get(index).map_err(bad)?;
-        if strict && value.is_none() && matches!(index, 5 | 7 | 9 | 10) {
-            return Err(invalid());
-        }
-        Ok(value)
+        row.try_get(index).map_err(bad)
     };
     let (selector, expires, spf) = (text(5)?, text(6)?, text(7)?);
     let dmarc: String = row.try_get(8).map_err(bad)?;
@@ -62,11 +58,11 @@ pub async fn list(
     let rows = factory
         .run_admin_read_contract(admin, &sql::DOMAINS_LIST, &[&domain_scope])
         .await?;
-    let items: Vec<String> = rows.iter().filter_map(|r| render(r, false).ok()).collect();
+    let items: Vec<String> = rows.iter().map(render).collect::<Result<_, _>>()?;
     Ok(done(format!("[{}]", items.join(","))))
 }
 
-/// `GET /admin/domains/{id}`: `None` is Go's 404; a NULL text column is Go's 500.
+/// `GET /admin/domains/{id}`: `None` is 404; nullable DNS text fields omit when NULL/empty (#243).
 pub async fn get(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
@@ -77,7 +73,7 @@ pub async fn get(
         .await?;
     match rows.first() {
         None => Ok(None),
-        Some(row) => Ok(Some(done(render(row, true)?))),
+        Some(row) => Ok(Some(done(render(row)?))),
     }
 }
 
@@ -167,7 +163,13 @@ impl Patch {
     }
 }
 
-/// `PUT`: `Ok(true)` when a row matched. `SetStr` skips empty strings.
+pub enum Updated {
+    Ok,
+    NotFound,
+    Conflict,
+}
+
+/// `PUT`: maps unique constraint violations (23505 — duplicate name or second primary) to `Conflict` (#243).
 pub async fn update(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -176,13 +178,13 @@ pub async fn update(
     domain_scope: i64,
     p: &Patch,
     operation: [u8; 16],
-) -> CommandOutcome<bool, StatementFailure> {
+) -> CommandOutcome<Updated, StatementFailure> {
     let name: Option<&str> = p.name.as_deref().filter(|t| !t.is_empty());
     let dmarc: Option<&str> = p.dmarc_policy.as_deref().filter(|t| !t.is_empty());
     let mta: Option<&str> = p.mta_sts_policy.as_deref().filter(|t| !t.is_empty());
     let payload = format!("update:{id}:{name:?}:{dmarc:?}:{mta:?}");
     let env = envelope(user.user(), user.generation(), operation, &payload);
-    factory
+    let outcome = factory
         .run_user_write_contract_pipelined(
             user,
             &env,
@@ -202,15 +204,25 @@ pub async fn update(
             ],
             Some(command("domain_update")),
             |rows| match rows.len() {
-                0 => Ok(false),
-                1 => Ok(true),
+                0 => Ok(Updated::NotFound),
+                1 => Ok(Updated::Ok),
                 _ => Err(invalid()),
             },
         )
-        .await
+        .await;
+    match outcome {
+        CommandOutcome::Committed(status) => CommandOutcome::Committed(status),
+        CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e))
+            if e.sqlstate.as_deref() == Some("23505") =>
+        {
+            CommandOutcome::Committed(Updated::Conflict)
+        }
+        CommandOutcome::RolledBack(e) => CommandOutcome::RolledBack(e),
+        CommandOutcome::Unknown { operation } => CommandOutcome::Unknown { operation },
+    }
 }
 
-/// `DELETE`: Go answers 204 whether or not a row matched.
+/// `DELETE`: `Ok(true)` when a row was deleted, `Ok(false)` when missing (#243).
 pub async fn delete(
     factory: &TxFactory,
     user: &UserPrincipal,
@@ -218,7 +230,7 @@ pub async fn delete(
     id: i64,
     domain_scope: i64,
     operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
+) -> CommandOutcome<bool, StatementFailure> {
     let env = envelope(
         user.user(),
         user.generation(),
@@ -233,7 +245,11 @@ pub async fn delete(
             &sql::DOMAINS_DELETE,
             &[&id, &domain_scope],
             Some(command("domain_delete")),
-            |_| Ok(()),
+            |rows| match rows.len() {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(invalid()),
+            },
         )
         .await
 }

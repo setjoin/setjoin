@@ -1257,7 +1257,7 @@ async fn run(case: &'static str, mutant: Mutant) -> Result<(), BoxError> {
                     "observation":observation}),
             )?;
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let expected = common::golden_doc(&path, "observation", &observation);
             setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
             println!("GOLDEN-REPLAY: meet-reconcile :: worker-{case}");
         }

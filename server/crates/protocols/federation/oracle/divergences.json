@@ -1,0 +1,25 @@
+{
+  "wave5-257-federation-protocol-fixes": {
+    "issue": "#257",
+    "reviewed": true,
+    "reviewer": "Wave 5A bug-fix review",
+    "reason": "Fixes four frozen-Go federation peer protocol bugs documented in #257: (1) Sender::drain advances sentCursor before writing the frame to the wire (rolling back on write failure) so a prompt valid ack/receipt is never rejected as forged; (2) spam::payload_safe_for_jsonb replaces Go's broken surrogate regexes with an exact JSON escape scanner that catches lowercase and uppercase lone surrogates while accepting valid surrogate pairs in any hex case; (3) Receiver::apply_redacted_applied replaces NUL bytes in stanzaId/contentType with U+FFFD before binding to PostgreSQL TEXT/JSONB so NUL frames consume their sequence via a redacted stand-in and ack without closing the stream; (4) stream::dial bounds both TCP+TLS connect and the hello write/read exchange with a single connect_timeout deadline.",
+    "review": "Wave 5A (#257) post-Go parity bug fixes",
+    "go_source": "mailserver/internal/federation/sender.go:241; receiver.go:108,223; stream.go:209",
+    "golden_sha256": {
+      "v2-go-sessions.json": "dee36c64549f506513299a782f754b21b80fe2605c7aa16ddd84eac6b8a5023f"
+    },
+    "divergent_cases": [
+      "chat_lone_surrogate_in_body",
+      "chat_nul_in_stanza_id",
+      "chat_nul_in_content_type"
+    ],
+    "goldens": "unchanged: v2-go-sessions.json remains immutable; tests/replay.rs verifies exact fixed ack frames and redacted-stand-in DB effects for the three cases above while all other 105 cases replay byte-for-byte",
+    "tests": [
+      "spam::tests::jsonb_safety_handles_nuls_and_surrogates_in_all_cases",
+      "sender::tests::prompt_receipt_arriving_before_write_completes_is_accepted",
+      "stream::dial_bounds_stalled_hello_read_by_connect_timeout",
+      "replay::inbound_sessions_replay_identically"
+    ]
+  }
+}

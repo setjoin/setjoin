@@ -106,7 +106,7 @@ impl Env {
             &[],
         )
         .await?;
-        c.execute("INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES(34101,$1,$2,'https://ignored.invalid/sso',pgp_sym_encrypt('unused-cert',$3),'https://auth.idfed3.test/ignored/path','https://ignored.invalid/acs','[]')",&[&entity,&metadata(binding),&ENC]).await?;
+        c.execute("INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES(34101,$1,$2,'',pgp_sym_encrypt('unused-cert',$3),'https://auth.idfed3.test/ignored/path','','[]')",&[&entity,&metadata(binding),&ENC]).await?;
         c.execute(
             "SELECT pg_notify('config_changed','{\"key\":\"saml_sp\"}')",
             &[],

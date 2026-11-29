@@ -285,7 +285,7 @@ impl AuthServer {
                 Err(_) => return Self::failure(500, "internal error", &path),
             };
             if push && !self.config.vapid_private_key.is_empty() {
-                match proof.push_challenge(&self.auth_db).await {
+                match proof.push_challenge(&self.auth_db, &token).await {
                     setjoin_pg::CommandOutcome::Committed(
                         setjoin_identity::push::Generated::Created(challenge),
                     ) => {

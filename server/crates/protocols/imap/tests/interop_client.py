@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Third-party IMAP client (CPython imaplib) run inside the owned interop image.
 Prints one JSON object. argv: plain_port starttls_port tls_port."""
-import base64
 import imaplib
 import json
 import ssl
 import sys
 
-# Stock imaplib (like Dovecot imapc) refuses a server that does not advertise
-# IMAP4rev1. Frozen Go advertises only IMAP4rev2, so the client is told it is
-# acceptable; this is the documented parity bug, not something Rust fixes.
-imaplib.AllowedVersions = ("IMAP4REV2", "IMAP4REV1", "IMAP4")
-# Go answers AUTHENTICATE PLAIN with "+ Ready for additional data", text that is
-# not base64; imaplib decodes every challenge and raises. Parity bug: skip decoding.
-imaplib._Authenticator.decode = lambda self, inp: b""
+# Stock CPython imaplib works without monkey-patching now that the server
+# advertises IMAP4rev1 and sends an RFC-valid empty base64 AUTHENTICATE
+# continuation (`+ \r\n`) (#224).
 PLAIN, STARTTLS, TLS = map(int, sys.argv[1:4])
 PW = "IMAP1-correct-password!"
 ctx = ssl.create_default_context(cafile="/ca.pem")

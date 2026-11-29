@@ -8,7 +8,7 @@ use crate::{Body, Response};
 use hyper::Request;
 use serde::de::{MapAccess, Visitor};
 use setjoin_pg::CommandOutcome;
-use setjoin_platform::domains::{self, Created, New, Patch};
+use setjoin_platform::domains::{self, Created, New, Patch, Updated};
 
 #[derive(Default)]
 struct Raw {
@@ -179,8 +179,11 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
             }
             match domains::update(e.factory, e.user, e.admin, id, scope, &patch, e.operation).await
             {
-                CommandOutcome::Committed(true) => e.no_content(),
-                CommandOutcome::Committed(false) => e.problem(404, "domain not found"),
+                CommandOutcome::Committed(Updated::Ok) => e.no_content(),
+                CommandOutcome::Committed(Updated::NotFound) => e.problem(404, "domain not found"),
+                CommandOutcome::Committed(Updated::Conflict) => {
+                    e.problem(409, "domain already exists")
+                }
                 CommandOutcome::RolledBack(_) => e.database(),
                 CommandOutcome::Unknown { operation } => e.unknown(operation),
             }
@@ -193,7 +196,8 @@ pub(super) async fn run(what: Action, mut r: Request<Body>, e: &Env<'_>) -> Resp
                 return e.problem(403, "access denied: domain not in scope");
             }
             match domains::delete(e.factory, e.user, e.admin, id, scope, e.operation).await {
-                CommandOutcome::Committed(()) => e.no_content(),
+                CommandOutcome::Committed(true) => e.no_content(),
+                CommandOutcome::Committed(false) => e.problem(404, "domain not found"),
                 CommandOutcome::RolledBack(_) => e.database(),
                 CommandOutcome::Unknown { operation } => e.unknown(operation),
             }

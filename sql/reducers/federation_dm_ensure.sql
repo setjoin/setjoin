@@ -33,15 +33,20 @@
 -- FORCE-RLS-gated read (federation_allowlist) is delegated to the existing
 -- DEFINER helper above, so no privilege escalation is needed in this file.
 --
--- Dedup (H3/F5 genre, chat_dm_open's own TOCTOU-race precedent):
--- chat_channels_federated_key_uk (V139) is the arbiter; ON CONFLICT DO
--- NOTHING + a re-SELECT on a lost race. A losing concurrent call blocks on
--- the unique index until the winner's transaction commits (the winner's own
--- chat_channel_members insert lands in that SAME transaction), so by the
--- time the loser's re-SELECT runs under chat_channels_read's membership-
--- scoped policy, the row is already visible to it — this can only race two
--- calls for the SAME local user (the key is keyed on that user's own
--- address), so the loser is always looking at ITS OWN membership.
+-- Dedup (H3/F5 genre, chat_dm_open's own TOCTOU-race precedent) + FORCE-RLS
+-- safe insert (#295): under live FORCE-RLS on chat_channels (V119), both
+-- `INSERT ... RETURNING` and `INSERT ... ON CONFLICT (cols)` evaluate the
+-- SELECT policy (`chat_channels_read`), which requires the caller to already
+-- hold a `chat_channel_members` row that does not exist yet at channel-insert
+-- time. Pre-allocate `v_id` via `nextval` and run a plain `INSERT` (the
+-- `chat_channel_create.sql` pattern) inside a `BEGIN ... EXCEPTION WHEN
+-- unique_violation` block:
+--   * Fresh insert: evaluates only `chat_channels_insert` (`created_by = caller`),
+--     then inserts the founding `(v_id, p_local_user, 'owner')` member row.
+--   * Repeat / concurrent race: blocks on `chat_channels_federated_key_uk`
+--     until the winner's transaction commits (landing its own member row),
+--     raises `unique_violation`, and re-selects the now-visible row under
+--     `chat_channels_read`.
 CREATE OR REPLACE FUNCTION federation_dm_ensure(
     p_local_user  bigint,
     p_remote_addr text
@@ -79,16 +84,19 @@ BEGIN
         least(v_local_addr, lower(p_remote_addr)) || ':' || greatest(v_local_addr, lower(p_remote_addr)),
         'sha256'), 'hex');
 
-    INSERT INTO chat_channels (kind, federated_peer_domain, federated_remote_id, federated_local_key, member_key, created_by)
-      VALUES ('dm', v_domain, p_remote_addr, v_key, NULL, p_local_user)
-      ON CONFLICT (federated_peer_domain, federated_local_key) WHERE federated_peer_domain IS NOT NULL DO NOTHING
-      RETURNING id INTO v_id;
-    IF v_id IS NULL THEN
+    -- Pre-allocated id, plain INSERT (no ON CONFLICT / no RETURNING) so
+    -- FORCE-RLS evaluates only chat_channels_insert before the member row lands.
+    v_id := nextval(pg_get_serial_sequence('chat_channels', 'id'));
+    BEGIN
+        INSERT INTO chat_channels (id, kind, federated_peer_domain, federated_remote_id, federated_local_key, member_key, created_by)
+          OVERRIDING SYSTEM VALUE
+          VALUES (v_id, 'dm', v_domain, p_remote_addr, v_key, NULL, p_local_user);
+    EXCEPTION WHEN unique_violation THEN
         -- lost the race (or a plain repeat call): re-select the existing row.
         SELECT id INTO v_id FROM chat_channels
          WHERE federated_peer_domain = v_domain AND federated_local_key = v_key;
         RETURN v_id;
-    END IF;
+    END;
 
     -- sole local member; the remote party is identity metadata on the
     -- channel row itself (federated_remote_id), never a chat_channel_members

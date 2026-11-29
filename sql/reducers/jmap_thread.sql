@@ -3,7 +3,7 @@
 -- jmap_thread_get: return Thread objects grouped by thread_id.
 CREATE OR REPLACE FUNCTION jmap_thread_get(
   p_mailbox_id BIGINT,
-  p_ids        TEXT[]
+  p_ids        TEXT[] DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
   v_result    JSONB := '[]'::JSONB;
@@ -19,23 +19,43 @@ BEGIN
       USING ERRCODE = 'BZ006', HINT = '{"type":"accountNotFound"}';
   END IF;
 
-  FOREACH v_thread_id IN ARRAY p_ids
-  LOOP
-    SELECT array_agg(id ORDER BY received_at DESC)
-    INTO v_email_ids
-    FROM messages
-    WHERE mailbox_id = p_mailbox_id
-      AND thread_id = v_thread_id
-      AND NOT is_deleted;
-
-    IF v_email_ids IS NOT NULL THEN
+  -- RFC 8620 §5.1 (#261): NULL p_ids returns all threads in the mailbox;
+  -- empty array returns an empty list (never crash on FOREACH NULL).
+  IF p_ids IS NULL THEN
+    FOR v_thread_id, v_email_ids IN
+      SELECT thread_id, array_agg(id ORDER BY received_at DESC, id DESC)
+      FROM messages
+      WHERE mailbox_id = p_mailbox_id
+        AND thread_id IS NOT NULL
+        AND NOT is_deleted
+      GROUP BY thread_id
+      ORDER BY MAX(received_at) DESC, thread_id
+    LOOP
       v_result := v_result || jsonb_build_object(
         'id', v_thread_id,
         'emailIds', (SELECT array_agg(x::TEXT) FROM unnest(v_email_ids) AS x)
       );
       v_found := v_found || v_thread_id;
-    END IF;
-  END LOOP;
+    END LOOP;
+  ELSE
+    FOREACH v_thread_id IN ARRAY p_ids
+    LOOP
+      SELECT array_agg(id ORDER BY received_at DESC, id DESC)
+      INTO v_email_ids
+      FROM messages
+      WHERE mailbox_id = p_mailbox_id
+        AND thread_id = v_thread_id
+        AND NOT is_deleted;
+
+      IF v_email_ids IS NOT NULL THEN
+        v_result := v_result || jsonb_build_object(
+          'id', v_thread_id,
+          'emailIds', (SELECT array_agg(x::TEXT) FROM unnest(v_email_ids) AS x)
+        );
+        v_found := v_found || v_thread_id;
+      END IF;
+    END LOOP;
+  END IF;
 
   RETURN build_jmap_get_response(p_mailbox_id, v_state, v_result, v_found, p_ids);
 END;

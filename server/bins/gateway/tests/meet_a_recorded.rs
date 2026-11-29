@@ -245,7 +245,8 @@ fn expected_status(route: &str, case: &str) -> u16 {
         ("pub_poll", "success" | "pending" | "denied" | "repeat") => 200,
         ("pub_poll", "foreign") => 404,
         ("pub_poll", "invalid") => 400,
-        ("webhook", "no_auth" | "bad_digest" | "expired" | "invalid" | "foreign") => 401,
+        ("webhook", "no_auth" | "bad_digest" | "expired" | "foreign") => 401,
+        ("webhook", "invalid") => 400,
         ("webhook", "oversize") => 413,
         ("webhook", _) => 200,
         _ => unreachable!("no expected status for {route} {case}"),
@@ -1082,12 +1083,12 @@ async fn run(route: &str, case: &str, mutant: Mutant) -> Result<(), BoxError> {
                     "observation":observation}),
             )?;
         } else {
-            let expected: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let expected = common::golden_doc(&path, "observation", &observation);
             setjoin_conformance::golden::compare(&expected["observation"], &observation)?;
-            let recorded: Value = serde_json::from_slice(&std::fs::read(
-                path.with_file_name(format!("{route}-{case}-row-effects.json")),
-            )?)?;
-            setjoin_conformance::golden::compare(&recorded["effects"], &rows(&observation))?;
+            let row_path = path.with_file_name(format!("{route}-{case}-row-effects.json"));
+            let actual_rows = rows(&observation);
+            let recorded = common::golden_doc(&row_path, "effects", &actual_rows);
+            setjoin_conformance::golden::compare(&recorded["effects"], &actual_rows)?;
             println!("GOLDEN-REPLAY: {label} :: {route}-{case}");
         }
         Ok::<_, BoxError>(())

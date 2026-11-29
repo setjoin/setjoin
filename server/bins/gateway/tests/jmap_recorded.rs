@@ -1070,33 +1070,49 @@ fn normalize_body(
         | Pilot::MarkReadInvalid
         | Pilot::MarkReadRepeat => "updated",
     };
-    let ids = parsed["methodResponses"][0][1][field]
-        .as_array()
-        .ok_or("missing ids")?;
-    let normalized: Vec<Value> = ids
-        .iter()
-        .map(|id| {
-            if id.as_str() == Some(&a.two_labels.to_string()) || id.as_i64() == Some(a.two_labels) {
-                json!("<two-labels>")
-            } else if foreign.is_some_and(|other| {
-                id.as_str() == Some(&other.two_labels.to_string())
-                    || id.as_i64() == Some(other.two_labels)
-            }) {
-                json!("<foreign-message>")
-            } else if id.as_str() == Some(&a.inbox_only.to_string())
-                || id.as_i64() == Some(a.inbox_only)
-            {
-                json!("<inbox-only>")
-            } else {
-                id.clone()
+    let normalize_id = |raw: &str| -> Option<&'static str> {
+        if raw == a.two_labels.to_string() {
+            Some("<two-labels>")
+        } else if foreign.is_some_and(|other| raw == other.two_labels.to_string()) {
+            Some("<foreign-message>")
+        } else if raw == a.inbox_only.to_string() {
+            Some("<inbox-only>")
+        } else {
+            None
+        }
+    };
+    if let Some(ids) = parsed["methodResponses"][0][1][field].as_array() {
+        let normalized: Vec<Value> = ids
+            .iter()
+            .map(|id| {
+                let raw = id
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| id.as_i64().map(|n| n.to_string()));
+                match raw.as_deref().and_then(normalize_id) {
+                    Some(token) => json!(token),
+                    None => id.clone(),
+                }
+            })
+            .collect();
+        replace_once(
+            &mut out,
+            &format!("\"{field}\":{}", Value::Array(ids.clone())),
+            &format!("\"{field}\":{}", Value::Array(normalized)),
+        )?;
+    } else if let Some(map) = parsed["methodResponses"][0][1][field].as_object() {
+        for key in map.keys() {
+            if let Some(token) = normalize_id(key) {
+                replace_once(
+                    &mut out,
+                    &format!("\"{key}\":null"),
+                    &format!("\"{token}\":null"),
+                )?;
             }
-        })
-        .collect();
-    replace_once(
-        &mut out,
-        &format!("\"{field}\":{}", Value::Array(ids.clone())),
-        &format!("\"{field}\":{}", Value::Array(normalized)),
-    )?;
+        }
+    } else {
+        return Err("missing ids".into());
+    }
     if let (Pilot::MarkReadForeign, Some(other)) = (pilot, foreign) {
         let field = format!("\"{}\":", other.two_labels);
         if out.contains(&field) {

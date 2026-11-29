@@ -164,6 +164,12 @@ impl TrustStore {
             o.now < validation::timestamp(&manifest.expires_at)?,
             "release metadata is expired"
         );
+        if !manifest.not_after.is_empty() {
+            ensure!(
+                o.now <= validation::timestamp(&manifest.not_after)?,
+                "release metadata is expired"
+            );
+        }
         ensure!(
             o.channel.is_empty() || o.channel == manifest.channel,
             "wrong release channel"

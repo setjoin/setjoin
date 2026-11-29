@@ -824,5 +824,297 @@
     "issue": "#511",
     "reviewer": "owner 2026-11-05",
     "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-dup-on.json",
+    "sha256": "99551997282ff5baae2976e8d85df3e8df7c175c850bb3435246e03a5ca2faa9",
+    "expectation": "security/policies-create-dup-on.json",
+    "reason": "post-Go fix 2026-11-28 (#249: duplicate active policy priority SQLSTATE 23505 maps to 409 Conflict instead of 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-dup-on-row-effects.json",
+    "sha256": "562e85acb1e7cbe491a54fad4a2f4691e0353157f3acbeda04a20f567cdee489",
+    "expectation": "security/policies-create-dup-on-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: duplicate active policy priority SQLSTATE 23505 maps to 409 Conflict instead of 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-big-priority.json",
+    "sha256": "b244a6ca92d376b82b82bf33b3d9794e3c0045168ed3890834108a3b6719825b",
+    "expectation": "security/policies-create-big-priority.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-big-priority-row-effects.json",
+    "sha256": "5f24757fa47321a47cdfbf0dbdf44bbf1a412d91ff152fb4f32f561226dce76f",
+    "expectation": "security/policies-create-big-priority-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-null-docs.json",
+    "sha256": "42341499191babee8687151e0d95f6c3405bd42c9a118932da1a3d74b949b872",
+    "expectation": "security/policies-create-null-docs.json",
+    "reason": "post-Go fix 2026-11-28 (#249: explicit JSON null conditions/actions are rejected with 400 Bad Request instead of failing DB CHECK with 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-create-null-docs-row-effects.json",
+    "sha256": "bff5fcffc81e0331a3849b7b74e7f2400777fa2ae82586d1097dd65939876b10",
+    "expectation": "security/policies-create-null-docs-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: explicit JSON null conditions/actions are rejected with 400 Bad Request instead of failing DB CHECK with 500)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-update-big-priority.json",
+    "sha256": "6686a076bf7a2b8e2711938b12fa30ddce0b2be1248c979578fddec11648ce8d",
+    "expectation": "security/policies-update-big-priority.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority on update is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/policies-update-big-priority-row-effects.json",
+    "sha256": "34b3b5ef606203d3d9684797f425c02dbf138e96af6966c188548f7fb6be7493",
+    "expectation": "security/policies-update-big-priority-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#249: out-of-range 32-bit priority on update is rejected with 400 Bad Request before PostgreSQL integer cast 22003)",
+    "issue": "#249",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/remaining-principals-groups.json",
+    "sha256": "a38d0f1841ab5c60e99429bfb468f034d35c242fbcab751c33e86331eea81840",
+    "expectation": "security/remaining-principals-groups.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: rust_ca_resolve_user_groups queries directory_groups and user_group_members instead of nonexistent user_groups table, returning 200 instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::principals_groups"
+  },
+  {
+    "baseline": "goldens/remaining-principals-groups-row-effects.json",
+    "sha256": "14861ad9b9b7e07bdbcfe838e4095835f53124c7f363604bdb6452d7b885600a",
+    "expectation": "security/remaining-principals-groups-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: rust_ca_resolve_user_groups queries directory_groups and user_group_members instead of nonexistent user_groups table, returning 200 instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::principals_groups"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-no-arrays.json",
+    "sha256": "b5ffbe131b69f1eb8b5632f12563348588982cecbb095bd9baa35ee0a1e61b41",
+    "expectation": "security/remaining-loc-create-no-arrays.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_named_location_set coalesces NULL cidrs/countries to empty jsonb arrays instead of failing NOT NULL with 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_no_arrays"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-no-arrays-row-effects.json",
+    "sha256": "14cdbad50d70922d6b8adc328577d742f60839edb18db2b99f8c8efba1a72062",
+    "expectation": "security/remaining-loc-create-no-arrays-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_named_location_set coalesces NULL cidrs/countries to empty jsonb arrays instead of failing NOT NULL with 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_no_arrays"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-bad-cidr.json",
+    "sha256": "1b4f8b92ec7f9d9acb9f67a352af4cafd5847a2798a4b3bd1c4f01bea8074ee0",
+    "expectation": "security/remaining-loc-create-bad-cidr.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: invalid CIDR in named location create/update returns 400 Bad Request instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_bad_cidr"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-bad-cidr-row-effects.json",
+    "sha256": "cef5d0d646fdbcc6cda165bdd1859f8ae9eb897c579af1c94031bd013b13d48d",
+    "expectation": "security/remaining-loc-create-bad-cidr-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: invalid CIDR in named location create/update returns 400 Bad Request instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_bad_cidr"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-bare-ip.json",
+    "sha256": "ba1f99918a7496a3c15cb3b59fb7ef6e1fb424cf5e252f62b70648a3e930b872",
+    "expectation": "security/remaining-loc-create-bare-ip.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: bare IP without prefix length in named location cidrs returns 400 Bad Request instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_bare_ip"
+  },
+  {
+    "baseline": "goldens/remaining-loc-create-bare-ip-row-effects.json",
+    "sha256": "929c8c638c2174386ba5b8fb606393169c1badb6da8d06729cb739dd76e953f8",
+    "expectation": "security/remaining-loc-create-bare-ip-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: bare IP without prefix length in named location cidrs returns 400 Bad Request instead of 500)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::loc_create_bare_ip"
+  },
+  {
+    "baseline": "goldens/remaining-str-create-raw-null.json",
+    "sha256": "877dc255cfc488d97148aa6f0beffaab1d4413de07c6e7e00c9ccda48c1b2010",
+    "expectation": "security/remaining-str-create-raw-null.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_auth_strength_set treats raw JSON null combinations as [] and empty min_acr as aal1 instead of failing check constraint with 400)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::str_create_raw_null"
+  },
+  {
+    "baseline": "goldens/remaining-str-create-raw-null-row-effects.json",
+    "sha256": "d718e3d199486db70f6f9e632af0c4bae2f12394e0bad15b24db0ea4ca731738",
+    "expectation": "security/remaining-str-create-raw-null-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_auth_strength_set treats raw JSON null combinations as [] and empty min_acr as aal1 instead of failing check constraint with 400)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::str_create_raw_null"
+  },
+  {
+    "baseline": "goldens/remaining-str-update-partial.json",
+    "sha256": "f05983b6aabdd4c296946e432cd00147d1de0a11f71f4d1a267d8bd900192383",
+    "expectation": "security/remaining-str-update-partial.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_auth_strength_set preserves existing slug/min_acr/requirement on partial name-only update instead of failing check constraint with 400)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::str_update_partial"
+  },
+  {
+    "baseline": "goldens/remaining-str-update-partial-row-effects.json",
+    "sha256": "113aa4e2199c8722ad7494d1690e012d78abb12074c75b554580ae9664227a5f",
+    "expectation": "security/remaining-str-update-partial-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: ca_auth_strength_set preserves existing slug/min_acr/requirement on partial name-only update instead of failing check constraint with 400)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::str_update_partial"
+  },
+  {
+    "baseline": "goldens/remaining-signin-success.json",
+    "sha256": "6ac36fae425f9035aac0c6bfd211d1ae8b20c8be2c85156440673950348b7051",
+    "expectation": "security/remaining-signin-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: SignInLog returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::signin_success"
+  },
+  {
+    "baseline": "goldens/remaining-signin-success-row-effects.json",
+    "sha256": "45ee77af84e8567863f1acb580464e28b193e5055322dc7e1d381095869a0bcb",
+    "expectation": "security/remaining-signin-success-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: SignInLog returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::signin_success"
+  },
+  {
+    "baseline": "goldens/remaining-signin-limit.json",
+    "sha256": "73e54db0c9ae3da4c01a149a4b541c99db6840e88dbbd7abc81f55c1d5f2f1ce",
+    "expectation": "security/remaining-signin-limit.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: SignInLog returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::signin_limit"
+  },
+  {
+    "baseline": "goldens/remaining-signin-limit-row-effects.json",
+    "sha256": "b8428d623f67dec8429e4da59dce8fbafb1bd96ce4003351363bae514948fbd4",
+    "expectation": "security/remaining-signin-limit-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: SignInLog returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::signin_limit"
+  },
+  {
+    "baseline": "goldens/remaining-why-success.json",
+    "sha256": "5b381471c3fbd5706879cad7f756754daf566d12c9f7010c782002edd1ff8adf",
+    "expectation": "security/remaining-why-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: Why-lookup returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::why_success"
+  },
+  {
+    "baseline": "goldens/remaining-why-success-row-effects.json",
+    "sha256": "4b5a3e7e8b619453c692ccce5a218006add9c507d86a47f7cb7defa0d7ef4b9a",
+    "expectation": "security/remaining-why-success-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: Why-lookup returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::why_success"
+  },
+  {
+    "baseline": "goldens/remaining-why-email.json",
+    "sha256": "85f9b45628f54a3febcb3bc9d87cb77f5b6af6d8ed8563f40fb607f18205b0d1",
+    "expectation": "security/remaining-why-email.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: Why-lookup returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::why_email"
+  },
+  {
+    "baseline": "goldens/remaining-why-email-row-effects.json",
+    "sha256": "c402e6a59ae1a4fca8d3bf64540a6baca4f6793160455c262b6292833b9a2751",
+    "expectation": "security/remaining-why-email-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#253: Why-lookup returns JSON null instead of empty string for NULL source_ip)",
+    "issue": "#253",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ca_remaining.rs::why_email"
   }
 ]

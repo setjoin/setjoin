@@ -7,12 +7,16 @@ mod install;
 mod journal;
 mod legacy;
 mod migration;
+mod mirrors;
 mod office;
 mod recovery;
 mod run;
 mod stage;
 use anyhow::{anyhow, ensure, Result};
-use setjoin_release_format::{Purpose, TrustStore, VerifyOptions, MIN_VERIFICATION_THRESHOLD};
+use setjoin_release_format::{
+    validate_manifest_freshness, InstalledRelease, Purpose, ReleaseTransition, TrustStore,
+    VerifyOptions, MIN_VERIFICATION_THRESHOLD,
+};
 use std::{collections::BTreeMap, fs};
 
 fn flags(args: &[String]) -> Result<BTreeMap<String, String>> {
@@ -22,7 +26,11 @@ fn flags(args: &[String]) -> Result<BTreeMap<String, String>> {
         ensure!(key.starts_with("--"), "unexpected argument {key}");
         let value = if matches!(
             key.as_str(),
-            "--once" | "--allow-test-roots" | "--office-app-execution" | "--office-app-only"
+            "--once"
+                | "--allow-test-roots"
+                | "--office-app-execution"
+                | "--office-app-only"
+                | "--rollback"
         ) {
             "true".into()
         } else {
@@ -39,7 +47,7 @@ fn flags(args: &[String]) -> Result<BTreeMap<String, String>> {
 }
 /// #507: `--minimum-threshold` is raise-only. Release builds clamp it to the built-in
 /// floor; only test builds (where fixtures have one signer) may go lower.
-fn effective_threshold(requested: usize, may_lower: bool) -> usize {
+pub(crate) fn effective_threshold(requested: usize, may_lower: bool) -> usize {
     if may_lower || cfg!(feature = "oracle-mutants") {
         requested
     } else {
@@ -79,9 +87,28 @@ fn verify(mut f: BTreeMap<String, String>) -> Result<()> {
         .unwrap_or_else(|| "0".into())
         .parse()?;
     options.last_metadata_digest = f.remove("--last-metadata-digest").unwrap_or_default();
+    let installed_version = f.remove("--installed-version");
+    let installed_published_at = f.remove("--installed-published-at");
+    let transition = if f.remove("--rollback").is_some() {
+        ReleaseTransition::Rollback
+    } else {
+        ReleaseTransition::Upgrade
+    };
     ensure!(f.is_empty(), "unknown flags: {:?}", f.keys());
     let store = TrustStore::parse_roots(&fs::read(roots)?, Purpose::Release, allow_test)?;
     let verified = store.verify_manifest(&fs::read(manifest)?, &options)?;
+    if installed_version.is_some() || installed_published_at.is_some() {
+        let installed = InstalledRelease {
+            version: installed_version.as_deref(),
+            published_at: installed_published_at.as_deref(),
+        };
+        validate_manifest_freshness(
+            &verified.manifest,
+            options.now,
+            Some(&installed),
+            transition,
+        )?;
+    }
     println!(
         "{}",
         serde_json::json!({"accepted":true, "sha256":verified.digest,
@@ -99,11 +126,14 @@ async fn main() {
             Err(e) => Err(e),
             Ok(f) => match args.first().map(String::as_str) {
                 Some("verify") => verify(f),
+                Some("fetch") => mirrors::execute_fetch(f).await,
                 Some("adopt-current-layout") => adopt::execute(f),
                 Some("run") => run::execute(f).await,
                 Some("install") => install::execute(f).await,
                 Some("check-swap") => install::check(f).await,
-                _ => Err(anyhow!("usage: setjoin-updater run|recover|verify [flags]")),
+                _ => Err(anyhow!(
+                    "usage: setjoin-updater run|recover|verify|fetch [flags]"
+                )),
             },
         }
     };

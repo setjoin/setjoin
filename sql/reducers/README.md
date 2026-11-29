@@ -834,8 +834,8 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 | `rust_guest_status` | rust_guest_status.sql | Frozen-Go authority fence + scoped target prelock + canonical lifecycle call; false requests rollback before a receipt. | authenticated actor, guest, action, expiry | canonical lifecycle audits and session revoke |
 | `rust_guest_invite_disclosure` | rust_guest_invite_disclosure.sql | Frozen-Go guest-invite GET (#342): token+guest-bound live read, conditional `v1` stamp, org/locality/addendum/channel projection; `reject` rolls back before the caller's constant delay. | token-discovered guest, SHA-256 token hash | disclosure stamp only; no audit/notify/receipt |
 | `rust_guest_invite_accept_read` / `rust_guest_invite_accept_finish` | rust_guest_invite_accept.sql | Frozen-Go guest-invite POST (#342): guest→user→invite locks, token-bound `expired` settlement, too-long and invalid-text flags (only ≤72-byte, NUL-free passwords are ever bound) and `validate_password`; finish consumes the token-bound invite, activates satellite and local identity with the Rust hash and audits in one commit. | guest, token hash, password or too-long flag; hash, client IP | invite/guest/user rows + `guest.invite_accept` audit; no notify (frozen Go emits none) |
-| `rust_calendar_subscribe` | rust_calendar_subscribe.sql | Frozen-Go webcal subscribe transaction: mirrored calendar then subscription row (last_fetch_at = now, status pending). | caller mailbox, user, name, url | calendar and subscription rows |
-| `rust_calendar_unsubscribe` | rust_calendar_unsubscribe.sql | Frozen-Go webcal unsubscribe transaction: locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
+| `calendar_subscription_create` | calendar_subscriptions.sql | Webcal subscribe transaction (#205, folded from `rust_calendar_subscribe`): mirrored calendar then subscription row (`last_fetch_at = now`, `status = pending`). | caller mailbox, user, name, url | calendar and subscription rows |
+| `calendar_subscription_delete` | calendar_subscriptions.sql | Webcal unsubscribe transaction (#205, folded from `rust_calendar_unsubscribe`): locks mailbox then calendar in canonical order and deletes the owned subscription calendar (cascading subscription + events). | caller mailbox, user, subscription id | calendar, subscription, and event rows |
 | `rust_contacts_import_write` | rust_contacts_import_write.sql | Frozen-Go contacts import row (`contactStore.insert`/`upsert`): one INSERT..SELECT with the owner-mailbox book check in its WHERE; upsert regenerates the etag. Returns RowsAffected. | owner mailbox, book, vCard fields, upsert flag | contacts row (journal best-effort as Go) |
 | `rust_contacts_import_remove` | rust_contacts_import_remove.sql | Frozen-Go vCard overwrite delete (`contactStore.remove`) with the owner-mailbox join in its WHERE. Returns RowsAffected. | owner mailbox, book, vCard UID | contacts row |
 
@@ -866,17 +866,17 @@ Workers use the established worker credential; these wrappers add no grants.
 | `admin_org_wide_grant` / `admin_domain_restriction` / `admin_perm_unconfined` / `admin_can_reach_perm` | admin_org_wide_grant.sql | STABLE, permission-aware: live org-wide grant; the 0/domain/-1 restriction; any unconfined grant; `admin_can_reach` through grants carrying the permissions (#510). | actor, permissions (, target) | none |
 | `rust_ca_priority_floor` / `rust_ca_priority_ok` / `rust_ca_audit_priority_ok` / `rust_ca_policy_reorder` | rust_ca_policy_reach.sql | STABLE floor (highest priority outside the actor's reach, NULL for org-wide admins) and checks; reorder restacks a scoped admin's policies from the floor, org-wide admins get `ca_policy_reorder` unchanged (#467, owner decision 2026-11-06). | actor, priority/ids | audit, ca notify |
 | `rust_ca_policy_scope_reach` / `rust_ca_policy_row_reach` / `rust_ca_policy_audit_reach` | rust_ca_policy_reach.sql | STABLE: is a conditional-access policy (scope pair, stored row or audit snapshot) in a domain-scoped admin's reach: org-wide grant or a `user`-scoped policy of a reachable user (#467). | actor, scope or id, permissions | none |
-| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | Frozen-Go UpdateGroupMappings in Go's order: roles.manage, authority fence, per-label role lock, Rule A and scope arm, SAML update or OIDC merge, mint-authority refresh. Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
+| `rust_admin_group_mappings_put` | rust_admin_group_mappings_put.sql | UpdateGroupMappings in one transaction: roles.manage, authority fence, per-label sorted role lock, Rule A and scope arm, SAML update (404 when unknown idp; #180) or OIDC jsonb merge (preserving >2^53 integers without float64 precision loss; #180), mint-authority refresh (replacing legacy `authorized_by: null` seed entries on save). Returns `{status,detail}`; 204 on success, nothing written otherwise. | actor, provider type and id, mappings, actor permissions | none |
 
 ### Rust admin organization-policy transactions (#372)
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_department_create` | rust_admin_department_create.sql | Frozen-Go department create: OU scope check, parent path lookup, INSERT (no audit, as in Go). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
-| `rust_admin_department_update` | rust_admin_department_update.sql | Frozen-Go department update: scope checks, subtree path rewrite, dynamic field UPDATE; the 500 verdict commits (Go keeps the rewrite). | actor, id, name, parent, ldap OU, sort, grant domain | none |
+| `rust_admin_department_create` | rust_admin_department_create.sql | Department create: OU scope check, SECFIX4 org-wide guard, up-front `parentId <= 0` → 400 validation (#184), parent path lookup, INSERT (no audit). Returns `{status,detail,id}`. | actor, name, parent, ldap OU, grant domain | none |
+| `rust_admin_department_update` | rust_admin_department_update.sql | Department update: scope checks, SECFIX4 org-wide guard, up-front validation (`parentId <= 0`, self/descendant parent, out-of-range `sortOrder`, empty field set → 400 before mutation; #184), and atomic subtree path rewrite + dynamic field UPDATE (any error rolls back completely). | actor, id, name, parent, ldap OU, sort, grant domain | none |
 | `rust_admin_department_delete` | rust_admin_department_delete.sql | Frozen-Go department delete: scope check, child/user counts (409), DELETE. | actor, id, grant domain | none |
 | `rust_admin_department_assign_user` | rust_admin_department_assign_user.sql | Frozen-Go assign-user: reach check, department existence and OU scope, users UPDATE. | actor, user, department, grant domain | none |
-| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Frozen-Go policy reorder: one UPDATE per id in list order (priority (i+1)*10). | order | none |
+| `rust_admin_eap_reorder` | rust_admin_eap_reorder.sql | Policy reorder: two-phase priority swap inside one transaction so swapping two enabled policies never collides on `eap_priority_unique_idx` (#184). | order | none |
 
 ### Rust MDM policy transactions (#310)
 
@@ -891,9 +891,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_user_create` | rust_admin_user_create.sql | Frozen-Go admin create: local-domain resolution from the raw address, domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
+| `rust_admin_user_create` | rust_admin_user_create.sql | Admin create: local-domain resolution from the canonicalized address (#177), domain-scope gate, create-only `provision_account`, `user.created` publication. Statuses 400/403/409/201. | actor, raw email, canonical email, display name, hash, admin flag, domain scope | audit (provision), outbox |
 | `rust_admin_user_update` | rust_admin_user_update.sql | Frozen-Go admin update: suspend protection check, UPDATE naming only supplied columns with the scope in its WHERE, `user.updated` publication. | actor, user, domain scope, display name, enabled, admin flag | outbox |
-| `rust_admin_user_delete` | rust_admin_user_delete.sql | Frozen-Go admin delete: reach, protection check, `user.deleted` publication, cascade in Go's order. | actor, user, domain scope | outbox |
+| `rust_admin_user_delete` | rust_admin_user_delete.sql | Admin delete: existence/reach check (404 on missing user id even for global admins; #177), protection check, `user.deleted` publication, cascade. | actor, user, domain scope | outbox |
 | `rust_admin_user_secure` | rust_admin_user_secure.sql | Frozen-Go admin secure-account: revoke OAuth families, delete sessions, `secure_account`. | actor, target, IP, domain scope (repeats Go's gate; BZ084 outside it) | audit, `admin:alert` |
 | `rust_admin_app_password_revoke` | rust_admin_app_password_revoke.sql | Frozen-Go revocation UPDATE plus `app_password_revoke` audit; false when nothing matched. | actor, user, app password, domain scope, IP, actor email | audit |
 | `rust_admin_user_sign_ins` | rust_admin_user_sign_ins.sql | Sign-in history read with `app.current_user_id` set to the target (forced RLS on `login_events`), domain scope repeated. | target, domain scope | none |
@@ -902,7 +902,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Frozen-Go admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; false when a scoped actor cannot reach the mailbox. | mailbox, domain scope | cascade |
+| `rust_admin_mailbox_delete` | rust_admin_mailbox_delete.sql | Admin MailboxesHandler.Delete: aliases, attachments, messages, folders, mailbox in one transaction (worker credential); domain scope in the same statements; returns false when the mailbox does not exist (both global and scoped admins, #206) or when a scoped actor cannot reach it. | mailbox, domain scope | cascade |
 | `rust_admin_folder_create` | rust_admin_folder_create.sql | Frozen-Go CreateFolder: scope check, parent path lookup, folder INSERT, best-effort paired tag INSERT (failure swallowed as Go's warn). Returns `{status,detail|id}`. | mailbox, domain scope, parent, name | tag |
 | `rust_admin_folder_update` | rust_admin_folder_update.sql | Frozen-Go UpdateFolder: paired tag rename first (best effort), folder rename plus last-segment path rewrite. Returns `{status}`. | mailbox, domain scope, folder, name | tag |
 | `rust_admin_folder_delete` | rust_admin_folder_delete.sql | Frozen-Go DeleteFolder: paired tag delete (errors ignored) then folder delete. Returns `{status}`. | mailbox, domain scope, folder | tag |
@@ -931,9 +931,9 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `rust_settings_signature_put` | rust_settings_signature.sql | Frozen-Go PUT /settings/signatures: cap check, default clear, upsert, role flip. Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
+| `rust_settings_signature_put` | rust_settings_signature.sql | PUT /settings/signatures: `FOR UPDATE` user lock, 100-row cap check, default clear, upsert, role flip (#232). Returns the id, or -1 at the cap. | actor, alias, html, text, is_default, default_for | none |
 | `rust_settings_undo_delay_put` | rust_settings_undo_delay.sql | Frozen-Go PUT /settings/undo-send: merge `undoSendDelay` into `users.view_prefs` (non-object replaced). | actor, delay | none |
-| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers over `vip_sender_set`/`vip_senders_list` matching frozen Go's missing user GUC (FORCE-RLS: Go lists nothing and add is refused under setjoin_app). | actor, email, on / actor | existing reducer effects, none under the app role |
+| `rust_vip_sender_set`, `rust_vip_senders_list` | rust_vip_senders.sql | Invoker-rights wrappers delegating to `vip_sender_set`/`vip_senders_list` under the caller's user GUC (#235). | actor, email, on / actor | existing reducer effects |
 | `rust_session_revoke_one`, `rust_sessions_revoke_all`, `rust_secure_account_self` | rust_settings_sessions.sql | Frozen-Go DELETE /user/sessions/{id}, POST /user/sessions/revoke-all and POST /user/sign-ins/secure-account as one transaction each, composing `revoke_user_sessions` / `secure_account`. | actor, session id / actor / actor, client ip | `session_revocations`, audit, `session_revoke` / `admin:alert` notify |
 
 ### Rust platform system transactions (#443)
@@ -941,7 +941,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
 | `rust_platform_sod_mode_set` | rust_platform_sod_mode_set.sql | Frozen-Go PUT /admin/dengbao/sod-mode: precheck + flip + core audit in one transaction. Returns `{enabled}` or `{violations}` (nothing written). | actor, enabled, ip | `config_changed` (toggle trigger) |
-| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Frozen-Go welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()`. Mirrors Go's RLS refusal (500). | actor, subject, text, html | none under Go's scope |
+| `rust_platform_welcome_test_send` | rust_platform_welcome_test_send.sql | Welcome-email test send: resolve the actor's primary mailbox, substitute placeholders, `deliver()` into caller's inbox (#236). | actor, subject, text, html | `deliver()` message/state/notify |
 
 ### Rust MAM data transactions (#311)
 
@@ -1004,7 +1004,7 @@ Workers use the established worker credential; these wrappers add no grants.
 
 | Function | File | Purpose | Key Parameters | Notifies/State Bumps |
 |----------|------|---------|----------------|----------------------|
-| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter preserving Go CallScoped's mailbox-only GUC; app-role RLS failure falls back to base capabilities. Function-local user GUC restores on return. | authenticated mailbox, signed device fingerprint, native platform | existing offline_device_register effects on the pre-flip owner credential |
+| `jmap_session_device_register` | jmap_session_device_register.sql | Invoker adapter delegating to `offline_device_register` under the caller's authenticated `app.current_user_id` and `app.current_mailbox_id` GUCs (`#260`). | authenticated mailbox, signed device fingerprint, native platform | existing `offline_device_register` effects under `setjoin_app` RLS |
 
 ### JMAP atomic Identity edits (#316)
 
@@ -1062,6 +1062,8 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_identity_possession_webauthn_begin` | rust_identity_possession_webauthn_begin.sql | Fenced C1/lock/target checks and owned management assertion replacement. | verified session or pending principal | one hash-only ceremony; no grant/audit/generation/notify |
 | `rust_identity_possession_webauthn_read` / `rust_identity_possession_webauthn_finish` | rust_identity_possession_webauthn_finish.sql | Retained owned UV assertion snapshot and atomic management proof issuance. | verified user/scope/JTI plus server ceremony hash | failure budget or ceremony consume + owned hash-only grant; no factor/audit/notify changes |
 | `rust_identity_webauthn_login_claim` | rust_identity_webauthn_login_claim.sql | Owner-approved security fix 2026-11-05: fenced live key/counter check and single-use login challenge claim. | cryptographically verified key owner and challenge hash | owned replay marker + counter; independent login tail unchanged |
+| `rust_identity_webauthn_replays_prune` | rust_identity_webauthn_replays_prune.sql | Worker-owned retention prune for `webauthn_login_replays` rows older than challenge lifetime plus margin (#299); refuses `< 600s` (BZ040). | `setjoin_worker` only (`SECURITY DEFINER`) | deletes expired replay rows + emits `webauthn_login_replays_pruned` core audit via `audit_write()` |
+| `rust_identity_webpush_register` | rust_identity_webpush_register.sql | Idempotent WebPush subscription insert serialized per user (#277); deduplicates identical encrypted subscriptions without duplicate rows. | verified session user (`app.current_user_id` check) | inserts one owned `push_devices` row when no active matching subscription exists |
 
 ### Server boot config-secret upgrade (#415)
 
@@ -1075,7 +1077,7 @@ Workers use the established worker credential; these wrappers add no grants.
 | --- | --- | --- | --- | --- |
 | `rust_identity_oidc_consume` | rust_identity_oidc_consume.sql | Frozen OP code SELECT FOR UPDATE + DELETE transaction; repeats hash, verified candidate owner and (#523) the presenting client, so another client cannot burn a code. PKCE/redirect checks stay after the committed consume. | credential-derived user, presented SHA-256 code hash | none |
 | `rust_identity_oidc_rotate` | rust_identity_oidc_rotate.sql | #120/#523 OP owned refresh lock, successor mint/hash and predecessor revocation in one transaction; successor inherits the refresh family and its 90-day absolute cap; takes the per-family advisory lock shared with reuse revocation | credential user/client/hash | none |
-| `rust_identity_oidc_refresh_anchor` | rust_identity_oidc_lookup.sql | #525 DEFINER (worker-owned) refresh-grant anchor: the oidc_tokens row a presented refresh hash names, with spent/live flags; the credential-keyed read (oidc_tokens FORCE RLS is staged for the Go-deletion ticket, see sql/staged/) | presented SHA-256 refresh hash (derives user) | none |
+| `rust_identity_oidc_refresh_anchor` | rust_identity_oidc_lookup.sql | #525/#306 DEFINER (worker-owned) refresh-grant anchor: the oidc_tokens row a presented refresh hash names, with spent/live flags plus preserved `auth_time`, `acr`, and `amr` claims; the credential-keyed read (oidc_tokens FORCE RLS is staged for the Go-deletion ticket, see sql/staged/) | presented SHA-256 refresh hash (derives user) | none |
 | `rust_identity_oidc_token_owner` | rust_identity_oidc_lookup.sql | #525 DEFINER owner of an access-token row (UserInfo, introspection); caller verifies the subject equals it | verified token id (derives user) | none |
 | `rust_identity_oidc_revoke_target` | rust_identity_oidc_lookup.sql | #525 DEFINER owner of an unrevoked token (refresh hash or id) of the authenticated client, for the revocation UPDATE | presented credential + client (derives user) | none |
 | `rust_identity_oidc_reuse` | rust_identity_oidc_reuse.sql | #523 reuse of a rotated/revoked refresh hash revokes every live token of its family in one transaction under the per-family advisory lock | credential user/client/hash | none |

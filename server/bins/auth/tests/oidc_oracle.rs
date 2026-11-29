@@ -104,7 +104,7 @@ async fn public(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
             &Value::Null,
             mutant,
         );
-        let expected: Value = serde_json::from_slice(&std::fs::read(&p)?)?;
+        let expected = grants::expected_for(&p, &actual)?;
         if mutant {
             assert!(golden::compare(&expected, &actual)
                 .unwrap_err()

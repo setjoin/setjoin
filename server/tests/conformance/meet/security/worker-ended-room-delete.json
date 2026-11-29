@@ -1,0 +1,60 @@
+{
+  "case": "worker-ended-room-delete",
+  "format": 1,
+  "observation": {
+    "db": {
+      "breakouts": [],
+      "leases": [],
+      "meetings": [
+        {
+          "calendar_event_id": null,
+          "chat_channel_provisioned": true,
+          "ended_at": "<timestamp>",
+          "locked": false,
+          "room": "<room-1>",
+          "scheduled_end": null,
+          "scheduled_start": null,
+          "settings": {},
+          "state": "ended",
+          "title": "meet5 worker"
+        }
+      ],
+      "participants": [],
+      "recordings": [],
+      "requests": [],
+      "semantic": []
+    },
+    "notify": [],
+    "peripherals": {
+      "asr": [],
+      "livekit": [
+        {
+          "body": {},
+          "grant": {
+            "roomRecord": true
+          },
+          "method": "ListEgress"
+        },
+        {
+          "body": {},
+          "grant": {
+            "roomList": true
+          },
+          "method": "ListRooms"
+        },
+        {
+          "body": {
+            "room": "<room-1>"
+          },
+          "grant": {
+            "room": "<room-1>",
+            "roomAdmin": true
+          },
+          "method": "DeleteRoom"
+        }
+      ],
+      "objects": [],
+      "stored": []
+    }
+  }
+}

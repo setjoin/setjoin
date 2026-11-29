@@ -714,7 +714,10 @@ impl AuthServer {
                     let endpoint = sub.get("endpoint").and_then(Value::as_str).unwrap_or("");
                     if endpoint.is_empty() {
                         Some("push_token is missing the push service endpoint")
-                    } else if !setjoin_authz::ssrf::valid_public_http(endpoint)
+                    } else if !endpoint
+                        .get(..8)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+                        || !setjoin_authz::ssrf::valid_public_http(endpoint)
                         || setjoin_authz::go_url::parse_url_host(endpoint)
                             .is_ok_and(|h| h == "localhost" || h.ends_with(".localhost"))
                     {
