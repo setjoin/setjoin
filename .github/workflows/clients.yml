@@ -47,7 +47,7 @@ permissions:
 
 jobs:
   clients-rust:
-    name: Clients Rust workspace (test + clippy)
+    name: Clients Rust workspace (test + clippy + desktop-native)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -57,18 +57,34 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: clients -> target
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: clients/rust/desktop-native/package-lock.json
       - name: Print toolchain versions
         run: |
           rustc --version
           cargo --version
+          node --version
+          npm --version
       - name: Run host-runnable clients Rust tests
+        # ohos-native and native-shared embed N-API #[ctor] registration symbols
+        # that require a Node/ArkTS host symbol table on Linux ELF; desktop-native
+        # exercises the real N-API addon inside Node.js below.
         working-directory: clients
-        run: cargo test --locked --workspace --all-targets --exclude ohos-native
+        run: cargo test --locked --workspace --all-targets --exclude ohos-native --exclude native-shared
       - name: Run clients Rust clippy
         working-directory: clients
         run: |
           cargo clippy --locked --workspace --all-targets --exclude ohos-native -- -D warnings
           cargo clippy --locked -p ohos-native --lib -- -D warnings
+      - name: Build and verify desktop-native Node addon
+        working-directory: clients/rust/desktop-native
+        run: |
+          npm ci
+          npm run build
+          npm test
 
   clients-electron:
     name: Clients Electron (typecheck + build + vitest + patch cadence)
@@ -79,11 +95,16 @@ jobs:
         with:
           node-version: '26'
           cache: 'npm'
-          cache-dependency-path: clients/desktop/electron/package-lock.json
+          cache-dependency-path: |
+            webmail/package-lock.json
+            clients/desktop/electron/package-lock.json
       - name: Print Node versions
         run: |
           node --version
           npm --version
+      - name: Install webmail dependencies (shared TS imports)
+        working-directory: webmail
+        run: npm ci
       - name: Install Electron dependencies
         working-directory: clients/desktop/electron
         run: npm ci
@@ -109,11 +130,14 @@ jobs:
         run: |
           node --version
           npm --version
-      - name: Install webmail dependencies (TypeScript compiler for native contract)
+      - name: Install webmail dependencies & sync SvelteKit tsconfig
         working-directory: webmail
-        run: npm ci
+        run: |
+          npm ci
+          npx svelte-kit sync
       - name: Run client conformance & supply-chain guards
         run: |
           bash scripts/guards/check-native-contract-conformance.sh
           bash scripts/guards/check-mam-lifecycle-conformance.sh
           bash scripts/guards/check-cargo-supply-chain.sh
+          bash scripts/guards/check-clients-licenses.sh
