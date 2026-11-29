@@ -149,7 +149,13 @@ async fn seed_message(
 #[tokio::test]
 async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     let (owner_dsn, app_opt) = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, app, .. } => (dsn, app),
+        DbGate::Run {
+            dsn, direct, app, ..
+        } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            (dsn, app)
+        }
         DbGate::Skip => {
             eprintln!("SETJOIN-SEARCH-DB-SKIP (reason=no-dsn)");
             return;

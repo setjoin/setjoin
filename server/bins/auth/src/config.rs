@@ -39,6 +39,8 @@ pub struct Config {
     pub dsn: String,
     pub worker_dsn: Option<String>,
     pub cookie_secure: bool,
+    pub ad_sync_enabled: bool,
+    pub ad_env: setjoin_directory_sync::ad::EnvConfig,
 }
 impl Config {
     pub fn for_secret(secret: String) -> Self {
@@ -80,6 +82,8 @@ impl Config {
             dsn: String::new(),
             worker_dsn: std::env::var("DB_WORKER_DSN").ok(),
             cookie_secure: false,
+            ad_sync_enabled: false,
+            ad_env: setjoin_directory_sync::ad::EnvConfig::default(),
         }
     }
     /// Library/test default (#349): the five env-overridable admission controls
@@ -304,6 +308,14 @@ impl Config {
         }
         // authserverd derives HandlerConfig.CookieSecure from TLSCertFile.
         c.cookie_secure = c.tls_cert.is_some();
+        c.ad_sync_enabled = get("AD_SYNC_ENABLED", "ad.sync_enabled").is_some_and(|s| go_bool(&s));
+        c.ad_env = setjoin_directory_sync::ad::EnvConfig {
+            domain: get("AD_SYNC_DOMAIN", "ad.sync_domain").unwrap_or_default(),
+            bind_dn: get("AD_SYNC_BIND_DN", "ad.sync_bind_dn").unwrap_or_default(),
+            password_enc: get("AD_SYNC_PASSWORD_ENC", "ad.sync_password_enc").unwrap_or_default(),
+            ldap_host: get("AD_SYNC_LDAP_HOST", "ad.sync_ldap_host").unwrap_or_default(),
+            interval_min: 15,
+        };
         Ok(c)
     }
 

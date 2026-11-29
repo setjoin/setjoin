@@ -19,11 +19,14 @@ per-item statement boundaries.
 
 All runner SQL stays on `DB_WORKER_DSN`. Source-identity auxiliary projection
 calls `rust_migration_apply_aux_object` once: begin decision, destruction,
-projection and operation completion form one transaction, using the job's
-persisted mailbox/user. Legacy imports preserve Go's single-statement inserts
-without inventing audit or state bumps. The source profile and target job remain
-installation-wide, organization-admin resources; provider IDs never authorize
-local targets.
+projection (`jmap_calendar_event_set_create` / `jmap_contact_set_create`) and
+operation completion form one transaction, using the job's persisted
+mailbox/user. Legacy ICS/VCF imports (`import_ics`/`import_vcf` and uploaded
+phases) atomically bump parent `calendars.jmap_state` / `addressbooks.jmap_state`
+and emit `calendar:{mailbox}` / `contact:{mailbox}` notifications via
+`notify_calendar_state` / `notify_contact_state` (#317). The source profile and
+target job remain installation-wide, organization-admin resources; provider IDs
+never authorize local targets.
 
 The callback spends the actor-bound consent state before verifying OAuth/Graph;
 verification failure leaves it spent. Only verified configuration and the
@@ -34,12 +37,15 @@ no provider-specific Go fallback; missing runtime dependencies fail locally.
 F21 self-service `/auth/me/migration*` remains with its separate owner #494
 (IDLOGIN4); this ticket provides the runner phases it will reuse.
 
-Frozen-Go quirks intentionally retained: Graph contacts omit UID and fail vCard
-import; identity-ON calendar import receives a summary from `calendar_import_ics`
-but expects `created`, so rolls the entire projection back; the legacy connector
-calendar path passes mailbox id as calendar id; EWS discovery swallows folder
-errors. Graph continuation origins and the legacy calendar-id scope issue are
-reported security findings for separate owner tickets, not fixed in #446.
+Post-parity Microsoft migration fixes (#317, Wave 8A; reviewed divergences
+pinned in `tests/conformance/migration/divergences.json`): Graph contact vCards
+emit `UID:` from the immutable Graph contact id; `rust_migration_apply_aux_object`
+routes calendar events through `jmap_calendar_event_set_create` and decodes the
+created event id; EWS supports HTTPS Basic auth fallback when `WWW-Authenticate`
+offers `Basic` (directly or after `Negotiate`/`NTLM` 401) and propagates provider
+discovery errors (only genuine missing optional folders are skipped); legacy
+ICS/VCF imports bump parent `jmap_state` and emit `pg_notify`; sender address/name
+order was fixed in #638 (`#221`).
 
 Protocol test: `cargo test -p setjoin-gateway --test migration_providers`.
 HTTP/effect oracle: `--test migration_runner`, with provider cases using an

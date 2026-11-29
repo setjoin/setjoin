@@ -48,6 +48,14 @@
     "sha256": "df49ecd7c58fcd426e31206abb4ef3c65d8beaf2664158c0e587ffc32c2d8d51"
   },
   {
+    "baseline": "goldens/end_session-statement-failure.json",
+    "expectation": "security/end_session-statement-failure.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "00c12dbb3f18b0b2681b5d63d73dba240d7ea2d6947092965c93d6c149bd367c"
+  },
+  {
     "baseline": "goldens/introspect-cross-tenant.json",
     "expectation": "security/introspect-cross-tenant.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): introspection answers active:false unless the token was issued to the authenticated caller and reports the token's own client_id; Go answered active:true under the caller's client_id (RFC 7662 section 2.2).",
@@ -98,9 +106,9 @@
   {
     "baseline": "goldens/refresh-attach-statement.json",
     "expectation": "security/refresh-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "a0d70fcfcdb80d8577f45303bd57ebc6d6afd050420c41b7a1bd9ad55e12bfd8"
   },
   {
@@ -152,6 +160,14 @@
     "sha256": "bbb4721fe1f171b32185cdbe89330d30d33bedefa37b6956bd6930d28091d571"
   },
   {
+    "baseline": "goldens/revoke-invalid-statement.json",
+    "expectation": "security/revoke-invalid-statement.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "7858cd734c857cde35a23331032404dcf9966776eeec83e2e0743f3f9f11ff41"
+  },
+  {
     "baseline": "goldens/revoke-legacy.json",
     "expectation": "security/revoke-legacy.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): legacy CFB access tokens are no longer decoded, so a revocation naming one cannot resolve a stored row and revokes nothing; Go decoded the token and revoked its row.",
@@ -160,19 +176,27 @@
     "sha256": "5819504cf01711682ae04054fb393d01743fe86c77b014c680e8d16fe36a2441"
   },
   {
+    "baseline": "goldens/revoke-statement-failure.json",
+    "expectation": "security/revoke-statement-failure.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "8a06fedf5d51772aad7853d611eb080c616108bb890c98b4e621a697081631b6"
+  },
+  {
     "baseline": "goldens/token-access-statement.json",
     "expectation": "security/token-access-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "95708fe644d0b35deb244c3d5ceabecf25930ab9f5d2c8236ddd58bc46406b6b"
   },
   {
     "baseline": "goldens/token-attach-statement.json",
     "expectation": "security/token-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "4aa6abcb85ef771cb0a595fc11193d2437caf900be3bf9646ce0e53dff5d2d9e"
   },
   {
@@ -400,19 +424,51 @@
     "sha256": "60773ac76124e6b38dcf91c9a8ef89a9f0a6b7cc7c4a8e293e04106dc4b4bb2f"
   },
   {
+    "baseline": "qualified/end_session--end_session-statement-failure-rows.json",
+    "expectation": "security/end_session--end_session-statement-failure-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "ef1f1f49319fd413c086de704422519f351e89ab937cfe4d1d686c70c835c3b5"
+  },
+  {
+    "baseline": "qualified/end_session--end_session-statement-failure.json",
+    "expectation": "security/end_session--end_session-statement-failure.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "00c12dbb3f18b0b2681b5d63d73dba240d7ea2d6947092965c93d6c149bd367c"
+  },
+  {
+    "baseline": "qualified/oauth__authorization-code--token-access-statement-rows.json",
+    "expectation": "security/oauth__authorization-code--token-access-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "55076279e5b132b17742b8e2b3cff74e0a56073b359283c533e6c06f78708700"
+  },
+  {
     "baseline": "qualified/oauth__authorization-code--token-access-statement.json",
     "expectation": "security/oauth__authorization-code--token-access-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "95708fe644d0b35deb244c3d5ceabecf25930ab9f5d2c8236ddd58bc46406b6b"
+  },
+  {
+    "baseline": "qualified/oauth__authorization-code--token-attach-statement-rows.json",
+    "expectation": "security/oauth__authorization-code--token-attach-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "f5f12ed70292c876dd6d1bdeed8ecaf1f3ec328efd60e0b998b95e0c662b592e"
   },
   {
     "baseline": "qualified/oauth__authorization-code--token-attach-statement.json",
     "expectation": "security/oauth__authorization-code--token-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "4aa6abcb85ef771cb0a595fc11193d2437caf900be3bf9646ce0e53dff5d2d9e"
   },
   {
@@ -576,11 +632,19 @@
     "sha256": "40bab2a99663c89d132f539a45ff67da97558bed3bf46b0191154684c9bdfe2b"
   },
   {
+    "baseline": "qualified/oauth__refresh-token--refresh-attach-statement-rows.json",
+    "expectation": "security/oauth__refresh-token--refresh-attach-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "d2463b061a4d095e3f6ae2cabfdfdc1111430478aa8f139044c4b72c2fc68f12"
+  },
+  {
     "baseline": "qualified/oauth__refresh-token--refresh-attach-statement.json",
     "expectation": "security/oauth__refresh-token--refresh-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "a0d70fcfcdb80d8577f45303bd57ebc6d6afd050420c41b7a1bd9ad55e12bfd8"
   },
   {
@@ -664,19 +728,35 @@
     "sha256": "3baa996a7ca7dab9abb7a68193de325da406102ae87ffdea36226d75d0ee8cfb"
   },
   {
+    "baseline": "qualified/oauth_token_authorization-code--token-access-statement-rows.json",
+    "expectation": "security/oauth_token_authorization-code--token-access-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "8064976903a2622f503edfb1b5c0735c539ec6912ce55700a32f7f016837916e"
+  },
+  {
     "baseline": "qualified/oauth_token_authorization-code--token-access-statement.json",
     "expectation": "security/oauth_token_authorization-code--token-access-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "37c22a7f05ffb4e65a2207dbc20b0906525fbef2a5da363f1933bd269e8f159f"
+  },
+  {
+    "baseline": "qualified/oauth_token_authorization-code--token-attach-statement-rows.json",
+    "expectation": "security/oauth_token_authorization-code--token-attach-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "33820f390a1f2b7668a3fb940a19918bf56f2c040a137794cfb2cffedabf9fd1"
   },
   {
     "baseline": "qualified/oauth_token_authorization-code--token-attach-statement.json",
     "expectation": "security/oauth_token_authorization-code--token-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "8e05e59dcbff6dfb4b04cfb9434c0a6692656a920d54afa3a4059cb5250b85f8"
   },
   {
@@ -824,11 +904,19 @@
     "sha256": "53e7a6479022c2edb6ca590fc3420d009a64f984d1f8d47bd2a09ac3f90d8eba"
   },
   {
+    "baseline": "qualified/oauth_token_refresh-token--refresh-attach-statement-rows.json",
+    "expectation": "security/oauth_token_refresh-token--refresh-attach-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "b1fd07fba1423af03cf8075d6cf7b3dce697bc3a91d0174cd062dda68724e673"
+  },
+  {
     "baseline": "qualified/oauth_token_refresh-token--refresh-attach-statement.json",
     "expectation": "security/oauth_token_refresh-token--refresh-attach-statement.json",
-    "reason": "owner-approved security fix 2026-11-05 (#523): /oauth/token responses, errors included, carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1); frozen Go sends neither. Nothing else differs.",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458) & 2026-11-05 (#523): /oauth/token responses carry Cache-Control: no-store and Pragma: no-cache (RFC 6749 section 5.1), and threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go sends neither header and records a failure row on 500.",
     "reviewed": true,
-    "reviewer": "owner 2026-11-05",
+    "reviewer": "owner Wave 8B 2026-11-29",
     "sha256": "9d0f6af5edd72f20edecc85cd8f89518d6444ee131bf36d4430b561e6ba99e48"
   },
   {
@@ -896,6 +984,22 @@
     "sha256": "362c307acc0d27524722349ec78f583a723295d66420de04c33050c4c2013c9f"
   },
   {
+    "baseline": "qualified/revoke--revoke-invalid-statement-rows.json",
+    "expectation": "security/revoke--revoke-invalid-statement-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "c0cb54a777f6339f8e9b2b69b9030df973d51814bf9b71d9ef650f0bc3ccf37d"
+  },
+  {
+    "baseline": "qualified/revoke--revoke-invalid-statement.json",
+    "expectation": "security/revoke--revoke-invalid-statement.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "7858cd734c857cde35a23331032404dcf9966776eeec83e2e0743f3f9f11ff41"
+  },
+  {
     "baseline": "qualified/revoke--revoke-legacy-rows.json",
     "expectation": "security/revoke--revoke-legacy-rows.json",
     "reason": "owner-approved security fix 2026-11-05 (#523): legacy CFB access tokens are no longer decoded, so a revocation naming one cannot resolve a stored row and revokes nothing; Go decoded the token and revoked its row.",
@@ -910,6 +1014,22 @@
     "reviewed": true,
     "reviewer": "owner 2026-11-05",
     "sha256": "5819504cf01711682ae04054fb393d01743fe86c77b014c680e8d16fe36a2441"
+  },
+  {
+    "baseline": "qualified/revoke--revoke-statement-failure-rows.json",
+    "expectation": "security/revoke--revoke-statement-failure-rows.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "fcd8f43eb55620181e59c0a4aaedd0d5e97aa99d62b9872e9264bedc6d94b36e"
+  },
+  {
+    "baseline": "qualified/revoke--revoke-statement-failure.json",
+    "expectation": "security/revoke--revoke-statement-failure.json",
+    "reason": "owner-approved Wave 8B fix 2026-11-29 (#458): threat_tail excludes 5xx server faults from auth_attempts failure counters so backend/DB statement errors do not trigger lockout or tarpit; frozen Go records a failure row on 500.",
+    "reviewed": true,
+    "reviewer": "owner Wave 8B 2026-11-29",
+    "sha256": "8a06fedf5d51772aad7853d611eb080c616108bb890c98b4e621a697081631b6"
   },
   {
     "baseline": "qualified/userinfo--userinfo-legacy-rows.json",

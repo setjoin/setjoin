@@ -6,7 +6,9 @@ use setjoin_auth::{body, AuthServer};
 
 #[tokio::test]
 async fn password_policy_defaults_match_go() {
-    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN required");
+    let dsn = setjoin_conformance::harness::Db::for_case("IDLOGIN1-password-policy")
+        .expect("TEST_DB_DSN required")
+        .dsn;
     let exec = setjoin_pg::ScopedExecutor::from_dsn(&dsn, 2).unwrap();
     let server = AuthServer::new(exec);
     let resp = server
@@ -60,7 +62,9 @@ async fn jwks_publishes_the_existing_go_postgres_key() {
 
 #[tokio::test]
 async fn login_rejects_invalid_json_before_credential_lookup() {
-    let dsn = std::env::var("TEST_DB_DSN").unwrap();
+    let dsn = setjoin_conformance::harness::Db::for_case("IDLOGIN1-invalid-json")
+        .expect("TEST_DB_DSN required")
+        .dsn;
     let server = AuthServer::new(setjoin_pg::ScopedExecutor::from_dsn(&dsn, 2).unwrap());
     let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
@@ -149,7 +153,8 @@ async fn password_login_issues_a_verifiable_pair_for_the_proven_user() {
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&db.app.clone().unwrap_or(db.dsn.clone()), 2).unwrap();
+    let exec =
+        setjoin_pg::ScopedExecutor::from_dsn(&db.app.clone().unwrap_or(db.dsn.clone()), 2).unwrap();
     let server = AuthServer::load(
         exec,
         setjoin_auth::Config::for_secret(f["secret"].as_str().unwrap().to_owned()),
@@ -321,7 +326,9 @@ async fn login_audit_uses_the_socket_peer_for_untrusted_forwarding_headers() {
 
 #[tokio::test]
 async fn configured_sm2_key_is_validated_before_the_auth_process_can_serve() {
-    let dsn = std::env::var("TEST_DB_DSN").unwrap();
+    let dsn = setjoin_conformance::harness::Db::for_case("IDLOGIN1-sm2-key")
+        .expect("TEST_DB_DSN required")
+        .dsn;
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../tests/conformance/identity-login/keys.json"
     ))

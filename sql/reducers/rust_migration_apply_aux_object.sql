@@ -48,15 +48,33 @@ BEGIN
   IF p_object_type='calendar' THEN
     SELECT c.id INTO STRICT v_calendar_id FROM public.calendars c
       WHERE c.mailbox_id=v_mailbox_id AND c.is_default LIMIT 1;
-    v_result := public.calendar_import_ics(v_mailbox_id,v_user_id,v_email,v_calendar_id,p_objects,'skip');
+    -- #317 item 3: route single-event projection through jmap_calendar_event_set_create
+    -- so created object IDs are returned directly (calendar_import_ics returns a
+    -- {imported, skipped, errors} summary rather than a created-object map).
+    v_result := public.jmap_calendar_event_set_create(
+      v_mailbox_id,
+      v_user_id,
+      v_email,
+      jsonb_build_object(
+        'source',
+        COALESCE(p_objects->0, '{}'::jsonb) || jsonb_build_object(
+          'calendarId', v_calendar_id,
+          'uid', COALESCE(NULLIF(p_objects->0->>'uid', ''), gen_random_uuid()::text)
+        )
+      )
+    );
     v_kind := 'calendar_event';
   ELSE
     v_result := public.jmap_contact_set_create(v_mailbox_id,jsonb_build_object('source',p_objects->0));
     v_kind := 'contact';
   END IF;
-  FOR v_created IN SELECT value FROM jsonb_each(v_result->'created') LOOP
+  FOR v_created IN SELECT value FROM jsonb_each(COALESCE(v_result->'created', '{}'::jsonb)) LOOP
     BEGIN
-      v_target_id := (v_created->>'id')::bigint;
+      IF jsonb_typeof(v_created) = 'string' THEN
+        v_target_id := (v_created #>> '{}')::bigint;
+      ELSE
+        v_target_id := (v_created->>'id')::bigint;
+      END IF;
       EXIT WHEN v_target_id > 0;
     EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range THEN
       v_target_id := NULL;

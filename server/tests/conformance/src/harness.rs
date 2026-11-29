@@ -1,15 +1,323 @@
 //! Connections for a conformance run. Every parameterised statement goes
 //! through `query_typed` (an unnamed statement) or `simple_query`, so the
 //! harness works behind the PgBouncer transaction pool that `DB_DSN` names.
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures_util::stream::{poll_fn, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::{AsyncMessage, Client, NoTls};
 
 use crate::db_gate::{self, DbGate, SKIP_MARKER};
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Process-wide PostgreSQL session advisory lock key (`"SETJOINT"` in ASCII)
+/// ensuring only one DB-backed test binary mutates a given database at a time
+/// (#431). Held on a dedicated direct session for the lifetime of the test
+/// process so PostgreSQL releases it automatically on normal exit, panic, or
+/// `SIGKILL`.
+pub const EXCLUSIVE_DB_LOCK_KEY: i64 = 0x5345_544A_4F49_4E54_u64 as i64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DbIdentity {
+    database: String,
+    postmaster_start: String,
+    port: String,
+}
+
+struct LockKeeper {
+    identity: DbIdentity,
+    alive: Arc<AtomicBool>,
+    // Retained until released (for process-lifetime locks, retained in the
+    // static registry until process exit so the PostgreSQL session stays open).
+    #[allow(dead_code)]
+    release_tx: Option<oneshot::Sender<()>>,
+    #[allow(dead_code)]
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LockKeeper {
+    fn release(mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct LockRegistry {
+    dsn_to_identity: HashMap<String, DbIdentity>,
+    sessions: HashMap<DbIdentity, LockKeeper>,
+}
+
+fn lock_registry() -> &'static Mutex<LockRegistry> {
+    static REGISTRY: OnceLock<Mutex<LockRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(LockRegistry::default()))
+}
+
+enum KeeperReady {
+    AlreadyHeld(DbIdentity),
+    Acquired {
+        identity: DbIdentity,
+        alive: Arc<AtomicBool>,
+    },
+}
+
+fn spawn_lock_keeper(
+    direct_dsn: &str,
+    lock_key: i64,
+    already_held: HashSet<DbIdentity>,
+) -> Result<Result<LockKeeper, DbIdentity>, BoxError> {
+    let dsn = direct_dsn.to_owned();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<KeeperReady, String>>(1);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+
+    let join = std::thread::Builder::new()
+        .name("setjoin-db-exclusive-lock".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!(
+                        "build exclusive DB lock tokio runtime: {err}"
+                    )));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let (client, connection) = match tokio_postgres::connect(&dsn, NoTls).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "connect direct PostgreSQL session for exclusive DB lock: {err}"
+                        )));
+                        return;
+                    }
+                };
+                let mut conn_task = tokio::spawn(connection);
+
+                let meta_rows = match client
+                    .query_typed(
+                        "SELECT set_config('application_name', 'setjoin-test-db-lock', false), \
+                                set_config('statement_timeout', '0', false), \
+                                set_config('lock_timeout', '0', false), \
+                                set_config('idle_session_timeout', '0', false), \
+                                current_database()::text, \
+                                pg_postmaster_start_time()::text, \
+                                current_setting('port')::text",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!(
+                            "identify database for exclusive DB lock: {err}"
+                        )));
+                        drop(client);
+                        let _ = conn_task.await;
+                        return;
+                    }
+                };
+                let Some(meta) = meta_rows.into_iter().next() else {
+                    let _ = ready_tx.send(Err(
+                        "identify database for exclusive DB lock returned no row".into(),
+                    ));
+                    drop(client);
+                    let _ = conn_task.await;
+                    return;
+                };
+                let identity = DbIdentity {
+                    database: meta.get(4),
+                    postmaster_start: meta.get(5),
+                    port: meta.get(6),
+                };
+
+                if already_held.contains(&identity) {
+                    let _ = ready_tx.send(Ok(KeeperReady::AlreadyHeld(identity)));
+                    drop(client);
+                    let _ = conn_task.await;
+                    return;
+                }
+
+                if let Err(err) = client
+                    .query_typed(
+                        "SELECT pg_advisory_lock($1)",
+                        &[(&lock_key, tokio_postgres::types::Type::INT8)],
+                    )
+                    .await
+                {
+                    let _ = ready_tx.send(Err(format!(
+                        "acquire pg_advisory_lock({lock_key}) on database {}: {err}",
+                        identity.database
+                    )));
+                    drop(client);
+                    let _ = conn_task.await;
+                    return;
+                }
+
+                let alive = Arc::new(AtomicBool::new(true));
+                let _ = ready_tx.send(Ok(KeeperReady::Acquired {
+                    identity: identity.clone(),
+                    alive: Arc::clone(&alive),
+                }));
+
+                let mut closed_unexpectedly = None;
+                tokio::select! {
+                    res = &mut conn_task => {
+                        closed_unexpectedly = Some(res);
+                    }
+                    _ = release_rx => {}
+                }
+                alive.store(false, Ordering::Release);
+                drop(client);
+                if let Some(res) = closed_unexpectedly {
+                    match res {
+                        Ok(Err(err)) => eprintln!(
+                            "WARN: setjoin exclusive test DB lock session on '{}' closed unexpectedly: {err}",
+                            identity.database
+                        ),
+                        Ok(Ok(())) => eprintln!(
+                            "WARN: setjoin exclusive test DB lock session on '{}' closed unexpectedly (clean EOF)",
+                            identity.database
+                        ),
+                        Err(err) => eprintln!(
+                            "WARN: setjoin exclusive test DB lock session on '{}' task failed: {err}",
+                            identity.database
+                        ),
+                    }
+                } else {
+                    let _ = conn_task.await;
+                }
+            });
+        })
+        .map_err(|err| format!("spawn exclusive DB lock thread: {err}"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(KeeperReady::AlreadyHeld(identity))) => {
+            let _ = join.join();
+            Ok(Err(identity))
+        }
+        Ok(Ok(KeeperReady::Acquired { identity, alive })) => Ok(Ok(LockKeeper {
+            identity,
+            alive,
+            release_tx: Some(release_tx),
+            join: Some(join),
+        })),
+        Ok(Err(msg)) => {
+            let _ = join.join();
+            Err(msg.into())
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err("exclusive DB lock thread exited before signaling readiness".into())
+        }
+    }
+}
+
+/// Ensure this test binary holds process-lifetime exclusive ownership of the
+/// PostgreSQL database addressed by `direct_dsn` via a session advisory lock
+/// (`EXCLUSIVE_DB_LOCK_KEY`, #431).
+///
+/// The PostgreSQL session lives on a dedicated background OS thread with its
+/// own `current_thread` Tokio runtime so it survives individual `#[tokio::test]`
+/// runtime teardowns, never deadlocks sync or `current_thread` async callers,
+/// and is released automatically by PostgreSQL when the test process exits or
+/// is killed.
+///
+/// Repeated calls in the same process for the same `direct_dsn` (or another
+/// DSN pointing to the same physical PostgreSQL database) are idempotent and
+/// never open extra lock sessions or self-deadlock.
+pub fn ensure_exclusive_db_ownership(direct_dsn: &str) -> Result<(), BoxError> {
+    let mut registry = lock_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    if let Some(identity) = registry.dsn_to_identity.get(direct_dsn) {
+        if registry
+            .sessions
+            .get(identity)
+            .is_some_and(|keeper| keeper.alive.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
+    }
+
+    for _ in 0..2 {
+        let live_identities: HashSet<DbIdentity> = registry
+            .sessions
+            .iter()
+            .filter(|(_, keeper)| keeper.alive.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        match spawn_lock_keeper(direct_dsn, EXCLUSIVE_DB_LOCK_KEY, live_identities)? {
+            Ok(keeper) => {
+                let identity = keeper.identity.clone();
+                registry.sessions.insert(identity.clone(), keeper);
+                registry
+                    .dsn_to_identity
+                    .insert(direct_dsn.to_owned(), identity);
+                return Ok(());
+            }
+            Err(existing_identity) => {
+                if registry
+                    .sessions
+                    .get(&existing_identity)
+                    .is_some_and(|keeper| keeper.alive.load(Ordering::Acquire))
+                {
+                    registry
+                        .dsn_to_identity
+                        .insert(direct_dsn.to_owned(), existing_identity);
+                    return Ok(());
+                }
+                // Existing keeper died in the narrow window while we probed;
+                // evict it and retry lock acquisition once.
+                registry.sessions.remove(&existing_identity);
+            }
+        }
+    }
+
+    Err(format!(
+        "existing exclusive DB lock keeper died during variant DSN acquisition for {direct_dsn}"
+    )
+    .into())
+}
+
+/// Test-only handle for verifying cross-connection advisory-lock serialization
+/// from integration tests (which run under nextest's `lane-db` wrapper).
+#[doc(hidden)]
+pub struct TestLockKeeper(LockKeeper);
+
+impl TestLockKeeper {
+    #[doc(hidden)]
+    pub fn release(self) {
+        self.0.release();
+    }
+}
+
+/// Test-only helper that acquires a dedicated keeper session on `lock_key`
+/// without touching the process-global `EXCLUSIVE_DB_LOCK_KEY` registry.
+#[doc(hidden)]
+pub fn acquire_test_lock_keeper(
+    direct_dsn: &str,
+    lock_key: i64,
+) -> Result<TestLockKeeper, BoxError> {
+    match spawn_lock_keeper(direct_dsn, lock_key, HashSet::new())? {
+        Ok(keeper) => Ok(TestLockKeeper(keeper)),
+        Err(_) => unreachable!("already_held set is empty"),
+    }
+}
 
 /// The database a case runs against: the owner DSN (fixtures, observation),
 /// the direct DSN used only to LISTEN, the `setjoin_app` DSN (`DB_APP_DSN`)
@@ -52,6 +360,11 @@ impl Db {
                 worker,
             } => {
                 widen_authz_precheck();
+                if let Err(err) = ensure_exclusive_db_ownership(&direct) {
+                    panic!(
+                        "failed to acquire exclusive test DB lock for case {case}: {err}"
+                    );
+                }
                 Some(Db {
                     dsn,
                     direct,
@@ -237,4 +550,28 @@ async fn open(dsn: &str) -> Result<Client, BoxError> {
 
 fn quote_ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusive_lock_key_is_deterministic_ascii_setjoint() {
+        assert_eq!(EXCLUSIVE_DB_LOCK_KEY, i64::from_be_bytes(*b"SETJOINT"));
+    }
+
+    #[test]
+    fn ensure_exclusive_db_ownership_fails_closed_on_unreachable_dsn() {
+        let bogus = "postgres://nobody@127.0.0.1:1/nonexistent";
+        assert!(
+            ensure_exclusive_db_ownership(bogus).is_err(),
+            "unreachable DSN must fail closed"
+        );
+        // Failed acquisition must not be cached as locked.
+        assert!(
+            ensure_exclusive_db_ownership(bogus).is_err(),
+            "failed DSN must not be cached in lock registry"
+        );
+    }
 }

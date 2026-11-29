@@ -2364,11 +2364,12 @@ The native `rp_secrets` target replays the frozen public Go startup seam.
 
 ### Rust Microsoft migration projection (#446)
 
-`rust_migration_apply_aux_object` reproduces frozen Go's `importAuxItem` transaction
-in one worker-owned reducer call. Provider fields cannot select a target: mailbox,
-user and calendar come from the migration job. Existing begin/complete reducers
-own replay and source-operation records; projection reducers own state/notify.
-The calendar summary/created mismatch deliberately rolls back as frozen Go does.
+`rust_migration_apply_aux_object` executes the auxiliary source-object projection
+transaction in one worker-owned reducer call (#446, #317). Provider fields cannot select a target:
+mailbox, user and calendar come from the migration job. Existing begin/complete
+reducers own replay and source-operation records; `jmap_calendar_event_set_create`
+(fixed in #317 to return created event IDs directly rather than `calendar_import_ics`'s
+summary) and `jmap_contact_set_create` own projection, state bumps, and notify.
 Worker-only (#536, owner-approved 2026-11-07): it and `migration_aux_object_begin`/`complete`
 take a caller-chosen job id, so their ACL is the `security_event_enqueue` form (owner
 `setjoin_worker`, EXECUTE only to the worker), not `apply_worker_ownership` (which grants

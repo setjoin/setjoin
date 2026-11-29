@@ -85,17 +85,6 @@
             "protocol": "http",
             "source_ip": "127.0.0.1",
             "target_username": ""
-          },
-          {
-            "device_fingerprint": "IDFED1 oracle|127.0.0.0",
-            "failure_reason": null,
-            "geo_country": "",
-            "id": "_attempt4",
-            "occurred_at": "_attempt-time",
-            "outcome": "failure",
-            "protocol": "http",
-            "source_ip": "127.0.0.1",
-            "target_username": ""
           }
         ],
         "before": [

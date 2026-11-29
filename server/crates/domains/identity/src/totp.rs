@@ -189,7 +189,10 @@ fn secret_key(secret: &str) -> Option<Vec<u8>> {
         spec.ignore = "\r\n".into();
         spec.encoding().expect("fixed Go base32 profile")
     });
-    codec.decode(padded.as_bytes()).ok()
+    codec
+        .decode(padded.as_bytes())
+        .ok()
+        .filter(|k| !k.is_empty())
 }
 pub fn code(secret: &str, unix: i64) -> Option<String> {
     let key = secret_key(secret)?;
@@ -964,24 +967,39 @@ where
 
 #[cfg(test)]
 mod fail_closed {
-    //! #455: an empty TOTP key proves nothing, and a ready row without a string secret is a
-    //! statement failure. #454: completion risk lookup errors fail closed.
-    use super::{code, counter_proof, ready_secret};
+    //! #455/#458: an empty TOTP key proves nothing (`code`, `validate`, and `counter_proof`
+    //! all refuse it), and a ready row without a string secret is a statement failure.
+    //! #454: completion risk lookup errors fail closed.
+    use super::{code, counter_proof, ready_secret, validate};
     const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    /// Test-only helper mirroring frozen Go's empty-key TOTP generator so tests can
+    /// prove `code`, `validate`, and `counter_proof` all refuse an empty-key code.
+    fn legacy_empty_key_code(unix: i64) -> String {
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &[]);
+        let counter = (unix / 30) as u64;
+        let tag = ring::hmac::sign(&key, &counter.to_be_bytes());
+        let mac = tag.as_ref();
+        let at = (mac[19] & 15) as usize;
+        let binary = u32::from_be_bytes(mac[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
+        format!("{:06}", binary % 1_000_000)
+    }
 
     #[test]
     fn empty_key_proves_nothing() {
         let now = 1_793_843_342;
-        // Frozen Go's generator yields a code for the empty key (totp-secret-vectors.json).
-        assert_eq!(code("", 59).as_deref(), Some("812658"));
-        for secret in ["", "   ", "\r\n"] {
-            let presented = code(secret, now).expect("Go-compatible empty-key code");
+        assert_eq!(legacy_empty_key_code(59), "812658");
+        let presented = legacy_empty_key_code(now);
+        for secret in ["", "   ", "\r\n", "========"] {
+            assert!(code(secret, now).is_none(), "{secret:?}");
+            assert!(!validate(&presented, secret, now), "{secret:?}");
             assert!(
                 counter_proof(&presented, secret, now).is_none(),
                 "{secret:?}"
             );
         }
         let presented = code(SECRET, now).unwrap();
+        assert!(validate(&presented, SECRET, now));
         assert!(
             counter_proof(&presented, SECRET, now).is_some(),
             "control: an enrolled key still proves"

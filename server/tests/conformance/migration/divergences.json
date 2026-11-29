@@ -16,7 +16,7 @@
     "expectation": "security/start-ews-legacy.json",
     "issue": "#536",
     "mutant": "m365-aux-mailbox-as-calendar",
-    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
+    "reason": "owner-approved security fix 2026-11-07 (#536: legacy calendar projection writes into the target mailbox's own default calendar and fails closed without one) + Wave 8A bug fixes (#229, #317: admin start keys job user_id on target user; legacy ICS/VCF imports bump parent jmap_state and emit pg_notify)",
     "review": "owner-approved security fix 2026-11-07",
     "reviewed": true,
     "reviewer": "owner 2026-11-07",
@@ -28,7 +28,7 @@
     "expectation": "security/start-ews-legacy-row-effects.json",
     "issue": "#536",
     "mutant": "m365-aux-mailbox-as-calendar",
-    "reason": "owner-approved security fix 2026-11-07 (#536: the legacy (identity OFF) calendar projection writes into the target mailbox's own default calendar and fails closed without one; frozen Go passed the mailbox id as the calendar id, so this event failed on calendar_events_calendar_id_fkey and, when another tenant's calendar carried that id, was probed and written there)",
+    "reason": "owner-approved security fix 2026-11-07 (#536: legacy calendar projection writes into the target mailbox's own default calendar and fails closed without one) + Wave 8A bug fixes (#229, #317: admin start keys job user_id on target user; legacy ICS/VCF imports bump parent jmap_state and emit pg_notify)",
     "review": "owner-approved security fix 2026-11-07",
     "reviewed": true,
     "reviewer": "owner 2026-11-07",
@@ -429,7 +429,7 @@
     "case": "upload-ics-repeat",
     "expectation": "reviewed/resume-upload-ics-repeat.json",
     "issue": "#212",
-    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reason": "fix #212 + Wave 8A #317: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202, and the prior upload now bumps parent jmap_state and emits pg_notify",
     "reviewed": true,
     "route": "POST /admin/migration/jobs/{id}/resume",
     "sha256": "640d37e2b22b6fcf2be3505d5e61bdb785ef9ba87a52984de567c9a37a901cfe"
@@ -439,7 +439,7 @@
     "case": "upload-ics-repeat-row-effects",
     "expectation": "reviewed/resume-upload-ics-repeat-row-effects.json",
     "issue": "#212",
-    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reason": "fix #212 + Wave 8A #317: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202, and the prior upload now bumps parent jmap_state and emits pg_notify",
     "reviewed": true,
     "route": "POST /admin/migration/jobs/{id}/resume",
     "sha256": "afd48da50d1187f18426123193664cd894aa50b00215e48525c43db0315acbae"
@@ -449,7 +449,7 @@
     "case": "upload-vcf-repeat",
     "expectation": "reviewed/resume-upload-vcf-repeat.json",
     "issue": "#212",
-    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reason": "fix #212 + Wave 8A #317: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202, and the prior upload now bumps parent jmap_state and emits pg_notify",
     "reviewed": true,
     "route": "POST /admin/migration/jobs/{id}/resume",
     "sha256": "7687156191624c98bd472af02bbf0064432485bd8d7e41d78cf47639a4294baa"
@@ -459,9 +459,657 @@
     "case": "upload-vcf-repeat-row-effects",
     "expectation": "reviewed/resume-upload-vcf-repeat-row-effects.json",
     "issue": "#212",
-    "reason": "fix #212: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202 and re-reading S3",
+    "reason": "fix #212 + Wave 8A #317: resume of a completed/terminal uploaded migration job returns 409 instead of restarting with 202, and the prior upload now bumps parent jmap_state and emits pg_notify",
     "reviewed": true,
     "route": "POST /admin/migration/jobs/{id}/resume",
     "sha256": "99160a29a145aab4dbad7f753bb6d6934bb2978fd3fe4264671493f0cae5a8b2"
+  },
+  {
+    "baseline": "goldens/cancel-running.json",
+    "expectation": "reviewed/cancel-running.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "6f79e54086928f80b7ca001b46c28ca06e2db4b8f74c3b5170002725438036ee"
+  },
+  {
+    "baseline": "goldens/cancel-running-row-effects.json",
+    "expectation": "reviewed/cancel-running-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "658c987f6ee96f2efea0c8bef8b58eb67549dda8d7288f9af3d88a91c16527a7"
+  },
+  {
+    "baseline": "goldens/resume-running.json",
+    "expectation": "reviewed/resume-running.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "56e5c4caeeb4390306483c3f2f463abc51fac0f0ef8accea86884bc5f5e93e4f"
+  },
+  {
+    "baseline": "goldens/resume-running-row-effects.json",
+    "expectation": "reviewed/resume-running-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "3b60f189332d0d2def32f8803d0d19f6d4fc00e87f431a10a5325001a0a55fee"
+  },
+  {
+    "baseline": "goldens/start-bad-login.json",
+    "expectation": "reviewed/start-bad-login.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "f0c4aa011a59424b9f2c8ac180d1eb8fc87518f74dd1b79c5507844e64ea2467"
+  },
+  {
+    "baseline": "goldens/start-bad-login-row-effects.json",
+    "expectation": "reviewed/start-bad-login-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "c1a724efb3168bd86849b1a28baa0b6258fe07b56edfbb07b0a09102196d8d62"
+  },
+  {
+    "baseline": "goldens/start-bare.json",
+    "expectation": "reviewed/start-bare.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "b51bf7e7617dca75099cae97b9ac0b1adb9d3da61e0d12eda8c02d8e1a98469a"
+  },
+  {
+    "baseline": "goldens/start-bare-row-effects.json",
+    "expectation": "reviewed/start-bare-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "b1496533ea53814b04f4bc685b0ae0d6dbda944f0a89314fe8d4f05c2f09af65"
+  },
+  {
+    "baseline": "goldens/start-case-keys.json",
+    "expectation": "reviewed/start-case-keys.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "e02f4d37c6f60ce5ddc05d343f75a54e766d8ae15dbe8de0457a33695b71eb6c"
+  },
+  {
+    "baseline": "goldens/start-case-keys-row-effects.json",
+    "expectation": "reviewed/start-case-keys-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a9936f18a8ccec38a1de6d46342345c34f23bcd2c7f81b306260ee15decd1a95"
+  },
+  {
+    "baseline": "goldens/start-multi.json",
+    "expectation": "reviewed/start-multi.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "3c5fd81bfd9e64a45ce1d3a7d35341df8f903c3dc6bab7bdafb9d6a5b46d1e01"
+  },
+  {
+    "baseline": "goldens/start-multi-row-effects.json",
+    "expectation": "reviewed/start-multi-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "2a3d1e9b7296ae22821e5163457e3c177e01329926c8cd143a0bcc78fb94cd6e"
+  },
+  {
+    "baseline": "goldens/start-no-port.json",
+    "expectation": "reviewed/start-no-port.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "0eafa0d7096afe200284996cb744f457ede043454eb40310a22eb58b0188b4c4"
+  },
+  {
+    "baseline": "goldens/start-no-port-row-effects.json",
+    "expectation": "reviewed/start-no-port-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "79be6afb1e2e1545cace69472549a79fce9fca98070194109719d495a2315129"
+  },
+  {
+    "baseline": "goldens/start-repeat.json",
+    "expectation": "reviewed/start-repeat.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "84dd271514a88ac992061c1149c864a74368de145da791eac8cba100188bde27"
+  },
+  {
+    "baseline": "goldens/start-repeat-row-effects.json",
+    "expectation": "reviewed/start-repeat-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "f9d25e8e81739e0129a097ebaf901d1ad1ddd71a067bf02faba270f5ad42db1b"
+  },
+  {
+    "baseline": "goldens/start-success.json",
+    "expectation": "reviewed/start-success.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "d1df1425d5f264b0692e59adb3e86306daa99a9397b81d3ffb09523051c1d2e5"
+  },
+  {
+    "baseline": "goldens/start-success-row-effects.json",
+    "expectation": "reviewed/start-success-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "9ed7f8823fdd92ef683eb194e918d72cb8b9d44e4c8d804e5acb51ac82c49f85"
+  },
+  {
+    "baseline": "goldens/start-ews-contacts-only.json",
+    "expectation": "reviewed/start-ews-contacts-only.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "6fe3f23d8c671957cd6b02d06206c8e4bfb920c96b622c518e217ee854d5aa1d"
+  },
+  {
+    "baseline": "goldens/start-ews-contacts-only-row-effects.json",
+    "expectation": "reviewed/start-ews-contacts-only-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "8dca6681bdf33c13e46240eb5a80b300f41b0857d9afb07089cac253083adc9d"
+  },
+  {
+    "baseline": "goldens/start-m365-china.json",
+    "expectation": "reviewed/start-m365-china.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "e65ababb4a292ce671269f9f2075e2b75e91ae9bb0056b7a638c94dd89420ece"
+  },
+  {
+    "baseline": "goldens/start-m365-china-row-effects.json",
+    "expectation": "reviewed/start-m365-china-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "ab67fd25e499397625028b8c6e2fd99927bfcd3ab6ed8dd1382771af5c4c2f21"
+  },
+  {
+    "baseline": "goldens/start-m365-legacy.json",
+    "expectation": "reviewed/start-m365-legacy.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "9ef7a2c258df22470d71af0164ad603a00ef7e9a255d69570d1b78f21cae6b44"
+  },
+  {
+    "baseline": "goldens/start-m365-legacy-row-effects.json",
+    "expectation": "reviewed/start-m365-legacy-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "ff426d30e0c80c72e757ee31bd4f48bfbd299e7c6604ae5c5a4d3f858a3f458d"
+  },
+  {
+    "baseline": "goldens/start-m365-repeat.json",
+    "expectation": "reviewed/start-m365-repeat.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a492e5fc737f83126d8a950dc9ce3187d64e29afee6bc96ef4266f729e10769d"
+  },
+  {
+    "baseline": "goldens/start-m365-repeat-row-effects.json",
+    "expectation": "reviewed/start-m365-repeat-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "c8af333615a161a2422c502d217d35a47b963e35d8d17a091199a9a3b2d49ea1"
+  },
+  {
+    "baseline": "goldens/start-m365-success.json",
+    "expectation": "reviewed/start-m365-success.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "07ff95ceae1f8f8061c7d029c0d61331445335089aad8340568406fb6123bd10"
+  },
+  {
+    "baseline": "goldens/start-m365-success-row-effects.json",
+    "expectation": "reviewed/start-m365-success-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): AdminAPI.Start keys each migration job on the target user rather than the admin actor so bulk starts succeed concurrently",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a78e6b944b6909f8009a9c350bd2e7f564ba8b2b7d22ff13140fb7309eeb169b"
+  },
+  {
+    "baseline": "goldens/pause-running.json",
+    "expectation": "reviewed/pause-running.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): pausing a running job saves progress, transitions status to paused, and exits cleanly instead of parking forever; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "10b216ad8ad446000df7eea0cafd49bedd1c62711e116dba0cdce31064bc8793"
+  },
+  {
+    "baseline": "goldens/pause-running-row-effects.json",
+    "expectation": "reviewed/pause-running-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): pausing a running job saves progress, transitions status to paused, and exits cleanly instead of parking forever; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "8ee43176684caf8b2cbd43357fa9f3836e310c29fb816bda2c1e649dd0399a14"
+  },
+  {
+    "baseline": "goldens/retry-completed.json",
+    "expectation": "reviewed/retry-completed.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of spawning a task and failing with ciphertext too short",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "015ec09fe1b35adf356d43706499579fbb083d56ad1a952d9fac200f0bb67acd"
+  },
+  {
+    "baseline": "goldens/retry-completed-row-effects.json",
+    "expectation": "reviewed/retry-completed-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of spawning a task and failing with ciphertext too short",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "22f8fe0f6951a44ef94cceda63514a7111975a94cc8e45657213975fd0ac414a"
+  },
+  {
+    "baseline": "goldens/retry-failed.json",
+    "expectation": "reviewed/retry-failed.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of ignoring BZ048 and running the connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "558731098420c29aadf879b1360c6531cbd9fcac490d16096eab6232b476456a"
+  },
+  {
+    "baseline": "goldens/retry-failed-row-effects.json",
+    "expectation": "reviewed/retry-failed-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of ignoring BZ048 and running the connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "0151a336c471ce1a921442b4c8c41faa88d52b25484a21c04f58b982b5278a03"
+  },
+  {
+    "baseline": "goldens/retry-repeat.json",
+    "expectation": "reviewed/retry-repeat.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of ignoring BZ048 and running the connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "e5d82e3ad6da787c6a1a620570630d26df086b0abca14f3da1702a5ffd80a55f"
+  },
+  {
+    "baseline": "goldens/retry-repeat-row-effects.json",
+    "expectation": "reviewed/retry-repeat-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal jobs instead of ignoring BZ048 and running the connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "6b9f7fcc3adbcd8242015abf3a0264304b58b21ef6b308f0de9975b482e93cfe"
+  },
+  {
+    "baseline": "goldens/retry-ews-success.json",
+    "expectation": "reviewed/retry-ews-success.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal failed jobs instead of ignoring BZ048 and running the EWS connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "1199eaca4ca485d99cb87f6ab55d4a001c1045a5809d0145f6a67483a6d94c3d"
+  },
+  {
+    "baseline": "goldens/retry-ews-success-row-effects.json",
+    "expectation": "reviewed/retry-ews-success-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal failed jobs instead of ignoring BZ048 and running the EWS connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a2f9c3d962caa98b39becb45046cf262195cbfcd90e8238853a7149de3b22221"
+  },
+  {
+    "baseline": "goldens/retry-m365-success.json",
+    "expectation": "reviewed/retry-m365-success.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal failed jobs instead of ignoring BZ048 and running the M365 connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "77a111f6ce5c298657701572750481fbe847b10efde7201528f81dc4c5a926e0"
+  },
+  {
+    "baseline": "goldens/retry-m365-success-row-effects.json",
+    "expectation": "reviewed/retry-m365-success-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 for terminal failed jobs instead of ignoring BZ048 and running the M365 connector",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "5dcc869566bf961c8f618b3acbd7c08b810c6abe65c7a7ffbea0b564b80d91a5"
+  },
+  {
+    "baseline": "goldens/retry-missing.json",
+    "expectation": "reviewed/retry-missing.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "8f15dd9d0025a74920be76a1d942373fcd4554ec916d579e121af0304697c24d"
+  },
+  {
+    "baseline": "goldens/retry-missing-row-effects.json",
+    "expectation": "reviewed/retry-missing-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "28ef66caaac0ec3954fe79274e56faad7848b564478a7c1579f479be9128706d"
+  },
+  {
+    "baseline": "goldens/retry-negative.json",
+    "expectation": "reviewed/retry-negative.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "07e2f31e6650fca1d46278f11770e2469006d3cdc7e8b51c42262cf7dc38e789"
+  },
+  {
+    "baseline": "goldens/retry-negative-row-effects.json",
+    "expectation": "reviewed/retry-negative-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "651d2273ba9c85fd5cd8095a1214644cf27c32561d2527bb3debd65f34ca14e7"
+  },
+  {
+    "baseline": "goldens/retry-zero.json",
+    "expectation": "reviewed/retry-zero.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "758ab496d61fc8923cb8e3f4248c56fa375ba4f59e039475c8d06b09a8c0c50f"
+  },
+  {
+    "baseline": "goldens/retry-zero-row-effects.json",
+    "expectation": "reviewed/retry-zero-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 404 job not found for missing jobs instead of 202",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "686f4ca2f302796e587a4822e61bc19292003c011bccb0feb9ed867bb263ac9f"
+  },
+  {
+    "baseline": "goldens/retry-running.json",
+    "expectation": "reviewed/retry-running.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 job is already running instead of 500; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "790d407a7d41ea9cd10f9b24b7518b2919369c327db696f1b6bf311027ec90dc"
+  },
+  {
+    "baseline": "goldens/retry-running-row-effects.json",
+    "expectation": "reviewed/retry-running-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): POST /admin/migration/jobs/{id}/retry returns 409 job is already running instead of 500; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a00e4a46b8e09ccbe5849380524bcd4f30fde81802e14735c78258f74e3b3390"
+  },
+  {
+    "baseline": "goldens/start-ews-success.json",
+    "expectation": "reviewed/start-ews-success.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so EWS mail+calendar+contacts completes; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "2f6f82bc35af33190c48becca097428e84818e55b198a22ec5ff218cca405508"
+  },
+  {
+    "baseline": "goldens/start-ews-success-row-effects.json",
+    "expectation": "reviewed/start-ews-success-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so EWS mail+calendar+contacts completes; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "0ebe9a7ad43d4b05833591950d29d6c8e3d60a309f586178d556f839b46fd318"
+  },
+  {
+    "baseline": "goldens/start-ews-repeat.json",
+    "expectation": "reviewed/start-ews-repeat.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so EWS mail+calendar+contacts completes; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "e0bfeb34fa942b0e182339bc90dde35d1d5d5d29b72e4e3208fb5d74599234ed"
+  },
+  {
+    "baseline": "goldens/start-ews-repeat-row-effects.json",
+    "expectation": "reviewed/start-ews-repeat-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so EWS mail+calendar+contacts completes; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "0deb5d34576f11277acea6d836f1f24135e531d4fc218f15c931b4a35cb27d30"
+  },
+  {
+    "baseline": "goldens/start-m365-calendar-failure.json",
+    "expectation": "reviewed/start-m365-calendar-failure.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so M365 calendar events import cleanly; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "a6e4448d66b1eae4e9abf5caa4cf047769dfc3ba4ab33d09b74032c86230b250"
+  },
+  {
+    "baseline": "goldens/start-m365-calendar-failure-row-effects.json",
+    "expectation": "reviewed/start-m365-calendar-failure-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): calendar projection decodes created event id from jmap_calendar_event_set_create so M365 calendar events import cleanly; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "0be36416a606f7f90dfd35bb3c72abe5cc9f150181549e36e3868733ccf24d95"
+  },
+  {
+    "baseline": "goldens/start-m365-contact-failure.json",
+    "expectation": "reviewed/start-m365-contact-failure.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): generated Graph contacts include a valid UID and calendar projections decode created event id so M365 contacts+events+mail import cleanly; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "5eeb6ffcf6bc22832fe9a61de6969178856058452174924d82e98d50c3c5e761"
+  },
+  {
+    "baseline": "goldens/start-m365-contact-failure-row-effects.json",
+    "expectation": "reviewed/start-m365-contact-failure-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): generated Graph contacts include a valid UID and calendar projections decode created event id so M365 contacts+events+mail import cleanly; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "775f149173ba349ef3d676624e4e071cbf26795a80a3bbe9390b10bcba73e822"
+  },
+  {
+    "baseline": "goldens/start-ews-contacts-legacy.json",
+    "expectation": "reviewed/start-ews-contacts-legacy.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): legacy VCF import bumps parent addressbook jmap_state and emits contact pg_notify; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "3b314055e0b8167d7faf232e2ee39b173e23a7f8fc4f1ea45e1a5c1e1df46820"
+  },
+  {
+    "baseline": "goldens/start-ews-contacts-legacy-row-effects.json",
+    "expectation": "reviewed/start-ews-contacts-legacy-row-effects.json",
+    "issue": "#229, #317",
+    "reason": "Wave 8A bug fix (#229, #317): legacy VCF import bumps parent addressbook jmap_state and emits contact pg_notify; AdminAPI.Start keys job on target user",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "45318f1bec175ced71e71c580b6f7ccf6d57b87480492d349ba5b5f9547dd0c6"
+  },
+  {
+    "baseline": "goldens/resume-upload-compound-success.json",
+    "expectation": "reviewed/resume-upload-compound-success.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS/VCF imports bump parent calendar/addressbook jmap_state and emit calendar/contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "2ca13f8cfc034991a359fbf04fa0704eee491d6e92789363539e8e9b63c3f61a"
+  },
+  {
+    "baseline": "goldens/resume-upload-compound-success-row-effects.json",
+    "expectation": "reviewed/resume-upload-compound-success-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS/VCF imports bump parent calendar/addressbook jmap_state and emit calendar/contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "720b07ee5fc3331ea5b29509f478adfd83b42df42a8b3427035797f9a190a1ad"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-overwrite.json",
+    "expectation": "reviewed/resume-upload-ics-overwrite.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "bbf0efe27358e00c99b5d1e8ec675debe453397515fbced889107e655f706729"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-overwrite-row-effects.json",
+    "expectation": "reviewed/resume-upload-ics-overwrite-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "b2981804aeea6335d7288cfa2f3092f1d8f91406fc5e4e491484b9924133a44a"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-rename.json",
+    "expectation": "reviewed/resume-upload-ics-rename.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "add97774a0c20cebf9a53afd4ef0f9be2543dc2b02eeaafb0357fbfdcfa1c7c4"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-rename-row-effects.json",
+    "expectation": "reviewed/resume-upload-ics-rename-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "3b2d47bd2a76b3f8b1b522d7aa9c87cf12a5d79cfeaf563f0f6bf014d0e1f339"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-success.json",
+    "expectation": "reviewed/resume-upload-ics-success.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "4ed8804ab28db626a1915cf14e8315ea907ca4fc35e39327a017de65e42c57e6"
+  },
+  {
+    "baseline": "goldens/resume-upload-ics-success-row-effects.json",
+    "expectation": "reviewed/resume-upload-ics-success-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded ICS import bumps parent calendar jmap_state and emits calendar pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "9b579e0cd5ecbd9a9d2b5f1e1e74f99ad05a0a300ec4c6e93e4180e9201703a1"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-overwrite.json",
+    "expectation": "reviewed/resume-upload-vcf-overwrite.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "74bcd1fdc2b0163396cff4420831f00084e50d15a108d21392bda547a12e213a"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-overwrite-row-effects.json",
+    "expectation": "reviewed/resume-upload-vcf-overwrite-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "f012a91eadb93fe046e5d50120deb4e2c6f246ba5d0e59543b4c2e245b81adab"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-rename.json",
+    "expectation": "reviewed/resume-upload-vcf-rename.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "9ae2955ef362c8f67f0da12dd16ce3a30fbb1a2556fe5ce868fd789a7b054535"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-rename-row-effects.json",
+    "expectation": "reviewed/resume-upload-vcf-rename-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "7afd88758a9633f435830d601a8c2210deefb25e3b0fe53a321fe88995761a03"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-success.json",
+    "expectation": "reviewed/resume-upload-vcf-success.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "bdab9a6d9f43e7ce1238a2006099de9d104af6de87a9865e244f6cf50aadea4a"
+  },
+  {
+    "baseline": "goldens/resume-upload-vcf-success-row-effects.json",
+    "expectation": "reviewed/resume-upload-vcf-success-row-effects.json",
+    "issue": "#317",
+    "reason": "Wave 8A bug fix (#317): legacy uploaded VCF import bumps parent addressbook jmap_state and emits contact pg_notify",
+    "reviewed": true,
+    "reviewer": "wave8a bug-fix divergence 2026-11-29",
+    "sha256": "077839f9abbea6f1c7c0273e3791d72765b805992209aa895f7a84c711b575d4"
   }
 ]

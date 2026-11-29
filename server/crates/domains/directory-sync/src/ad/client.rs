@@ -179,6 +179,51 @@ pub fn guid_to_string(guid: &[u8]) -> String {
     )
 }
 
+/// Inverse of [`guid_to_string`]: parse a canonical `8-4-4-4-12` GUID string
+/// into Active Directory's mixed-endian 16-byte binary layout (#301).
+pub fn guid_from_string(guid: &str) -> Option<[u8; 16]> {
+    let b = guid.trim().as_bytes();
+    if b.len() != 36 || b[8] != b'-' || b[13] != b'-' || b[18] != b'-' || b[23] != b'-' {
+        return None;
+    }
+    let hex_byte = |pos: usize| -> Option<u8> {
+        let pair = b.get(pos..pos + 2)?;
+        if !pair.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let s = std::str::from_utf8(pair).ok()?;
+        u8::from_str_radix(s, 16).ok()
+    };
+    Some([
+        hex_byte(6)?,
+        hex_byte(4)?,
+        hex_byte(2)?,
+        hex_byte(0)?,
+        hex_byte(11)?,
+        hex_byte(9)?,
+        hex_byte(16)?,
+        hex_byte(14)?,
+        hex_byte(19)?,
+        hex_byte(21)?,
+        hex_byte(24)?,
+        hex_byte(26)?,
+        hex_byte(28)?,
+        hex_byte(30)?,
+        hex_byte(32)?,
+        hex_byte(34)?,
+    ])
+}
+
+/// RFC 4515 binary filter escape (`\xx` per byte) for `objectGUID` lookups (#301).
+pub fn escape_binary_filter(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "\\{byte:02x}");
+    }
+    out
+}
+
 /// Go `ldaputil.DomainToBaseDN`.
 pub fn domain_to_base_dn(domain: &str) -> String {
     domain
@@ -393,6 +438,142 @@ impl AdClient {
         }
         Ok(())
     }
+
+    /// Resolve a user's distinguished name by `objectGUID` (#301).
+    /// Fails closed if the GUID is malformed, zero or multiple entries match,
+    /// or the matched entry has an empty DN.
+    pub async fn find_user_dn_by_guid(
+        &self,
+        ldap: &mut Ldap,
+        guid: &str,
+    ) -> Result<String, ClientError> {
+        let raw = guid_from_string(guid)
+            .ok_or_else(|| ClientError::Search(format!("AD user lookup: invalid objectGUID")))?;
+        let filter_text = format!("(objectGUID={})", escape_binary_filter(&raw));
+        let (entries, status) = ldap
+            .with_timeout(TIMEOUT)
+            .with_search_options(SearchOptions::new().timelimit(30).sizelimit(2))
+            .search(&self.base_dn, Scope::Subtree, &filter_text, vec!["dn"])
+            .await
+            .map_err(|e| ClientError::Search(format!("AD user lookup: {e}")))
+            .map(|r| (r.0, r.1))?;
+        if status.rc != 0 {
+            return Err(ClientError::Search(format!(
+                "AD user lookup: LDAP Result Code {} {:?}",
+                status.rc, status.text
+            )));
+        }
+        if entries.is_empty() {
+            return Err(ClientError::Search(
+                "AD user lookup: no entry matched objectGUID".into(),
+            ));
+        }
+        if entries.len() > 1 {
+            return Err(ClientError::Search(
+                "AD user lookup: multiple entries matched objectGUID".into(),
+            ));
+        }
+        let entry = SearchEntry::construct(entries.into_iter().next().unwrap());
+        if entry.dn.trim().is_empty() {
+            return Err(ClientError::Search(
+                "AD user lookup: matched entry has empty DN".into(),
+            ));
+        }
+        Ok(entry.dn)
+    }
+
+    /// Write back a user's password change to Active Directory over verified
+    /// LDAPS (#301):
+    /// 1. Reject empty inputs or malformed GUID before dialing.
+    /// 2. Connect & service-bind, then resolve the user's DN by `objectGUID`.
+    /// 3. Prove the old password with a fresh verified LDAPS simple bind as the
+    ///    resolved user DN (Go `D-AUTHSERVER-INTERNAL-CONNECTOR-009`) before
+    ///    attempting the privileged modification.
+    /// 4. Issue RFC 3062 `PasswordModify` extended operation on the service
+    ///    connection.
+    pub async fn change_password(
+        &self,
+        guid: &str,
+        old_password: &str,
+        new_password: &str,
+    ) -> Result<(), ClientError> {
+        if guid.trim().is_empty() || old_password.is_empty() || new_password.is_empty() {
+            return Err(ClientError::Bind {
+                invalid_credentials: false,
+                message:
+                    "AD password write-back requires non-empty guid, old_password, and new_password"
+                        .into(),
+            });
+        }
+        if guid_from_string(guid).is_none() {
+            return Err(ClientError::Search(
+                "AD password write-back: invalid objectGUID".into(),
+            ));
+        }
+        let (mut svc, endpoint) = self.connect().await?;
+        if let Err(e) = endpoint.bind(&mut svc).await {
+            let _ = svc.unbind().await;
+            return Err(e);
+        }
+        let user_dn = match self.find_user_dn_by_guid(&mut svc, guid).await {
+            Ok(dn) => dn,
+            Err(e) => {
+                let _ = svc.unbind().await;
+                return Err(e);
+            }
+        };
+        let mut proof = match endpoint.connect().await {
+            Ok(conn) => conn,
+            Err(e) => {
+                let _ = svc.unbind().await;
+                return Err(e);
+            }
+        };
+        let proof_res = proof
+            .with_timeout(TIMEOUT)
+            .simple_bind(&user_dn, old_password)
+            .await;
+        let _ = proof.unbind().await;
+        match proof_res {
+            Ok(res) if res.rc == 0 => {}
+            Ok(res) => {
+                let _ = svc.unbind().await;
+                return Err(ClientError::Bind {
+                    invalid_credentials: res.rc == 49,
+                    message: format!(
+                        "AD old-password proof bind failed: LDAP Result Code {} {:?}",
+                        res.rc, res.text
+                    ),
+                });
+            }
+            Err(e) => {
+                let _ = svc.unbind().await;
+                return Err(ClientError::Bind {
+                    invalid_credentials: false,
+                    message: format!("AD old-password proof bind failed: {e}"),
+                });
+            }
+        }
+        let mod_res = svc
+            .with_timeout(TIMEOUT)
+            .extended(ldap3::exop::PasswordModify {
+                user_id: Some(&user_dn),
+                old_pass: Some(old_password),
+                new_pass: Some(new_password),
+            })
+            .await;
+        let _ = svc.unbind().await;
+        match mod_res {
+            Ok(exop) if exop.1.rc == 0 => Ok(()),
+            Ok(exop) => Err(ClientError::Search(format!(
+                "AD password modify failed: LDAP Result Code {} {:?}",
+                exop.1.rc, exop.1.text
+            ))),
+            Err(e) => Err(ClientError::Search(format!(
+                "AD password modify failed: {e}"
+            ))),
+        }
+    }
 }
 
 /// The paged loop of `SearchUsers`, bounded by `MAX_SEARCH_PAGES` requests.
@@ -554,7 +735,53 @@ mod tests {
             0xee, 0xff,
         ];
         assert_eq!(guid_to_string(&raw), "00112233-4455-6677-8899-aabbccddeeff");
+        assert_eq!(
+            guid_from_string("00112233-4455-6677-8899-aabbccddeeff"),
+            Some(raw)
+        );
+        assert_eq!(
+            guid_from_string("00112233-4455-6677-8899-AABBCCDDEEFF"),
+            Some(raw)
+        );
+        assert_eq!(
+            escape_binary_filter(&raw),
+            "\\33\\22\\11\\00\\55\\44\\77\\66\\88\\99\\aa\\bb\\cc\\dd\\ee\\ff"
+        );
+        assert_eq!(guid_from_string(""), None);
+        assert_eq!(guid_from_string("00112233445566778899aabbccddeeff"), None);
+        assert_eq!(
+            guid_from_string("00112233-4455-6677-8899-aabbccddeefg"),
+            None
+        );
         assert_eq!(guid_to_string(&raw[..15]), "");
+    }
+
+    #[tokio::test]
+    async fn change_password_rejects_empty_and_invalid_inputs_before_dialing() {
+        let client = AdClient::configured(&ClientConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            transport: "ldaps".into(),
+            base_dn: "DC=corp,DC=test".into(),
+            bind_dn: "cn=svc,dc=corp,dc=test".into(),
+            password: "secret".into(),
+            subject_attribute: "objectGUID".into(),
+            user_filter: String::new(),
+        })
+        .expect("client");
+        assert!(client.change_password("", "old", "new").await.is_err());
+        assert!(client
+            .change_password("00112233-4455-6677-8899-aabbccddeeff", "", "new")
+            .await
+            .is_err());
+        assert!(client
+            .change_password("00112233-4455-6677-8899-aabbccddeeff", "old", "")
+            .await
+            .is_err());
+        assert!(client
+            .change_password("not-a-guid", "old", "new")
+            .await
+            .is_err());
     }
 
     #[test]

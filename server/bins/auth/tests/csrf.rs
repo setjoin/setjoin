@@ -5,7 +5,9 @@ use setjoin_auth::{body, AuthServer, ConnectionMeta};
 
 #[tokio::test]
 async fn browser_login_uses_direct_tls_and_sanitizes_forwarded_host() {
-    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN required");
+    let db =
+        setjoin_conformance::harness::Db::for_case("IDLOGIN2-csrf").expect("TEST_DB_DSN required");
+    let dsn = db.dsn;
     let (c, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();

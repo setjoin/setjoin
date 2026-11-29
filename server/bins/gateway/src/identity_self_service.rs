@@ -537,12 +537,16 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
             }
             if crate::inventory::path_score("/auth/me/dlp-check", r.uri().path()).is_some() {
                 use setjoin_identity::self_service as db;
-                if !db::advisory_enabled(&factory, "feature.dlp").await {
-                    return crate::jmap::reply::response(
-                        "{\"violated\":false}\n".into(),
-                        c.identity.proto,
-                        id,
-                    );
+                match db::advisory_enabled(&factory, "feature.dlp").await {
+                    Ok(false) => {
+                        return crate::jmap::reply::response(
+                            "{\"violated\":false}\n".into(),
+                            c.identity.proto,
+                            id,
+                        );
+                    }
+                    Ok(true) => {}
+                    Err(_) => return bare(503, "DLP policy check unavailable", &c, &id),
                 }
                 let Ok(input) =
                     crate::admin_identity_input::first::<DlpBody>(&mut r, 2 << 20).await

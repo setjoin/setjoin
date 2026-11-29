@@ -1,17 +1,22 @@
 BEGIN;
-SELECT plan(15);
+SELECT plan(19);
 SELECT mk_account('m7-aux') AS mailbox_id \gset
 SELECT user_id AS user_id FROM mailboxes WHERE id=:mailbox_id \gset
 INSERT INTO calendars(mailbox_id,name,is_default) VALUES(:mailbox_id,'Migration',true);
 INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES(:mailbox_id,'Migration',true);
 INSERT INTO migration_jobs(id,user_id,source_type,target_mailbox_id,status) VALUES(99646,:user_id,'ews',:mailbox_id,'pending');
 SELECT migration_source_bind(99646,'ews','ews:fixture',repeat('a',64));
--- Parity: Go createdProjectionID expects created{}, but calendar_import_ics returns
--- imported/skipped/errors. The entire projection transaction therefore rolls back.
-SELECT throws_ok($$SELECT rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000001','calendar','event','v1','calendar','upsert',repeat('a',64),'[{"uid":"m7-event","title":"Migrated","start":"2026-11-07T10:00:00Z","end":"2026-11-07T11:00:00Z"}]',NULL)$$,'BZ265','projection reducer did not create an object','calendar summary mismatch mirrors Go');
-SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id=:mailbox_id),0,'failed event projection leaves no event');
-SELECT is((SELECT count(*)::int FROM migration_object_operations WHERE job_id=99646),0,'failed projection leaves no accepted operation');
-SELECT is((SELECT jmap_state FROM calendars WHERE mailbox_id=:mailbox_id),0::bigint,'failed projection rolls back state bump');
+-- #317 item 3: calendar projection routes through jmap_calendar_event_set_create,
+-- decodes the created event id, bumps calendars.jmap_state, and commits atomically.
+SELECT is(rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000001','calendar','event','v1','calendar','upsert',repeat('a',64),'[{"uid":"m7-event","title":"Migrated","start":"2026-11-07T10:00:00Z","end":"2026-11-07T11:00:00Z"}]',NULL)->>'outcome','imported','calendar projection imports event');
+SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id=:mailbox_id AND e.uid='m7-event'),1,'imported calendar event persisted in owned calendar');
+SELECT is((SELECT count(*)::int FROM migration_object_operations WHERE job_id=99646 AND object_type='calendar' AND state='completed'),1,'completed calendar operation recorded');
+SELECT is((SELECT jmap_state FROM calendars WHERE mailbox_id=:mailbox_id),1::bigint,'calendar projection bumped calendars.jmap_state');
+-- Invalid calendar replacement rolls back destruction cleanly.
+SELECT throws_ok($$SELECT rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000007','calendar','event','v2','calendar','upsert',repeat('d',64),'[]','calendar source object must contain exactly one valid event')$$,'BZ265','calendar source object must contain exactly one valid event','invalid calendar replacement rolls back destruction');
+SELECT is((SELECT title FROM calendar_events WHERE uid='m7-event'),'Migrated','failed calendar replacement retained original event');
+SELECT is(rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000008','calendar','event','v2','calendar','delete',NULL,'[]',NULL)->>'outcome','deleted','calendar tombstone deletes event atomically');
+SELECT is((SELECT count(*)::int FROM calendar_events e JOIN calendars c ON c.id=e.calendar_id WHERE c.mailbox_id=:mailbox_id),0,'calendar tombstone removed event');
 SELECT is(rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000004','contact','contact','v1','contacts','upsert',repeat('c',64),'[{"uid":"m7-contact","displayName":"Migrated contact","emails":[]}]',NULL)->>'outcome','imported','contact projection imports');
 SELECT is((SELECT count(*)::int FROM contacts c JOIN addressbooks a ON a.id=c.addressbook_id WHERE a.mailbox_id=:mailbox_id),1,'one owned contact');
 SELECT is(rust_migration_apply_aux_object(99646,'00000000-0000-5000-8000-000000000004','contact','contact','v1','contacts','upsert',repeat('c',64),'[]','malformed')->>'outcome','replay','replay precedes parsing');

@@ -406,12 +406,18 @@ the previous complete release; there is no route-level return-to-Go path.
 Verification: shared `setjoin-threat --test tasks`, auth `startup`, `config`,
 `reload_process` and established-session/token targets, all with strict DB DSNs.
 
-Directory connector slice A (#337) removes the premature AD-source password
-handoff. Frozen authserver never warms its registered AD connector, so local
-password changes for AD-marked users commit normally and perform no directory
-I/O. `PUT /auth/password` is ON as `connectors-a`; admission, CSRF, the existing
-password reducer and Unknown-COMMIT handling are shared with #332. Slice B
-#338 has no additional reachable HTTP registration; see the Identity
+Directory connector slice A (#337, extended in #301): `PUT /auth/password` is ON as
+`connectors-a`; admission, CSRF, the existing password reducer and Unknown-COMMIT handling
+are shared with #332. When `AD_SYNC_ENABLED=true` (YAML `ad.sync_enabled`, default `false`),
+`AuthServer::load_inner` (covering both standalone `setjoin-auth` and unified `setjoind` via
+`load_shared`) attaches `setjoin_directory_sync::ad::AdWriteback` using the worker DB,
+`AD_SYNC_*` env/YAML fallback (`ad.sync_*`), and `EK01` `ConfigSecretCodec` (reloading
+`ad_sync_%` from `system_config` on demand). After local commit, `PUT /auth/password` queries
+`password::ad_writeback_target` and, for `sync_source = 'ad'` users with a non-empty
+`ad_object_guid`, invokes `AdPasswordWriteback::change_password` (verified LDAPS `objectGUID`
+lookup -> old-password proof bind -> RFC 3062 `PasswordModify`) under a 30 s bound; failures
+are logged and `204 No Content` is still returned. Slice B #338 has no additional reachable
+HTTP registration; see the Identity
 [census](../../crates/domains/identity/DOX.md#directory-connector-census-337-338).
 Completed shapes have no return-to-Go switch (owner decision 2026-11-04).
 
@@ -535,7 +541,8 @@ push-status and bootstrap completions read the risk from the pending token befor
 the factor, so the factor stays unspent. Push status reads the risk on every poll, so under a
 fault a poll that is not yet approved answers 500 instead of `{"approved":false}`. Frozen Go fails
 open on all of these; the divergences are in `tests/conformance/identity-{login,mfa,webauthn,rp}/divergences.json`.
-An empty TOTP key never verifies; push approval with an unreadable or negative failure count, or another unreadable reducer value, answers the uniform 400.
+An empty TOTP key never verifies (`code`, `validate`, and `counter_proof` all refuse it, #458); push approval with an unreadable or negative failure count, or another unreadable reducer value, answers the uniform 400.
+Wave 8B (#458) also fails closed on `feature.forgot_password` at boot (`AuthServer::load` returns an error instead of defaulting to off), returns `503 identity model unavailable` on `feature.identity_model_v2` lookup errors across all 8 OIDC/SAML link & unlink routes, fails closed on `Session::me` delegate/alias queries, and excludes `5xx` server errors from `threat_tail` failed-attempt counters (`identity-threat/divergences.json`).
 Tests: `tests/fail_closed.rs`, `guest_scope.rs` and `rp_faults.rs` `failclosed_454_*` (privilege
 faults on the request role through `tests/common/revoke.rs`, undone on every path including panics).
 
@@ -559,7 +566,7 @@ ip rules, rate limit and captcha apply (#346).
 Rollout (#342): all four guest-invite registrations (auth and gateway listener, GET and
 POST) are ON/`rust-auth` in the bundled inventory (`guest_invite_oracle`). Fault cases
 (`guest_post_fault_*`) are native rollback tests (strict 500, unchanged rows, audit and
-receipts, and one `failure` attempt); the Go recorder skips `fault` cases, so they have no goldens. A missing golden stays fatal for every other case.
+receipts, and zero added failure attempts after `#458` 5xx exclusion); the Go recorder skips `fault` cases, so they have no goldens. A missing golden stays fatal for every other case.
 
 ## Native HTTP threat admission (#349a, #349b)
 

@@ -240,14 +240,26 @@ impl Session {
             .await
             .map_err(|_| "profile lookup failed")?;
         let r = rows.first().ok_or("profile lookup failed")?;
-        let delegates=exec.read_contract(&crate::sql::SESSION_L183,&[(&user,Type::INT8)]).await.unwrap_or_default().iter().map(|r|-> Result<Value,&'static str>{Ok(json!({"id":r.try_get::<_,i64>(0).map_err(|_|"profile lookup failed")?,"email":r.try_get::<_,String>(1).map_err(|_|"profile lookup failed")?,"permission":r.try_get::<_,String>(2).map_err(|_|"profile lookup failed")?}))}).collect::<Result<Vec<_>,&'static str>>()?;
+        let delegates = exec
+            .read_contract(&crate::sql::SESSION_L183, &[(&user, Type::INT8)])
+            .await
+            .map_err(|_| "profile lookup failed")?
+            .iter()
+            .map(|r| -> Result<Value, &'static str> {
+                Ok(json!({
+                    "id": r.try_get::<_, i64>(0).map_err(|_| "profile lookup failed")?,
+                    "email": r.try_get::<_, String>(1).map_err(|_| "profile lookup failed")?,
+                    "permission": r.try_get::<_, String>(2).map_err(|_| "profile lookup failed")?,
+                }))
+            })
+            .collect::<Result<Vec<_>, &'static str>>()?;
         let aliases = exec
             .read_contract(&crate::sql::SESSION_L184, &[(&user, Type::INT8)])
             .await
-            .unwrap_or_default()
+            .map_err(|_| "profile lookup failed")?
             .iter()
             .map(|r| -> Result<Value, &'static str> {
-                Ok(json!({"email":r.try_get::<_,String>(0).map_err(|_|"profile lookup failed")?}))
+                Ok(json!({"email": r.try_get::<_, String>(0).map_err(|_| "profile lookup failed")?}))
             })
             .collect::<Result<Vec<_>, &'static str>>()?;
         let guest = exec

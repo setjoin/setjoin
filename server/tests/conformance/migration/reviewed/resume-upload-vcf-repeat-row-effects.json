@@ -1,5 +1,5 @@
 {
-  "case": "upload-vcf-repeat-row-effects",
+  "case": "resume-upload-vcf-repeat-row-effects",
   "effects": [
     {
       "after": {
@@ -128,7 +128,7 @@
                 0
               ],
               "contact": [
-                0
+                1
               ],
               "email": 0,
               "mailbox": "<mailbox-b>",
@@ -282,7 +282,7 @@
                 0
               ],
               "contact": [
-                0
+                1
               ],
               "email": 0,
               "mailbox": "<mailbox-b>",

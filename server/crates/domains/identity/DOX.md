@@ -52,10 +52,11 @@ cases in `guest_scope.rs` and `rp_faults.rs`, the `identity_model_*` cases in `r
   and are logged to stderr.
 - OIDC introspection reports an unreadable live-token lookup as inactive, the same reply as for
   an inactive token.
-- The self-service advisory compose switch `advisory_enabled` (e.g. `feature.dlp`) answers OFF on
-  a read or decode fault. The send reducer enforces DLP independently (`send.sql` step 5a).
+- The self-service advisory compose switch `advisory_enabled` returns `Result<bool, StatementFailure>` (#458): `POST /auth/me/dlp-check` fails closed (`503`) on DB/decode faults (while the send reducer still enforces DLP independently in `send.sql` step 5a). `mailtips` remains advisory and maps `feature.external_sender_warn` read faults to `false`.
 - The self-service `external_sender_warning` preference read in `mailtips` answers false
   on a read or decode fault.
+- `Session::me` fails closed (`503 profile lookup failed`) when delegate (`SESSION_L183`) or alias (`SESSION_L184`) queries error instead of defaulting to `[]` (#458).
+- `totp::secret_key` rejects empty decoded keys (#458), hardening `totp::code`, `totp::validate`, and `totp::counter_proof` together.
 
 `rust_identity_login_mint` calls Go's local identity-person fence and inserts
 one refresh anchor only under that same enabled user and password hash. This is
@@ -396,13 +397,15 @@ connector. Directory administration and sync belong to F01/F02, not F21.
 | `connectors-a` | #337 | `PUT /auth/password`: local credential/history/revocation transaction, including users marked `sync_source=ad` with an AD GUID. |
 | `connectors-b` | #338 | No additional HTTP registration. AD factory/LDAPS methods and manager API are dormant library surfaces in authserver. |
 
-`main.go:822–826` registers AD and local factories but creates only local; no
-production authserver caller creates AD. Therefore `CachedGet("ad")` is empty
-and the post-commit AD tail performs no I/O. Preserve that functional Go defect;
-do not instantiate AD from configuration or request fields during the rewrite.
-The local connector's own verify/rehash/change methods likewise have no runtime
-caller; porting them speculatively would add behavior. #338 owns the remaining
-AD library audit and closing census, not a new live endpoint or worker.
+`main.go:822–826` originally registered AD and local factories without warming
+AD. Wave 8B (`#301`) wires AD password write-back in `setjoin-auth` / `setjoind`
+(enabled when `AD_SYNC_ENABLED=true` / YAML `ad.sync_enabled`): `password::ad_writeback_target`
+(`PASSWORD_AD_TARGET`, `SqlScope::UserScoped`, R1) resolves `(sync_source, ad_object_guid)`
+for the verified session user after `password::change` commits, and `setjoin-directory-sync`'s
+`AdWriteback` performs verified LDAPS `objectGUID` lookup, old-credential proof bind
+(`D-AUTHSERVER-INTERNAL-CONNECTOR-009`), and RFC 3062 `PasswordModify` best-effort post-commit
+(errors are logged and `PUT /auth/password` still returns `204`). When `AD_SYNC_ENABLED` is
+`false` (the default), no directory I/O runs.
 
 The #337 HTTP/effect recordings extend `identity-login` with
 `password-connector-*`. Cross-tenant input cannot select a target; ownership
@@ -478,7 +481,7 @@ Go's FNV-1a content hash (the ETag).
 
 ## Wave 1.8 Phase `546d` pool separation & `V288` `FORCE RLS` (#546)
 
-All `setjoin-identity` database statements live in `src/sql.rs` (`201` typed `SqlContract`
+All `setjoin-identity` database statements live in `src/sql.rs` (`202` typed `SqlContract`
 entries, zero `ScopedExecutor`, zero `format!` SQL). Post-auth self-service (`self_service.rs`)
 runs through `&TxFactory` (`UserTx` / `MailboxTx` on `AppPool`); pre-auth login, refresh, MFA,
 OIDC/SAML/RP, and service-authority paths run through `setjoin_pg::AuthDb`, which routes

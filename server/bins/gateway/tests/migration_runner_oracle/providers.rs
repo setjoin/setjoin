@@ -10,13 +10,15 @@ pub mod fake;
 const DNS: &str = "127.0.0.86:53";
 pub struct Providers {
     pub peer: fake::Peer,
-    dns: tokio::task::JoinHandle<()>,
+    dns: Option<tokio::task::JoinHandle<()>>,
     pub files: PathBuf,
     enabled: Option<bool>,
 }
 impl Drop for Providers {
     fn drop(&mut self) {
-        self.dns.abort();
+        if let Some(dns) = &self.dns {
+            dns.abort();
+        }
         let _ = std::fs::remove_dir_all(&self.files);
     }
 }
@@ -25,7 +27,7 @@ impl Providers {
         let bind = if recording {
             format!("{}:443", plan::PUBLIC)
         } else {
-            "127.0.0.87:443".into()
+            "127.0.0.1:0".into()
         };
         let scenario = if label.ends_with("negotiate") {
             "negotiate"
@@ -43,46 +45,45 @@ impl Providers {
             "success"
         };
         let peer = fake::Peer::start(&bind, scenario).await?;
-        let socket = tokio::net::UdpSocket::bind(DNS).await?;
-        let ip: Ipv4Addr = if recording {
-            plan::PUBLIC.parse()?
-        } else {
-            Ipv4Addr::new(127, 0, 0, 87)
-        };
-        let dns = tokio::spawn(async move {
-            let mut buf = [0; 65535];
-            while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
-                let Ok(request) = Message::from_vec(&buf[..n]) else {
-                    continue;
-                };
-                let mut reply = Message::response(request.metadata.id, request.metadata.op_code);
-                reply.metadata.authoritative = true;
-                reply.metadata.recursion_available = true;
-                reply.metadata.recursion_desired = request.metadata.recursion_desired;
-                reply.edns = request.edns.clone();
-                for q in request.queries {
-                    if q.query_type() == RecordType::A {
-                        reply.answers.push(Record::from_rdata(
-                            q.name().clone(),
-                            0,
-                            RData::A(A(
-                                if recording
-                                    && q.name().to_string().trim_end_matches('.') == plan::HOST
-                                {
-                                    Ipv4Addr::new(172, 17, 0, 1)
-                                } else {
-                                    ip
-                                },
-                            )),
-                        ));
+        let dns = if recording {
+            let socket = tokio::net::UdpSocket::bind(DNS).await?;
+            let ip: Ipv4Addr = plan::PUBLIC.parse()?;
+            Some(tokio::spawn(async move {
+                let mut buf = [0; 65535];
+                while let Ok((n, addr)) = socket.recv_from(&mut buf).await {
+                    let Ok(request) = Message::from_vec(&buf[..n]) else {
+                        continue;
+                    };
+                    let mut reply =
+                        Message::response(request.metadata.id, request.metadata.op_code);
+                    reply.metadata.authoritative = true;
+                    reply.metadata.recursion_available = true;
+                    reply.metadata.recursion_desired = request.metadata.recursion_desired;
+                    reply.edns = request.edns.clone();
+                    for q in request.queries {
+                        if q.query_type() == RecordType::A {
+                            reply.answers.push(Record::from_rdata(
+                                q.name().clone(),
+                                0,
+                                RData::A(A(
+                                    if q.name().to_string().trim_end_matches('.') == plan::HOST {
+                                        Ipv4Addr::new(172, 17, 0, 1)
+                                    } else {
+                                        ip
+                                    },
+                                )),
+                            ));
+                        }
+                        reply.queries.push(q);
                     }
-                    reply.queries.push(q);
+                    if let Ok(bytes) = reply.to_vec() {
+                        let _ = socket.send_to(&bytes, addr).await;
+                    }
                 }
-                if let Ok(bytes) = reply.to_vec() {
-                    let _ = socket.send_to(&bytes, addr).await;
-                }
-            }
-        });
+            }))
+        } else {
+            None
+        };
         let files = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../test-results")
             .join(format!("gofree-mbox7-providers-{}", std::process::id()));

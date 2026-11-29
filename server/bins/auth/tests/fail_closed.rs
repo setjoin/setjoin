@@ -782,8 +782,20 @@ struct TotpSeen {
     failures: i32,
 }
 
-/// HTTP (#455): a TOTP secret that decrypts to "" verifies nothing. Go accepts the empty-key
-/// code; Rust answers the evaluated 403 and counts the failure. Control: a real secret issues.
+/// Test-only helper mirroring frozen Go's empty-key TOTP generator (#458).
+fn legacy_empty_key_totp(unix: i64) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, &[]);
+    let counter = (unix / 30) as u64;
+    let tag = ring::hmac::sign(&key, &counter.to_be_bytes());
+    let mac = tag.as_ref();
+    let at = (mac[19] & 15) as usize;
+    let binary = u32::from_be_bytes(mac[at..at + 4].try_into().unwrap()) & 0x7fff_ffff;
+    format!("{:06}", binary % 1_000_000)
+}
+
+/// HTTP (#455/#458): a TOTP secret that decrypts to "" verifies nothing (`code`, `validate`,
+/// and `counter_proof` all reject it). Go accepts the empty-key code; Rust answers the
+/// evaluated 403 and counts the failure. Control: a real secret issues.
 #[tokio::test]
 async fn empty_totp_secret_proves_no_possession() {
     let Some(e) = env("failclosed-empty-totp").await else {
@@ -801,7 +813,10 @@ async fn empty_totp_secret_proves_no_possession() {
         let control = send(&s, prove(setjoin_identity::totp::code("JBSWY3DPEHPK3PXP", now()).ok_or("control code")?)?).await?;
         e.c.execute("DELETE FROM mfa_reauth_step_ups WHERE user_id=$1", &[&a.user]).await?;
         e.c.execute(seed, &[&a.user, &"", &ENC]).await?;
-        let empty = send(&s, prove(setjoin_identity::totp::code("", now()).ok_or("empty-key code")?)?).await?;
+        if setjoin_identity::totp::code("", now()).is_some() {
+            return Err("totp::code must refuse empty secret (#458)".into());
+        }
+        let empty = send(&s, prove(legacy_empty_key_totp(now()))?).await?;
         let grants: i64 = e.c.query_one("SELECT count(*) FROM mfa_reauth_step_ups WHERE user_id=$1", &[&a.user]).await?.get(0);
         let failures: i32 = e.c.query_one("SELECT totp_failed_attempts FROM users WHERE id=$1", &[&a.user]).await?.get(0);
         Ok::<_, Err>(TotpSeen { control, empty, grants, failures })
@@ -902,4 +917,277 @@ async fn refresh_authority_decides_before_the_risk_read() {
         );
         assert!(!r.cookies.iter().any(|c| credential_cookie(c)));
     }
+}
+
+/// HTTP (#458): server errors (5xx) in `threat_tail` must not increment failed
+/// authentication attempts or lockout counters, while 401 failures still do.
+#[tokio::test]
+async fn server_error_does_not_increment_threat_attempts() {
+    let Some(e) = env("failclosed-threat-5xx").await else {
+        return;
+    };
+    let saved = save_flags(&e.c).await.unwrap();
+    let ip = fixture_ip();
+    let (a, email) = account(&e, "failclosed-threat-5xx").await.unwrap();
+    let observed = async {
+        set_flag(&e.c, "feature.rate_limit", true).await?;
+        set_flag(&e.c, "feature.user_risk", true).await?;
+        let s = server(&e).await?;
+        let count_attempts = || async {
+            let n: i64 = e
+                .c
+                .query_one(
+                    "SELECT count(*) FROM auth_attempts WHERE source_ip=$1::text::inet AND outcome='failure'",
+                    &[&ip],
+                )
+                .await?
+                .get(0);
+            Ok::<i64, Err>(n)
+        };
+        let before = count_attempts().await?;
+        let guard = revoke::table(&e.db.dsn, &e.c, &e.exec, "user_risk").await?;
+        let faulted = send(
+            &s,
+            anonymous_from(
+                &ip,
+                "/auth/login",
+                json!({"email":email,"password":"Password1!"}),
+            )?,
+        )
+        .await?;
+        guard.restore(&e.c).await?;
+        let after_5xx = count_attempts().await?;
+        let wrong = send(
+            &s,
+            anonymous_from(
+                &ip,
+                "/auth/login",
+                json!({"email":email,"password":"Wrong-Password1!"}),
+            )?,
+        )
+        .await?;
+        let after_401 = count_attempts().await?;
+        Ok::<_, Err>((faulted, wrong, before, after_5xx, after_401))
+    }
+    .await;
+    let cleaned = async {
+        let attempts_del: Result<(), Err> =
+            e.c.execute(
+                "DELETE FROM auth_attempts WHERE source_ip=$1::text::inet",
+                &[&ip],
+            )
+            .await
+            .map(|_| ())
+            .map_err(Into::into);
+        let lock_del: Result<(), Err> =
+            e.c.execute(
+                "DELETE FROM auth_lockouts WHERE lockout_key LIKE $1 OR lockout_key LIKE $2",
+                &[&format!("%{ip}%"), &format!("%{email}%")],
+            )
+            .await
+            .map(|_| ())
+            .map_err(Into::into);
+        let rate_del: Result<(), Err> =
+            e.c.execute(
+                "DELETE FROM rate_limit_counters WHERE key LIKE $1",
+                &[&format!("%{ip}%")],
+            )
+            .await
+            .map(|_| ())
+            .map_err(Into::into);
+        let residue = login_residue(&e, a.user, &[email.clone()]).await;
+        settle(
+            settle(
+                settle(
+                    settle(restore_flags(&e.c, &saved).await, residue),
+                    settle(attempts_del, settle(lock_del, rate_del)),
+                ),
+                cleanup(&e, &a).await,
+            ),
+            Ok(()),
+        )
+    }
+    .await;
+    let (faulted, wrong, before, after_5xx, after_401) = settle(observed, cleaned).unwrap();
+    assert_eq!(faulted.status, 500, "{}", faulted.body);
+    assert_eq!(
+        after_5xx, before,
+        "5xx server fault must not increment failed auth_attempts"
+    );
+    assert_eq!(wrong.status, 401, "{}", wrong.body);
+    assert_eq!(
+        after_401,
+        before + 1,
+        "401 invalid credentials must still record a failure attempt"
+    );
+}
+
+/// Boot (#458): an unreadable `feature.forgot_password` fails closed at startup
+/// instead of silently defaulting to disabled.
+#[tokio::test]
+async fn forgot_password_flag_fault_refuses_boot() {
+    let Some(e) = env("failclosed-boot-forgot").await else {
+        return;
+    };
+    let mut cfg = config(&e);
+    cfg.dsn.clear();
+    // Point auth_worker at the app role (overriding any DB_WORKER_DSN in the test env)
+    // so revoking SELECT on feature_toggles from setjoin_app faults the boot lookup.
+    cfg.worker_dsn = e.db.app.clone();
+    let guard = revoke::table(&e.db.dsn, &e.c, &e.exec, "feature_toggles")
+        .await
+        .unwrap();
+    let boot = AuthServer::load(e.exec.clone(), cfg).await;
+    guard.restore(&e.c).await.unwrap();
+    assert!(
+        boot.is_err(),
+        "AuthServer::load must fail closed when feature.forgot_password is unreadable"
+    );
+}
+
+/// HTTP (#301): `PUT /auth/password` runs post-commit AD write-back for AD-synced
+/// users (`sync_source='ad'` with non-empty `ad_object_guid`), logs and still returns
+/// 204 when AD write-back fails, and skips write-back for local users.
+#[tokio::test]
+async fn ad_password_writeback_runs_post_commit_for_ad_users_only() {
+    use std::sync::{Arc, Mutex};
+
+    struct SpyWriteback {
+        calls: Mutex<Vec<(String, String, String)>>,
+        fail: Mutex<bool>,
+    }
+    impl setjoin_directory_sync::ad::AdPasswordWriteback for SpyWriteback {
+        fn change_password<'a>(
+            &'a self,
+            guid: &'a str,
+            old_password: &'a str,
+            new_password: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            let entry = (
+                guid.to_owned(),
+                old_password.to_owned(),
+                new_password.to_owned(),
+            );
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(entry);
+                if *self.fail.lock().unwrap() {
+                    Err("simulated AD unreachable".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    let Some(e) = env("ad-writeback-301").await else {
+        return;
+    };
+    let (a, email) = account(&e, "ad-writeback-301").await.unwrap();
+    let guid = "00112233-4455-6677-8899-aabbccddeeff";
+    let spy = Arc::new(SpyWriteback {
+        calls: Mutex::new(Vec::new()),
+        fail: Mutex::new(false),
+    });
+    let observed = async {
+        e.c.execute(
+            "UPDATE users SET sync_source='ad', ad_object_guid=$2::text::uuid WHERE id=$1",
+            &[&a.user, &guid],
+        )
+        .await?;
+        let s = AuthServer::load(e.exec.clone(), config(&e))
+            .await?
+            .with_ad_writeback(spy.clone());
+        let t = token(
+            &e.secret,
+            json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-1"}),
+        );
+        let ok_reply = send(
+            &s,
+            bearer(
+                "PUT",
+                "/auth/password",
+                &t,
+                json!({"old_password":"Password1!","new_password":"Zq9#AdWriteback1!"}),
+            )?,
+        )
+        .await?;
+
+        // Best-effort post-commit: AD failure still returns 204 and keeps local commit.
+        *spy.fail.lock().unwrap() = true;
+        let t2 = token(
+            &e.secret,
+            json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-2"}),
+        );
+        let err_reply = send(
+            &s,
+            bearer(
+                "PUT",
+                "/auth/password",
+                &t2,
+                json!({"old_password":"Zq9#AdWriteback1!","new_password":"Zq9#AdWriteback2!"}),
+            )?,
+        )
+        .await?;
+        let hash_after_err = stored_hash(&e, a.user).await?;
+
+        // Local user must NOT invoke AD write-back.
+        e.c.execute(
+            "UPDATE users SET sync_source='local', ad_object_guid=NULL WHERE id=$1",
+            &[&a.user],
+        )
+        .await?;
+        *spy.fail.lock().unwrap() = false;
+        let t3 = token(
+            &e.secret,
+            json!({"uid":a.user,"email":email,"jti":"ad-writeback-jti-3"}),
+        );
+        let local_reply = send(
+            &s,
+            bearer(
+                "PUT",
+                "/auth/password",
+                &t3,
+                json!({"old_password":"Zq9#AdWriteback2!","new_password":"Zq9#LocalOnly3!"}),
+            )?,
+        )
+        .await?;
+
+        let calls = spy.calls.lock().unwrap().clone();
+        Ok::<_, Err>((ok_reply, err_reply, local_reply, hash_after_err, calls))
+    }
+    .await;
+    let cleaned = async {
+        let hist: Result<(), Err> =
+            e.c.execute("DELETE FROM password_history WHERE user_id=$1", &[&a.user])
+                .await
+                .map(|_| ())
+                .map_err(Into::into);
+        settle(hist, cleanup(&e, &a).await)
+    }
+    .await;
+    let (ok_reply, err_reply, local_reply, hash_after_err, calls) =
+        settle(observed, cleaned).unwrap();
+    assert_eq!(ok_reply.status, 204, "{}", ok_reply.body);
+    assert_eq!(err_reply.status, 204, "{}", err_reply.body);
+    assert_eq!(local_reply.status, 204, "{}", local_reply.body);
+    assert!(
+        setjoin_authz::password::verify(&hash_after_err, "Zq9#AdWriteback2!"),
+        "local password commit must persist even when AD write-back fails"
+    );
+    assert_eq!(
+        calls,
+        vec![
+            (
+                guid.to_owned(),
+                "Password1!".to_owned(),
+                "Zq9#AdWriteback1!".to_owned(),
+            ),
+            (
+                guid.to_owned(),
+                "Zq9#AdWriteback1!".to_owned(),
+                "Zq9#AdWriteback2!".to_owned(),
+            ),
+        ]
+    );
 }
