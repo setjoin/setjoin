@@ -37,10 +37,19 @@ verification when local capacity proves insufficient.
 | Target | Permitted reason / evidence |
 | --- | --- |
 | Local Mac | Default build/test/Docker host when its evidence is valid |
+| Local Linux / WSL2 | Native `server/` Rust builds/tests (`ubuntu` + PG17); run via `bootstrap-local-pg17.sh` |
 | Required CI | Always run the workflow-required jobs, regardless of local success |
 
 [PowerShell quality](../../scripts/ci/quality-powershell.ps1) is the Windows quality entry
-point. Never copy another repository's host, account or credential; missing access is an
+point.
+
+### Windows & WSL2 hosts
+
+- `server/` uses `std::os::unix` / `libc` and only builds on Linux/macOS; clone and compile inside WSL2 ext4 (`~/setjoin`), never `/mnt/c`.
+- Match CI PG17 defaults with `bash scripts/dev/bootstrap-local-pg17.sh` (glibc `en_US.UTF-8` locale, `TimeZone = 'UTC'`, non-empty SCRAM password) and cap parallel linking via `CARGO_BUILD_JOBS=2` (prefer `-p <crate>` / `--lib`) to avoid `lld` OOM on 16–24 GiB VMs.
+- Enable sparse VHDX (`wsl --manage <distro> --set-sparse true` on Windows) and clean `server/target/` at task closeout so VHDX disk usage does not stay inflated.
+- **PowerShell 5.1 quoting:** use `; if ($LASTEXITCODE -ne 0)` instead of `&&`/`||`, quote-free GraphQL variables (`gh api graphql -f id=...`) or `--body-file -` instead of embedded `"` inside single-quoted native arguments, and base64-pipe single-quoted here-strings (`@'...'` + `@`) into `wsl bash`.
+- Use `bash scripts/dev/export-review-diff.sh <out-dir>` when staging diffs for Windows-side read-only reviewers. Never copy another repository's host, account or credential; missing access is an
 explicit unavailable lane.
 
 ## Bind and reuse evidence

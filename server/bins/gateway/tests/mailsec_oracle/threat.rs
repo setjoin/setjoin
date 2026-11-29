@@ -294,11 +294,11 @@ fn create_body(variant: &str) -> String {
         json!({"cidr": cidr, "action": action, "description": description}).to_string()
     };
     match variant {
-        "success-expires" => json!({"cidr":"192.0.2.0/24","action":"block","description":"scanner","expiresAt":"2027-01-01T00:00:00Z"}).to_string(),
+        "success-expires" => json!({"cidr":"192.0.2.0/24","action":"block","description":"scanner","expiresAt":"2100-01-01T00:00:00Z"}).to_string(),
         "success-null-expires" => r#"{"cidr":"2001:db8:ffff::/48","action":"allow","description":"v6 <ok> & fine","expiresAt":null}"#.into(),
         "success-nonmasked" => rule("198.51.100.77/24", "block", "host bits set"),
         "success-extra-fields" => r#"{"cidr":"192.0.2.0/25","action":"block","description":"extra","createdBy":999999,"id":5,"unknown":[1]}"#.into(),
-        "success-case-keys" => r#"{"CIDR":"192.0.2.128/25","Action":"allow","DESCRIPTION":"folded","ExpiresAt":"2027-02-03T04:05:06+02:00"}"#.into(),
+        "success-case-keys" => r#"{"CIDR":"192.0.2.128/25","Action":"allow","DESCRIPTION":"folded","ExpiresAt":"2100-02-03T04:05:06+02:00"}"#.into(),
         "success-trailing" => r#"{"cidr":"192.0.2.0/26","action":"block","description":"trailing"} trailing text"#.into(),
         "success-v4mapped" => rule("::ffff:192.0.2.1/128", "block", "mapped"),
         "invalid-json" => "{".into(),

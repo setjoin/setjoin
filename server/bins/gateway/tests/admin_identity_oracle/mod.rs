@@ -260,7 +260,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         (
             "phone",
             None,
-            Some("2027-01-01T00:00:00Z"),
+            Some("2100-01-01T00:00:00Z"),
             Some("2026-10-01T11:00:00Z"),
         ),
         ("watch", None, None, None),

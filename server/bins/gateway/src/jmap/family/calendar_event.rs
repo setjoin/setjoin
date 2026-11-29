@@ -1077,16 +1077,7 @@ fn build_invite_mime(payload: &str) -> Result<Option<BuiltImip>, &'static str> {
         return Ok(None);
     }
     let parse_dt = |raw: &str| -> Option<(CivilDateTime, Timestamp)> {
-        let pieces = jiff::fmt::temporal::DateTimeParser::new()
-            .parse_pieces(raw)
-            .ok()?;
-        let offset = match pieces.offset()? {
-            jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
-            jiff::fmt::temporal::PiecesOffset::Numeric(n) => n.offset(),
-            _ => return None,
-        };
-        let dt = CivilDateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
-        let ts = offset.to_timestamp(dt).ok()?;
+        let (dt, _, ts) = super::seam::parse_rfc3339_jiff(raw)?;
         Some((dt, ts))
     };
     let start = parse_dt(&p.start).ok_or("invalid start")?;
@@ -1147,16 +1138,7 @@ fn build_counter_mime(payload: &str) -> Result<BuiltImip, &'static str> {
         return Err("counter payload missing organizer or attendee");
     }
     let parse_dt = |raw: &str| -> Option<(CivilDateTime, Timestamp)> {
-        let pieces = jiff::fmt::temporal::DateTimeParser::new()
-            .parse_pieces(raw)
-            .ok()?;
-        let offset = match pieces.offset()? {
-            jiff::fmt::temporal::PiecesOffset::Zulu => jiff::tz::Offset::UTC,
-            jiff::fmt::temporal::PiecesOffset::Numeric(n) => n.offset(),
-            _ => return None,
-        };
-        let dt = CivilDateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
-        let ts = offset.to_timestamp(dt).ok()?;
+        let (dt, _, ts) = super::seam::parse_rfc3339_jiff(raw)?;
         Some((dt, ts))
     };
     let start = parse_dt(&p.start).ok_or("invalid start")?;

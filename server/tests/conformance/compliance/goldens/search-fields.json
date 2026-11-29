@@ -72,7 +72,7 @@
               "name": "Result search",
               "query": {
                 "dateFrom": "2026-01-01",
-                "dateTo": "2027-01-01",
+                "dateTo": "2100-01-01",
                 "fromAddr": "sender@example.test",
                 "keywords": "oracle",
                 "kql": "",
@@ -152,7 +152,7 @@
               "name": "Result search",
               "query": {
                 "dateFrom": "2026-01-01",
-                "dateTo": "2027-01-01",
+                "dateTo": "2100-01-01",
                 "fromAddr": "sender@example.test",
                 "keywords": "oracle",
                 "kql": "",
@@ -176,7 +176,7 @@
       "path": "/admin/ediscovery/{id}"
     },
     "response": {
-      "body": "{\"results\":[{\"from\":\"oracle@example.test\",\"id\":\"<message-b>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-a>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"}],\"search\":{\"id\":980001,\"name\":\"Result search\",\"keywords\":\"oracle\",\"fromAddr\":\"sender@example.test\",\"dateFrom\":\"2026-01-01\",\"dateTo\":\"2027-01-01\",\"mailboxIds\":[\"<mailbox>\"],\"caseId\":970001,\"status\":\"complete\",\"resultCount\":2,\"createdAt\":\"<timestamp>\"}}\n",
+      "body": "{\"results\":[{\"from\":\"oracle@example.test\",\"id\":\"<message-b>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"},{\"from\":\"oracle@example.test\",\"id\":\"<message-a>\",\"mailbox\":\"mailbox@test\",\"receivedAt\":\"<timestamp>\",\"subject\":\"oracle\"}],\"search\":{\"id\":980001,\"name\":\"Result search\",\"keywords\":\"oracle\",\"fromAddr\":\"sender@example.test\",\"dateFrom\":\"2026-01-01\",\"dateTo\":\"2100-01-01\",\"mailboxIds\":[\"<mailbox>\"],\"caseId\":970001,\"status\":\"complete\",\"resultCount\":2,\"createdAt\":\"<timestamp>\"}}\n",
       "headers": {
         "cache-control": [
           "no-store"

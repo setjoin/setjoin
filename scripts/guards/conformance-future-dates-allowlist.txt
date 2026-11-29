@@ -2,7 +2,6 @@
 #
 # Strictly-shrinking ratchet: delete entries as suites move to 2100.
 # New, duplicate, unsorted, or stale entries fail check-conformance-future-dates.sh.
-admin-identity/goldens/app-passwords-success.json
 calendar/goldens/free-busy-bad-end.json
 calendar/goldens/free-busy-bad-start.json
 calendar/goldens/free-busy-end-day.json
@@ -12,7 +11,6 @@ calendar/goldens/free-busy-reversed.json
 calendar/goldens/public-slots-range.json
 calendar/goldens/public-slots-reversed.json
 calendar/goldens/worker-subscription-sync-tick.json
-compliance/goldens/search-fields.json
 compliance/goldens/start-date-from-row-effects.json
 compliance/goldens/start-date-from.json
 compliance/goldens/start-kql-ignores-filters-row-effects.json
@@ -51,6 +49,4 @@ identity-token/goldens/scim-repeat-rows.json
 identity-token/goldens/scim-repeat.json
 identity-token/goldens/scim-success-rows.json
 identity-token/goldens/scim-success.json
-mail-security/goldens/threat-ip-create-success-case-keys.json
-mail-security/goldens/threat-ip-create-success-expires.json
 retention-audit/goldens/search-date-from.json

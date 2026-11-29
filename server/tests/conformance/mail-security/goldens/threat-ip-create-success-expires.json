@@ -124,7 +124,7 @@
     ],
     "notify": [],
     "request": {
-      "body": "{\"action\":\"block\",\"cidr\":\"192.0.2.0/24\",\"description\":\"scanner\",\"expiresAt\":\"2027-01-01T00:00:00Z\"}",
+      "body": "{\"action\":\"block\",\"cidr\":\"192.0.2.0/24\",\"description\":\"scanner\",\"expiresAt\":\"2100-01-01T00:00:00Z\"}",
       "external_path": "/api/admin/threat/ip-rules",
       "method": "POST",
       "path": "/admin/threat/ip-rules"

@@ -531,19 +531,8 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     }
     let parse =
         |value: &Option<String>| -> Result<(jiff::civil::DateTime, jiff::Timestamp), String> {
-            let pieces = jiff::fmt::temporal::DateTimeParser::new()
-                .parse_pieces(value.as_deref().unwrap_or(""))
-                .map_err(|e| format!("parse time: {e}"))?;
-            let offset = match pieces.offset() {
-                Some(jiff::fmt::temporal::PiecesOffset::Zulu) => jiff::tz::Offset::UTC,
-                Some(jiff::fmt::temporal::PiecesOffset::Numeric(n)) => n.offset(),
-                _ => return Err("parse time: missing offset".into()),
-            };
-            let dt =
-                jiff::civil::DateTime::from_parts(pieces.date(), pieces.time().unwrap_or_default());
-            let ts = offset
-                .to_timestamp(dt)
-                .map_err(|e| format!("parse time: {e}"))?;
+            let (dt, _, ts) = crate::go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
+                .ok_or_else(|| "parse time: invalid RFC 3339".to_owned())?;
             Ok((dt, ts))
         };
     let (start_dt, start_ts) = parse(&p.start)?;
