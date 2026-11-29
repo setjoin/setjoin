@@ -160,14 +160,19 @@ same seeded state and compare rows with the route golden.
 
 ## AD runtime (#381)
 
-Module `src/ad/` (`client`, `runtime`) over the shared `ldap::normalized` pipeline, plus
+Module `src/ad/` (`client`, `config`, `runtime`) over the shared `ldap::normalized` pipeline, plus
 `observers`. `client`: `AdClient` (Go `NewClient`: `ad_sync_ldap_host` or DNS SRV
 `_ldap._tcp.<domain>` through the `SrvResolver` trait, always `host:636` over implicit TLS,
 first reachable server wins, base DN `DC=a,DC=b` from the domain), `search_users` (filter
 `(&(&(objectClass=user)(objectCategory=person))(uSNChanged>=N))`, page 500, time limit 30,
-`objectGUID` rendered as Go's mixed-endian text, `Sscanf("%d")` semantics for
+`objectGUID` rendered as Go's mixed-endian text, `guid_from_string` inverse + RFC 4515 binary
+filter escape, `find_user_dn_by_guid` fail-closed lookup, `change_password` verified LDAPS
+old-password proof bind + RFC 3062 `PasswordModify` for `#301`, `Sscanf("%d")` semantics for
 `userAccountControl` (unparsable is an error) and `uSNChanged` (unparsable skips the entry),
-manager GUID lookups in chunks of 100). `SystemResolver` is hickory-resolver on
+manager GUID lookups in chunks of 100). `config`: shared `EnvConfig`, `enabled_from_env`,
+`escape_like_prefix`, `decrypt_env_password`, `decode_prefixed_rows`, `resolve_ad_config`,
+`AdPasswordWriteback`, and on-demand `AdWriteback` (`#301`, shared by gateway `AdRuntime`/`LdapRuntime`
+and `setjoin-auth`/`setjoind`). `SystemResolver` is hickory-resolver on
 `/etc/resolv.conf`; `NameServerResolver` asks one server (tests).
 
 Go's handler-built worker always runs the identity-source pipeline (`SetIdentitySourceStore`

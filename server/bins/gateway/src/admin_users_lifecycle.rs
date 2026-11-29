@@ -489,10 +489,15 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
                         Ok(true) => return full(409, GUEST_REFUSED),
                         Ok(false) => {}
                     }
-                    if let Err(message) =
+                    if let Err(err) =
                         admin_password(&factory, &admin_proof, &req.password, &email).await
                     {
-                        return full(400, message);
+                        return match err {
+                            AdminPasswordError::Invalid(message) => full(400, message),
+                            AdminPasswordError::Unavailable => {
+                                full(503, "common password check unavailable")
+                            }
+                        };
                     }
                     let Some(hashed) = hash(req.password).await else {
                         return full(500, "password hashing failed");
@@ -566,19 +571,25 @@ impl<K: KeySource + 'static> Intercept for AdminUsersLifecycleRoute<K> {
     }
 }
 
-/// Go's `validateAdminPassword`: policy, then the common-password list.
+enum AdminPasswordError {
+    Invalid(&'static str),
+    Unavailable,
+}
+
+/// Go's `validateAdminPassword`: policy, then the common-password list (#458 fail closed).
 async fn admin_password(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     password: &str,
     email: &str,
-) -> Result<(), &'static str> {
+) -> Result<(), AdminPasswordError> {
     let policy = db::load_policy(factory, admin).await;
-    db::validate_password(password, &policy, email)?;
-    if db::is_common_password(factory, admin, password).await {
-        return Err(db::COMMON_PASSWORD);
+    db::validate_password(password, &policy, email).map_err(AdminPasswordError::Invalid)?;
+    match db::is_common_password(factory, admin, password).await {
+        Ok(true) => Err(AdminPasswordError::Invalid(db::COMMON_PASSWORD)),
+        Ok(false) => Ok(()),
+        Err(_) => Err(AdminPasswordError::Unavailable),
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -611,8 +622,11 @@ async fn create(
     if let Err(message) = db::validate_display_name(&display_name) {
         return full(400, message);
     }
-    if let Err(message) = admin_password(factory, admin, &req.password, &canonical).await {
-        return full(400, message);
+    if let Err(err) = admin_password(factory, admin, &req.password, &canonical).await {
+        return match err {
+            AdminPasswordError::Invalid(message) => full(400, message),
+            AdminPasswordError::Unavailable => full(503, "common password check unavailable"),
+        };
     }
     let Some(hashed) = hash(req.password.clone()).await else {
         return full(500, "password hashing failed");
@@ -767,9 +781,21 @@ async fn import(
             fail(&mut failed, row, &email, message);
             continue;
         }
-        if db::is_common_password(factory, admin, &password).await {
-            fail(&mut failed, row, &email, db::COMMON_PASSWORD);
-            continue;
+        match db::is_common_password(factory, admin, &password).await {
+            Ok(true) => {
+                fail(&mut failed, row, &email, db::COMMON_PASSWORD);
+                continue;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                fail(
+                    &mut failed,
+                    row,
+                    &email,
+                    "common password check unavailable",
+                );
+                continue;
+            }
         }
         let mut display_name = columns
             .get("display_name")

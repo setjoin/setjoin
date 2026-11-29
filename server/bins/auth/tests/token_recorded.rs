@@ -5,7 +5,9 @@ use hyper::Request;
 use setjoin_auth::{body, AuthServer};
 #[tokio::test]
 async fn discovery_uses_the_request_host() {
-    let dsn = std::env::var("TEST_DB_DSN").expect("TEST_DB_DSN required");
+    let dsn = setjoin_conformance::harness::Db::for_case("IDLOGIN3-discovery")
+        .expect("TEST_DB_DSN required")
+        .dsn;
     let server = AuthServer::new(setjoin_pg::ScopedExecutor::from_dsn(&dsn, 2).unwrap());
     let r = server
         .handle(

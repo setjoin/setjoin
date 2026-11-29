@@ -823,9 +823,9 @@ grep -rn 'CREATE OR REPLACE FUNCTION' mailserver/sql/reducers/ --include='*.sql'
 
 | Reducer | File | Contract | Scope | Effects |
 | --- | --- | --- | --- | --- |
-| `rust_drive_audit_view` | rust_drive_audit_view.sql | Frozen Go content-view dedup + audit transaction after download admission; sealed actor must match current-user GUC | p_actor, p_space_id, p_version_id | `drive_access_audit` (`view`); no state bump/notify |
+| `drive_access_audit_view` | drive_access_audit.sql | Canonical content-view dedup + audit transaction after download admission (#144); sealed actor must match current-user GUC | p_actor, p_space_id, p_version_id | `drive_access_audit` (`view`); no state bump/notify |
 | `rust_drive_content_meta` | rust_drive_content_meta.sql | Frozen content metadata admission followed by a fresh manifest statement; VOLATILE preserves concurrent revocation visibility | p_actor, p_version_id | Read only |
-| `rust_drive_restore_version` | rust_drive_restore_version.sql | Canonical restore plus fresh source-manifest SELECT in one transaction; source-read failure rolls back the save | p_actor, p_node_id, p_body | Canonical restore audit/state/notify |
+| `drive_file_restore_version_with_manifest` | drive_file_restore_version.sql | Canonical restore plus fresh source-manifest SELECT in one transaction (#144); source-read failure rolls back the save | p_actor, p_node_id, p_body | Canonical restore audit/state/notify |
 
 ### Rust Guests transaction wrappers (#272)
 

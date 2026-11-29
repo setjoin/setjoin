@@ -153,7 +153,13 @@ impl KeySource for TestKeys {
 async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     let _serial = TEST_LOCK.lock().await;
     let (owner_dsn, app_opt) = match resolve_db_gate(|k| std::env::var(k).ok()) {
-        DbGate::Run { dsn, app, .. } => (dsn, app),
+        DbGate::Run {
+            dsn, direct, app, ..
+        } => {
+            setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+                .expect("acquire exclusive test DB lock");
+            (dsn, app)
+        }
         DbGate::Skip => {
             eprintln!("SEARCH-WAVE33-DB-SKIP");
             return;

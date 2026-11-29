@@ -184,12 +184,12 @@ impl SpamTrainer {
                     continue;
                 }
             };
-            let mut trained = 0;
+            let mut trained: i32 = 0;
             for event in events {
                 match self.fetch(&connection, user, event.message_id).await {
                     Ok(raw) => {
                         model.train(&raw, event.is_spam);
-                        trained += 1;
+                        trained = trained.saturating_add(1);
                     }
                     Err(e) => warn("fetch failed", e),
                 }
@@ -198,29 +198,31 @@ impl SpamTrainer {
                 continue;
             }
             let bytes = model.save();
-            // Each Go SaveModel transaction is exactly one statement. Snapshot
-            // CAS and disabled checks are in that write, never a check-then-write.
+            // Each SaveModel transaction is one statement. Snapshot CAS and
+            // disabled checks are in that write, never a check-then-write.
+            // Count actual trained messages per batch (#320).
             let saved = if expect.is_empty() {
                 connection.execute(
                     "INSERT INTO user_spam_model (user_id, model_bytes, sample_count, trained_at) \
-                     VALUES ($1, $2, 1, now()) \
+                     VALUES ($1, $2, $3, now()) \
                      ON CONFLICT (user_id) DO UPDATE SET \
                        model_bytes = EXCLUDED.model_bytes, \
                        sample_count = EXCLUDED.sample_count, trained_at = now() \
                      WHERE user_spam_model.disabled = FALSE \
                        AND octet_length(user_spam_model.model_bytes) = 0",
-                    &[(&user, Type::INT8), (&bytes, Type::BYTEA)],
+                    &[(&user, Type::INT8), (&bytes, Type::BYTEA), (&trained, Type::INT4)],
                 ).await
             } else {
                 connection
                     .execute(
                         "UPDATE user_spam_model \
-                     SET model_bytes = $2, sample_count = sample_count + 1, trained_at = now() \
+                     SET model_bytes = $2, sample_count = sample_count + $4, trained_at = now() \
                      WHERE user_id = $1 AND disabled = FALSE AND model_bytes = $3",
                         &[
                             (&user, Type::INT8),
                             (&bytes, Type::BYTEA),
                             (&expect, Type::BYTEA),
+                            (&trained, Type::INT4),
                         ],
                     )
                     .await
@@ -266,7 +268,7 @@ impl SpamTrainer {
             .get("last-modified")
             .and_then(|h| h.to_str().ok())
             .ok_or("missing Last-Modified")?;
-        if !valid_object_date(modified) {
+        if !crate::recovery_worker::valid_s3_object_date(modified) {
             return Err("invalid Last-Modified".into());
         }
         let mut bytes = Vec::with_capacity(4 << 20);
@@ -278,38 +280,6 @@ impl SpamTrainer {
         }
         Ok(bytes)
     }
-}
-
-/// MinIO's three Go time.Parse layouts: variable/padded day, two/four digit
-/// year, literal GMT. Normalize their fields into the existing Go HTTP-time
-/// parser so weekday mismatches and fractional seconds keep Go's behavior.
-fn valid_object_date(value: &str) -> bool {
-    let parts: Vec<_> = value.split(' ').filter(|s| !s.is_empty()).collect();
-    if parts.len() != 6
-        || parts[5] != "GMT"
-        || parts[0].len() != 4
-        || !parts[0].ends_with(',')
-        || !(1..=2).contains(&parts[1].len())
-        || !parts[1].bytes().all(|b| b.is_ascii_digit())
-        || !matches!(parts[3].len(), 2 | 4)
-        || !parts[3].bytes().all(|b| b.is_ascii_digit())
-    {
-        return false;
-    }
-    let Ok(day) = parts[1].parse::<u32>() else {
-        return false;
-    };
-    let Ok(mut year) = parts[3].parse::<u32>() else {
-        return false;
-    };
-    if parts[3].len() == 2 {
-        year += if year >= 69 { 1900 } else { 2000 };
-    }
-    let canonical = format!(
-        "{} {day:02} {} {year:04} {} GMT",
-        parts[0], parts[2], parts[4]
-    );
-    setjoin_mime::parse_http_time(canonical.as_bytes()).is_some()
 }
 
 async fn load(c: &WorkerConnection, user: i64) -> Result<Option<(Model, Vec<u8>)>, String> {

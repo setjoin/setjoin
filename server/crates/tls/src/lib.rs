@@ -8,7 +8,9 @@ mod policy;
 mod reloading_pem;
 
 pub use policy::aes_gcm_hardware;
-pub use reloading_pem::{ReloadingPem, DEFAULT_CHECK_INTERVAL, DEFAULT_FAILURE_COOLDOWN};
+pub use reloading_pem::{
+    validate_pem_pair, ReloadingPem, DEFAULT_CHECK_INTERVAL, DEFAULT_FAILURE_COOLDOWN,
+};
 
 use std::{io, sync::Arc};
 use tokio::net::TcpStream;

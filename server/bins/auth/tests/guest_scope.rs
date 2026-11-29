@@ -45,10 +45,8 @@ async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> 
     if ok(&def(c).await?) {
         return Ok(());
     }
-    c.batch_execute(include_str!(
-        "../../../../sql/reducers/guest_account.sql"
-    ))
-    .await?;
+    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql"))
+        .await?;
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls; DROP SEQUENCE IF EXISTS gofree_guest353_calls").await?;
     if ok(&def(c).await?) {
         Ok(())
@@ -188,7 +186,8 @@ async fn purge_user_rows(c: &tokio_postgres::Client, u: i64, email: &str) -> Res
         c.execute(&format!("DELETE FROM {t} WHERE user_id=$1"), &[&u])
             .await?;
     }
-    c.batch_execute(&format!("BEGIN;SET LOCAL session_replication_role=replica;DELETE FROM admin_audit_log WHERE user_id={u};COMMIT")).await?;
+    // Leave append-only `admin_audit_log` rows as residue in the throwaway CI DB (#458,
+    // matching `fail_closed.rs`) instead of toggling `session_replication_role`.
     c.batch_execute(&format!("BEGIN;SET LOCAL ca.signin_log_prune='on';DELETE FROM ca_signin_log WHERE user_id={u};COMMIT")).await?;
     Ok(())
 }

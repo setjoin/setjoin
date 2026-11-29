@@ -531,22 +531,28 @@ pub async fn admin_delete(
         .await
 }
 
-/// Frozen Go's prepared SET LOCAL + SELECT batch always fails (42601) after
-/// finding the rule. Keep the same request outcome; do not redesign its preview.
+/// Dry-run a rule against up to the 20 most recent messages from the last 7 days
+/// via `rule_dry_run` (#267). Returns `Ok(None)` when the rule does not exist.
 pub async fn admin_test(
     tx_factory: &TxFactory,
     proof: &AdminPermissionProof,
     id: i64,
-) -> Result<bool, StatementFailure> {
+) -> Result<Option<String>, StatementFailure> {
+    // ScopedExecutor owns session GUC configuration (statement::admit forbids
+    // direct set_config from domain SQL) and enforces its bounded statement
+    // timeout on the outer read transaction; rule_dry_run also bounds itself
+    // to 20 messages over 7 days and sets local statement_timeout for direct SQL callers.
     let rows = tx_factory
-        .run_admin_read_contract(proof, &sql::ADMIN_TEST_LOOKUP, &[&id])
+        .run_admin_read_contract(proof, &sql::ADMIN_TEST_DRY_RUN, &[&id])
         .await?;
-    let Some(_row) = rows.first() else {
-        return Ok(false);
+    let Some(row) = rows.first() else {
+        return Ok(None);
     };
-    Err(StatementFailure {
-        sqlstate: Some("42601".into()),
-        hint: None,
-        message: "cannot insert multiple commands into a prepared statement".into(),
+    let raw: Option<String> = row.try_get(0).map_err(|_| invalid())?;
+    raw.map(|text| {
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|_| invalid())?;
+        let compact = serde_json::to_string(&value).map_err(|_| invalid())?;
+        Ok(done(compact))
     })
+    .transpose()
 }

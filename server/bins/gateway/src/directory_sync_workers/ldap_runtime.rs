@@ -6,11 +6,9 @@
 //! `ReloadConfig` and fails the same way (the worker is then absent).
 use super::ldap_engine::{Res, Worker};
 use super::log_warn_ldap as log_warn;
-use serde_json::Value;
-use setjoin_config_secret::{is_config_secret_envelope, ConfigSecretCodec};
-use setjoin_directory_sync::ldap::{
-    admit_filter, atoi_lenient, is_secret_key, new_uuid, parse_bool, LdapClient,
-};
+use setjoin_config_secret::ConfigSecretCodec;
+pub(crate) use setjoin_directory_sync::ad::config::{decode_prefixed_rows, escape_like_prefix};
+use setjoin_directory_sync::ldap::{admit_filter, atoi_lenient, new_uuid, parse_bool, LdapClient};
 use setjoin_pg::workers::WorkerDatabase;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,19 +37,6 @@ pub async fn load_env_codec(db: &WorkerDatabase) -> Option<Arc<ConfigSecretCodec
         .map(Arc::new)
 }
 
-/// Escape SQL `LIKE` wildcards (`\`, `%`, `_`) so `prefix` matches literally (#159, #183).
-pub(crate) fn escape_like_prefix(prefix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len() + 4);
-    for ch in prefix.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out.push('%');
-    out
-}
-
 /// Read every JSON-string `system_config` row whose key starts with literal `prefix`
 /// (escaping `_` and `%` with `ESCAPE '\'` so `ad_sync_` / `ldap_sync_` never over-match,
 /// #159, #183), opening secrets with `codec`. `None` means no rows at all.
@@ -71,32 +56,11 @@ pub(crate) async fn read_prefixed(
     if rows.is_empty() {
         return Ok(None);
     }
-    let mut cfg = std::collections::HashMap::<String, String>::new();
-    for row in &rows {
-        let (key, value, encrypted): (String, String, bool) = (row.get(0), row.get(1), row.get(2));
-        let value = if encrypted || is_secret_key(&key) {
-            let codec = codec
-                .as_ref()
-                .ok_or_else(|| format!("decrypt config secret {key:?}: codec is not configured"))?;
-            if !is_config_secret_envelope(value.as_bytes()) {
-                return Err(format!(
-                    "decrypt config secret {key:?}: legacy plaintext requires startup migration"
-                ));
-            }
-            String::from_utf8(
-                codec
-                    .decrypt(&key, value.as_bytes())
-                    .map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?
-        } else {
-            value
-        };
-        if let Ok(Value::String(text)) = serde_json::from_str::<Value>(&value) {
-            cfg.insert(key, text);
-        }
-    }
-    Ok(Some(cfg))
+    let raw: Vec<(String, String, bool)> = rows
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    decode_prefixed_rows(&raw, codec.as_deref()).map(Some)
 }
 
 pub struct Loaded {

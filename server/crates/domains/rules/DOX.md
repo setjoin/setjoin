@@ -29,11 +29,14 @@ It keeps Go's separate three-active-sweep admission read, dedup behavior and typ
 problem bodies (including the 429 title). Scheduler execution belongs to the
 already ported scheduled-actions dispatcher; F09 adds no worker or cron task.
 
-Admin create/update/delete call the frozen `rule_config_*` reducers in receipted
-commands, preserving their atomic audit rows and actor-containment predicates.
+Admin create/update/delete call the canonical `rule_config_*` reducers in receipted
+commands, preserving their atomic audit rows and actor-containment predicates
+(`rule_config_update`/`rule_config_delete` also permit org-wide `mail.pipeline`
+admins to update/delete NULL-mailbox transport rules, #267).
 Read routes and dry-run use the worker credential after the org-wide gate.
-Go's dry-run always fails its prepared `SET LOCAL; SELECT` batch with 42601;
-valid rule requests therefore remain 500, missing rules 404. No evaluator rewrite.
+Dry-run (`POST /admin/rules/{id}/test`) calls `rule_dry_run` (#267), evaluating
+conditions against up to 20 recent messages from the last 7 days under a 5 s
+`statement_timeout` (200 with matches; 404 when rule is missing).
 On live authority-resolution failure frozen Go retained the verified JWT's signed
 grants; owner-approved security fix 2026-11-05 (#484) drops them (`authority::lookup_failed`,
 fail closed). Personal-rule and sweep caps (100 / 3) are enforced in the database:
@@ -41,24 +44,25 @@ fail closed). Personal-rule and sweep caps (100 / 3) are enforced in the databas
 writes as separate statements of one transaction (Go counted unlocked, so concurrent requests
 exceeded the caps); `personal_create`/`apply` answer `Committed("cap")` when full. Tests: gateway `secfix3_rules`; mutants via `scripts/dev/test-secfix3-mutants.py`.
 
-The active schema omits both template tables. `tests/conformance/rules/legacy-fixture.sql`
-is temporary oracle data only, never a schema migration or archive load. Template
-qualification covers both explicit legacy fixtures and the unchanged schema's failures.
+Both template tables (`rule_templates` and `rule_template_visibility`, with
+expression unique index and `FORCE RLS` on `rule_template_visibility`) are part
+of the active schema (`V304__rule_templates.sql`, #267) and all template SQL
+contracts are verified in `SQL_CONTRACTS`.
 
 Template reads and writes use the request credential after live console/pipeline
-admission. Unlike rule administration, Go allows domain-scoped template admins.
-List/get/resolve preserve raw jsonb key order; list retains only rows before
-the first scan failure (including a NULL description), and get maps any
-read/scan failure to 404. Resolve requires enabled=true.
-Create is a single INSERT and ignores the request's enabled pointer (DB default
-true). Update is a single statement: absent description clears it, while absent
-name/category/programs/optional enabled/sort retain their stored values. System
-rows remain mutable like Go. These direct template writes emit no audit/state/notify.
-Delete retains Go's system-row refusal and FK-cascaded visibility deletion.
+admission. Unlike rule administration, domain-scoped template admins are allowed.
+List/get/resolve preserve raw jsonb key order and decode NULL descriptions as `""`
+(#267). Resolve requires enabled=true.
+Create is a single INSERT that honors explicit `enabled` (defaulting to true when
+omitted, #267). Update is a single statement: absent description clears it, while
+absent name/category/programs/optional enabled/sort retain their stored values;
+system rows (`is_system=true`) may only update `enabled` and `sort_order` (#267).
+These direct template writes emit no audit/state/notify.
+Delete retains system-row refusal and FK-cascaded visibility deletion.
 Visibility uses the nullable target user (NULL = global override): one upsert or
 one null-safe delete, always 204 on an acknowledged success. Personal template
-list filters only the authenticated user's hidden rows; Go ignores global hidden
-rows there. Template instantiation substitutes complete quoted placeholders,
+list filters both per-user and global (`user_id IS NULL`) hidden overrides (#267).
+Template instantiation substitutes complete quoted placeholders,
 resolves the authenticated primary mailbox, and calls `rule_config_template_create`
 with its audit row. Parameter-map iteration order remains unspecified like Go.
 

@@ -4,6 +4,8 @@
 mod email_list_reducer;
 #[path = "email_list_rust.rs"]
 mod email_list_rust;
+#[path = "exclusive_db_lock.rs"]
+mod exclusive_db_lock;
 #[path = "golden_contract.rs"]
 mod golden_contract;
 #[path = "mark_read_reducer.rs"]

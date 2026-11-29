@@ -133,7 +133,12 @@ pub fn go_url_parse(raw: &str) -> Result<GoUrl, ()> {
     let mut host = String::new();
     if !rest.starts_with('/') {
         if !scheme.is_empty() {
-            // Opaque URL: no authority.
+            // Opaque URL: no authority, but Go still validates fragment escapes (#322).
+            if let Some(f) = fragment {
+                if !escapes_ok(f, false) {
+                    return Err(());
+                }
+            }
             return Ok(GoUrl { scheme, host });
         }
         if rest.split('/').next().is_some_and(|s| s.contains(':')) {
@@ -568,5 +573,17 @@ mod handler_path_tests {
                 "{m}"
             );
         }
+    }
+
+    #[test]
+    fn opaque_urls_validate_fragment_escapes() {
+        use super::go_url_parse;
+        let ok = go_url_parse("mailto:user@example.test#hello%20world").expect("valid fragment");
+        assert_eq!(ok.scheme, "mailto");
+        assert!(ok.host.is_empty());
+        assert!(go_url_parse("urn:isbn:0451450523#sec1").is_ok());
+        assert!(go_url_parse("mailto:user@example.test#%zz").is_err());
+        assert!(go_url_parse("mailto:user@example.test#%2").is_err());
+        assert!(go_url_parse("urn:isbn:0451450523#bad%1g").is_err());
     }
 }

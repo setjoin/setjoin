@@ -495,7 +495,8 @@ fn mux_redirect(
             c,
             307,
             &with_query(
-                &format!("{}/", escape_path(&crate::inventory::unescape(path))),
+                // #223: `mux_redirect` is called on `/api`-stripped paths; retain the `/api` prefix.
+                &format!("/api{}/", escape_path(&crate::inventory::unescape(path))),
                 r,
             ),
         )

@@ -1,0 +1,30 @@
+[
+  {
+    "id": "D-320-1",
+    "route": "spam-trainer worker tick",
+    "case": "batch-overflow",
+    "field": "/row/sample_count",
+    "from": "Frozen Go incremented user_spam_model.sample_count by 1 per flushed batch (reporting 2 for 101 messages across two ticks)",
+    "to": "Rust increments sample_count by the number of trained messages in the batch (reporting 101 for 101 messages)",
+    "reason": "Issue #320: sample_count should count trained messages rather than flush batches.",
+    "reviewer": "wave4c (#320)",
+    "reviewed": true,
+    "tests": [
+      "spam_trainer_recorded::frozen_go_spam_trainer_seed_plus_one_tick"
+    ]
+  },
+  {
+    "id": "D-320-2",
+    "route": "setjoin-spam Model feature extraction",
+    "case": "model-7",
+    "field": "sealed model weights after training",
+    "from": "Frozen Go retained the last header name even when a duplicate header was ignored, causing continuation lines of the duplicate header to append to the first retained header",
+    "to": "Rust clears the active header key when a duplicate header is ignored so continuation lines of the duplicate do not mutate the first retained header",
+    "reason": "Issue #320: fix duplicate-header continuation mutation in spam feature extraction.",
+    "reviewer": "wave4c (#320)",
+    "reviewed": true,
+    "tests": [
+      "spam_model::frozen_go_sealed_model_bytes_after_training"
+    ]
+  }
+]

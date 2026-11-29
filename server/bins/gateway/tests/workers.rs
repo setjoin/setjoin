@@ -6,6 +6,17 @@ use std::time::Duration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+fn test_db_dsn() -> String {
+    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let direct = std::env::var("DB_DIRECT_DSN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| dsn.clone());
+    setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+        .expect("acquire exclusive test DB lock");
+    dsn
+}
+
 async fn revocation_snapshot(owner: &tokio_postgres::Client, users: &[i64]) -> String {
     owner.query_one("SELECT COALESCE(jsonb_agg(to_jsonb(r) ORDER BY id),'[]')::text FROM session_revocations r WHERE user_id=ANY($1::bigint[])", &[&users]).await.unwrap().get(0)
 }
@@ -13,7 +24,7 @@ async fn revocation_snapshot(owner: &tokio_postgres::Client, users: &[i64]) -> S
 #[tokio::test]
 async fn cron_runs_go_interval_at_start_and_after_the_next_due_tick() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let db = WorkerDatabase::new(&dsn).unwrap();
     let mut scheduler = CronScheduler::acquire(db)
         .await
@@ -64,7 +75,7 @@ async fn cron_runs_go_interval_at_start_and_after_the_next_due_tick() {
 #[tokio::test]
 async fn cron_runs_go_hourly_schedule_and_catches_up_after_a_missed_minute() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let db = WorkerDatabase::new(&dsn).unwrap();
     let mut scheduler = CronScheduler::acquire(db)
         .await
@@ -120,7 +131,7 @@ async fn cron_runs_go_hourly_schedule_and_catches_up_after_a_missed_minute() {
 #[tokio::test]
 async fn cron_registers_the_frozen_go_tasks_and_runs_only_those_due() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let mut scheduler = CronScheduler::acquire(WorkerDatabase::new(&dsn).unwrap())
         .await
         .unwrap()
@@ -213,7 +224,7 @@ async fn cron_registers_the_frozen_go_tasks_and_runs_only_those_due() {
 #[tokio::test]
 async fn cron_stops_inflight_work_if_its_lock_connection_is_lost() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let separator = if dsn.contains('?') { '&' } else { '?' };
     let worker_dsn = format!("{dsn}{separator}application_name=gofree-t9-cron-lock-test");
     let db = WorkerDatabase::new(&worker_dsn).unwrap();
@@ -281,7 +292,7 @@ async fn cron_stops_inflight_work_if_its_lock_connection_is_lost() {
 #[tokio::test]
 async fn cancelling_scheduler_cancels_its_jobs_before_another_can_run() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let db = WorkerDatabase::new(&dsn).unwrap();
     let mut scheduler = CronScheduler::acquire(db.clone())
         .await
@@ -334,7 +345,7 @@ async fn cancelling_scheduler_cancels_its_jobs_before_another_can_run() {
 #[tokio::test]
 async fn shutdown_cancels_pending_work_before_releasing_the_singleton() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let db = WorkerDatabase::new(&dsn).unwrap();
     let mut scheduler = CronScheduler::acquire(db.clone())
         .await
@@ -400,7 +411,7 @@ async fn shutdown_cancels_pending_work_before_releasing_the_singleton() {
 #[tokio::test]
 async fn a_tick_cannot_start_work_after_the_singleton_connection_dies() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let separator = if dsn.contains('?') { '&' } else { '?' };
     let worker_dsn = format!("{dsn}{separator}application_name=gofree-t9-manual-tick");
     let mut scheduler = CronScheduler::acquire(WorkerDatabase::new(&worker_dsn).unwrap())
@@ -447,7 +458,7 @@ async fn a_tick_cannot_start_work_after_the_singleton_connection_dies() {
 #[tokio::test]
 async fn session_refresh_replays_the_frozen_go_worker_oracle() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let (owner, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -533,7 +544,7 @@ async fn session_refresh_replays_the_frozen_go_worker_oracle() {
 #[tokio::test]
 async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let (owner, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -588,7 +599,7 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
 #[tokio::test]
 async fn session_worker_applies_direct_notifications_to_open_sessions() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct LISTEN connection");
     let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -643,7 +654,7 @@ async fn session_worker_applies_direct_notifications_to_open_sessions() {
 #[tokio::test]
 async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let bad_direct = "postgres://postgres:gofree@127.0.0.1:1/gofree_t9?connect_timeout=1";
     let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -696,7 +707,7 @@ async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
 #[tokio::test]
 async fn listener_reconnect_repairs_revocations_missed_during_disconnect() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct connection");
     let separator = if direct.contains('?') { '&' } else { '?' };
     let direct = format!("{direct}{separator}application_name=gofree-t9-reconnect-test");
@@ -762,14 +773,17 @@ async fn listener_reconnect_repairs_revocations_missed_during_disconnect() {
     owner.batch_execute(&format!("BEGIN; DELETE FROM session_revocations WHERE user_id={user}; DELETE FROM mailboxes WHERE id={mailbox}; DELETE FROM users WHERE id={user}; COMMIT;")).await.unwrap();
     drop(owner);
     connection.await.unwrap().unwrap();
-    assert_eq!(early, Some(()), "reconnect must immediately repair missed revocations");
-
+    assert_eq!(
+        early,
+        Some(()),
+        "reconnect must immediately repair missed revocations"
+    );
 }
 
 #[tokio::test]
 async fn notification_watermarks_keep_go_nanosecond_precision() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let direct = std::env::var("DB_DIRECT_DSN").expect("direct connection");
     let denylist = Arc::new(SessionDenylist::new(WorkerDatabase::new(&dsn).unwrap()));
     let (shutdown, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -853,7 +867,7 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
 #[tokio::test]
 async fn failed_refresh_keeps_the_last_successful_revocation_snapshot() {
     let _serial = SERIAL.lock().await;
-    let dsn = std::env::var("TEST_DB_DSN").expect("disposable test database");
+    let dsn = test_db_dsn();
     let separator = if dsn.contains('?') { '&' } else { '?' };
     let worker_dsn = format!("{dsn}{separator}application_name=gofree-t9-refresh-failure");
     let (owner, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)

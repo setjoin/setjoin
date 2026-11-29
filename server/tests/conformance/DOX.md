@@ -41,6 +41,8 @@ Catch-all mux and SPA HTTP oracle: [catchall](catchall/README.md) (#416).
 
 Harness timing (#421): `Db::for_case` widens `SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS` (15 s) and `SETJOIN_PG_DEADLINE_MS` (30 s) unless set, so a starved host cannot forward an oracle request to Go; production defaults are unchanged ([authz](../../crates/authz/DOX.md), [pg](../../crates/pg/DOX.md)). Suites share one DB across the whole lane: every oracle must remove its residue (see the lane notes in the FIX9 ticket).
 
+Exclusive DB ownership (#431): `Db::for_case` (and `harness::ensure_exclusive_db_ownership`) acquires a process-lifetime PostgreSQL session advisory lock (`EXCLUSIVE_DB_LOCK_KEY`) over the direct DSN on a dedicated background OS thread with its own `current_thread` Tokio runtime. The session survives individual `#[tokio::test]` runtime teardowns, deduplicates repeated or equivalent DSNs within the same process without self-deadlocking, fails closed on connection/lock errors, and is released automatically by PostgreSQL when the test binary exits or is killed, making family-scoped snapshot-diff `rust_operation_receipts` cleanup safe by construction.
+
 F18 JMAP recording and replay: [JMAP oracle](jmap/README.md) (#315). Recording
 uses a proxy-only route table; retired pilot flags do not select Go. Native
 replay installs the adapter with its Go upstream unset.

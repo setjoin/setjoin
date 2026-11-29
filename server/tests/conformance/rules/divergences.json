@@ -28,5 +28,61 @@
     "reason": "owner-approved security fix 2026-11-05 (#484): the mailbox row is locked FOR UPDATE and count and enqueue are separate statements of one transaction; the cap of 3 holds under concurrency",
     "secure_test": "bins/gateway/tests/secfix3_rules.rs::concurrent_sweeps_cannot_exceed_the_active_sweep_cap",
     "mutant": "rules-cap-count-then-insert"
+  },
+  {
+    "id": "D-267-1",
+    "case": "template-*-schema-missing and admin-create-from-template-schema-missing",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: rule_templates and rule_template_visibility are now part of the active schema (V304__rule_templates.sql with expression UNIQUE INDEX and FORCE RLS), so template routes succeed instead of failing with missing-relation errors."
+  },
+  {
+    "id": "D-267-2",
+    "case": "admin-test (success, transport, encoded-suffix, read-console)",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: POST /admin/rules/{id}/test runs rule_dry_run(p_rule_id) and returns 200 with dry-run match results instead of failing with SQLSTATE 42601."
+  },
+  {
+    "id": "D-267-3",
+    "case": "admin-update-transport and admin-delete-transport",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: rule_config_update and rule_config_delete permit org-wide mail.pipeline admins to update and delete NULL-mailbox transport rules (204 + core audit) instead of returning 404."
+  },
+  {
+    "id": "D-267-4",
+    "case": "template-create (enabled:false)",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: POST /admin/rule-templates honors explicit enabled:false on create instead of always using the DB default true."
+  },
+  {
+    "id": "D-267-5",
+    "case": "template-update-system",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: PUT /admin/rule-templates/{id} restricts system template mutations to enabled and sortOrder, preserving name/description/category/conditions/actions/parameters."
+  },
+  {
+    "id": "D-267-6",
+    "case": "template-personal-list (global hidden override)",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: GET /settings/rule-templates respects global hidden overrides (user_id IS NULL, hidden = TRUE) in addition to per-user overrides."
+  },
+  {
+    "id": "D-267-7",
+    "case": "template-list-null-description and template-get-null-description",
+    "issue": "#267",
+    "reviewed": true,
+    "reviewer": "wave4c (#267)",
+    "reason": "Issue #267: NULL rule_templates.description decodes as empty string instead of aborting list scanning or turning GET into 404."
   }
 ]

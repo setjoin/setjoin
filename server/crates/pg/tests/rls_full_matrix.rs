@@ -405,6 +405,9 @@ INSERT INTO office_provider_policies (provider_id) VALUES
 INSERT INTO identity_sources (id, source_key, display_name, kind, capabilities) VALUES
   (900040, 'rls-546e-src', 'RLS Matrix Source', 'oidc', '{"authenticate":true}'::jsonb)
   ON CONFLICT (id) DO NOTHING;
+INSERT INTO rule_templates (id, name, category) VALUES
+  (900080, 'rls-546e-tpl', 'general')
+  ON CONFLICT (id) DO NOTHING;
 "#;
 
 const NON_SCOPED_PARENT_SETUP_AFTER_MAILBOXES: &str = r#"
@@ -2144,6 +2147,15 @@ const PROBES: &[TableProbe] = &[
         update_set: "session_id = session_id",
         insert_a_sql: "INSERT INTO ws_subscriptions (connection_id, session_id, user_id) VALUES ('ws-conn-rls-ins', 'sess-ins', 910001)",
     },
+    TableProbe {
+        table: "rule_template_visibility",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, true)",
+        where_a: "template_id = 900080 AND user_id = 910001",
+        update_set: "hidden = hidden",
+        insert_a_sql: "INSERT INTO rule_template_visibility (template_id, user_id, hidden) VALUES (900080, 910001, false)",
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2650,6 +2662,7 @@ async fn cleanup_fixtures(owner: &Client) {
         "DELETE FROM public.mailboxes WHERE id IN (920001, 920002)",
         "DELETE FROM public.users WHERE id IN (910001, 910002, 910003, 910004)",
         "DELETE FROM public.identity_sources WHERE id = 900040",
+        "DELETE FROM public.rule_templates WHERE id = 900080",
         "DELETE FROM public.office_provider_policies WHERE provider_id = 'rls-546e-office'",
         "DELETE FROM public.guest_profiles WHERE id = 900030",
         "DELETE FROM public.oidc_clients WHERE id = 'rls-546e-oidc-client'",
@@ -2749,10 +2762,10 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 66, "expected 66 mailbox_scoped tables");
-    assert_eq!(user_count, 122, "expected 122 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 188, "expected 188 scoped tables");
+    assert_eq!(user_count, 123, "expected 123 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 189, "expected 189 scoped tables");
 
-    // 2. Assert exact 1:1 coverage between manifest's 188 scoped tables and PROBES.
+    // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
     for p in PROBES {
         assert!(
@@ -2775,7 +2788,7 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 188);
+    assert_eq!(PROBES.len(), 189);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
@@ -2888,8 +2901,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        188,
-        "all 188 scoped tables must exist in pg_class"
+        189,
+        "all 189 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -3212,7 +3225,7 @@ async fn run_live_187_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 188, "must verify all 188 scoped tables");
+    assert_eq!(verified_count, 189, "must verify all 189 scoped tables");
 
     // Verify `app_unset` still has truly NULL GUCs after all 187 table probes.
     let still_unset: bool = app_unset

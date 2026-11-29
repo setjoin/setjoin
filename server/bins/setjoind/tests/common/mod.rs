@@ -89,11 +89,18 @@ pub fn setjoind_bin() -> &'static str {
 
 /// Required live PostgreSQL owner DSN (`TEST_DB_DSN` or `DB_DSN`).
 pub fn test_db_dsn() -> String {
-    std::env::var("TEST_DB_DSN")
+    let dsn = std::env::var("TEST_DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()))
-        .expect("TEST_DB_DSN (or DB_DSN) must point to a live schema-loaded PostgreSQL database")
+        .expect("TEST_DB_DSN (or DB_DSN) must point to a live schema-loaded PostgreSQL database");
+    let direct = std::env::var("DB_DIRECT_DSN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| dsn.clone());
+    setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+        .expect("acquire exclusive test DB lock");
+    dsn
 }
 
 /// Constrained runtime app DSN (`DB_APP_DSN` when set, else [`test_db_dsn`]).

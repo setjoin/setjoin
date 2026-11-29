@@ -379,5 +379,34 @@
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
     "secure_test": "bins/gateway/tests/mailsec_dmarc.rs::auth_log_zero_limit"
+  },
+  {
+    "id": "D-322-1",
+    "route": "POST /admin/tls/import-cert",
+    "case": "empty-files and duplicate-cert (invalid PEM uploads)",
+    "field": "/response, /effects, /audit",
+    "from": "Frozen Go wrote arbitrary or empty bytes to custom.cert.pem/custom.key.pem without PEM or keypair validation and returned 200",
+    "to": "Rust validates the certificate PEM profile and cert/key pair match via setjoin-tls before writing files or auditing, rejecting empty or invalid uploads with 400 and zero side effects",
+    "reason": "Issue #322: reject invalid or empty TLS certificate and private key uploads instead of persisting corrupt PEM files.",
+    "reviewer": "wave4c (#322)",
+    "reviewed": true,
+    "tests": [
+      "mailsec_tls::import_cert_empty_files",
+      "mailsec_tls::import_cert_duplicate_cert"
+    ]
+  },
+  {
+    "id": "D-322-2",
+    "route": "GET /admin/spam (batch_load_hits & batch_load_resident_models)",
+    "case": "ftrl-batch-reuse",
+    "field": "/batch_stats/Hits and multi-model release ResidentModels",
+    "from": "Frozen Go never reported BatchScorer hits to PGModelStore (Hits stayed 0) and decremented ResidentModels by 1 even when releasing multiple models",
+    "to": "Rust increments Stats.hits on batch cache hits and decrements resident_models by the exact count of released models",
+    "reason": "Issue #322: fix spam batch-load hit counter and multi-model residency release accounting.",
+    "reviewer": "wave4c (#322)",
+    "reviewed": true,
+    "tests": [
+      "smtp_inbound_dashboard::inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit"
+    ]
   }
 ]

@@ -1,0 +1,95 @@
+-- pgTAP tests for #267:
+--   1. rule_templates & rule_template_visibility tables + expression unique index + FORCE RLS
+--   2. rule_dry_run read-only condition evaluation (matching, non-matching, transport, missing)
+--   3. rule_config_update & rule_config_delete on NULL-mailbox transport rules (org-wide admin vs domain-scoped vs non-admin)
+BEGIN;
+SELECT plan(16);
+
+SELECT mk_account('rules267-admin') AS mb_admin \gset
+SELECT mk_account('rules267-scoped') AS mb_scoped \gset
+SELECT mk_account('rules267-user') AS mb_user \gset
+SELECT user_id AS u_admin FROM mailboxes WHERE id = :mb_admin \gset
+SELECT user_id AS u_scoped, domain_id AS d_scoped FROM mailboxes WHERE id = :mb_scoped \gset
+SELECT user_id AS u_user FROM mailboxes WHERE id = :mb_user \gset
+
+-- 1. V304 schema & expression unique index on (template_id, COALESCE(user_id, -1))
+SELECT ok(to_regclass('public.rule_templates') IS NOT NULL, 'rule_templates exists in active schema');
+SELECT ok(to_regclass('public.rule_template_visibility') IS NOT NULL, 'rule_template_visibility exists in active schema');
+SELECT is((SELECT relforcerowsecurity FROM pg_class WHERE oid = 'public.rule_template_visibility'::regclass), true, 'rule_template_visibility has FORCE RLS');
+
+INSERT INTO rule_templates(name, description, category, is_system, enabled, sort_order)
+VALUES ('Test template 267', NULL, 'general', false, true, 1)
+RETURNING id AS tpl_id \gset
+
+-- Global override upsert on expression unique index
+INSERT INTO rule_template_visibility(template_id, user_id, hidden)
+VALUES (:tpl_id, NULL, true);
+INSERT INTO rule_template_visibility(template_id, user_id, hidden)
+VALUES (:tpl_id, NULL, true)
+ON CONFLICT (template_id, COALESCE(user_id, -1)) DO UPDATE SET hidden = EXCLUDED.hidden;
+SELECT is((SELECT count(*) FROM rule_template_visibility WHERE template_id = :tpl_id AND user_id IS NULL), 1::bigint, 'expression unique index deduplicates NULL user_id global override');
+
+-- FORCE RLS on rule_template_visibility: regular user sees global + own row, never another user's row
+INSERT INTO rule_template_visibility(template_id, user_id, hidden)
+VALUES (:tpl_id, :u_admin, true), (:tpl_id, :u_user, true);
+SELECT set_config('app.current_user_id', :'u_user', true);
+SET LOCAL ROLE setjoin_app;
+SELECT is((SELECT count(*) FROM rule_template_visibility WHERE template_id = :tpl_id), 2::bigint, 'setjoin_app user sees only global + own visibility rows');
+SELECT is((SELECT count(*) FROM rule_template_visibility WHERE template_id = :tpl_id AND user_id = :u_admin), 0::bigint, 'setjoin_app user cannot see another user visibility row');
+RESET ROLE;
+
+-- 2. rule_config_update & rule_config_delete on NULL-mailbox transport rules
+INSERT INTO admin_role_groups(name, permissions, domain_scope)
+VALUES ('rules267-org-pipe', ARRAY['mail.pipeline'], NULL) RETURNING id AS rg_org \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+VALUES (:u_admin, :rg_org, :u_admin, false);
+
+INSERT INTO admin_role_groups(name, permissions, domain_scope)
+VALUES ('rules267-dom-pipe', ARRAY['mail.pipeline'], :d_scoped) RETURNING id AS rg_dom \gset
+INSERT INTO admin_role_assignments(user_id, role_group_id, granted_by, eligible)
+VALUES (:u_scoped, :rg_dom, :u_admin, false);
+
+SELECT rule_config_create(:u_admin, NULL, 'Transport 267', true, 1, 'server', true,
+  '[{"field":"subject","op":"contains","value":"urgent"}]'::jsonb,
+  '[{"type":"flag"}]'::jsonb, false) AS tr_id \gset
+
+SELECT is(rule_config_update(:u_user, :tr_id, NULL, 'Hijack', true, 2, 'server', true, '[]'::jsonb, '[]'::jsonb, false),
+  false, 'non-admin cannot update NULL-mailbox transport rule');
+SELECT is(rule_config_update(:u_scoped, :tr_id, NULL, 'Scoped hijack', true, 2, 'server', true, '[]'::jsonb, '[]'::jsonb, false),
+  false, 'domain-scoped admin cannot update NULL-mailbox transport rule');
+SELECT is(rule_config_update(:u_admin, :tr_id, NULL, 'Transport 267 Updated', true, 5, 'server', true, NULL, NULL, false),
+  true, 'org-wide mail.pipeline admin can update NULL-mailbox transport rule');
+SELECT is((SELECT name FROM rules WHERE id = :tr_id), 'Transport 267 Updated', 'transport rule name updated');
+
+-- 3. rule_dry_run evaluation
+SELECT id AS inbox_tag FROM tags WHERE mailbox_id = :mb_user AND name = 'Inbox' \gset
+INSERT INTO messages(mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, thread_id, raw_ref, received_at)
+VALUES (:mb_user, :inbox_tag, '<match-267@test>', 'URGENT notice', 'sender@example.test', 42, 't267-1', 'inline', now() - interval '1 hour')
+RETURNING id AS msg_match, received_at AS msg_match_at \gset
+INSERT INTO message_tags(message_id, received_at, tag_id) VALUES (:msg_match, :'msg_match_at', :inbox_tag);
+
+INSERT INTO messages(mailbox_id, folder_id, message_id, subject, from_addr, size_bytes, thread_id, raw_ref, received_at)
+VALUES (:mb_user, :inbox_tag, '<nomatch-267@test>', 'Weekly newsletter', 'sender@example.test', 42, 't267-2', 'inline', now() - interval '2 hours')
+RETURNING id AS msg_nomatch, received_at AS msg_nomatch_at \gset
+INSERT INTO message_tags(message_id, received_at, tag_id) VALUES (:msg_nomatch, :'msg_nomatch_at', :inbox_tag);
+
+SELECT rule_dry_run(:tr_id) AS dry \gset
+SELECT is((:'dry'::jsonb->>'ruleId')::bigint, :tr_id::bigint, 'rule_dry_run returns target ruleId');
+SELECT is(
+  (SELECT (e->>'wouldMatch')::boolean FROM jsonb_array_elements(:'dry'::jsonb->'matches') e WHERE (e->>'messageId')::bigint = :msg_match),
+  true,
+  'rule_dry_run matches message with matching subject'
+);
+SELECT is(
+  (SELECT (e->>'wouldMatch')::boolean FROM jsonb_array_elements(:'dry'::jsonb->'matches') e WHERE (e->>'messageId')::bigint = :msg_nomatch),
+  false,
+  'rule_dry_run returns false for non-matching message'
+);
+SELECT is(rule_dry_run(999999999), NULL::jsonb, 'rule_dry_run returns NULL for missing rule');
+
+-- Clean delete of transport rule by org-wide admin (non-admin blocked)
+SELECT is(rule_config_delete(:u_user, :tr_id), false, 'non-admin cannot delete transport rule');
+SELECT is(rule_config_delete(:u_admin, :tr_id), true, 'org-wide mail.pipeline admin can delete transport rule');
+
+SELECT * FROM finish();
+ROLLBACK;

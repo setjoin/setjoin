@@ -732,6 +732,9 @@ async fn run_inner(
             if slice == "spam" {
                 spam::normalize_wave3c_expected(action, &mut expected);
             }
+            if slice == "tls" {
+                tls::normalize_issue322_expected(action, label, &mut expected);
+            }
             if slice == "dlp" {
                 dlp::normalize_issue246_expected(action, label, &mut expected);
             }
@@ -752,6 +755,9 @@ async fn run_inner(
             let mut expected: Value = common::golden_doc(&row_file, "effects", &observation["effects"]);
             if slice == "quarantine" {
                 quarantine::normalize_wave27_expected(action, label, &mut expected);
+            }
+            if slice == "tls" {
+                tls::normalize_issue322_expected(action, label, &mut expected);
             }
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");

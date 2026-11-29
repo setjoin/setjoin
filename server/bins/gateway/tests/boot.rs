@@ -8,6 +8,14 @@ fn dsn() -> Option<String> {
         dsn.is_some() || std::env::var("REQUIRE_DB").as_deref() != Ok("1"),
         "TEST_DB_DSN is required"
     );
+    if let Some(ref dsn) = dsn {
+        let direct = std::env::var("DB_DIRECT_DSN")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| dsn.clone());
+        setjoin_conformance::harness::ensure_exclusive_db_ownership(&direct)
+            .expect("acquire exclusive test DB lock");
+    }
     dsn
 }
 

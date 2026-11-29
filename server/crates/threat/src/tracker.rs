@@ -31,6 +31,7 @@ impl ConnTracker {
             .store(n.clamp(-1, i32::MAX as i64) as i32, Ordering::SeqCst);
     }
 
+    #[allow(clippy::result_unit_err)]
     pub fn try_acquire(&self, user: i64) -> Result<UserSlot, ()> {
         let limit = self.max.load(Ordering::SeqCst);
         if limit <= 0 {
