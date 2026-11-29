@@ -25,17 +25,22 @@ modified UTF-7, folder tags incl. the i18n table) over a small protocol client; 
   still fails every running job when a Go process restarts: keep the two on separate hosts' lifetimes.
 - IMAP, EWS, M365 and compound/upload phases run in Rust (#446); there is no provider-specific
   Go fallback. Microsoft I/O, callback and auxiliary transactions: [MICROSOFT.md](MICROSOFT.md).
-- Runner lifecycle semantics (#212): `DELETE /admin/migration/jobs/{id}` cancels
-  any active in-process job before deleting the row; `cancel`, `pause`, and
-  `resume` answer `404 job not found` for missing jobs and `409` for
-  non-running/terminal jobs (`cancel` also cancels `pending`/`paused` rows via
-  `migration_orchestrate`). Remaining Go quirks: `start` inserts every job under
-  the admin's own user id, so the one-active-job index refuses all but the first
-  target (`failed to create job for ...`); a retry of a terminal job fails the
-  `start` phase (ignored) yet keeps running; a retry of a completed/cancelled
-  job (config NULLed) fails with `connector: decrypt job config: migration:
-  ciphertext too short`; a pause of a running job parks it for good; retry of a
-  missing job is a 202.
+- Runner lifecycle semantics (#212, #229, #317): `DELETE /admin/migration/jobs/{id}`
+  cancels any active in-process job before deleting the row; `cancel`, `pause`,
+  `resume`, and `retry` answer `404 job not found` for missing jobs and `409` for
+  non-running/terminal/already-running jobs (`cancel` also cancels `pending`/`paused`
+  rows via `migration_orchestrate`; retrying a completed/cancelled/failed job returns
+  `409` terminal-state error rather than spawning a task or leaking a raw crypto
+  `"ciphertext too short"` error). `POST /admin/migration/start` keys each job's
+  `user_id` on its target user (via worker-scoped `MIGRATION_INSERT_JOB` after org-wide
+  admin `mail.pipeline` authorization and receipted actor provenance), so multi-target
+  bulk starts run concurrently under `migration_one_active_per_user`. Pausing a running
+  job cooperates via watch signals, saves progress, persists `paused`, and exits cleanly
+  (with race-free resume handoff) instead of parking forever. `run_job` checks
+  `orchestrate(start/resume)` before running connectors and checks final
+  `orchestrate(complete)` errors. Each active job holds a dedicated session advisory
+  lock (`migration-job:<id>`) so `migration_recover_stuck()` on a peer process skips
+  live jobs and only fails genuinely orphaned rows.
 - Oracle: `bins/gateway/tests/migration_runner{.rs,_oracle/}` with the scripted source
   `tests/common/fake_imap.rs` and the fake S3 of `drive_workers_oracle`. Record mode needs
   `172.17.0.1 gofree-mbox6-imap.test` in `/etc/hosts` (Go refuses loopback and wants a named private

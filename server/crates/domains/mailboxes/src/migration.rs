@@ -155,48 +155,31 @@ pub async fn has_global(factory: &TxFactory, source: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The first mailbox of the user with this e-mail address (Go's `LIMIT 1`, no order).
+/// The first `(mailbox_id, user_id)` of the user with this e-mail address
+/// (Go's `LIMIT 1`, no order). Returns the target user's id so admin bulk starts
+/// key each job on its target user rather than the admin (#229, #317).
 pub async fn mailbox_for_email(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
     email: &str,
-) -> Option<i64> {
+) -> Option<(i64, i64)> {
     let rows = factory
         .run_admin_read_contract(proof, &sql::MIGRATION_MAILBOX_FOR_EMAIL, &[&email])
         .await
         .ok()?;
-    rows.first()?.try_get::<_, i64>(0).ok()
+    let row = rows.first()?;
+    Some((
+        row.try_get::<_, i64>(0).ok()?,
+        row.try_get::<_, i64>(1).ok()?,
+    ))
 }
 
-/// One pending job owned by the verified actor (Go's `AdminAPI.Start` insert); the
-/// owner is the verified principal's user, never a request field. The per-user
-/// one-active-job index may refuse it.
-pub async fn insert_job(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    source: &str,
-    config_enc: &[u8],
-    mailbox: i64,
-    operation: [u8; 16],
-) -> CommandOutcome<i64, StatementFailure> {
-    let owner = user.user().get();
-    let payload = format!("job:{source}:{mailbox}");
-    let config: &[u8] = config_enc;
-    let env = envelope(user.user(), user.generation(), operation, &payload);
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::MIGRATION_INSERT_JOB,
-            &[&owner, &source, &config, &mailbox],
-            Some(command("migration.job.start")),
-            |rows| match rows.as_slice() {
-                [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
-                _ => Err(invalid()),
-            },
-        )
-        .await
+/// Extract the inserted job id from `MIGRATION_INSERT_JOB`.
+pub fn inserted_job_id(rows: &[Row]) -> Result<i64, StatementFailure> {
+    match rows {
+        [row] => row.try_get::<_, i64>(0).map_err(|_| invalid()),
+        _ => Err(invalid()),
+    }
 }
 
 /// A `system_config` row: the jsonb text and the `encrypted` flag. `None` on a miss or any error.

@@ -1,5 +1,5 @@
 {
-  "case": "upload-ics-repeat-row-effects",
+  "case": "resume-upload-ics-repeat-row-effects",
   "effects": [
     {
       "after": {
@@ -133,7 +133,7 @@
             },
             {
               "calendar": [
-                0
+                1
               ],
               "contact": [
                 0
@@ -295,7 +295,7 @@
             },
             {
               "calendar": [
-                0
+                1
               ],
               "contact": [
                 0

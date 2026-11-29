@@ -1,5 +1,5 @@
 {
-  "case": "upload-ics-repeat",
+  "case": "resume-upload-ics-repeat",
   "format": 1,
   "observation": {
     "audit": [],
@@ -136,7 +136,7 @@
               },
               {
                 "calendar": [
-                  0
+                  1
                 ],
                 "contact": [
                   0
@@ -298,7 +298,7 @@
               },
               {
                 "calendar": [
-                  0
+                  1
                 ],
                 "contact": [
                   0
@@ -383,6 +383,5 @@
       },
       "status": 409
     }
-  },
-  "route": "POST /admin/migration/jobs/{id}/resume"
+  }
 }

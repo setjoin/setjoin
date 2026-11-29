@@ -73,7 +73,7 @@
               "started": true,
               "status": "completed",
               "strategy": "skip",
-              "user_id": "<admin>"
+              "user_id": "<target>"
             }
           ],
           "messages": [
@@ -191,10 +191,10 @@
               },
               {
                 "calendar": [
-                  0
+                  1
                 ],
                 "contact": [
-                  0
+                  1
                 ],
                 "email": 0,
                 "mailbox": "<mailbox-b>",
@@ -349,6 +349,21 @@
       }
     ],
     "notify": [
+      {
+        "channel": "calendar:<mailbox-b>",
+        "payload": {
+          "calendar_id": "<calendar-1>",
+          "event": "event_created",
+          "event_id": "<event-0>"
+        }
+      },
+      {
+        "channel": "contact:<mailbox-b>",
+        "payload": {
+          "contact_id": "<contact-0>",
+          "event": "contact_created"
+        }
+      },
       {
         "channel": "tag:<mailbox-b>",
         "payload": {
