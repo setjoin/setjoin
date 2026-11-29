@@ -44,7 +44,25 @@ fn unavailable(c: &RequestContext, id: String) -> Response<Body> {
     )
 }
 fn object(event: &crate::ics::Event) -> Value {
-    json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees})
+    let mut obj = json!({"uid":event.uid,"title":event.title,"description":event.description,"location":event.location,"start":timestamp(event.start),"end":timestamp(event.end),"isAllDay":event.all_day,"timeZone":event.timezone,"status":event.status,"recurrenceRule":event.rrule,"attendees":event.attendees});
+    if let Some(org_email) = event
+        .migration
+        .get("organizer_email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let org_name = event
+            .migration
+            .get("organizer_name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim_matches('"'))
+            .unwrap_or("");
+        obj["organizer"] = json!({"email": org_email, "name": org_name});
+    }
+    if event.sequence > 0 {
+        obj["sequence"] = json!(event.sequence);
+    }
+    obj
 }
 pub(super) async fn put(
     tx: &TxFactory,
@@ -165,15 +183,6 @@ pub(super) async fn put(
         .and_then(|m| m.values().next())
         .and_then(Value::as_str)
         .and_then(|s| s.parse::<i64>().ok());
-    // Go reads only created, so PUT-update returns a quoted empty ETag. For a
-    // recurring create this value is captured BEFORE reconciliation changes it.
-    let etag = if let Some(created) = created {
-        setjoin_calendar::dav::event_etag(tx, user, created)
-            .await
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
     let master = existing
         .as_ref()
         .and_then(|v| v["id"].as_i64())
@@ -232,6 +241,14 @@ pub(super) async fn put(
             }
         }
     }
+    // Read the stored ETag for both create and update after reconciliation (#302).
+    let etag = if master > 0 {
+        setjoin_calendar::dav::event_etag(tx, user, master)
+            .await
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let mut response = reply(
         if existing.is_some() { 204 } else { 201 },
         String::new(),
@@ -315,22 +332,217 @@ pub(super) async fn delete(
     }
 }
 
-pub(super) async fn mkcalendar(mut r: Request<Body>, c: RequestContext) -> Response<Body> {
-    let id = crate::jmap::reply::request_id(
-        r.headers().get("x-request-id"),
-        crate::jmap::random().unwrap_or([0; 16]),
+fn dav_xml_error(
+    status: u16,
+    precondition: &str,
+    description: &str,
+    c: &RequestContext,
+    id: String,
+) -> Response<Body> {
+    let body = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\n  <c:{precondition}/>\n  <d:responsedescription>{}</d:responsedescription>\n</d:error>",
+        super::xml::escape(description)
     );
-    if let Err(status) = read_body(&mut r, 1 << 20).await {
-        return body_error(status, &r, &c, id);
-    }
-    // Go's LIMIT-before-UNION mailbox query is always a syntax error. It
-    // publishes no calendar, irrespective of the parsed name or target path.
-    let body="<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\n  <c:valid-calendar-object-resource/>\n  <d:responsedescription>no mailbox found</d:responsedescription>\n</d:error>";
     reply(
-        403,
-        body.into(),
+        status,
+        body,
         Some("application/xml; charset=utf-8"),
         c.identity.proto,
         id,
     )
+}
+
+pub(super) async fn mkcalendar(
+    tx: &TxFactory,
+    auth: &setjoin_authz::Authorized,
+    user: &UserPrincipal,
+    mut r: Request<Body>,
+    c: RequestContext,
+) -> Response<Body> {
+    use setjoin_contracts::{
+        authority::{AuthorityKey, ResourceScope},
+        command::CommandEnvelope,
+        ids::{Digest, Generation, MailboxId, OperationId},
+    };
+    use setjoin_pg::ReceiptCommand;
+    use sha2::{Digest as _, Sha256};
+    use setjoin_pg::Type;
+
+    let id = crate::jmap::reply::request_id(
+        r.headers().get("x-request-id"),
+        crate::jmap::random().unwrap_or([0; 16]),
+    );
+    let bytes = match read_body(&mut r, 1 << 20).await {
+        Ok(b) => b,
+        Err(status) => return body_error(status, &r, &c, id),
+    };
+    let (_, parts) = path(&r);
+    // RFC 4791 §5.3.1: calendar collections live directly under /caldav/<name>/,
+    // never nested inside another (or foreign) calendar collection.
+    if parts.len() != 1 {
+        return dav_xml_error(
+            403,
+            "calendar-collection-location-ok",
+            "calendar must be created directly under calendar home",
+            &c,
+            id,
+        );
+    }
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut color = String::from("#3b82f6");
+    let mut timezone = String::from("UTC");
+    if !bytes.is_empty() {
+        let Some(root) = super::xml::parse(&bytes)
+            .ok()
+            .filter(|n| n.name == "mkcalendar" && n.ns == super::xml::CAL)
+        else {
+            return reply(400, String::new(), None, c.identity.proto, id);
+        };
+        if let Some(prop) = root.child("set").and_then(|s| s.child("prop")) {
+            for child in &prop.children {
+                match child.name.as_str() {
+                    "displayname" if !child.text.trim().is_empty() => {
+                        name = child.text.trim().to_owned();
+                    }
+                    "calendar-description" if !child.text.is_empty() => {
+                        description = child.text.clone();
+                    }
+                    "calendar-color" if !child.text.trim().is_empty() => {
+                        color = child.text.trim().to_owned();
+                    }
+                    "calendar-timezone" if !child.text.trim().is_empty() => {
+                        if let Some(tzid) = child
+                            .text
+                            .lines()
+                            .find_map(|l| l.trim().strip_prefix("TZID:"))
+                        {
+                            if !tzid.trim().is_empty() {
+                                timezone = tzid.trim().to_owned();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if name.is_empty() {
+        name = if parts[0].trim().is_empty() {
+            "New Calendar".to_owned()
+        } else {
+            parts[0].trim().to_owned()
+        };
+    }
+    // Resolve the caller's mailbox (primary first, fallback to earliest owned) — fixes
+    // frozen Go's invalid LIMIT-before-UNION SQL (#302).
+    let uid = user.user().get();
+    let mailbox_id = tx
+        .run_user_read_pipelined(
+            user,
+            "SELECT id FROM mailboxes WHERE user_id = $1 ORDER BY is_primary DESC, id ASC LIMIT 1",
+            &[(&uid, Type::INT8)],
+        )
+        .await
+        .ok()
+        .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()));
+    let Some(mb_raw) = mailbox_id else {
+        return dav_xml_error(
+            403,
+            "valid-calendar-object-resource",
+            "no mailbox found",
+            &c,
+            id,
+        );
+    };
+    let Ok(mb_id) = MailboxId::new(mb_raw) else {
+        return dav_xml_error(
+            403,
+            "valid-calendar-object-resource",
+            "no mailbox found",
+            &c,
+            id,
+        );
+    };
+    let client_ip = c.identity.client_ip.to_string();
+    let Ok(mb_principal) = tx.mint_mailbox_from_authorized(auth, mb_id, &client_ip).await else {
+        return dav_xml_error(
+            500,
+            "valid-calendar-object-resource",
+            "failed to create calendar",
+            &c,
+            id,
+        );
+    };
+    let Ok(mutate_cap) = mb_principal.require_mutate() else {
+        return dav_xml_error(
+            403,
+            "valid-calendar-object-resource",
+            "no mailbox found",
+            &c,
+            id,
+        );
+    };
+    let Some(op_bytes) = crate::jmap::random() else {
+        return unavailable(&c, id);
+    };
+    let external = OperationId(op_bytes);
+    let payload_tag = format!("mkcalendar:{mb_raw}:{name}:{color}:{timezone}");
+    let env = CommandEnvelope {
+        operation: external,
+        authority: AuthorityKey {
+            actor: mutate_cap.actor(),
+            scope: ResourceScope::Mailbox(mutate_cap.mailbox()),
+            generation: Generation(1),
+        },
+        binding: setjoin_db::lifecycle::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(payload_tag.as_bytes()).into()),
+        command: (),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let desc_opt: Option<&str> = (!description.is_empty()).then_some(description.as_str());
+    match tx
+        .run_mailbox_write_pipelined(
+            &mutate_cap,
+            &env,
+            deadline,
+            "SELECT caldav_create_calendar($1, $2, $3, $4, $5)",
+            &[
+                (&mb_raw, Type::INT8),
+                (&name, Type::TEXT),
+                (&color, Type::TEXT),
+                (&desc_opt, Type::TEXT),
+                (&timezone, Type::TEXT),
+            ],
+            Some(ReceiptCommand {
+                family: "F17",
+                command: "caldav-mkcalendar",
+            }),
+            |rows| {
+                Ok(rows
+                    .first()
+                    .and_then(|r| r.try_get::<_, i64>(0).ok())
+                    .unwrap_or(0))
+            },
+        )
+        .await
+    {
+        CommandOutcome::Committed(new_id) => {
+            let mut response = reply(201, String::new(), None, c.identity.proto, id);
+            if new_id > 0 {
+                if let Ok(loc) = format!("/caldav/{new_id}/").parse() {
+                    response.headers_mut().insert("location", loc);
+                }
+            }
+            response
+        }
+        CommandOutcome::Unknown { operation } => unknown(operation, &c, id),
+        CommandOutcome::RolledBack(_) => dav_xml_error(
+            500,
+            "valid-calendar-object-resource",
+            "failed to create calendar",
+            &c,
+            id,
+        ),
+    }
 }

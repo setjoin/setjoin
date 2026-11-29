@@ -182,7 +182,7 @@
                 "categories": [],
                 "company": "",
                 "department": null,
-                "display_name": "Graph Contact",
+                "display_name": "Graph contact",
                 "emails": [
                   {
                     "address": "graph@example.test",

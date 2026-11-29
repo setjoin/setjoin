@@ -222,7 +222,7 @@
               "categories": [],
               "company": "",
               "department": null,
-              "display_name": "Provider Contact",
+              "display_name": "Provider contact",
               "emails": [
                 {
                   "address": "person@example.test",
@@ -592,7 +592,7 @@
               "categories": [],
               "company": "",
               "department": null,
-              "display_name": "Provider Contact",
+              "display_name": "Provider contact",
               "emails": [
                 {
                   "address": "person@example.test",

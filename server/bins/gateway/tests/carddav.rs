@@ -894,4 +894,157 @@ mod basic_tests {
         })
         .await
     }
+
+    /// End-to-end DB-backed regression tests for #304 (CardDAV & GAL fixes).
+    #[tokio::test]
+    async fn wave5c_carddav_gal_fixes() -> Result<(), BoxError> {
+        with_fixture(|owner, exec, keys, a, _email| async move {
+            owner
+                .batch_execute(
+                    "UPDATE feature_toggles SET enabled=true WHERE key IN ('feature.carddav','feature.gal_carddav')",
+                )
+                .await?;
+            let book1: i64 = owner
+                .query_one(
+                    "INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES($1,'Book One',true) RETURNING id",
+                    &[&a.mailbox],
+                )
+                .await?
+                .get(0);
+            let book2: i64 = owner
+                .query_one(
+                    "INSERT INTO addressbooks(mailbox_id,name,is_default) VALUES($1,'Book Two',false) RETURNING id",
+                    &[&a.mailbox],
+                )
+                .await?
+                .get(0);
+            let worker_dsn = std::env::var("DB_WORKER_DSN")
+                .or_else(|_| std::env::var("TEST_DB_DSN"))?;
+            let route = CardDavRoute::new(exec, keys, "mailserver".into())
+                .with_worker(common::patient_exec(&worker_dsn, 4)?);
+            let (addr, server) = spawn_gateway(None, route).await?;
+            let bearer = format!("Bearer {}", common::recovery_token(a.user));
+            let call = |method: &'static str, uri: String, body: String, extra: Vec<(&'static str, String)>| {
+                let bearer = bearer.clone();
+                async move {
+                    let mut req = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header("authorization", bearer);
+                    for (k, v) in extra {
+                        req = req.header(k, v);
+                    }
+                    let resp = common::send(addr, req.body(common::full(body))?).await;
+                    let status = resp.status().as_u16();
+                    let text = String::from_utf8(common::body_bytes(resp).await.to_vec())?;
+                    Ok::<_, BoxError>((status, text))
+                }
+            };
+
+            // 1. PUT -> GET round-trip preserves email, phone, url, postal code, supplied FN, and single ROLE/NOTE.
+            let vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:w5c-card-1\r\nFN:Dr. Jane Doe, MD\r\n\
+                N:Doe;Jane;;;\r\nORG:Clinic\r\nTITLE:Doctor\r\nROLE:Surgeon\r\nNOTE:On call\r\n\
+                EMAIL;TYPE=WORK:jane@clinic.test\r\nTEL;TYPE=CELL:+15550123\r\n\
+                URL;TYPE=WORK:https://clinic.test/jane\r\n\
+                ADR;TYPE=WORK:;;100 Med Way;Boston;MA;02115;USA\r\nEND:VCARD\r\n".to_string();
+            let (status, body) = call("PUT", format!("/carddav/{book1}/w5c-card-1.vcf"), vcard, vec![]).await?;
+            assert_eq!(status, 201, "PUT failed: {body}");
+            let (status, got) = call("GET", format!("/carddav/{book1}/w5c-card-1.vcf"), String::new(), vec![]).await?;
+            assert_eq!(status, 200);
+            assert!(got.contains("FN:Dr. Jane Doe\\, MD\r\n"), "FN overwritten: {got}");
+            assert!(got.contains("EMAIL;TYPE=work:jane@clinic.test\r\n") || got.contains("EMAIL;TYPE=WORK:jane@clinic.test\r\n"), "{got}");
+            assert!(got.contains("TEL;TYPE=cell:+15550123\r\n") || got.contains("TEL;TYPE=CELL:+15550123\r\n"), "{got}");
+            assert!(got.contains("URL;TYPE=work:https://clinic.test/jane\r\n") || got.contains("URL;TYPE=WORK:https://clinic.test/jane\r\n"), "{got}");
+            assert!(got.contains("02115"), "postal code lost: {got}");
+            assert_eq!(got.matches("ROLE:Surgeon\r\n").count(), 1, "{got}");
+            assert_eq!(got.matches("NOTE:On call\r\n").count(), 1, "{got}");
+
+            // 2. PROPFIND emits mounted /carddav/ hrefs, <collection/>/<addressbook/>, and valid supported-report-set XML.
+            let pf_body = r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:resourcetype/><d:displayname/><d:current-user-principal/><d:supported-report-set/></d:prop></d:propfind>"#.to_string();
+            let (status, pf_root) = call("PROPFIND", "/carddav/".into(), pf_body.clone(), vec![("depth", "1".into())]).await?;
+            assert_eq!(status, 207);
+            assert!(pf_root.contains("<href>/carddav/</href>"), "{pf_root}");
+            assert!(pf_root.contains(&format!("<href>/carddav/{book1}/</href>")), "{pf_root}");
+            assert!(pf_root.contains(&format!("<href>/carddav/principals/{}/</href>", a.user)), "{pf_root}");
+            assert!(pf_root.contains("<collection></collection>"), "{pf_root}");
+            assert!(pf_root.contains(r#"<addressbook xmlns="urn:ietf:params:xml:ns:carddav"></addressbook>"#), "{pf_root}");
+            assert!(!pf_root.contains("ADDRESSBOOK:"), "unbound prefix leaked: {pf_root}");
+            let (status, pf_book) = call("PROPFIND", format!("/carddav/{book1}/"), pf_body, vec![("depth", "0".into())]).await?;
+            assert_eq!(status, 207);
+            assert!(!pf_book.contains("ADDRESSBOOK:"), "unbound prefix leaked: {pf_book}");
+            assert!(pf_book.contains(r#"<addressbook-query xmlns="urn:ietf:params:xml:ns:carddav"/>"#), "{pf_book}");
+
+            // 3. Advertised principal URL /carddav/principals/{user}/ responds 207 for self and 404 for foreign user.
+            let (status, p_self) = call(
+                "PROPFIND",
+                format!("/carddav/principals/{}/", a.user),
+                r#"<d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:resourcetype/><c:addressbook-home-set/></d:prop></d:propfind>"#.into(),
+                vec![("depth", "0".into())],
+            )
+            .await?;
+            assert_eq!(status, 207, "principal PROPFIND failed: {p_self}");
+            assert!(p_self.contains("<href>/carddav/</href>"), "{p_self}");
+            let (status, _) = call(
+                "PROPFIND",
+                format!("/carddav/principals/{}/", a.user + 999_999),
+                String::new(),
+                vec![("depth", "0".into())],
+            )
+            .await?;
+            assert_eq!(status, 404, "foreign principal must be 404");
+            let (status, _) = call(
+                "REPORT",
+                format!("/carddav/principals/{}/", a.user),
+                r#"<c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/></d:prop></c:addressbook-query>"#.into(),
+                vec![],
+            )
+            .await?;
+            assert_eq!(status, 405, "REPORT on principal URL must return 405");
+
+            // 4. addressbook-multiget accepts mounted /carddav/ hrefs AND enforces href book scoping.
+            let mg_ok = format!(
+                r#"<c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop><d:href>/carddav/{book1}/w5c-card-1.vcf</d:href></c:addressbook-multiget>"#
+            );
+            let (status, mg_body) = call("REPORT", format!("/carddav/{book1}/"), mg_ok, vec![]).await?;
+            assert_eq!(status, 207);
+            assert!(mg_body.contains("jane@clinic.test"), "{mg_body}");
+            // Requesting book2's href against book1 must NOT return book1's contact.
+            let mg_wrong_book = format!(
+                r#"<c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/></d:prop><d:href>/carddav/{book2}/w5c-card-1.vcf</d:href></c:addressbook-multiget>"#
+            );
+            let (status, mg_wrong) = call("REPORT", format!("/carddav/{book1}/"), mg_wrong_book, vec![]).await?;
+            assert_eq!(status, 207);
+            assert!(!mg_wrong.contains("w5c-card-1"), "cross-book href matched: {mg_wrong}");
+
+            // 5. GAL rejects malformed member names (missing 'u' prefix or '.vcf' extension).
+            for bad in [
+                format!("/carddav/gal/{}", a.user),
+                format!("/carddav/gal/u{}", a.user),
+                format!("/carddav/gal/{}.vcf", a.user),
+                "/carddav/gal/u0.vcf".into(),
+                "/carddav/gal/u01.vcf".into(),
+            ] {
+                let (status, _) = call("GET", bad.clone(), String::new(), vec![]).await?;
+                assert_eq!(status, 404, "malformed GAL member {bad} should be 404");
+            }
+            let (status, gal_self) = call("GET", format!("/carddav/gal/u{}.vcf", a.user), String::new(), vec![]).await?;
+            assert_eq!(status, 200, "valid GAL member failed: {gal_self}");
+
+            // 6. GAL sync-collection rejects future sync tokens with 403 valid-sync-token.
+            let sync_future = r#"<d:sync-collection xmlns:d="DAV:"><d:sync-token>999999999999999999-1</d:sync-token><d:sync-level>1</d:sync-level></d:sync-collection>"#.to_string();
+            let (status, sf_body) = call("REPORT", "/carddav/gal/".into(), sync_future, vec![]).await?;
+            assert_eq!(status, 403, "future GAL sync token must be 403: {sf_body}");
+            assert!(sf_body.contains("valid-sync-token"), "{sf_body}");
+
+            server.abort();
+            let _ = server.await;
+            owner
+                .execute("DELETE FROM addressbooks WHERE mailbox_id=$1", &[&a.mailbox])
+                .await?;
+            Ok(())
+        })
+        .await
+    }
 }

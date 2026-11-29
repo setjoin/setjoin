@@ -163,10 +163,10 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 response.headers_mut().insert(
                     "allow",
                     hyper::header::HeaderValue::from_static(
-                        if path(&r).1.first().is_some_and(|p| p == "gal") {
-                            "OPTIONS, GET, PROPFIND, REPORT"
-                        } else {
-                            "OPTIONS, GET, PUT, DELETE, PROPFIND, REPORT"
+                        match path(&r).1.first().map(String::as_str) {
+                            Some("gal") => "OPTIONS, GET, PROPFIND, REPORT",
+                            Some("principals") => "OPTIONS, PROPFIND",
+                            _ => "OPTIONS, GET, PUT, DELETE, PROPFIND, REPORT",
                         },
                     ),
                 );
@@ -177,6 +177,9 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
             }
             let worker_exec = worker.as_ref().unwrap_or(&exec);
             if r.method().as_str() == "REPORT" {
+                if path(&r).1.first().is_some_and(|p| p == "principals") {
+                    return reply(405, String::new(), None, c.identity.proto, id);
+                }
                 return report::handle(&tx, worker_exec, &auth, &user_principal, &mut r, &c, id)
                     .await;
             }
@@ -184,6 +187,9 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 let (_, parts) = path(&r);
                 if parts.first().is_some_and(|p| p == "gal") {
                     return gal::get(&tx, worker_exec, &user_principal, &parts, &c, id).await;
+                }
+                if parts.first().is_some_and(|p| p == "principals") {
+                    return reply(405, String::new(), None, c.identity.proto, id);
                 }
                 if parts.len() != 2 {
                     return reply(404, String::new(), None, c.identity.proto, id);
@@ -236,19 +242,59 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     )
                     .await;
                 }
+                // Principal discovery endpoint (/carddav/principals/{user}/, #304).
+                if parts.first().is_some_and(|p| p == "principals") {
+                    let user_id = auth.context().user_id();
+                    if parts.len() != 2 || parts[1].parse::<i64>().ok() != Some(user_id) {
+                        return reply(404, String::new(), None, c.identity.proto, id);
+                    }
+                    let principal_href = format!("/carddav/principals/{user_id}/");
+                    let email = auth.context().email();
+                    let responses = vec![xml::properties(&principal_href, req.as_deref(), |name| {
+                        Some(Some(match name {
+                            "resourcetype" => xml::node(
+                                name,
+                                vec![xml::text("collection", ""), xml::text("principal", "")],
+                            ),
+                            "displayname" => {
+                                if email.is_empty() {
+                                    return Some(None);
+                                }
+                                xml::text(name, email)
+                            }
+                            "addressbook-home-set" => {
+                                xml::node(name, vec![xml::text("href", "/carddav/")])
+                                    .attr("xmlns", xml::CARD)
+                            }
+                            "principal-URL" | "current-user-principal" => {
+                                xml::node(name, vec![xml::text("href", &principal_href)])
+                            }
+                            _ => return None,
+                        }))
+                    })];
+                    return reply(
+                        207,
+                        xml::multistatus(responses, None),
+                        Some("application/xml; charset=utf-8"),
+                        c.identity.proto,
+                        id,
+                    );
+                }
                 let mut responses = vec![];
                 if parts.is_empty() {
                     let user = auth.context().user_id();
-                    responses.push(xml::properties(&path, req.as_deref(), |name| {
+                    let principal_href = format!("/carddav/principals/{user}/");
+                    responses.push(xml::properties("/carddav/", req.as_deref(), |name| {
                         Some(Some(match name {
-                            "resourcetype" => xml::text(name, ""),
+                            "resourcetype" => xml::node(name, vec![xml::text("collection", "")]),
                             "displayname" => xml::text(name, "Contacts"),
-                            "addressbook-home-set" => xml::node(name, vec![xml::text("href", "/")])
-                                .attr("xmlns", xml::CARD),
-                            "principal-URL" | "current-user-principal" => xml::node(
-                                name,
-                                vec![xml::text("href", format!("/principals/{user}"))],
-                            ),
+                            "addressbook-home-set" => {
+                                xml::node(name, vec![xml::text("href", "/carddav/")])
+                                    .attr("xmlns", xml::CARD)
+                            }
+                            "principal-URL" | "current-user-principal" => {
+                                xml::node(name, vec![xml::text("href", &principal_href)])
+                            }
                             _ => return None,
                         }))
                     }));
@@ -258,7 +304,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                             .unwrap_or_default()
                         {
                             responses.push(book_props(
-                                &format!("/{}/", book.id),
+                                &format!("/carddav/{}/", book.id),
                                 req.as_deref(),
                                 &book.name,
                                 &book.description,
@@ -269,7 +315,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                             .unwrap_or(false)
                         {
                             responses.push(book_props(
-                                "/gal/",
+                                "/carddav/gal/",
                                 req.as_deref(),
                                 "Global Address List",
                                 "Company directory (read-only)",
@@ -285,7 +331,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                     .await
                     {
                         responses.push(book_props(
-                            &path,
+                            &format!("/carddav/{}/", book.id),
                             req.as_deref(),
                             &book.name,
                             &book.description,
@@ -306,7 +352,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                             if let Some(rendered) = rendered {
                                 for (contact, data) in contacts.iter().zip(rendered) {
                                     responses.push(contact_props(
-                                        &format!("/{}/{}.vcf", book.id, contact.row.uid),
+                                        &format!("/carddav/{}/{}.vcf", book.id, contact.row.uid),
                                         req.as_deref(),
                                         contact,
                                         &data,
@@ -324,7 +370,12 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
                 .await
                 {
                     if let Some(data) = crate::contacts_vcard::render(&contact.row) {
-                        responses.push(contact_props(&path, req.as_deref(), &contact, &data));
+                        responses.push(contact_props(
+                            &format!("/carddav{path}"),
+                            req.as_deref(),
+                            &contact,
+                            &data,
+                        ));
                     }
                 }
                 return reply(
@@ -358,7 +409,13 @@ fn path(r: &Request<Body>) -> (String, Vec<String>) {
 fn book_props(href: &str, req: Option<&[&str]>, name: &str, description: &str) -> xml::Element {
     xml::properties(href, req, |prop| {
         Some(Some(match prop {
-            "resourcetype" => xml::text(prop, ""),
+            "resourcetype" => xml::node(
+                prop,
+                vec![
+                    xml::text("collection", ""),
+                    xml::text("addressbook", "").attr("xmlns", xml::CARD),
+                ],
+            ),
             "displayname" => {
                 if name.is_empty() {
                     return Some(None);
@@ -416,6 +473,7 @@ fn contact_props(
 ) -> xml::Element {
     xml::properties(href, req, |name| {
         Some(Some(match name {
+            "resourcetype" => xml::text(name, ""),
             "displayname" => {
                 if contact.row.display_name.is_empty() {
                     return Some(None);

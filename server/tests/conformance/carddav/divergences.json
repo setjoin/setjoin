@@ -3,7 +3,7 @@
     "baseline": "goldens/gal-query-hidden-manager.json",
     "sha256": "8dab28b9ac3c18838b6d07cd2299f60480517415ff6168ab3501fd4e44c6f2c3",
     "expectation": "security/gal-query-hidden-manager.json",
-    "reason": "owner-approved security fix 2026-11-05 (#427/#512: the GAL shows a manager's name only when the manager is visible to the caller)",
+    "reason": "owner-approved security fix 2026-11-05 (#427/#512: the GAL shows a manager's name only when the manager is visible to the caller); post-Go fix 2026-11-28 (#304: mounted /carddav/gal/ hrefs)",
     "issue": "#427",
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
@@ -19,5 +19,465 @@
     "reviewed": true,
     "review": "owner ruling 2026-11-14 (#355a): DAV Basic accepts app passwords only",
     "secure_test": "bins/gateway/tests/carddav.rs::basic_account_password_refused"
+  },
+  {
+    "baseline": "goldens/get-success.json",
+    "sha256": "7134ec48770b129498c0c1b510f98fd194fafde85ce2ea2f4a08242f069913ef",
+    "expectation": "security/get-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: vCard export emits single ROLE and NOTE lines without duplicates)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/get-fold.json",
+    "sha256": "58d8cbdb46bbba16d93a3b7224222a0739339d20753db44ace33682e1d8059f9",
+    "expectation": "security/get-fold.json",
+    "reason": "post-Go fix 2026-11-28 (#304: vCard export emits single ROLE and NOTE lines without duplicates)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-success.json",
+    "sha256": "89c797a00cd821ed7b8eced3ba1eceadc856b6dbac2ca91a17bfd489b7c1f41a",
+    "expectation": "security/propfind-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-invalid-input.json",
+    "sha256": "0f05e930de2d59c26e8b9c759c10a97459f506d4811f211cd97929c1f1421190",
+    "expectation": "security/propfind-invalid-input.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-members.json",
+    "sha256": "fcfe70a7d8a8a93b21a67d332454b4d1270b6aa021ebeb0193667b3b290c1ddf",
+    "expectation": "security/propfind-members.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs, resourcetype markers, valid supported-report-set XML, and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-depth0.json",
+    "sha256": "8ac796f2eac178ae8b5144342568a363c2473e551cf50985f06bc2b356220331",
+    "expectation": "security/propfind-depth0.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-gal-off.json",
+    "sha256": "2b06c2216ed5149b29ab6bae5dc9b2852d2fa8af9bfbb817e4004cb21c714898",
+    "expectation": "security/propfind-gal-off.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-properties.json",
+    "sha256": "c5c4bcae51e00262210a46a2504821d4407c830ae5484458d31b9db31114bd12",
+    "expectation": "security/propfind-properties.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs, resourcetype markers, and valid supported-report-set XML)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-resource.json",
+    "sha256": "92440902d22759f8929a5e35dc49ac92d5dbc65e7667063ce50732cde0bc600d",
+    "expectation": "security/propfind-resource.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PROPFIND emits mounted /carddav/ hrefs, empty resourcetype in 200 OK, and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/query-success.json",
+    "sha256": "d4c6da7e712b1f4b0f9c1f77bce3311cad08b95d48fc91ae85ab53c68e51487d",
+    "expectation": "security/query-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-query emits mounted /carddav/ hrefs and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/query-filter.json",
+    "sha256": "043b220614b20a221d452ad5bb3c5895b3706fb7a40383481334d6a19f80dd61",
+    "expectation": "security/query-filter.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-query emits mounted /carddav/ hrefs and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/multiget-success.json",
+    "sha256": "7c5029178afe471e75c551b1c12eab545677e6228409d7cbb65c4fad0d9d81ab",
+    "expectation": "security/multiget-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-multiget emits mounted /carddav/ hrefs and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/multiget-uid-collision.json",
+    "sha256": "751bc1c16c1a260f2809ae22293ac4c7f21167a3af18d91d5925ab5841f9b320",
+    "expectation": "security/multiget-uid-collision.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV addressbook-multiget enforces href collection match and refuses cross-book UID collision)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/sync-success.json",
+    "sha256": "363a8cebec97abffb560645729e1bcecbc90e5c7054a493b1fe250fe5baa89cc",
+    "expectation": "security/sync-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV sync-collection emits mounted /carddav/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/sync-removed.json",
+    "sha256": "e76cec525801bc1367a3b445847a3a2b35be7c919286bb84611f0147914d3e65",
+    "expectation": "security/sync-removed.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV sync-collection emits mounted /carddav/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/sync-updated.json",
+    "sha256": "df425ab9e90170031beef60489435ddad24bc056be30e98b7e6352ec3442a5ab",
+    "expectation": "security/sync-updated.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV sync-collection emits mounted /carddav/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-success.json",
+    "sha256": "2ae69ba1ac8a4fa05944cbf40c6bb05415b8636fb7db0b8ac2b13cea1a38106b",
+    "expectation": "security/put-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-success-row-effects.json",
+    "sha256": "92457ada4ee089f0fd1b53ebc483c49e392cf4eb3c4699a914e29e7fc671aa7a",
+    "expectation": "security/put-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-photo.json",
+    "sha256": "44d217f4265ae36f1e54377b3c9ad7b8124e24fc86ae64ce8ccda511de866a52",
+    "expectation": "security/put-photo.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-photo-row-effects.json",
+    "sha256": "ea8b192195fcc3881dc05d7a6b1eb09386631cf7deb1d8f2b1a22eb1329e2ab4",
+    "expectation": "security/put-photo-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-repeat.json",
+    "sha256": "5f13a90c9f6c360d64300207b7d06d9ec5678ad177a7ff77d0740ff414784044",
+    "expectation": "security/put-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-repeat-row-effects.json",
+    "sha256": "1ef638e639fdfab525c8e7703c6ead1bd1f1ff2b0babff449c876f2b8bb69060",
+    "expectation": "security/put-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-vcard4.json",
+    "sha256": "07a16a01d1f244f9e9c0ae2aa6235802b07c12d2f78aa22758e3b322d188b3be",
+    "expectation": "security/put-vcard4.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-vcard4-row-effects.json",
+    "sha256": "b4e854bff45c4a29dcf7f9a10ce091e139371a34094fba30df500afcd0fcd8eb",
+    "expectation": "security/put-vcard4-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT stores canonical address code key and preserves supplied FN as display_name)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-success.json",
+    "sha256": "7e5352b536590aeb07cbdbb3c9d807e30531b03a12293ec4a9bb36601bc47ce9",
+    "expectation": "security/put-update-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-success-row-effects.json",
+    "sha256": "7420116ffcd8e61fec06c7e0160718cd81b18f6880ae5cfd5f0b2c8f1345f2cb",
+    "expectation": "security/put-update-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-if-match-good.json",
+    "sha256": "32489f8ba52e95bfff70b1c6a3d3f18e145d4ac4d343f358b7961a7c6f53139a",
+    "expectation": "security/put-update-if-match-good.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-if-match-good-row-effects.json",
+    "sha256": "913007aa51affa20fb07a34f47ae73b6f3f62986b5150c5eef76209ccfd83c24",
+    "expectation": "security/put-update-if-match-good-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-repeat.json",
+    "sha256": "50848ccc7c3c318c39138b174390be0a96b84af6f71fe51692bf12123bb3fa3e",
+    "expectation": "security/put-update-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-update-repeat-row-effects.json",
+    "sha256": "b245501d195ecc1e26a4f9ce379ff5d1cb5ec503187b77b21af88209bc3db3f2",
+    "expectation": "security/put-update-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV PUT update stores canonical address code key)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-propfind-success.json",
+    "sha256": "a57516349591fbd8a41eefa3b020a030d7b6e9cd59bb039960c1abeee5de98a1",
+    "expectation": "security/gal-propfind-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-propfind-depth0.json",
+    "sha256": "5c81e2c9ede4f1cd37985ec6f82ea6f0e6b3df445db4dc922152f0f9746e7b5b",
+    "expectation": "security/gal-propfind-depth0.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-propfind-properties.json",
+    "sha256": "97d009db8c1f85cd84cc1610feb29d3d534978aa145ec309bdd87b1bc4773da2",
+    "expectation": "security/gal-propfind-properties.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs, resourcetype markers, and valid supported-report-set XML)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-propfind-repeat.json",
+    "sha256": "1ac5ece385969d2b3f6ce2f37c246e65ed763e3846a0339266242bb9503a29a0",
+    "expectation": "security/gal-propfind-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL PROPFIND emits mounted /carddav/gal/ hrefs and RFC 4918/6352 resourcetype markers)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-query-success.json",
+    "sha256": "bcca6bad4ddf6325c8b1c88d68477aabd9dc59b9a2946f8391644d0d61c1f125",
+    "expectation": "security/gal-query-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-query-alias-filter.json",
+    "sha256": "a5af9b79f750082604c9c34abaf1774a84c01e6a3eecda1538522225acb855d1",
+    "expectation": "security/gal-query-alias-filter.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-query-guest.json",
+    "sha256": "7774b26cad0bac09189128270afd26fe99056762ab264face65cf089281c950f",
+    "expectation": "security/gal-query-guest.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-query-repeat.json",
+    "sha256": "69700514a003c15ea7991d591c76f72f57293fce936206197486d1be92e9bf0d",
+    "expectation": "security/gal-query-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-query emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-multiget-success.json",
+    "sha256": "440f4c908c27b7e2031204172c5f0bc688ea8b282b472a9bb2ab77b3de95e985",
+    "expectation": "security/gal-multiget-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-multiget emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-multiget-repeat.json",
+    "sha256": "fed58d0b859f3a09805b03e9fd036284c0b1095945ae71c30742cba1a5d8993d",
+    "expectation": "security/gal-multiget-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL addressbook-multiget emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-sync-success.json",
+    "sha256": "cff187f1f859e032a505d8629f74aefdbff80b6c099faed9e807cd037c830c84",
+    "expectation": "security/gal-sync-success.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-sync-cross-tenant.json",
+    "sha256": "094e7c3844a8c3a4b349079e77492b8cc8fd2fee28d45ffc68bb79e43adb6a5c",
+    "expectation": "security/gal-sync-cross-tenant.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-sync-removed.json",
+    "sha256": "812a923e6d45a9fecde77d4a7d1400eb2e4ca786471c72c3105642fbc396e8b8",
+    "expectation": "security/gal-sync-removed.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-sync-repeat.json",
+    "sha256": "704424e804d477dda24859b2653486ae7a938faa3d06c2681eb5ff2dd0bf7d48",
+    "expectation": "security/gal-sync-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection emits mounted /carddav/gal/ hrefs)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/gal-sync-future.json",
+    "sha256": "058ff058e24f791658a2fd4a6daae49e85705ea358272455dfbdd2d301166267",
+    "expectation": "security/gal-sync-future.json",
+    "reason": "post-Go fix 2026-11-28 (#304: GAL sync-collection rejects future sync tokens with 403 valid-sync-token instead of 207)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vdirsyncer-sessions.json",
+    "sha256": "488cecd2d80389684dc439a64dad4eaaa0689a745351b218ab6f6d39b1f38e22",
+    "expectation": "security/vdirsyncer-sessions.json",
+    "reason": "post-Go fix 2026-11-28 (#304: CardDAV emits mounted /carddav/ hrefs, RFC 4918/6352 resourcetype markers, canonical address code key, preserved FN, and single ROLE/NOTE)",
+    "issue": "#304",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
   }
 ]

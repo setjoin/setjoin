@@ -1,0 +1,362 @@
+[
+  {
+    "baseline": "goldens/csv-export-success.json",
+    "sha256": "9e8244039fa7439c78764f1b92cd9fe2206d15ac399013db43a2a31a8a9fa8d4",
+    "expectation": "security/csv-export-success.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV export reads both canonical address and legacy value email JSONB keys for parity with vCard export)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-export-contact.json",
+    "sha256": "a9b21c4ad96321bd1fc32c7966f5d9e0f777472823b514784ff506a5b409c707",
+    "expectation": "security/vcf-export-contact.json",
+    "reason": "post-Go fix 2026-11-28 (#210: vCard export reads canonical address/number/url JSONB keys and emits single ROLE/NOTE lines)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-export-long-line.json",
+    "sha256": "33588e7870f2b025b9e74f7aa2639ca6d6a5058dee0b305b495035e9b5db2549",
+    "expectation": "security/vcf-export-long-line.json",
+    "reason": "post-Go fix 2026-11-28 (#210: vCard export reads canonical address/number/url JSONB keys and emits single ROLE/NOTE lines)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-export-success.json",
+    "sha256": "0e2a4853c3dae5820cc8b05b41786c63ab15d694e921dbb423b9942777a0dbed",
+    "expectation": "security/vcf-export-success.json",
+    "reason": "post-Go fix 2026-11-28 (#210: vCard export reads canonical address/number/url JSONB keys and emits single ROLE/NOTE lines)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-mapping.json",
+    "sha256": "04b2c551d1828ddb9941de40c9d7e08d927b3f038f46758f13d03e29ca70bdc3",
+    "expectation": "security/csv-import-mapping.json",
+    "reason": "post-Go fix 2026-11-28 (#210: partial CSV column mapping leaves omitted fields unmapped (-1) instead of column 0, and tenant-scoped import writes ContactCard rows to jmap_changes_journal)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-mapping-row-effects.json",
+    "sha256": "f187f4108ccf70f291e5cfafff20e7ff73ee7dd58c18e69cc58fbc0f6f377d71",
+    "expectation": "security/csv-import-mapping-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: partial CSV column mapping leaves omitted fields unmapped (-1) instead of column 0, and tenant-scoped import writes ContactCard rows to jmap_changes_journal)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-blank-email.json",
+    "sha256": "1b29ec382605e292c320f14ac8436ded4f44a82ea338e9f1538ac6de8968169f",
+    "expectation": "security/csv-import-blank-email.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-blank-email-row-effects.json",
+    "sha256": "dba5c2303d1986f2abfbfb1dcbc26c9c25669c75ab26eef020270f009c66be3e",
+    "expectation": "security/csv-import-blank-email-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-no-email-column.json",
+    "sha256": "8bd1b17e9135b5178395e7fe40d31c2b432a566a7d4f30e37587dc93cabd6b8a",
+    "expectation": "security/csv-import-no-email-column.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-no-email-column-row-effects.json",
+    "sha256": "541eb683f934cd16f14c59f2a1c74a1c63acb579616d927a73d08ecc38d42c82",
+    "expectation": "security/csv-import-no-email-column-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-overwrite.json",
+    "sha256": "ac1b24a13efb7c232573b1b3f10d3c5c2d86731d7eb6e83b2b6e473ad74770df",
+    "expectation": "security/csv-import-overwrite.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-overwrite-row-effects.json",
+    "sha256": "a16debd9fd4ac661f43d44e98e68af2b2d68a5811d3d4ac890704df1d5444ed7",
+    "expectation": "security/csv-import-overwrite-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-query-wins.json",
+    "sha256": "c5f23ad3393ea369ce7beada61ce803eb1279e568cd9691411510349b91075ed",
+    "expectation": "security/csv-import-query-wins.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-query-wins-row-effects.json",
+    "sha256": "105b4ae02b6f0427d3d5ea34dc50875f36e147fd82362731b56faf84c89e2540",
+    "expectation": "security/csv-import-query-wins-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-repeat.json",
+    "sha256": "7d6fb3fcad0b0be68ed8cc8d8a08f5d4ca6ecc5a43dc213d228b8f3b5b579730",
+    "expectation": "security/csv-import-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-repeat-row-effects.json",
+    "sha256": "c82dddad51bbaa12ecc856cab9316aa1d67ce1f1393f58cc6c03f035c8b271e4",
+    "expectation": "security/csv-import-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-setjoin-dialect.json",
+    "sha256": "d198fea3959f51ab15b7ae10d8d88cf3089c9f26159257456e5ff9d6f7f2ee81",
+    "expectation": "security/csv-import-setjoin-dialect.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-setjoin-dialect-row-effects.json",
+    "sha256": "5fd4ca6107e4ec9eadfeaf91076f8a38fbce50346535c0aaed159bd1903cc793",
+    "expectation": "security/csv-import-setjoin-dialect-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-skip.json",
+    "sha256": "208672dbd25df60a04a0cd14726d77bec1d17c727cee8f89c78362761997c854",
+    "expectation": "security/csv-import-skip.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-skip-row-effects.json",
+    "sha256": "51e907825f45767aeb2999f0d862ad1ab743a8c70e607665b0ceb45a694256aa",
+    "expectation": "security/csv-import-skip-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-success.json",
+    "sha256": "aad975f5f85e0997268f7635602806dc28672dd1bde3b0c995e9370326608fe9",
+    "expectation": "security/csv-import-success.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/csv-import-success-row-effects.json",
+    "sha256": "eeec54719407626c9e50e8ddd994bc2ce4d7dca39d616b3188596e9636a9d120",
+    "expectation": "security/csv-import-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-dates.json",
+    "sha256": "a98414a96a13be73f5962b94f6a7b5a2bdaa6b61cebe2ea26f975b05d55e5c01",
+    "expectation": "security/vcf-import-dates.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-dates-row-effects.json",
+    "sha256": "5a68bac3ec3eade831c570118655c93603504b86fd665208b36ad3c564dd8570",
+    "expectation": "security/vcf-import-dates-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-missing-uid.json",
+    "sha256": "a6908b3401319eb3be2158e2dbeb614aefd552583ac0cd3d251b88ce844e7f5d",
+    "expectation": "security/vcf-import-missing-uid.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-missing-uid-row-effects.json",
+    "sha256": "93a1dc39bcdfa1ff11efebed9b05f1af0a83d8da1795a5814ee7dc912384d95b",
+    "expectation": "security/vcf-import-missing-uid-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-overwrite.json",
+    "sha256": "0511071c5a112686cb22d38e36bbda33de69060a2d5d0c206638f9128f0f401e",
+    "expectation": "security/vcf-import-overwrite.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-overwrite-row-effects.json",
+    "sha256": "0344a0394c3867e8df6752c9c00eb73533a194885f11326501273e9d7f87696f",
+    "expectation": "security/vcf-import-overwrite-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-rename.json",
+    "sha256": "e58fb608ad7a751986f1ce6d4e0aab6cc4dcb59b928d4e92ca86c8bcd4d97fde",
+    "expectation": "security/vcf-import-rename.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-rename-row-effects.json",
+    "sha256": "5fdd25589f5e78e46d3d18382c8552d4e9777cce3d9dc0da58ca3b9631723677",
+    "expectation": "security/vcf-import-rename-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-repeat.json",
+    "sha256": "0667e772278f3ec9b5e6615f38251830991beef82efc7a4caff6d681963c3892",
+    "expectation": "security/vcf-import-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-repeat-row-effects.json",
+    "sha256": "85bb333b1a10d747fd575693b3aaaeda1c0223743150ffcf4b9701f0d7307738",
+    "expectation": "security/vcf-import-repeat-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-skip.json",
+    "sha256": "ea994e8988476d3f977978c532e17b8103cb8b9ccb1e0b02d79ad831618f1798",
+    "expectation": "security/vcf-import-skip.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-skip-row-effects.json",
+    "sha256": "7784ed73eca1ac2048cbbe9836fff3256466e44b59f8f1b03c3cadb06274aede",
+    "expectation": "security/vcf-import-skip-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-success.json",
+    "sha256": "cf066232ae758292b1d06ccb3f413ef2b70d225a775f3a7452c2d443db3b9c87",
+    "expectation": "security/vcf-import-success.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/vcf-import-success-row-effects.json",
+    "sha256": "c102d1d2ff336078c34fd975184ca22fa9903a82e2f1e7ebb6725d47cfbea413",
+    "expectation": "security/vcf-import-success-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#210: CSV/vCard import runs under mailbox tenant context so trg_journal_contact records ContactCard rows in jmap_changes_journal under FORCE RLS)",
+    "issue": "#210",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  }
+]

@@ -32,7 +32,7 @@ pub(super) fn sync_response(changes: &Value, book: i64) -> String {
     let mut responses = vec![];
     for row in changes["changed"].as_array().into_iter().flatten() {
         responses.push(crate::caldav::xml::response(
-            &format!("/{book}/{}.vcf", row["uid"].as_str().unwrap_or("")),
+            &format!("/carddav/{book}/{}.vcf", row["uid"].as_str().unwrap_or("")),
             vec![xml::text(
                 "getetag",
                 format!("\"{}\"", row["etag"].as_str().unwrap_or("")),
@@ -47,7 +47,7 @@ pub(super) fn sync_response(changes: &Value, book: i64) -> String {
             vec![
                 xml::text(
                     "href",
-                    format!("/{book}/{}.vcf", uid.as_str().unwrap_or("")),
+                    format!("/carddav/{book}/{}.vcf", uid.as_str().unwrap_or("")),
                 ),
                 xml::text("status", "HTTP/1.1 404 Not Found"),
             ],
@@ -59,6 +59,29 @@ pub(super) fn sync_response(changes: &Value, book: i64) -> String {
         .parse::<i64>()
         .unwrap_or(0);
     xml::multistatus(responses, Some(&format!("{TOKEN}{seq}")))
+}
+
+/// Parse a CardDAV contact href (mounted `/carddav/{book}/{uid}.vcf` or unmounted
+/// `/{book}/{uid}.vcf`) into `(addressbook_id, uid)` (#304).
+fn parse_contact_href(raw: &str) -> Option<(i64, String)> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("/carddav/")
+        .or_else(|| trimmed.strip_prefix("carddav/"))
+        .unwrap_or(trimmed)
+        .trim_matches('/');
+    let mut parts = stripped.split('/');
+    let book_str = parts.next()?;
+    let file_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let book_id = book_str.parse::<i64>().ok()?;
+    let uid = file_str.strip_suffix(".vcf").unwrap_or(file_str);
+    if book_id <= 0 || uid.is_empty() {
+        return None;
+    }
+    Some((book_id, uid.to_owned()))
 }
 pub(super) async fn handle(
     tx: &TxFactory,
@@ -159,22 +182,28 @@ pub(super) async fn handle(
         let mut keys = std::collections::HashSet::new();
         let mut uids = vec![];
         for href in root.children.iter().filter(|p| p.name == "href") {
-            let parts = href.text.trim_matches('/').split('/').collect::<Vec<_>>();
-            if parts.len() != 2 {
+            let Some((href_book, uid)) = parse_contact_href(&href.text) else {
+                continue;
+            };
+            if book > 0 && href_book != book {
                 continue;
             }
-            let book = parts[0].parse::<i64>().unwrap_or(0);
-            let uid = parts[1].strip_suffix(".vcf").unwrap_or(parts[1]);
-            if keys.insert((book, uid.to_owned())) {
-                uids.push(uid.to_owned());
+            if keys.insert((href_book, uid.clone())) {
+                uids.push(uid);
             }
         }
         if uids.is_empty() {
             vec![]
         } else {
+            // Filter strictly by the requested (href_book, uid) pair (#304).
             setjoin_calendar::carddav::contacts_by_uids(tx, user, &uids)
                 .await
                 .unwrap_or_default()
+                .into_iter()
+                .filter(|c| {
+                    keys.contains(&(c.book, c.row.uid.clone())) && (book <= 0 || c.book == book)
+                })
+                .collect()
         }
     } else {
         if book > 0
@@ -212,7 +241,7 @@ pub(super) async fn handle(
         for (contact, data) in contacts.iter().zip(rendered) {
             if let Some(data) = data {
                 responses.push(contact_props(
-                    &format!("/{}/{}.vcf", contact.book, contact.row.uid),
+                    &format!("/carddav/{}/{}.vcf", contact.book, contact.row.uid),
                     req.as_deref(),
                     contact,
                     &data,
@@ -227,4 +256,23 @@ pub(super) async fn handle(
         c.identity.proto,
         id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_contact_href;
+
+    #[test]
+    fn parses_mounted_and_unmounted_contact_hrefs() {
+        assert_eq!(
+            parse_contact_href("/carddav/99/c1.vcf"),
+            Some((99, "c1".to_owned()))
+        );
+        assert_eq!(
+            parse_contact_href("/99/c1.vcf"),
+            Some((99, "c1".to_owned()))
+        );
+        assert_eq!(parse_contact_href("/carddav/0/c1.vcf"), None);
+        assert_eq!(parse_contact_href("/carddav/bad/c1.vcf"), None);
+    }
 }

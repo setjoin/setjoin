@@ -153,7 +153,7 @@ BEGIN
       INSERT INTO calendar_events (
         calendar_id, uid, title, description, location, color,
         start_at, end_at, all_day, timezone, status, transp, classification,
-        valarm, rrule, organizer_email, organizer_name, etag, jmap_state
+        valarm, rrule, organizer_email, organizer_name, sequence, etag, jmap_state
       ) VALUES (
         v_calendar_id,
         COALESCE(v_obj->>'uid', gen_random_uuid()::TEXT),
@@ -175,10 +175,13 @@ BEGIN
         -- trigger has passed. Stored verbatim as jsonb (NULL when absent).
         v_obj->'valarm',
         v_obj->>'recurrenceRule',
-        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegated_from ELSE NULL END,
+        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegated_from
+             ELSE NULLIF(v_obj->'organizer'->>'email', '') END,
         -- organizer_name from the address-aware-resolved delegator (set above),
         -- not a second users.email-only lookup that would miss an alias/UPN.
-        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegator_name ELSE NULL END,
+        CASE WHEN v_delegated_from IS NOT NULL AND v_delegated_from != '' THEN v_delegator_name
+             ELSE NULLIF(v_obj->'organizer'->>'name', '') END,
+        COALESCE((v_obj->>'sequence')::INT, 0),
         generate_etag(),
         -- Per-row jmap_state must be monotonic within the mailbox: a literal 1 does
         -- not advance MAX(calendar_events.jmap_state) once the mailbox holds events
@@ -341,6 +344,40 @@ CREATE OR REPLACE FUNCTION jmap_calendar_changes(
 ) RETURNS JSONB AS $$
   SELECT jmap_entity_changes(p_mailbox_id, 'Calendar', p_since_state, NULL);
 $$ LANGUAGE sql;
+
+-- caldav_create_calendar: create a calendar owned by p_mailbox_id atomically
+-- with state bump + push (MKCALENDAR, #302).
+CREATE OR REPLACE FUNCTION caldav_create_calendar(
+  p_mailbox_id  BIGINT,
+  p_name        TEXT,
+  p_color       TEXT DEFAULT '#3b82f6',
+  p_description TEXT DEFAULT NULL,
+  p_timezone    TEXT DEFAULT 'UTC'
+) RETURNS BIGINT AS $$
+DECLARE
+  v_id BIGINT;
+BEGIN
+  PERFORM 1 FROM mailboxes WHERE id = p_mailbox_id FOR KEY SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Mailbox % not found', p_mailbox_id
+      USING ERRCODE = 'BZ001';
+  END IF;
+
+  INSERT INTO calendars (mailbox_id, name, color, description, timezone)
+  VALUES (
+    p_mailbox_id,
+    COALESCE(NULLIF(TRIM(p_name), ''), 'New Calendar'),
+    COALESCE(NULLIF(TRIM(p_color), ''), '#3b82f6'),
+    NULLIF(p_description, ''),
+    COALESCE(NULLIF(TRIM(p_timezone), ''), 'UTC')
+  )
+  RETURNING id INTO v_id;
+
+  PERFORM notify_calendar_state(p_mailbox_id, NULL, v_id, 'calendar_created');
+
+  RETURN v_id;
+END;
+$$ LANGUAGE plpgsql;
 
 -- jmap_calendar_set_update: update calendar properties.
 CREATE OR REPLACE FUNCTION jmap_calendar_set_update(
@@ -675,6 +712,11 @@ BEGIN
               THEN false ELSE ce.is_meeting END,
             meeting_url = CASE WHEN v_patch ? 'isMeeting' AND NOT (v_patch->>'isMeeting')::bool
               THEN NULL ELSE ce.meeting_url END,
+            organizer_email = CASE WHEN v_patch ? 'organizer'
+              THEN NULLIF(v_patch->'organizer'->>'email', '') ELSE ce.organizer_email END,
+            organizer_name = CASE WHEN v_patch ? 'organizer'
+              THEN NULLIF(v_patch->'organizer'->>'name', '') ELSE ce.organizer_name END,
+            sequence = COALESCE((v_patch->>'sequence')::INT, ce.sequence),
             updated_at = now(),
             jmap_state = ce.jmap_state + 1,
             etag = generate_etag()

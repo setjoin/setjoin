@@ -19,5 +19,185 @@
     "reviewed": true,
     "review": "owner ruling 2026-11-14 (#355a): DAV Basic accepts app passwords only",
     "secure_test": "bins/gateway/tests/caldav.rs::basic_account_password_refused"
+  },
+  {
+    "baseline": "goldens/get-timezone.json",
+    "sha256": "50f4879989cb9dc42063cc1b2778a4b6c40255a71203f8cbe51fffc43583db05",
+    "expectation": "security/get-timezone.json",
+    "reason": "post-Go fix 2026-11-28 (#302: TZID-qualified DTSTART/DTEND convert UTC instants to the event timezone wall clock)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/get-todo.json",
+    "sha256": "2213631e95e70b410cae4ec25fcefce944f0a3cc2ffa8df1c5f259f28084aad5",
+    "expectation": "security/get-todo.json",
+    "reason": "post-Go fix 2026-11-28 (#302: VTODO GET projection includes DUE, PRIORITY, PERCENT-COMPLETE, and COMPLETED fields)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-properties.json",
+    "sha256": "8565c1753c24df6f076b6ca655e29107d44f11e99ddcf230a73a668473632426",
+    "expectation": "security/propfind-properties.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PROPFIND emits RFC 4918/4791 resourcetype markers and well-formed supported-report-set XML)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-success.json",
+    "sha256": "9298d63c053741d5ab656eb915128dcbe1ffa530cab1d8ceb3a95100e2917948",
+    "expectation": "security/propfind-success.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PROPFIND emits RFC 4918/4791 resourcetype markers (<collection/> and <calendar/>))",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-event.json",
+    "sha256": "e725489a4b688959855d60e9323f4bff9fed040c1841b693ff01e3e2fc3f63f8",
+    "expectation": "security/propfind-event.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PROPFIND on event resource returns empty <resourcetype/> in 200 OK instead of 404)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-invalid-input.json",
+    "sha256": "3e642e8f625ae7aeb8fa163b7bbe7b6f87de1ac30da92bd68f46ea9672167a06",
+    "expectation": "security/propfind-invalid-input.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PROPFIND emits RFC 4918/4791 resourcetype markers (<collection/> and <calendar/>))",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/propfind-members.json",
+    "sha256": "befe7c1d19c7a9a7e78333e4212c3f4df8d3852f7ed41c43905dd724266cbabb",
+    "expectation": "security/propfind-members.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PROPFIND emits RFC 4918/4791 resourcetype markers for calendar and member events)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-recurrence-recurrence-parameters.json",
+    "sha256": "9929ab22adee8e527483fdff0ad4320dd40c53393f20ae0e50c39fc9a63cf0b5",
+    "expectation": "security/put-recurrence-recurrence-parameters.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT returns the stored post-reconcile ETag)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-recurrence-recurring.json",
+    "sha256": "68a1f9841f35858292aa4eac1f3b55e595ed1fbafa2cbcd73c730d882d259c36",
+    "expectation": "security/put-recurrence-recurring.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT returns the stored post-reconcile ETag)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-create-repeat.json",
+    "sha256": "a95d2b2a839bb02c78df4eda2b311f3975df25402939a1d3af642f7343048265",
+    "expectation": "security/put-create-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/put-create-update.json",
+    "sha256": "7595812f4257a6c66d968bf425ce59cd6babae17ccac1d0822d48d5ad7084a48",
+    "expectation": "security/put-create-update.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/python-client-sessions.json",
+    "sha256": "5ed9829823b25ba820e5a0225af5ea4ea266f8de573b1f1f5a2c3ae20cfe43c8",
+    "expectation": "security/python-client-sessions.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV PUT update returns the non-empty stored ETag instead of empty string)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/freebusy-success.json",
+    "sha256": "3ae077588d9842ad030af2eebf55a2a7273bfdab751037369c725b330e431963",
+    "expectation": "security/freebusy-success.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV free-busy-query disambiguates u.email and returns VFREEBUSY response)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/multiget-success.json",
+    "sha256": "dee47d4cf0d9cef396fb52bc211eb5631f9c5303153c6712fd141c8a69e3100f",
+    "expectation": "security/multiget-success.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV calendar-multiget returns 207 Multi-Status with requested calendar data instead of 400)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/multiget-cross-tenant.json",
+    "sha256": "654b27cc7aed44ae95afc81b5cb5f186073cf5398950ef054f5abcd759fad7bd",
+    "expectation": "security/multiget-cross-tenant.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV calendar-multiget returns 404 on foreign calendar instead of 400)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/mkcalendar-success.json",
+    "sha256": "f225136654808e3a001315b8aa010dd38bbad51ceea6098645d687c8adab6878",
+    "expectation": "security/mkcalendar-success.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV MKCALENDAR creates the calendar via caldav_create_calendar and returns 201 Created)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/mkcalendar-cross-tenant.json",
+    "sha256": "ba2f4d42fd5430f944846f4bc7622f14a57fd22ff61ee6624779862e3459f745",
+    "expectation": "security/mkcalendar-cross-tenant.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV MKCALENDAR rejects nested/foreign path with 403 calendar-collection-location-ok)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
+  },
+  {
+    "baseline": "goldens/mkcalendar-invalid-input.json",
+    "sha256": "f51943d409b24c039f6513d3e262b2572d57522f3277b632f928633702d4f22a",
+    "expectation": "security/mkcalendar-invalid-input.json",
+    "reason": "post-Go fix 2026-11-28 (#302: CalDAV MKCALENDAR rejects malformed XML body with 400 Bad Request instead of 403)",
+    "issue": "#302",
+    "reviewer": "post-Go Wave 5C 2026-11-28",
+    "reviewed": true,
+    "review": "post-Go fix 2026-11-28"
   }
 ]

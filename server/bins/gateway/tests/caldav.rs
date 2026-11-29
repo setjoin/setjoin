@@ -1102,4 +1102,166 @@ mod basic_tests {
         })
         .await
     }
+
+    /// End-to-end DB-backed regression tests for #302 (CalDAV fixes).
+    #[tokio::test]
+    async fn wave5c_caldav_fixes() -> Result<(), BoxError> {
+        with_fixture(|owner, exec, keys, a, email| async move {
+            let route = CalDavRoute::new(exec, keys, "mailserver".into()).await;
+            let (addr, server) = spawn_gateway(None, route).await?;
+            let bearer = format!("Bearer {}", common::recovery_token(a.user));
+            let call = |method: &'static str, uri: String, body: String, extra: Vec<(&'static str, String)>| {
+                let bearer = bearer.clone();
+                async move {
+                    let mut req = Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("host", "mail.test")
+                        .header("origin", "http://mail.test")
+                        .header("authorization", bearer);
+                    for (k, v) in extra {
+                        req = req.header(k, v);
+                    }
+                    let resp = common::send(addr, req.body(common::full(body))?).await;
+                    let status = resp.status().as_u16();
+                    let headers = resp.headers().clone();
+                    let text = String::from_utf8(common::body_bytes(resp).await.to_vec())?;
+                    Ok::<_, BoxError>((status, headers, text))
+                }
+            };
+
+            // 1. MKCALENDAR succeeds (201 Created + Location) instead of 403.
+            let mk_body = r#"<c:mkcalendar xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:d="DAV:"><d:set><d:prop><d:displayname>Wave5C Cal</d:displayname></d:prop></d:set></c:mkcalendar>"#.to_string();
+            let (status, headers, body) = call("MKCALENDAR", "/caldav/w5c-new/".into(), mk_body, vec![]).await?;
+            assert_eq!(status, 201, "MKCALENDAR failed: {body}");
+            let loc = headers
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or("missing Location header")?
+                .to_owned();
+            let cal_id: i64 = loc
+                .trim_start_matches("/caldav/")
+                .trim_end_matches('/')
+                .parse()?;
+
+            // 2. PROPFIND root & calendar emit <collection/> and <calendar/> resourcetype markers.
+            let (status, _, pf_root) = call(
+                "PROPFIND",
+                "/caldav/".into(),
+                r#"<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/></d:prop></d:propfind>"#.into(),
+                vec![("depth", "1".into())],
+            )
+            .await?;
+            assert_eq!(status, 207);
+            assert!(pf_root.contains("<collection></collection>"), "{pf_root}");
+            assert!(
+                pf_root.contains(r#"<calendar xmlns="urn:ietf:params:xml:ns:caldav"></calendar>"#),
+                "{pf_root}"
+            );
+
+            // 3. PUT event with America/New_York TZID, ORGANIZER, ATTENDEE, SEQUENCE:3.
+            let ics_create = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                UID:w5c-evt-1\r\nSEQUENCE:3\r\nSUMMARY:NY Standup\r\n\
+                DTSTART;TZID=America/New_York:20260715T100000\r\n\
+                DTEND;TZID=America/New_York:20260715T110000\r\n\
+                ORGANIZER;CN=Lead:mailto:lead@w5c.test\r\n\
+                ATTENDEE;CN=Alice;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:alice@w5c.test\r\n\
+                END:VEVENT\r\nEND:VCALENDAR\r\n".to_string();
+            let (status, headers1, body) = call(
+                "PUT",
+                format!("/caldav/{cal_id}/w5c-evt-1.ics"),
+                ics_create.clone(),
+                vec![("content-type", "text/calendar".into())],
+            )
+            .await?;
+            assert_eq!(status, 201, "PUT create failed: {body}");
+            let etag1 = headers1
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            assert!(!etag1.is_empty() && etag1 != "\"\"", "create ETag empty: {etag1}");
+
+            // 4. PUT update returns a non-empty ETag.
+            let ics_update = ics_create.replace("NY Standup", "NY Standup Updated");
+            let (status, headers2, body) = call(
+                "PUT",
+                format!("/caldav/{cal_id}/w5c-evt-1.ics"),
+                ics_update,
+                vec![("content-type", "text/calendar".into())],
+            )
+            .await?;
+            assert_eq!(status, 204, "PUT update failed: {body}");
+            let etag2 = headers2
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            assert!(!etag2.is_empty() && etag2 != "\"\"", "update ETag empty: {etag2}");
+
+            // 5. GET returns organizer, attendees, SEQUENCE, local-converted TZ wall clock, and DST VTIMEZONE.
+            let (status, _, got_ics) = call("GET", format!("/caldav/{cal_id}/w5c-evt-1.ics"), String::new(), vec![]).await?;
+            assert_eq!(status, 200);
+            let unfolded = got_ics.replace("\r\n ", "");
+            assert!(unfolded.contains("BEGIN:VTIMEZONE\r\n"), "{got_ics}");
+            assert!(unfolded.contains("BEGIN:STANDARD\r\n"), "{got_ics}");
+            assert!(unfolded.contains("BEGIN:DAYLIGHT\r\n"), "{got_ics}");
+            assert!(unfolded.contains("DTSTART;TZID=America/New_York:20260715T100000\r\n"), "{got_ics}");
+            assert!(unfolded.contains("DTEND;TZID=America/New_York:20260715T110000\r\n"), "{got_ics}");
+            assert!(unfolded.contains("SEQUENCE:3\r\n"), "{got_ics}");
+            assert!(unfolded.contains("ORGANIZER;CN=Lead:mailto:lead@w5c.test\r\n"), "{got_ics}");
+            assert!(unfolded.contains("ATTENDEE;CN=Alice;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE:mailto:alice@w5c.test\r\n"), "{got_ics}");
+
+            // 6. VTODO GET returns DUE, PRIORITY, PERCENT-COMPLETE, COMPLETED.
+            owner.execute(
+                "INSERT INTO calendar_events(calendar_id,uid,component_type,title,start_at,end_at,due_at,completed_at,priority,percent_complete,status,etag) \
+                 VALUES($1,'w5c-todo-1','VTODO','Finish docs','2026-07-15T14:00:00Z','2026-07-15T15:00:00Z','2026-07-16T18:00:00Z','2026-07-16T17:00:00Z',1,100,'completed','todo-etag')",
+                &[&cal_id],
+            ).await?;
+            let (status, _, todo_ics) = call("GET", format!("/caldav/{cal_id}/w5c-todo-1.ics"), String::new(), vec![]).await?;
+            assert_eq!(status, 200);
+            assert!(todo_ics.contains("DUE:20260716T180000Z\r\n"), "{todo_ics}");
+            assert!(todo_ics.contains("COMPLETED:20260716T170000Z\r\n"), "{todo_ics}");
+            assert!(todo_ics.contains("PRIORITY:1\r\n"), "{todo_ics}");
+            assert!(todo_ics.contains("PERCENT-COMPLETE:100\r\n"), "{todo_ics}");
+
+            // 7. calendar-multiget works on both calendar path and root /caldav/.
+            let mg_body = format!(
+                r#"<c:calendar-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><d:href>/caldav/{cal_id}/w5c-evt-1.ics</d:href></c:calendar-multiget>"#
+            );
+            let (status, _, mg_cal) = call("REPORT", format!("/caldav/{cal_id}/"), mg_body.clone(), vec![]).await?;
+            assert_eq!(status, 207, "calendar multiget failed: {mg_cal}");
+            assert!(mg_cal.contains("NY Standup Updated"), "{mg_cal}");
+            let (status, _, mg_root) = call("REPORT", "/caldav/".into(), mg_body, vec![]).await?;
+            assert_eq!(status, 207, "root calendar multiget failed: {mg_root}");
+            assert!(mg_root.contains("NY Standup Updated"), "{mg_root}");
+
+            // 8. Nested comp-filter time-range filters events accurately.
+            let q_miss = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="20260801T000000Z" end="20260802T000000Z"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#.to_string();
+            let (status, _, q_miss_body) = call("REPORT", format!("/caldav/{cal_id}/"), q_miss, vec![]).await?;
+            assert_eq!(status, 207);
+            assert!(!q_miss_body.contains("w5c-evt-1"), "out-of-range event leaked: {q_miss_body}");
+            let q_hit = r#"<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="20260715T000000Z" end="20260716T000000Z"/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>"#.to_string();
+            let (status, _, q_hit_body) = call("REPORT", format!("/caldav/{cal_id}/"), q_hit, vec![]).await?;
+            assert_eq!(status, 207);
+            assert!(q_hit_body.contains("w5c-evt-1"), "in-range event missing: {q_hit_body}");
+            assert!(!q_hit_body.contains("w5c-todo-1"), "VTODO leaked into VEVENT filter: {q_hit_body}");
+
+            // 9. free-busy-query returns mailto:<email> and VFREEBUSY interval.
+            let fb_body = r#"<c:free-busy-query xmlns:c="urn:ietf:params:xml:ns:caldav"><c:time-range start="20260715T000000Z" end="20260716T000000Z"/></c:free-busy-query>"#.to_string();
+            let (status, _, fb_resp) = call("REPORT", format!("/caldav/{cal_id}/"), fb_body, vec![]).await?;
+            assert_eq!(status, 207, "free-busy-query failed: {fb_resp}");
+            assert!(fb_resp.contains(&format!("mailto:{email}")), "{fb_resp}");
+            assert!(fb_resp.contains("BEGIN:VFREEBUSY"), "{fb_resp}");
+            assert!(fb_resp.contains("20260715T140000Z/20260715T150000Z"), "{fb_resp}");
+
+            server.abort();
+            let _ = server.await;
+            owner
+                .execute("DELETE FROM calendars WHERE mailbox_id=$1", &[&a.mailbox])
+                .await?;
+            Ok(())
+        })
+        .await
+    }
 }

@@ -278,7 +278,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             if cut==common::commit::CommitCut::BeforeCommit {
                 if observation["effects"][0]["before"]!=observation["effects"][0]["after"] || observation["audit"]!=json!([]) || observation["notify"]!=json!([]){return Err("pre-COMMIT cut published effects".into());}
             }else{
-                let expected:Value=serde_json::from_slice(&std::fs::read(&file)?)?;let mut expected=expected["observation"].clone();strip_retired_avatar_refcount(&mut expected["effects"]);expected.as_object_mut().unwrap().remove("response");let mut actual=observation.clone();actual.as_object_mut().unwrap().remove("response");golden::compare(&expected,&actual)?;
+                let mut expected:Value=common::golden_doc(&file,"observation",&observation);strip_retired_avatar_refcount(&mut expected["observation"]["effects"]);let mut expected=expected["observation"].clone();expected.as_object_mut().unwrap().remove("response");let mut actual=observation.clone();actual.as_object_mut().unwrap().remove("response");golden::compare(&expected,&actual)?;
             }
             eprintln!("COMMIT-CUT: CardDAV {route} :: {cut:?} (fresh actor/command lookup, no write replay)");
         }else if recording {golden::record(&file,&json!({"format":1,"route":format!("* /carddav/ {route}"),"case":label,"go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}))?;}else{
@@ -292,7 +292,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
                 comparison?;
                 let row_file=file.with_file_name(format!("{route}-{label}-row-effects.json"));
                 if row_file.exists() {
-                    let mut rows:Value=serde_json::from_slice(&std::fs::read(&row_file)?)?;
+                    let mut rows:Value=common::golden_doc(&row_file,"effects",&observation["effects"]);
                     strip_retired_avatar_refcount(&mut rows["effects"]);
                     golden::compare(&expected["observation"]["effects"],&rows["effects"])?;
                     golden::compare(&rows["effects"],&observation["effects"])?;

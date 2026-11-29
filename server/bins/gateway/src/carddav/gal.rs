@@ -9,9 +9,17 @@ use setjoin_pg::{CommandOutcome, ScopedExecutor};
 fn string<'a>(v: &'a Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or("")
 }
+/// Strict GAL member name parser: requires exact `u<positive-integer>.vcf` (#304).
 fn member(segment: &str) -> Option<i64> {
-    let value = segment.strip_suffix(".vcf").unwrap_or(segment);
-    value.strip_prefix('u').unwrap_or(value).parse().ok()
+    let digits = segment.strip_suffix(".vcf")?.strip_prefix('u')?;
+    if digits.is_empty()
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let id = digits.parse::<i64>().ok()?;
+    (id > 0).then_some(id)
 }
 fn etag(v: &Value) -> String {
     format!(
@@ -111,6 +119,7 @@ async fn record(tx: &TxFactory, user: &UserPrincipal, rows: &[Value]) {
 fn props(href: &str, req: Option<&[&str]>, row: &Value) -> xml::Element {
     xml::properties(href, req, |name| {
         Some(Some(match name {
+            "resourcetype" => xml::text(name, ""),
             "displayname" => {
                 if string(row, "display_name").is_empty() {
                     return Some(None);
@@ -178,7 +187,7 @@ pub(super) async fn propfind(
     let mut responses = vec![];
     if parts.len() == 1 {
         responses.push(book_props(
-            "/gal/",
+            "/carddav/gal/",
             req,
             "Global Address List",
             "Company directory (read-only)",
@@ -188,7 +197,7 @@ pub(super) async fn propfind(
             record(tx, user, &rows).await;
             for row in rows {
                 responses.push(props(
-                    &format!("/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
+                    &format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
                     req,
                     &row,
                 ));
@@ -203,7 +212,7 @@ pub(super) async fn propfind(
             return reply(404, String::new(), None, c.identity.proto, id);
         };
         record(tx, user, &rows).await;
-        responses.push(props(&format!("/gal/{}", parts[1]), req, row));
+        responses.push(props(&format!("/carddav/gal/{}", parts[1]), req, row));
     }
     reply(
         207,
@@ -289,7 +298,7 @@ pub(super) async fn report(
         let mut responses = vec![];
         for row in changes["changed"].as_array().into_iter().flatten() {
             responses.push(crate::caldav::xml::response(
-                &format!("/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
+                &format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
                 vec![xml::text("getetag", format!("\"{}\"", string(row, "etag")))],
                 vec![],
                 false,
@@ -301,7 +310,7 @@ pub(super) async fn report(
                 vec![
                     xml::text(
                         "href",
-                        format!("/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
+                        format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
                     ),
                     xml::text("status", "HTTP/1.1 404 Not Found"),
                 ],
@@ -333,7 +342,8 @@ pub(super) async fn report(
     let mut selected = vec![];
     if name == "addressbook-multiget" {
         for href in root.children.iter().filter(|h| h.name == "href") {
-            let value = href.text.trim_matches('/');
+            let value = href.text.trim().trim_matches('/');
+            let value = value.strip_prefix("carddav/").unwrap_or(value);
             let value = value.strip_prefix("gal/").unwrap_or(value);
             if let Some(id) = member(value) {
                 selected.extend(rows(worker, user, Some(id), "", None).await);
@@ -360,7 +370,7 @@ pub(super) async fn report(
         .iter()
         .map(|row| {
             props(
-                &format!("/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
+                &format!("/carddav/gal/u{}.vcf", row["id"].as_i64().unwrap_or(0)),
                 req.as_deref(),
                 row,
             )
@@ -373,4 +383,23 @@ pub(super) async fn report(
         c.identity.proto,
         id,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::member;
+
+    #[test]
+    fn member_requires_u_prefix_and_vcf_extension() {
+        assert_eq!(member("u42.vcf"), Some(42));
+        assert_eq!(member("42.vcf"), None);
+        assert_eq!(member("u42"), None);
+        assert_eq!(member("42"), None);
+        assert_eq!(member("u0.vcf"), None);
+        assert_eq!(member("u01.vcf"), None);
+        assert_eq!(member("u-1.vcf"), None);
+        assert_eq!(member("u+1.vcf"), None);
+        assert_eq!(member("u.vcf"), None);
+        assert_eq!(member("not-a-member"), None);
+    }
 }

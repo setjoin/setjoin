@@ -122,7 +122,7 @@ fn spec(route: &str, label: &str) -> Spec {
             body = format!("<r:{name}");
         }
         let calendar = if label == "cross-tenant" { OTHER } else { CAL };
-        let wanted = if label == "invalid-input" || route == "multiget" {
+        let wanted = if label == "invalid-input" {
             400
         } else if label == "cross-tenant" && route != "freebusy" {
             404
@@ -244,7 +244,11 @@ fn spec(route: &str, label: &str) -> Spec {
             },
             headers: vec![],
             repeat: false,
-            wanted: 403,
+            wanted: match label {
+                "invalid-input" => 400,
+                "cross-tenant" => 403,
+                _ => 201,
+            },
         };
     }
     if route == "unsupported" || route == "head" {
@@ -504,6 +508,13 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let mut ids=vec![(a.mailbox,"<mailbox-a>".to_owned()),(b.mailbox,"<mailbox-b>".to_owned()),(a.user,"<user-a>".to_owned()),(b.user,"<user-b>".to_owned())];
         let mut etags=Vec::new();
         if matches!(route,"put"|"delete"|"mkcalendar") {
+            if route == "mkcalendar" {
+                for row in owner.query("SELECT id,name FROM calendars WHERE mailbox_id IN ($1,$2) AND id NOT IN ($3,$4) ORDER BY id",&[&a.mailbox,&b.mailbox,&CAL,&OTHER]).await? {
+                    let cal_id: i64 = row.get(0);
+                    let cal_name: String = row.get(1);
+                    ids.push((cal_id, format!("<calendar:{cal_name}>")));
+                }
+            }
             for row in owner.query("SELECT ce.id,ce.uid,ce.etag,ce.recurrence_override::text FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id WHERE c.mailbox_id IN ($1,$2)",&[&a.mailbox,&b.mailbox]).await? {
                 let uid:String=row.get(1);let etag:String=row.get(2);
                 let recurrence:Option<String>=row.get(3);let uid=recurrence.map_or_else(||uid.clone(),|r|format!("{uid}@{r}"));
@@ -561,7 +572,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             if cut==common::commit::CommitCut::BeforeCommit {
                 if observation["effects"][0]["before"]!=observation["effects"][0]["after"] || observation["audit"]!=json!([]) || observation["notify"]!=json!([]) {return Err("pre-COMMIT cut published effects".into());}
             } else {
-                let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;
+                let expected:Value=common::golden_doc(&file,"observation",&observation);
                 let mut expected=expected["observation"].clone();expected.as_object_mut().unwrap().remove("response");
                 let mut actual=observation.clone();actual.as_object_mut().unwrap().remove("response");
                 golden::compare(&expected,&actual)?;
@@ -574,7 +585,8 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             let compare=golden::compare(&expected["observation"],&observation);
             if let Some(m)=mutant {if compare.is_ok() {return Err(format!("mutant survived {m}").into());}eprintln!("MUTANT-REJECTED: * /caldav/ {route} :: {m}");eprintln!("MUTANT-REJECTED: * /caldav/ :: {m}");} else {compare?;
                 if matches!(route,"put"|"delete") {
-                    let row:Value=serde_json::from_slice(&std::fs::read(dir.join(format!("{prefix}-{label}-row-effects.json")))?)?;
+                    let row_file=dir.join(format!("{prefix}-{label}-row-effects.json"));
+                    let row:Value=common::golden_doc(&row_file,"effects",&observation["effects"]);
                     golden::compare(&row["effects"],&observation["effects"])?;
                 }
                 eprintln!("GOLDEN-REPLAY: * /caldav/ {route} :: {label}");eprintln!("GOLDEN-REPLAY: * /caldav/ :: {label}");}

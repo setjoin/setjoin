@@ -112,6 +112,7 @@ ca_signin_log_append,ca_signin_log_append.sql
 ca_signin_log_prune,ca_signin_log_prune.sql
 ca_template_instantiate,ca_template_instantiate.sql
 caldav_changes,caldav_changes.sql
+caldav_create_calendar,jmap_calendar.sql
 calendar_busy_intervals,calendar_freebusy.sql
 calendar_effective_acl,calendar_effective_acl.sql
 calendar_finalize_create_bookings,calendar_finalize_create_bookings.sql

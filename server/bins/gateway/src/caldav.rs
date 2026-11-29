@@ -215,7 +215,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 return write::delete(&tx, &user_principal, r, c).await;
             }
             if r.method().as_str() == "MKCALENDAR" {
-                return write::mkcalendar(r, c).await;
+                return write::mkcalendar(&tx, &auth, &user_principal, r, c).await;
             }
             if r.method() == hyper::Method::PUT {
                 return write::put(&tx, &user_principal, r, c, auth.context().email()).await;
@@ -262,7 +262,7 @@ impl<K: KeySource + 'static> Intercept for CalDavRoute<K> {
                 if parts.is_empty() {
                     responses.push(xml::properties("/", req.as_deref(), |name| {
                         Some(Some(match name {
-                            "resourcetype" => xml::text(name, ""),
+                            "resourcetype" => xml::node(name, vec![xml::text("collection", "")]),
                             "displayname" => xml::text(name, "Calendars"),
                             "calendar-home-set" => {
                                 xml::node(name, vec![xml::text("href", "/")]).cal()
@@ -413,7 +413,10 @@ async fn calendar_props(
     };
     xml::properties(href, req, |name| {
         Some(Some(match name {
-            "resourcetype" => xml::text(name, ""),
+            "resourcetype" => xml::node(
+                name,
+                vec![xml::text("collection", ""), xml::text("calendar", "").cal()],
+            ),
             "displayname" => {
                 if cal.name.is_empty() {
                     return Some(None);
@@ -498,12 +501,50 @@ fn stored_timezone(tzid: &str, standard: &str) -> String {
     format!("BEGIN:VTIMEZONE\r\nTZID:{tzid}\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:{standard}\r\nTZOFFSETTO:{standard}\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n")
 }
 
+async fn event_attendees(
+    tx: &setjoin_authz::principals::TxFactory,
+    user: &setjoin_authz::principals::UserPrincipal,
+    event_id: i64,
+) -> Vec<ical::Attendee> {
+    if event_id <= 0 {
+        return Vec::new();
+    }
+    let uid = user.user().get();
+    let sql = "SELECT ea.email, COALESCE(ea.name, ''), ea.role, ea.status, ea.rsvp \
+               FROM event_attendees ea \
+               JOIN calendar_events ce ON ce.id = ea.event_id \
+               JOIN calendars c ON c.id = ce.calendar_id \
+               JOIN mailboxes mb ON mb.id = c.mailbox_id \
+               WHERE ea.event_id = $1 AND mb.user_id = $2 \
+               ORDER BY ea.id";
+    tx.run_user_read_pipelined(
+        user,
+        sql,
+        &[
+            (&event_id, setjoin_pg::Type::INT8),
+            (&uid, setjoin_pg::Type::INT8),
+        ],
+    )
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|row| ical::Attendee {
+        email: row.get(0),
+        name: row.get(1),
+        role: row.get(2),
+        status: row.get(3),
+        rsvp: row.get(4),
+    })
+    .collect()
+}
+
 async fn render_event(
     tx: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
     event: &serde_json::Value,
 ) -> String {
-    let overrides = if matches!(ical::text(event, "component_type"), "" | "VEVENT")
+    let attendees = event_attendees(tx, user, event["id"].as_i64().unwrap_or(0)).await;
+    let raw_overrides = if matches!(ical::text(event, "component_type"), "" | "VEVENT")
         && !ical::text(event, "rrule").is_empty()
     {
         setjoin_calendar::dav::overrides(
@@ -520,7 +561,12 @@ async fn render_event(
     } else {
         vec![]
     };
-    ical::render(event, &overrides)
+    let mut overrides = Vec::with_capacity(raw_overrides.len());
+    for ov in raw_overrides {
+        let ov_att = event_attendees(tx, user, ov["id"].as_i64().unwrap_or(0)).await;
+        overrides.push((ov, ov_att));
+    }
+    ical::render(event, &attendees, &overrides)
 }
 
 async fn event_props(
@@ -537,6 +583,7 @@ async fn event_props(
     };
     xml::properties(href, req, |name| {
         Some(Some(match name {
+            "resourcetype" => xml::text(name, ""),
             "displayname" => {
                 let name = ical::text(event, "title");
                 if name.is_empty() {

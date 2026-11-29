@@ -260,10 +260,8 @@ pub async fn drive(
             &json!({"format":1,"route":"* /carddav/ client-session","case":"vdirsyncer","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation}),
         )?;
     } else {
-        golden::compare(
-            &expected.ok_or("expected session")?["observation"],
-            &observation,
-        )?;
+        let expected_doc = common::golden_doc(&file, "observation", &observation);
+        golden::compare(&expected_doc["observation"], &observation)?;
         let metrics = common::send(
             address,
             Request::get("/_gateway/metrics").body(common::full(""))?,

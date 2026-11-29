@@ -318,7 +318,7 @@ pub fn reports() -> Element {
                 let inner = if *name == "sync-collection" {
                     "<sync-collection xmlns=\"DAV:\"/>".into()
                 } else {
-                    format!("<CALENDAR:{name} xmlns=\"{CAL}\"/>")
+                    format!("<{name} xmlns=\"{CAL}\"/>")
                 };
                 let mut report = text("report", "");
                 report.raw = Some(inner);
