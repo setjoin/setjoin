@@ -118,7 +118,7 @@ fn address_string(address: &str) -> String {
 }
 
 /// Go's `validateSystemMailInput` address half: it must parse and round-trip.
-fn valid_address(value: &str) -> bool {
+pub fn valid_address(value: &str) -> bool {
     if value.contains(['\r', '\n']) {
         return false;
     }
@@ -164,8 +164,8 @@ pub fn system_mime(
     ))
 }
 
-/// Go's `PublicHandler.enqueue`: content-addressed object, then one queue row.
-/// An empty MIME (invalid address) is stored and queued as is, like Go.
+/// Content-addressed object, then one queue row. Never stores an empty MIME or
+/// queues an empty message id (#205).
 pub async fn enqueue(
     store: Option<&dyn ObjectStore>,
     worker: &WorkerDatabase,
@@ -175,6 +175,9 @@ pub async fn enqueue(
     from: &str,
     to: &str,
 ) -> Result<(), String> {
+    if mime.is_empty() || message.is_empty() {
+        return Err("empty system MIME".into());
+    }
     let Some(store) = store else { return Ok(()) };
     let key = format!("{key_prefix}{}.eml", sha256_hex(mime));
     put(store, &key, mime).await?;
@@ -247,14 +250,15 @@ pub async fn verification(
         "Please confirm your booking for {}.\n\nClick to confirm (valid for 24 hours):\n{link}\n\nIf you didn't request this, ignore this email.\n",
         go_quote(title)
     );
-    let (mime, message) = system_mime(
+    let Some((mime, message)) = system_mime(
         owner,
         booker,
         &format!("Confirm your booking: {title}"),
         &body,
         "booking-",
-    )
-    .unwrap_or_default();
+    ) else {
+        return;
+    };
     let _ = enqueue(
         store,
         worker,
@@ -278,14 +282,15 @@ pub async fn owner_notice(
     let body = format!(
         "{booker} just booked \"{title}\" with you.\n\nWhen: {slot_start}\n\nA calendar invite has been sent separately.\n"
     );
-    let (mime, message) = system_mime(
+    let Some((mime, message)) = system_mime(
         owner,
         owner,
         &format!("New booking: {title}"),
         &body,
         "booking-",
-    )
-    .unwrap_or_default();
+    ) else {
+        return;
+    };
     let _ = enqueue(
         store,
         worker,
@@ -680,4 +685,42 @@ pub async fn send_invite(store: Option<&dyn ObjectStore>, worker: &WorkerDatabas
         &invite.key,
     )
     .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_address_rejects_unparseable_and_accepts_valid() {
+        assert!(valid_address("booker@example.org"));
+        assert!(valid_address("ada+tag@sub.example.org"));
+        assert!(!valid_address("Ada <ada@example.org>"));
+        assert!(!valid_address("a..b@x.test"));
+        assert!(!valid_address(""));
+        assert!(!valid_address("not-an-address"));
+    }
+
+    #[test]
+    fn system_mime_returns_none_for_unparseable_recipient() {
+        assert!(system_mime(
+            "owner@example.org",
+            "a..b@x.test",
+            "Confirm",
+            "body",
+            "booking-",
+        )
+        .is_none());
+        let ok = system_mime(
+            "owner@example.org",
+            "booker@example.org",
+            "Confirm",
+            "body",
+            "booking-",
+        );
+        assert!(ok.is_some());
+        let (mime, msg_id) = ok.unwrap();
+        assert!(!mime.is_empty());
+        assert!(!msg_id.is_empty());
+    }
 }

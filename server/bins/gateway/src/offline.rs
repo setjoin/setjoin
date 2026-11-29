@@ -127,22 +127,27 @@ pub(crate) fn classified(
             "Complete the required authorization, approval, or recovery step before retrying.",
         ),
         "BZ099" => {
-            if e.hint
+            let hint_type = e
+                .hint
                 .as_deref()
                 .and_then(|h| serde_json::from_str::<serde_json::Value>(h).ok())
-                .is_some_and(|v| v["type"] == "last_global")
-            {
-                (
+                .and_then(|v| v["type"].as_str().map(str::to_owned));
+            match hint_type.as_deref() {
+                Some("last_global") => (
                     409,
                     e.message.as_str(),
                     "Refresh current state, resolve the conflict, and retry.",
-                )
-            } else {
-                (
+                ),
+                Some("not_found") | None => (
                     404,
                     "policy not found",
                     "Refresh the target identifier and retry only if the resource still exists.",
-                )
+                ),
+                Some(_) => (
+                    400,
+                    e.message.as_str(),
+                    "Correct the invalid policy field and retry.",
+                ),
             }
         }
         _ => return None,
@@ -297,9 +302,9 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
                             )
                         }
                     };
-                    match offline::command(
+                    match offline::admin_command(
                         &factory,
-                        &user,
+                        admin_proof.as_ref().expect("admin"),
                         actor.mailbox_id(),
                         name,
                         serde_json::json!({"id":target}),

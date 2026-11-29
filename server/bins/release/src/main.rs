@@ -24,8 +24,39 @@ fn run(args: Vec<String>) -> Result<()> {
     );
     match args[1].as_str() {
         "build" => {
-            let flags = flags(&args[2..], &["draft", "artifacts-dir", "output"], &[])?;
+            let flags = flags(
+                &args[2..],
+                &[
+                    "draft",
+                    "artifacts-dir",
+                    "output",
+                    "not-after",
+                    "expiry-days",
+                ],
+                &[],
+            )?;
             let mut manifest = Manifest::parse_draft(&read_bounded(required(&flags, "draft")?)?)?;
+            ensure!(
+                !(flags.contains_key("not-after") && flags.contains_key("expiry-days")),
+                "--not-after and --expiry-days are mutually exclusive"
+            );
+            if let Some(not_after) = flags.get("not-after") {
+                ensure!(!not_after.is_empty(), "--not-after must not be empty");
+                manifest.not_after = not_after.clone();
+            } else if let Some(days_raw) = flags.get("expiry-days") {
+                let days: i64 = days_raw
+                    .parse()
+                    .context("--expiry-days must be an integer between 1 and 3650")?;
+                ensure!(
+                    (1..=3650).contains(&days),
+                    "--expiry-days must be between 1 and 3650"
+                );
+                let published = chrono::DateTime::parse_from_rfc3339(&manifest.published_at)
+                    .context("invalid published_at in draft")?
+                    .with_timezone(&chrono::Utc);
+                manifest.not_after = (published + chrono::Duration::days(days))
+                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            }
             let root = Path::new(required(&flags, "artifacts-dir")?);
             let output = required(&flags, "output")?;
             for artifact in manifest.artifacts.iter_mut().flatten() {
@@ -65,6 +96,8 @@ fn run(args: Vec<String>) -> Result<()> {
                 release_id: &'a str,
                 version: &'a str,
                 channel: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                not_after: Option<&'a str>,
                 metadata_version: u64,
                 schema_from: i64,
                 schema_to: i64,
@@ -75,6 +108,7 @@ fn run(args: Vec<String>) -> Result<()> {
                 release_id: &m.release_id,
                 version: &m.version,
                 channel: &m.channel,
+                not_after: (!m.not_after.is_empty()).then_some(m.not_after.as_str()),
                 metadata_version: m.metadata_version,
                 schema_from: m.schema_from,
                 schema_to: m.schema_to,

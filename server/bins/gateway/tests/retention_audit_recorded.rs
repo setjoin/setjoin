@@ -232,3 +232,8 @@ async fn switches_all_routes() -> Result<(), common::BoxError> {
 async fn refuses_a_nul_kql_locally() -> Result<(), common::BoxError> {
     retention_audit_oracle::forwarding().await
 }
+
+#[tokio::test]
+async fn retention_policy_create_accepts_archive_action() -> Result<(), common::BoxError> {
+    retention_audit_oracle::retention_policy_create_archive().await
+}

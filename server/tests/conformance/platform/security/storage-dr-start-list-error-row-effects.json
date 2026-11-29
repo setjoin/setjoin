@@ -1,0 +1,23 @@
+{
+  "case": "list-error-row-effects",
+  "effects": [
+    {
+      "after": [
+        {
+          "completed": true,
+          "details": [],
+          "drift": 0,
+          "id": 9600,
+          "missing": 0,
+          "orphaned": 0,
+          "reimported": 0,
+          "status": "failed",
+          "total": 0
+        }
+      ],
+      "before": [],
+      "table": "storage_dr_scans"
+    }
+  ],
+  "format": 1
+}

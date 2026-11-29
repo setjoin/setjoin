@@ -389,3 +389,46 @@ async fn dial_side_hello_with_wrong_domain_is_a_mismatch() {
     assert!(matches!(e, FedError::DomainMismatch(_)), "{e}");
     let _ = accept_stream; // the accept half is exercised through listen above
 }
+
+#[tokio::test]
+async fn dial_bounds_stalled_hello_read_by_connect_timeout() {
+    // Peer completes TCP + TLS handshake and reads dialer's hello, then stalls
+    // without ever sending its own hello frame (#257). `dial` must time out
+    // within `connect_timeout` instead of hanging indefinitely.
+    let ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ln.local_addr().unwrap();
+    let cfg = identity("zulu").server_config().unwrap();
+    let server = tokio::spawn(async move {
+        let (s, _) = ln.accept().await.unwrap();
+        let mut t = tokio_rustls::TlsAcceptor::from(cfg)
+            .accept(s)
+            .await
+            .unwrap();
+        let _ = read_frame(&mut t).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    let flags = AtomicBool::new(true);
+    let started = std::time::Instant::now();
+    let e = dial(
+        &CancellationToken::new(),
+        &flags,
+        &endpoint(addr, "zulu.test"),
+        &identity("alpha"),
+        anchor("zulu"),
+        &Hello::new("alpha.test"),
+        Duration::from_millis(300),
+    )
+    .await
+    .err()
+    .unwrap();
+    let elapsed = started.elapsed();
+    server.abort();
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "dial hung past connect_timeout: {elapsed:?}, err={e}"
+    );
+    assert!(
+        e.to_string().contains("timeout"),
+        "expected timeout error, got: {e}"
+    );
+}

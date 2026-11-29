@@ -3,6 +3,7 @@
 //! the shared `setjoin_authz::basic` module (#355-0); a TOTP user's account
 //! password is refused (owner-approved divergence, oracle/divergences.json).
 use crate::{
+    conn::LineError,
     hooks::{ConnectionMeta, ThreatAction, ThreatPolicy, WebhookPolicy},
     session::{split_args, Session},
 };
@@ -58,45 +59,54 @@ pub(crate) async fn login(s: &mut Session, tag: &str, args: &str) {
     credentials(s, tag, &email, &password, Style::Login).await;
 }
 
-pub(crate) async fn authenticate(s: &mut Session, tag: &str, args: &str) {
+/// Returns `false` when the connection must close (e.g. EOF or oversized
+/// continuation line so trailing bytes are never parsed as new commands, #224).
+pub(crate) async fn authenticate(s: &mut Session, tag: &str, args: &str) -> bool {
     if s.authed {
         s.reply(tag, "BAD Already authenticated");
-        return;
+        return true;
     }
     if s.reject_plaintext_auth(tag) {
-        return;
+        return true;
     }
     let mut fields = args.split_whitespace();
     let Some(mechanism) = fields.next() else {
         s.reply(tag, "BAD mechanism required");
-        return;
+        return true;
     };
     if !mechanism.eq_ignore_ascii_case("PLAIN") {
         s.reply(tag, "NO Only AUTH=PLAIN supported");
-        return;
+        return true;
     }
-    s.reply("+", "Ready for additional data");
-    // A failed read ends this command silently; the command loop then
-    // meets the same condition (Go parity).
-    let Some(line) = s.continuation().await else {
-        return;
+    // RFC 3501 / RFC 9051 §7.5: empty base64 challenge (`+ \r\n`) so stock
+    // SASL clients (including CPython imaplib) decode it cleanly (#224).
+    s.reply("+", "");
+    let line = match s.continuation().await {
+        Ok(line) => line,
+        Err(LineError::TooLong) => {
+            s.reply(tag, "BAD Continuation line too long");
+            let _ = s.flush().await;
+            return false;
+        }
+        Err(LineError::Closed) => return false,
     };
     if line == "*" {
         s.reply(tag, "BAD Authentication cancelled");
-        return;
+        return true;
     }
     let Ok(decoded) = STD.decode(line.as_bytes()) else {
         s.reply(tag, "BAD Invalid base64");
-        return;
+        return true;
     };
     let decoded = String::from_utf8_lossy(&decoded).into_owned();
     let parts: Vec<&str> = decoded.splitn(3, '\0').collect();
     if parts.len() < 3 {
         s.reply(tag, "BAD Invalid PLAIN credentials");
-        return;
+        return true;
     }
     let (email, password) = (parts[1].to_string(), parts[2].to_string());
     credentials(s, tag, &email, &password, Style::Authenticate).await;
+    true
 }
 
 async fn log_event(
@@ -123,11 +133,10 @@ async fn webhook(s: &Session, success: bool, email: &str, provider: &str, ip: &s
 
 async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, style: Style) {
     let authenticated_at = SystemTime::now();
-    let client_ip = s
-        .peer
-        .map(|p| p.ip().to_canonical().to_string())
-        .unwrap_or_else(|| "unknown".into());
-    let peer_text = s.peer.map(|p| p.to_string()).unwrap_or_default();
+    // Bare canonical IP for PostgreSQL INET column in auth_event_log (#224);
+    // never pass `host:port` (which fails `::inet` cast and silently drops rows).
+    let audit_ip = s.peer.map(|p| p.ip().to_canonical().to_string());
+    let client_ip = audit_ip.clone().unwrap_or_else(|| "unknown".into());
     let mut meta = ConnectionMeta {
         source_ip: client_ip.clone(),
         username: email.to_string(),
@@ -144,7 +153,15 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                 if action == ThreatAction::Tarpitted && !delay.is_zero() {
                     tokio::time::sleep(delay).await;
                 }
-                log_event(s, None, "login_failed", "threat", email, Some(&client_ip)).await;
+                log_event(
+                    s,
+                    None,
+                    "login_failed",
+                    "threat",
+                    email,
+                    audit_ip.as_deref(),
+                )
+                .await;
                 s.reply(tag, "NO Authentication temporarily unavailable");
                 return;
             }
@@ -155,7 +172,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                     "login_failed",
                     "rate_limit",
                     email,
-                    Some(&client_ip),
+                    audit_ip.as_deref(),
                 )
                 .await;
                 s.reply(
@@ -179,6 +196,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                 user.user_id,
                 email,
                 &client_ip,
+                audit_ip.as_deref(),
                 &mut meta,
                 true,
                 authenticated_at,
@@ -193,7 +211,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                 "login",
                 "bcrypt",
                 email,
-                Some(&peer_text),
+                audit_ip.as_deref(),
             )
             .await;
             webhook(s, true, email, "bcrypt", &client_ip).await;
@@ -203,6 +221,7 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
                 user.user_id,
                 email,
                 &client_ip,
+                audit_ip.as_deref(),
                 &mut meta,
                 false,
                 authenticated_at,
@@ -214,7 +233,15 @@ async fn credentials(s: &mut Session, tag: &str, email: &str, password: &str, st
             if let Some(gate) = &gate {
                 gate.record_result(&meta, false, 0).await;
             }
-            log_event(s, None, "login_failed", "bcrypt", email, Some(&peer_text)).await;
+            log_event(
+                s,
+                None,
+                "login_failed",
+                "bcrypt",
+                email,
+                audit_ip.as_deref(),
+            )
+            .await;
             webhook(s, false, email, "bcrypt", &client_ip).await;
             s.reply(tag, "NO Authentication failed");
         }
@@ -231,6 +258,7 @@ async fn admit(
     user: i64,
     email: &str,
     client_ip: &str,
+    audit_ip: Option<&str>,
     meta: &mut ConnectionMeta,
     app: bool,
     authenticated_at: SystemTime,
@@ -251,7 +279,7 @@ async fn admit(
                 "login_failed",
                 "conditional_access",
                 email,
-                Some(client_ip),
+                audit_ip,
             )
             .await;
             s.authed = false;

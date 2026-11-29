@@ -22,6 +22,24 @@ BEGIN
     RETURN;
   END IF;
 
+  -- #271 item 7: record baseline mailbox delivery audit when audit is enabled
+  -- (delivery.rs sets app.skip_audit='true' when feature.mailbox_audit_log is off).
+  IF current_setting('app.skip_audit', true) IS DISTINCT FROM 'true' THEN
+    INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+    SELECT m.mailbox_id,
+           NULL,
+           'message_delivered',
+           v_message_id,
+           jsonb_build_object(
+             'from', p_envelope_from,
+             'rcpt', p_envelope_to,
+             'size_bytes', m.size_bytes
+           )
+      FROM messages m
+     WHERE m.id = v_message_id
+     LIMIT 1;
+  END IF;
+
   SELECT * INTO v_publication
     FROM webhook_mail_committed_publish(
       v_message_id,'mail.received','smtp_inbound',p_envelope_from,p_envelope_to,1);

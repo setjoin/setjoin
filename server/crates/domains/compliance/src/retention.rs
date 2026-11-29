@@ -15,7 +15,10 @@ pub async fn policies(
     for r in rows {
         let id: i64 = r.try_get(0).map_err(|_| invalid())?;
         let name: String = r.try_get(1).map_err(|_| invalid())?;
-        let description: String = r.try_get(2).map_err(|_| invalid())?;
+        let description: String = r
+            .try_get::<_, Option<String>>(2)
+            .map_err(|_| invalid())?
+            .unwrap_or_default();
         let days: Option<i32> = r.try_get(3).map_err(|_| invalid())?;
         let action: String = r.try_get(4).map_err(|_| invalid())?;
         let is_default: bool = r.try_get(5).map_err(|_| invalid())?;

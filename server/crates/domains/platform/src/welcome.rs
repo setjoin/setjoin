@@ -116,37 +116,11 @@ pub async fn put(
         .await
 }
 
-pub async fn test_send(
-    factory: &TxFactory,
-    user: &UserPrincipal,
-    _admin: &AdminPermissionProof,
-    subject: &str,
-    body_text: &str,
-    body_html: &str,
-    operation: [u8; 16],
-) -> CommandOutcome<(), StatementFailure> {
-    let actor_id = user.user().get();
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("{subject}:{body_text}:{body_html}"),
-    );
-    factory
-        .run_user_write_contract_pipelined(
-            user,
-            &env,
-            deadline(),
-            &sql::WELCOME_TEST_SEND,
-            &[&actor_id, &subject, &body_text, &body_html],
-            Some(command("welcome_email_test_send")),
-            |rows| {
-                if rows.len() == 1 {
-                    Ok(())
-                } else {
-                    Err(invalid())
-                }
-            },
-        )
-        .await
+/// Validate the single-row result of `sql::WELCOME_TEST_SEND`.
+pub fn parse_test_send(rows: &[setjoin_pg::Row]) -> Result<(), StatementFailure> {
+    if rows.len() == 1 {
+        Ok(())
+    } else {
+        Err(invalid())
+    }
 }

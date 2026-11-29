@@ -23,6 +23,16 @@ use tokio::sync::{watch, Mutex};
 
 pub type Check<'a> = Pin<Box<dyn Future<Output = Option<Response<Body>>> + Send + 'a>>;
 pub type Task<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+/// Request extension set when Conditional Access grants `limited_web` (#281 item 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitedWeb(pub bool);
+
+/// Whether Conditional Access projected `limited_web` onto this request.
+pub fn is_limited_web<B>(r: &Request<B>) -> bool {
+    r.extensions().get::<LimitedWeb>().is_some_and(|v| v.0)
+}
+
+pub type LimitedWebHook = Arc<dyn Fn(&mut Request<Body>, bool) + Send + Sync>;
 pub trait RuntimeGate: Send + Sync + 'static {
     fn check<'a>(&'a self, r: &'a mut Request<Body>, c: &'a RequestContext) -> Check<'a>;
     fn enforce_basic<'a>(
@@ -94,6 +104,7 @@ pub struct RuntimeAccess<K: KeySource + 'static> {
     listen_hub: Option<setjoin_pg::ListenHub>,
     listener: Mutex<Option<DirectListener>>,
     hub_sub: Mutex<Option<setjoin_pg::ListenSubscription>>,
+    limited_web_hook: LimitedWebHook,
 }
 impl<K: KeySource + 'static> RuntimeAccess<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
@@ -116,7 +127,18 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             listen_hub: None,
             listener: Mutex::new(None),
             hub_sub: Mutex::new(None),
+            limited_web_hook: Arc::new(|r, limited| {
+                if limited {
+                    r.extensions_mut().insert(LimitedWeb(true));
+                }
+            }),
         }
+    }
+    /// Override the `limited_web` projection hook (default inserts [`LimitedWeb`]
+    /// into the request's extensions, #281 item 8).
+    pub fn with_limited_web_hook(mut self, hook: LimitedWebHook) -> Self {
+        self.limited_web_hook = hook;
+        self
     }
     pub fn with_workers(mut self, exec: ScopedExecutor, db: WorkerDatabase) -> Self {
         self.sessions = Some(Arc::new(crate::workers::SessionDenylist::new(db.clone())));
@@ -236,36 +258,14 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
                 return Some(reply(r, c, 403, body, false, true));
             }
         }
+        let mut device_binding: Option<setjoin_authz::device::Binding> = None;
         if on("feature.conditional_access") && on("feature.device_lockdown") {
             let bg = store::break_glass(&self.exec).await.unwrap_or_default();
             if !bg.is_empty() && !bg.contains(&proof.user_id()) {
-                let binding = if let Some(resolver) = &self.device {
-                    if let Some(body) = proof_body(r).await {
-                        let target = r.uri().path_and_query().map_or("/", |v| v.as_str());
-                        // http.StripPrefix mutates Go's URL before the device helper.
-                        let inner = if target.starts_with("/api/") {
-                            &target[4..]
-                        } else {
-                            target
-                        };
-                        resolver
-                            .resolve(
-                                &proof,
-                                DeviceRequest {
-                                    headers: r.headers(),
-                                    method: r.method().as_str(),
-                                    uri: inner,
-                                    body: &body,
-                                },
-                            )
-                            .await
-                    } else {
-                        Default::default()
-                    }
-                } else {
-                    Default::default()
-                };
-                if !binding.bound || binding.enroll_state != "approved" {
+                let binding = self.resolve_device_binding(r, &proof).await;
+                let approved = binding.bound && binding.enroll_state == "approved";
+                device_binding = Some(binding);
+                if !approved {
                     let body = format!(
                         "{{\"code\":\"BZ095\",\"detail\":{},\"status\":403,\"title\":\"Forbidden\"}}\n",
                         crate::problem::go_string("device not enrolled — contact your administrator")
@@ -362,6 +362,16 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         if !on("feature.conditional_access") {
             return None;
         }
+        // Preserve bound-device state resolved during lockdown (or resolve once
+        // when all five device proof headers are presented) so CA `device_bound`
+        // evaluates accurately without unnecessarily draining non-proof bodies (#281 item 6, B6).
+        let binding = match device_binding {
+            Some(binding) => binding,
+            None if self.device.is_some() && has_all_device_proof_headers(r.headers()) => {
+                self.resolve_device_binding(r, &proof).await
+            }
+            None => Default::default(),
+        };
         let ua = r
             .headers()
             .get("user-agent")
@@ -379,6 +389,8 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             current_acr: text(claims, "acr").into(),
             user_agent: ua.into(),
             device_fp: fingerprint(ua, c.identity.client_ip),
+            device_bound: binding.bound,
+            enroll_state: binding.enroll_state,
             country: self
                 .geo
                 .as_ref()
@@ -387,8 +399,6 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
             request_time: Some(now as i64),
             ..Default::default()
         };
-        // Go runtime deliberately leaves ClientType, CompletedFactors and
-        // DeviceBound/EnrollState unset, even after a successful lockdown proof.
         let result = self.engine.evaluate(ctx).await;
         match result.decision.as_str() {
             "block" => {
@@ -419,8 +429,45 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
                 ))
             }
             "step_up" => Some(deny(r, c, 401, "step_up_required", &result.reason, true)),
-            _ => None, // Go wires no limited_web context projection in mailserverd.
+            _ => {
+                // Wire the `limited_web` projection hook (#281 item 8).
+                if result.limited_web {
+                    (self.limited_web_hook)(r, true);
+                }
+                None
+            }
         }
+    }
+
+    /// Resolve a device HMAC proof against the external request URI (without
+    /// stripping `/api`, #281 item 7). Requires all five proof headers before
+    /// touching the request body (B6).
+    async fn resolve_device_binding(
+        &self,
+        r: &mut Request<Body>,
+        proof: &Proof,
+    ) -> setjoin_authz::device::Binding {
+        let Some(resolver) = &self.device else {
+            return Default::default();
+        };
+        if !has_all_device_proof_headers(r.headers()) {
+            return Default::default();
+        }
+        let Some(body) = proof_body(r).await else {
+            return Default::default();
+        };
+        let target = r.uri().path_and_query().map_or("/", |v| v.as_str());
+        resolver
+            .resolve(
+                proof,
+                DeviceRequest {
+                    headers: r.headers(),
+                    method: r.method().as_str(),
+                    uri: target,
+                    body: &body,
+                },
+            )
+            .await
     }
 }
 
@@ -545,16 +592,82 @@ fn deny(
         false,
     )
 }
+const DEVICE_PROOF_MAX_BODY: usize = 1 << 20;
+const DEVICE_PROOF_HEADERS: [&str; 5] = [
+    "x-device-id",
+    "x-device-hmac",
+    "x-device-nonce",
+    "x-device-timestamp",
+    "x-device-body-sha256",
+];
+
+fn has_all_device_proof_headers(headers: &hyper::HeaderMap) -> bool {
+    DEVICE_PROOF_HEADERS.iter().all(|h| headers.contains_key(*h))
+}
+
+/// Restores already-buffered frames ahead of an unconsumed remainder stream so
+/// an over-limit `proof_body` probe never silently truncates a downstream body (B6).
+struct ChainedBody {
+    prefix: std::collections::VecDeque<hyper::body::Frame<bytes::Bytes>>,
+    rest: Body,
+}
+
+impl hyper::body::Body for ChainedBody {
+    type Data = bytes::Bytes;
+    type Error = crate::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(frame) = self.prefix.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(frame)));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty() && self.rest.is_end_stream()
+    }
+}
+
 async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
+    if let Some(len) = r
+        .headers()
+        .get(hyper::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if len > DEVICE_PROOF_MAX_BODY {
+            return None;
+        }
+    }
     let mut bytes = Vec::new();
+    let mut frames = std::collections::VecDeque::new();
     while let Some(frame) = r.body_mut().frame().await {
         let frame = frame.ok()?;
-        if let Some(data) = frame.data_ref() {
-            if bytes.len() + data.len() > (1 << 20) {
-                return None;
+        let over_limit = frame
+            .data_ref()
+            .is_some_and(|data| bytes.len() + data.len() > DEVICE_PROOF_MAX_BODY);
+        if over_limit {
+            frames.push_back(frame);
+            let rest = std::mem::replace(
+                r.body_mut(),
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            *r.body_mut() = ChainedBody {
+                prefix: frames,
+                rest,
             }
+            .boxed();
+            return None;
+        }
+        if let Some(data) = frame.data_ref() {
             bytes.extend_from_slice(data);
         }
+        frames.push_back(frame);
     }
     *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes.clone()))
         .map_err(|never| match never {})
@@ -801,5 +914,76 @@ impl<K: KeySource + 'static> RuntimeGate for RuntimeAccess<K> {
             self.enforce_proof(r, c, &flags, Proof::kerberos(user_id), None)
                 .await
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use hyper::body::Frame;
+
+    struct ChunkStream(std::collections::VecDeque<Bytes>);
+    impl hyper::body::Body for ChunkStream {
+        type Data = Bytes;
+        type Error = crate::BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_body_restores_over_limit_stream_without_truncation() {
+        let chunk_a = vec![b'A'; 600_000];
+        let chunk_b = vec![b'B'; 600_000];
+        let chunk_c = vec![b'C'; 100_000];
+        let mut expected = Vec::with_capacity(1_300_000);
+        expected.extend_from_slice(&chunk_a);
+        expected.extend_from_slice(&chunk_b);
+        expected.extend_from_slice(&chunk_c);
+
+        let stream = ChunkStream(std::collections::VecDeque::from([
+            Bytes::from(chunk_a),
+            Bytes::from(chunk_b),
+            Bytes::from(chunk_c),
+        ]));
+        let mut req = Request::post("/api/upload").body(stream.boxed()).unwrap();
+        assert!(
+            proof_body(&mut req).await.is_none(),
+            ">1 MiB streamed body must return None"
+        );
+        let collected = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            collected.as_ref(),
+            expected.as_slice(),
+            "downstream body must remain 100% intact after >1 MiB proof_body probe (B6)"
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_body_short_circuits_on_large_content_length_and_requires_all_headers() {
+        let payload = vec![b'Z'; DEVICE_PROOF_MAX_BODY + 16];
+        let mut req = Request::post("/api/upload")
+            .header(hyper::header::CONTENT_LENGTH, payload.len().to_string())
+            .body(
+                http_body_util::Full::new(Bytes::from(payload.clone()))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        assert!(proof_body(&mut req).await.is_none());
+        let collected = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.as_ref(), payload.as_slice());
+
+        let mut partial = hyper::HeaderMap::new();
+        partial.insert("x-device-id", "1".parse().unwrap());
+        assert!(!has_all_device_proof_headers(&partial));
+        for h in DEVICE_PROOF_HEADERS {
+            partial.insert(h, "v".parse().unwrap());
+        }
+        assert!(has_all_device_proof_headers(&partial));
     }
 }

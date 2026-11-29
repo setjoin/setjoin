@@ -763,3 +763,21 @@ pub async fn snapshot(
         "outbox": outbox, "personal": personal, "tags": tags,
     }))
 }
+
+/// Wave 3C (#234) deterministic expectation normalization for immutable frozen-Go
+/// spam goldens (never copies from `actual`):
+/// - `PUT /settings/senders` (flag OFF), `POST /settings/senders/never-block`, and
+///   `PUT /settings/external-sender` now emit `application/json` instead of frozen
+///   Go's sniffed `text/plain; charset=utf-8`.
+pub fn normalize_wave3c_expected(action: &str, doc: &mut Value) {
+    if matches!(action, "senders-put" | "never-block" | "external-put") {
+        if let Some(ct) = doc
+            .pointer_mut("/observation/response/headers/content-type")
+            .and_then(Value::as_array_mut)
+        {
+            if ct.as_slice() == [json!("text/plain; charset=utf-8")] {
+                *ct = vec![json!("application/json")];
+            }
+        }
+    }
+}

@@ -210,28 +210,59 @@ struct World {
     file: i64,
     policy: Option<i64>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdKind {
+    User,
+    Mailbox,
+    Domain,
+    Space,
+    Node,
+}
+
+#[derive(Default)]
+struct IdentityMaps {
+    users: std::collections::HashMap<i64, String>,
+    mailboxes: std::collections::HashMap<i64, String>,
+    domains: std::collections::HashMap<i64, String>,
+    spaces: std::collections::HashMap<i64, String>,
+    nodes: std::collections::HashMap<i64, String>,
+}
+
+impl IdentityMaps {
+    fn get(&self, kind: IdKind, id: i64) -> Option<&str> {
+        let map = match kind {
+            IdKind::User => &self.users,
+            IdKind::Mailbox => &self.mailboxes,
+            IdKind::Domain => &self.domains,
+            IdKind::Space => &self.spaces,
+            IdKind::Node => &self.nodes,
+        };
+        map.get(&id).map(String::as_str)
+    }
+}
+
 impl World {
-    fn identities(&self) -> Vec<(i64, String)> {
-        let mut out = vec![];
+    fn identities(&self) -> IdentityMaps {
+        let mut out = IdentityMaps::default();
         for (label, a) in [
             ("owner", &self.owner),
             ("peer", &self.peer),
             ("foreign", &self.foreign),
         ] {
-            out.push((a.user, format!("<{label}-user>")));
-            out.push((a.mailbox, format!("<{label}-mailbox>")));
-            out.push((a.domain, format!("<{label}-domain>")));
+            out.users.insert(a.user, format!("<{label}-user>"));
+            out.mailboxes
+                .insert(a.mailbox, format!("<{label}-mailbox>"));
+            out.domains.insert(a.domain, format!("<{label}-domain>"));
         }
         for (i, a) in self.extra.iter().enumerate() {
-            out.push((a.user, format!("<extra{i}-user>")));
-            out.push((a.mailbox, format!("<extra{i}-mailbox>")));
+            out.users.insert(a.user, format!("<extra{i}-user>"));
+            out.mailboxes
+                .insert(a.mailbox, format!("<extra{i}-mailbox>"));
         }
-        out.extend([
-            (self.space, "<space>".into()),
-            (self.root, "<root>".into()),
-            (self.folder, "<folder>".into()),
-            (self.file, "<file>".into()),
-        ]);
+        out.spaces.insert(self.space, "<space>".into());
+        out.nodes.insert(self.root, "<root>".into());
+        out.nodes.insert(self.folder, "<folder>".into());
+        out.nodes.insert(self.file, "<file>".into());
         out
     }
 }
@@ -272,16 +303,6 @@ async fn account_in(
 
 async fn world(db: &Db, route: &str, case: &str) -> Result<World, BoxError> {
     let c = db.connect().await?;
-    // Ids are masked by value, so a user id and a mailbox id must never coincide: other
-    // suites advance both sequences in step, hence the mailbox sequence is kept above users.
-    c.batch_execute(
-        "SELECT setval('users_id_seq',greatest((SELECT last_value FROM users_id_seq),7000000)); \
-         SELECT setval('mailboxes_id_seq',greatest((SELECT last_value FROM mailboxes_id_seq),(SELECT last_value FROM users_id_seq)+500000)); \
-         SELECT setval('domains_id_seq',greatest((SELECT last_value FROM domains_id_seq),5000000)); \
-         SELECT setval('drive_spaces_id_seq',greatest((SELECT last_value FROM drive_spaces_id_seq),8000000)); \
-         SELECT setval('drive_nodes_id_seq',greatest((SELECT last_value FROM drive_nodes_id_seq),9000000));",
-    )
-    .await?;
     let governed =
         matches!(route, "request_preview" | "request_create") || matches!(case, "groups");
     let acl = acl_route(route);
@@ -657,7 +678,7 @@ async fn snapshot(w: &World) -> Result<Value, BoxError> {
 // ---- canonicalization ------------------------------------------------------
 
 struct Norm {
-    identities: Vec<(i64, String)>,
+    identities: IdentityMaps,
     seen: std::collections::HashMap<(String, String), usize>,
 }
 impl Norm {
@@ -667,18 +688,76 @@ impl Norm {
             seen: Default::default(),
         }
     }
-    fn identity(&self, n: i64) -> Option<&str> {
-        self.identities
-            .iter()
-            .find(|(v, _)| *v == n)
-            .map(|(_, l)| l.as_str())
+    fn with_identities(identities: IdentityMaps) -> Self {
+        Norm {
+            identities,
+            seen: Default::default(),
+        }
+    }
+    fn identity(&self, kind: IdKind, n: i64) -> Option<&str> {
+        self.identities.get(kind, n)
     }
     fn first_seen(&mut self, key: &str, raw: String) -> String {
         let next = self.seen.iter().filter(|((k, _), _)| k == key).count() + 1;
         let n = *self.seen.entry((key.to_owned(), raw)).or_insert(next);
         format!("<{key}#{n}>")
     }
-    fn text(&mut self, key: &str, text: &str) -> String {
+    fn kind_for(
+        parent: &str,
+        key: &str,
+        siblings: Option<&serde_json::Map<String, Value>>,
+    ) -> Option<IdKind> {
+        match key {
+            "space_id" | "spaceId" | "sourceId" => Some(IdKind::Space),
+            "node_id" | "nodeId" | "parent_id" | "parentId" | "anchor_node_id" | "anchorNodeId"
+            | "fileNodeId" => Some(IdKind::Node),
+            "subject" if parent == "approvals" => Some(IdKind::Node),
+            "domain_id" | "domainId" => Some(IdKind::Domain),
+            "mailbox_id" | "mailboxId" => Some(IdKind::Mailbox),
+            "user_id" | "userId" | "owner_user_id" | "ownerUserId" | "created_by"
+            | "revoked_by" | "granted_by" | "grantedBy" | "holderId" | "principal_id"
+            | "requester_user_id" | "subject_user_id" | "subjectUserId" | "approver_ref" => {
+                Some(IdKind::User)
+            }
+            "subject_id" | "subjectId" => {
+                let sk = siblings.and_then(|m| {
+                    m.get("subject_kind")
+                        .or_else(|| m.get("subjectKind"))
+                        .and_then(Value::as_str)
+                });
+                match sk {
+                    Some("user") => Some(IdKind::User),
+                    Some("domain") => Some(IdKind::Domain),
+                    _ => None,
+                }
+            }
+            "target_id" => {
+                let tt = siblings.and_then(|m| m.get("target_type").and_then(Value::as_str));
+                match tt {
+                    Some("member") => Some(IdKind::User),
+                    Some("node") => Some(IdKind::Node),
+                    Some("space") => Some(IdKind::Space),
+                    _ => None,
+                }
+            }
+            "id" => {
+                if parent == "spaces" {
+                    Some(IdKind::Space)
+                } else if parent == "nodes" {
+                    Some(IdKind::Node)
+                } else {
+                    let k = siblings.and_then(|m| m.get("kind").and_then(Value::as_str));
+                    match k {
+                        Some("user") => Some(IdKind::User),
+                        Some("folder" | "file") => Some(IdKind::Node),
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+    fn strip_oracle_and_timestamps(text: &str) -> String {
         // Throwaway fixture domains carry a random suffix.
         let mut owned = text.to_owned();
         while let Some(at) = owned.find("oracle-") {
@@ -698,21 +777,39 @@ impl Norm {
             if let Some(len) = timestamp_len(&text[i..]) {
                 out.push_str("<ts>");
                 i += len;
-            } else if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
-            {
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+    /// Mask typed numeric IDs in a URL path or raw response text using the
+    /// immediately preceding path segment (`/spaces/`, `/nodes/`, `/folder-admins/`,
+    /// `/members/`, `/users/`), key prefix (`drive:acl-mutation:`), or JSON key
+    /// (`"spaceId":`, `"nodeId":`, `"userId":`, `"id":` with sibling `"kind"`).
+    fn mask_typed_text(&self, raw: &str, fallback_kind: Option<IdKind>) -> String {
+        let text = Self::strip_oracle_and_timestamps(raw);
+        let bytes = text.as_bytes();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
                 let mut j = i;
                 while j < bytes.len() && bytes[j].is_ascii_digit() {
                     j += 1;
                 }
                 let run = &text[i..j];
                 let boundary = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
-                match run
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|_| boundary)
-                    .and_then(|n| self.identity(n).map(str::to_owned))
-                {
-                    Some(label) => out.push_str(&label),
+                let kind = fallback_kind.or_else(|| Self::text_context_kind(&text, i));
+                match kind.and_then(|k| {
+                    run.parse::<i64>()
+                        .ok()
+                        .filter(|_| boundary)
+                        .and_then(|n| self.identity(k, n))
+                }) {
+                    Some(label) => out.push_str(label),
                     None => out.push_str(run),
                 }
                 i = j;
@@ -722,30 +819,108 @@ impl Norm {
                 i += ch.len_utf8();
             }
         }
-        let _ = key;
         out
     }
+    fn text_context_kind(text: &str, pos: usize) -> Option<IdKind> {
+        let prefix = &text[..pos];
+        if prefix.ends_with("drive:acl-mutation:") {
+            return Some(IdKind::User);
+        }
+        for (seg, kind) in [
+            ("/spaces/", IdKind::Space),
+            ("/nodes/", IdKind::Node),
+            ("/files/", IdKind::Node),
+            ("/folders/", IdKind::Node),
+            ("/folder-admins/", IdKind::User),
+            ("/members/", IdKind::User),
+            ("/users/", IdKind::User),
+        ] {
+            if prefix.ends_with(seg) {
+                return Some(kind);
+            }
+        }
+        // JSON key context: `"key":<num>` or `"key":"<num>"`
+        let trimmed = prefix.trim_end();
+        let before_val = trimmed.strip_suffix('"').unwrap_or(trimmed).trim_end();
+        let before_colon = before_val.strip_suffix(':')?.trim_end();
+        let before_quote = before_colon.strip_suffix('"')?;
+        let key_start = before_quote.rfind('"')? + 1;
+        let key = &before_quote[key_start..];
+        match key {
+            "space_id" | "spaceId" | "sourceId" => Some(IdKind::Space),
+            "node_id" | "nodeId" | "parent_id" | "parentId" | "anchor_node_id" | "anchorNodeId"
+            | "fileNodeId" => Some(IdKind::Node),
+            "domain_id" | "domainId" => Some(IdKind::Domain),
+            "mailbox_id" | "mailboxId" => Some(IdKind::Mailbox),
+            "user_id" | "userId" | "owner_user_id" | "ownerUserId" | "created_by"
+            | "revoked_by" | "granted_by" | "grantedBy" | "holderId" | "principal_id"
+            | "requester_user_id" | "subject_user_id" | "subjectUserId" | "approver_ref" => {
+                Some(IdKind::User)
+            }
+            "subject_id" | "subjectId" => {
+                let obj = Self::enclosing_object(text, pos);
+                if obj.contains("\"subjectKind\":\"user\"")
+                    || obj.contains("\"subject_kind\":\"user\"")
+                {
+                    Some(IdKind::User)
+                } else if obj.contains("\"subjectKind\":\"domain\"")
+                    || obj.contains("\"subject_kind\":\"domain\"")
+                {
+                    Some(IdKind::Domain)
+                } else {
+                    None
+                }
+            }
+            "id" => {
+                let obj = Self::enclosing_object(text, pos);
+                if obj.contains("\"kind\":\"user\"") {
+                    Some(IdKind::User)
+                } else if obj.contains("\"kind\":\"folder\"") || obj.contains("\"kind\":\"file\"") {
+                    Some(IdKind::Node)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    fn enclosing_object(text: &str, pos: usize) -> &str {
+        let start = text[..pos].rfind('{').unwrap_or(0);
+        let end = text[pos..].find('}').map_or(text.len(), |off| pos + off);
+        &text[start..end]
+    }
     fn value(&mut self, parent: &str, key: &str, v: &mut Value) {
+        self.value_with_siblings(parent, key, None, v);
+    }
+    fn value_with_siblings(
+        &mut self,
+        parent: &str,
+        key: &str,
+        siblings: Option<&serde_json::Map<String, Value>>,
+        v: &mut Value,
+    ) {
         let scope = format!("{parent}.{key}");
+        let kind = Self::kind_for(parent, key, siblings);
         match v {
             Value::Object(map) => {
                 map.remove("_checksum");
+                let snapshot_map = map.clone();
                 for (k, x) in map.iter_mut() {
                     if matches!(k.as_str(), "request_digest" | "scan_token") {
                         *x = json!("<opaque>");
                     } else {
-                        self.value(key, k, x);
+                        self.value_with_siblings(key, k, Some(&snapshot_map), x);
                     }
                 }
             }
             Value::Array(items) => {
                 for x in items {
-                    self.value(parent, key, x);
+                    self.value_with_siblings(parent, key, siblings, x);
                 }
             }
             Value::Number(n) => {
                 if let Some(n) = n.as_i64() {
-                    if let Some(label) = self.identity(n) {
+                    if let Some(label) = kind.and_then(|k| self.identity(k, n)) {
                         *v = json!(label);
                     } else if idish(key) {
                         let label = self.first_seen(&scope, n.to_string());
@@ -756,23 +931,103 @@ impl Norm {
             Value::String(s) => {
                 if key == "text" && matches!(parent, "response" | "first") {
                     // Raw bytes keep their formatting; digits are covered by the parsed body.
-                    let t = self.text(key, s);
+                    let t = self.mask_typed_text(s, None);
                     *v = json!(mask_digits(&t));
                 } else if key == "instance" {
-                    let t = self.text(key, s);
+                    let t = self.mask_typed_text(s, None);
                     *v = json!(mask_digits(&t));
-                } else if idish(key)
-                    && s.parse::<i64>().is_ok()
-                    && self.identity(s.parse().unwrap()).is_none()
-                {
+                } else if let Some(k) = kind {
+                    if let Ok(n) = s.parse::<i64>() {
+                        if let Some(label) = self.identity(k, n) {
+                            *v = json!(label);
+                        } else if idish(key) {
+                            *v = json!(self.first_seen(&scope, s.clone()));
+                        } else {
+                            *v = json!(self.mask_typed_text(s, Some(k)));
+                        }
+                    } else {
+                        *v = json!(self.mask_typed_text(s, Some(k)));
+                    }
+                } else if idish(key) && s.parse::<i64>().is_ok() {
                     *v = json!(self.first_seen(&scope, s.clone()));
                 } else {
-                    *v = json!(self.text(key, s));
+                    *v = json!(self.mask_typed_text(s, None));
                 }
             }
             _ => {}
         }
     }
+}
+
+#[test]
+fn typed_norm_disambiguates_colliding_ids() {
+    // Regression for #159: masking must remain exact even when user, mailbox,
+    // domain, space, and node sequences share identical IDs (no setval hack).
+    let mut ids = IdentityMaps::default();
+    ids.users.insert(42, "<owner-user>".into());
+    ids.mailboxes.insert(42, "<owner-mailbox>".into());
+    ids.domains.insert(42, "<owner-domain>".into());
+    ids.spaces.insert(42, "<space>".into());
+    ids.nodes.insert(42, "<root>".into());
+    ids.nodes.insert(43, "<folder>".into());
+    ids.users.insert(43, "<peer-user>".into());
+
+    let mut norm = Norm::with_identities(ids);
+    let mut doc = json!({
+        "response": {
+            "text": "{\"spaceId\":42,\"nodeId\":42,\"userId\":42,\"id\":43,\"kind\":\"user\",\"instance\":\"/drive/spaces/42/nodes/43/folder-admins/43\"}"
+        },
+        "body": {
+            "spaceId": 42,
+            "nodeId": 42,
+            "userId": 42,
+            "mailboxId": 42,
+            "domainId": 42,
+            "instance": "/drive/nodes/43/folder-admins/43"
+        },
+        "effects": {
+            "spaces": [{"id": 42, "owner_user_id": 42}],
+            "nodes": [{"id": 42, "space_id": 42, "created_by": 42}],
+            "grants": [{"id": 42, "space_id": 42, "node_id": 43, "subject_kind": "user", "subject_user_id": 43}],
+            "audit": [
+                {"id": 42, "space_id": 42, "user_id": 42, "target_type": "member", "target_id": 43},
+                {"id": 43, "space_id": 42, "user_id": 42, "target_type": "node", "target_id": 43},
+                {"id": 44, "space_id": 42, "user_id": 42, "target_type": "space", "target_id": 42}
+            ],
+            "rate": [{"key": "drive:acl-mutation:42"}]
+        }
+    });
+    norm.value("", "", &mut doc);
+    assert_eq!(doc["body"]["spaceId"], "<space>");
+    assert_eq!(doc["body"]["nodeId"], "<root>");
+    assert_eq!(doc["body"]["userId"], "<owner-user>");
+    assert_eq!(doc["body"]["mailboxId"], "<owner-mailbox>");
+    assert_eq!(doc["body"]["domainId"], "<owner-domain>");
+    assert_eq!(
+        doc["body"]["instance"],
+        "/drive/nodes/<folder>/folder-admins/<peer-user>"
+    );
+    assert_eq!(doc["effects"]["spaces"][0]["id"], "<space>");
+    assert_eq!(doc["effects"]["spaces"][0]["owner_user_id"], "<owner-user>");
+    assert_eq!(doc["effects"]["nodes"][0]["id"], "<root>");
+    assert_eq!(doc["effects"]["nodes"][0]["space_id"], "<space>");
+    assert_eq!(doc["effects"]["grants"][0]["id"], "<grants.id#1>");
+    assert_eq!(doc["effects"]["grants"][0]["node_id"], "<folder>");
+    assert_eq!(
+        doc["effects"]["grants"][0]["subject_user_id"],
+        "<peer-user>"
+    );
+    assert_eq!(doc["effects"]["audit"][0]["target_id"], "<peer-user>");
+    assert_eq!(doc["effects"]["audit"][1]["target_id"], "<folder>");
+    assert_eq!(doc["effects"]["audit"][2]["target_id"], "<space>");
+    assert_eq!(
+        doc["effects"]["rate"][0]["key"],
+        "drive:acl-mutation:<owner-user>"
+    );
+    assert_eq!(
+        doc["response"]["text"],
+        "{\"spaceId\":<space>,\"nodeId\":<root>,\"userId\":<owner-user>,\"id\":<peer-user>,\"kind\":\"user\",\"instance\":\"/drive/spaces/<space>/nodes/<folder>/folder-admins/<peer-user>\"}"
+    );
 }
 fn mask_digits(text: &str) -> String {
     let mut out = String::new();
@@ -1025,8 +1280,7 @@ async fn execute(
     let adapter = setjoin_gateway::drive::DriveRoute {
         exec: patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?
             .with_audit_keys("22".repeat(32), String::new()),
-        worker: patient_exec(&db.dsn, 2)?
-            .with_audit_keys("22".repeat(32), String::new()),
+        worker: patient_exec(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new()),
         store: None,
         keys: std::sync::Arc::new(common::recovery_keys()),
         issuer: "mailserver".into(),
@@ -1062,7 +1316,10 @@ async fn execute(
         // repeat that straddles a minute boundary on a slow host would restart the count at 1.
         // Start the pair only when at least 20 s of the current minute remain.
         loop {
-            let second: f64 = w.c.query_one("SELECT extract(second FROM clock_timestamp())::float8", &[]).await?.get(0);
+            let second: f64 =
+                w.c.query_one("SELECT extract(second FROM clock_timestamp())::float8", &[])
+                    .await?
+                    .get(0);
             if second < 40.0 {
                 break;
             }

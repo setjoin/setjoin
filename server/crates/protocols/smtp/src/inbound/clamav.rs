@@ -23,31 +23,24 @@ impl ClamAv {
             cached: Mutex::new(None),
         })
     }
-    async fn exchange(&self, data: Option<&[u8]>) -> Result<Vec<u8>, ()> {
-        let mut cache = self.cached.lock().await;
-        let cached = cache.take().filter(|c| c.at.elapsed() < TIMEOUT);
-        let mut cached = if let Some(c) = cached {
-            c
-        } else {
-            let stream: BoxStream = tokio::time::timeout(TIMEOUT, async {
-                if self.addr.starts_with(['/', '.']) {
-                    Ok::<BoxStream, std::io::Error>(Box::new(
-                        UnixStream::connect(&self.addr).await?,
-                    ))
-                } else {
-                    Ok::<BoxStream, std::io::Error>(Box::new(TcpStream::connect(&self.addr).await?))
-                }
-            })
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())?;
-            Cached {
-                stream,
-                at: Instant::now(),
+    async fn dial(&self) -> Result<Cached, ()> {
+        let stream: BoxStream = tokio::time::timeout(TIMEOUT, async {
+            if self.addr.starts_with(['/', '.']) {
+                Ok::<BoxStream, std::io::Error>(Box::new(UnixStream::connect(&self.addr).await?))
+            } else {
+                Ok::<BoxStream, std::io::Error>(Box::new(TcpStream::connect(&self.addr).await?))
             }
-        };
-        let reply = tokio::time::timeout(TIMEOUT, async {
-            let stream = &mut cached.stream;
+        })
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())?;
+        Ok(Cached {
+            stream,
+            at: Instant::now(),
+        })
+    }
+    async fn round_trip(stream: &mut BoxStream, data: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+        tokio::time::timeout(TIMEOUT, async {
             if let Some(data) = data {
                 stream.write_all(b"nINSTREAM\n").await?;
                 for chunk in data.chunks(4096) {
@@ -71,7 +64,25 @@ impl ClamAv {
         })
         .await
         .map_err(|_| ())?
-        .map_err(|_| ())?;
+        .map_err(|_| ())
+    }
+    async fn exchange(&self, data: Option<&[u8]>) -> Result<Vec<u8>, ()> {
+        let mut cache = self.cached.lock().await;
+        let stale = cache.take().filter(|c| c.at.elapsed() < TIMEOUT);
+        let (mut cached, from_cache) = match stale {
+            Some(c) => (c, true),
+            None => (self.dial().await?, false),
+        };
+        let reply = match Self::round_trip(&mut cached.stream, data).await {
+            Ok(reply) => reply,
+            // #325: a cached connection remotely closed after PING must not
+            // condemn the next clean message; retry once on a fresh dial.
+            Err(()) if from_cache => {
+                cached = self.dial().await?;
+                Self::round_trip(&mut cached.stream, data).await?
+            }
+            Err(()) => return Err(()),
+        };
         // A cancellation/error drops the taken connection; only an entire valid
         // exchange can put it back. Go invalidates after protocol errors too.
         let valid = if data.is_none() {

@@ -25,18 +25,17 @@ lookup and never claims success.
 Status derives the master address from shared S3 configuration, replacing an
 explicit S3 port with 9333. The master client has Go's 30-second timeout and
 accepts valid JSON even on a non-2xx HTTP status. A missing/bad cluster document
-answers Go's 503; directory errors leave version/topology/volumes empty. Legacy
-map topology is projected; the newer `DataCenters` array is ignored as in Go.
+answers Go's 503; directory errors leave version/topology/volumes empty. Both
+legacy map topology and modern SeaweedFS `DataCenters` arrays are projected (#321).
 
 DR admission detaches from the request and starts one two-hour task. It loads
-all blob keys, walks the bucket, saves progress every 1,000 objects (clearing the
-batch even if persistence failed), reports remaining keys as missing and compares
-refcounts with attachment counts. SQL counter values are explicitly bigint at
-the driver boundary. Go's list-error/completed-scan behavior and JSON null detail
-append are preserved. Late SQL cursor errors retain decoded prefix rows and do not
-fail the scan, matching Go's omitted Rows.Err checks. Reconcile requires completed
-status, HEADs only nonempty orphan keys, defaults empty content type to application/octet-stream, and counts
-a conflict/no-op INSERT as reimported, including on repeat.
+all blob keys, walks the bucket, saves progress every 1,000 objects, reports
+remaining keys as missing, and compares refcounts with attachment counts. SQL
+counter values are explicitly bigint at the driver boundary. S3 listing errors
+and DB cursor errors fail the scan (`status='failed'`) rather than completing
+partially (#321). Reconcile requires completed status, HEADs only nonempty orphan
+keys, defaults empty content type to application/octet-stream, and skips counting
+already-present blobs (`reactivated == true`) as reimported (#321).
 
 The process registry covers pending admissions and live tasks. Shutdown closes
 admission first, cancels service-owned work and waits for observed exits before
@@ -56,26 +55,27 @@ row companions observe committed mutations. Route mutants change real responses.
 ## Migration owner
 
 The process `Runtime` owns starts, cancellation and startup observation. Admission
-inserts source/target/status in one actor-receipted statement. Each run uses the
-shared S3 transport posture with Go's `STORAGE_ACCESS_KEY`/`STORAGE_SECRET_KEY`
-source credentials; target creation uses the `STORAGE_*` configuration. Provider
-labels and case-sensitive target validation match Go.
+inserts source/target/status in one actor-receipted statement. Each run reads
+source blobs with the primary `S3Store` credentials (`self.store.clone()`, #321);
+target creation uses the `STORAGE_*` configuration. Provider labels and
+case-sensitive target validation match Go.
 
 Backfill streams the `public.blob_live_catalog()` catalog in sha order on a separate worker
 connection from its progress writes. Verified existing targets are skipped only
 after a size+SHA-256 read-back. Source bytes stream through a private 0600 staging
 file, keeping memory bounded; target writes are durable/atomic through the
-foundation store. Source and target integrity failures withhold cutover and
-remove unverified objects best effort. Progress is saved every 1,000 successful
-copies; Go's successful-skip branch omits that periodic write. Final total equals
-successful copies, including when other objects failed. Errors are enumerated in
-logs, never written to `error_message`. Success rests at `cutover`, without a
-completed timestamp, dual-write path or driver switch (Go has none).
+foundation store (including `backup_s3` over HTTP via the seekable `TempFile`, #321).
+Source and target integrity failures withhold cutover and remove unverified objects
+best effort. `total_blobs` tracks all catalog rows attempted, separate from
+`migrated` (#321). Errors are enumerated in logs, never written to `error_message`.
+Success rests at `cutover`, awaiting operator config cutover + restart (live
+dual-write and runtime driver hot-swap remain unimplemented).
 
 Cancel checks the DB read model, then joins only a run registered in this process.
 Missing rows are 404; terminal/cutover and unowned transitional rows are 409, with
-no status mutation. The run selects/persists its own `cancelled` outcome. A 10-second
-join expiry is 503 and retains the live run and transitional row. Service shutdown
+no status mutation. The run selects/persists its own `cancelled` outcome; a failed
+terminal status write surfaces `500` instead of falsely returning `200 cancelled`
+(#321). A 10-second join expiry is 503 and retains the live run and transitional row. Service shutdown
 selects `failed`, rather than an admin cancellation. Local filesystem calls are
 joined: dropping an async filesystem future can leave blocking work running.
 Cooperative network waits observe cancellation, and row boundaries stop accepted
@@ -96,9 +96,8 @@ Fixture cleanup joins native jobs even when comparisons fail.
 
 Target query bytes preserve invalid UTF-8 through Go-compatible quoted errors. The AWS
 backup target defaults to us-east-1 regardless of AWS_REGION; OSS signs with an empty
-region. AWS requests use SDK operation query tags. A nonempty HTTP AWS endpoint
-cannot copy the unseekable migration stream (the Go SDK checksum error); existing
-verified targets still skip successfully before this failure. HTTPS retains streaming.
+region. AWS requests use SDK operation query tags. Both HTTP and HTTPS `backup_s3`
+targets upload through the seekable `TempFile` staging file (#321).
 
 The late-cursor-error oracle temporarily replaces the assigned database's blobs table
 with an ordered view that raises on a later row. Cleanup restores the table before

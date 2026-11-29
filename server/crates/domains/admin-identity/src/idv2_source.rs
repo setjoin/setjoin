@@ -634,4 +634,29 @@ mod tests {
             Validation::Refuse(msg) => panic!("unexpected refusal: {msg}"),
         }
     }
+
+    #[test]
+    fn unsupported_spec_fields_and_capabilities_fail_in_deterministic_sorted_order() {
+        let spec_a = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","zebra":1,"alpha":2}}"#;
+        let spec_b = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","alpha":2,"zebra":1}}"#;
+        for raw in [spec_a, spec_b] {
+            match validate(raw) {
+                Validation::Refuse(msg) => {
+                    assert_eq!(msg, r#"unsupported identity source spec field "alpha""#);
+                }
+                Validation::Valid(_) => panic!("expected refusal for {raw}"),
+            }
+        }
+
+        let cap_a = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","capabilities":{"zCap":true,"aCap":true}}}"#;
+        let cap_b = r#"{"apiVersion":"setjoin.io/v1","kind":"IdentitySource","metadata":{"sourceKey":"s1","displayName":"S1"},"spec":{"type":"local","capabilities":{"aCap":true,"zCap":true}}}"#;
+        for raw in [cap_a, cap_b] {
+            match validate(raw) {
+                Validation::Refuse(msg) => {
+                    assert_eq!(msg, r#"unsupported identity source capability "aCap""#);
+                }
+                Validation::Valid(_) => panic!("expected refusal for {raw}"),
+            }
+        }
+    }
 }

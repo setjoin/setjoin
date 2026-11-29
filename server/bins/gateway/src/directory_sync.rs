@@ -260,10 +260,14 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     } else {
                         Source::Ldap
                     };
-                    let limit = input::query(r.uri(), "limit")
-                        .map(|v| input::atoi(&v))
-                        .filter(|n| *n > 0)
-                        .unwrap_or(20);
+                    let limit = match input::query(r.uri(), "limit") {
+                        None => 20,
+                        Some(v) if v.is_empty() => 20,
+                        Some(v) => match v.parse::<i64>() {
+                            Ok(n) if (1..=200).contains(&n) => n,
+                            _ => return fail(400, "invalid limit", &c, &id),
+                        },
+                    };
                     match setjoin_directory_sync::sync_log(&factory, &admin, source, scope, limit)
                         .await
                     {
@@ -278,12 +282,14 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     }
                 }
                 Action::FieldPolicyGet => {
-                    let user = input::query(r.uri(), "user_id")
-                        .map(|v| input::atoi(&v))
-                        .unwrap_or(0);
-                    if user == 0 {
-                        return fail(400, "user_id required", &c, &id);
-                    }
+                    let user = match input::query(r.uri(), "user_id") {
+                        None => return fail(400, "user_id required", &c, &id),
+                        Some(v) if v.is_empty() => return fail(400, "user_id required", &c, &id),
+                        Some(v) => match v.parse::<i64>() {
+                            Ok(n) if n > 0 => n,
+                            _ => return fail(400, "invalid user_id", &c, &id),
+                        },
+                    };
                     // Owner-approved security fix 2026-11-05 (#376): the target must be
                     // within the caller's administrative scope, as for the write.
                     if !setjoin_contracts::mutants::on("fieldpolicy-get-foreign") {
@@ -413,10 +419,8 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     )
                     .await
                     {
-                        // Go ignores the write's error and still answers 204.
-                        CommandOutcome::Committed(_) | CommandOutcome::RolledBack(_) => {
-                            no_content(&c, &id)
-                        }
+                        CommandOutcome::Committed(_) => no_content(&c, &id),
+                        CommandOutcome::RolledBack(_) => db_error("database error"),
                         CommandOutcome::Unknown { operation } => unknown(operation),
                     }
                 }
@@ -437,6 +441,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     let body = body.unwrap_or_default();
                     if !ldap_admin::validate_config(&body) {
                         return fail(400, "invalid LDAP config", &c, &id);
+                    }
+                    if let Err(msg) = ldap_admin::validate_ldap_settings(&body) {
+                        return fail(400, msg, &c, &id);
                     }
                     let prepared = match ldap_admin::prepare_config(
                         rt.codec().await,

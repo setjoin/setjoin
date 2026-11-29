@@ -1,0 +1,29 @@
+[
+  {
+    "baseline": "goldens/channels-federated_dm-success.json",
+    "sha256": "d08c592345608b1e246f7af1f6acf2bc4b98aac6e7a493603ba8e7f0069166dc",
+    "expectation": "security/channels-federated_dm-success.json",
+    "reason": "post-Go fix 2026-11-28 (#295: federation_dm_ensure avoids ON CONFLICT RETURNING under FORCE RLS so POST /chat/dm/federated returns 200 instead of 500)",
+    "issue": "#295",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/channels-federated_dm-repeat.json",
+    "sha256": "64ecaca6869d2a90491234cf9bcbeec0c6e526314877c962bbfb565548972cf7",
+    "expectation": "security/channels-federated_dm-repeat.json",
+    "reason": "post-Go fix 2026-11-28 (#295: federation_dm_ensure avoids ON CONFLICT RETURNING under FORCE RLS so repeat POST /chat/dm/federated returns 200 idempotently instead of 500)",
+    "issue": "#295",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/channels-federated_dm-foreign.json",
+    "sha256": "7d892b5330cb14618763d4f393524afe0fe3fc1e21eef3a146ec6c88e9baf0a7",
+    "expectation": "security/channels-federated_dm-foreign.json",
+    "reason": "post-Go fix 2026-11-28 (#295: federation_dm_ensure avoids ON CONFLICT RETURNING under FORCE RLS so POST /chat/dm/federated returns 200 scoped to the authenticated caller instead of 500)",
+    "issue": "#295",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true
+  }
+]

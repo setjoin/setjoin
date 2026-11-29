@@ -14,7 +14,7 @@ BEGIN
     WHERE id = p_cert_id AND user_id = p_user_id
     RETURNING is_default INTO v_default;
     IF NOT FOUND THEN
-        RETURN 'delete';
+        RETURN 'not-found';
     END IF;
     IF v_default THEN
         v_phase := 'promote';

@@ -141,9 +141,12 @@ responses remain untouched. No canonical reducer or Go source changes here.
 
 Message send, poll creation and scheduled sends also use the existing canonical
 reducers and F12 receipts. URL-bearing sends are native through the committed-send
-unfurl hook (#418). Federated-DM valid requests preserve frozen Go's 500 under the
-constrained app credential: `federation_dm_ensure`'s INSERT is denied by channel
-RLS. This is recorded parity, with no schema change or accepted divergence.
+unfurl hook (#418); `gateway::ssrf::valid_url` validates percent-escapes in URL paths
+and fragments while preserving lenient query parsing (#295). Post-Go fix (#295):
+`federation_dm_ensure` allocates `nextval` + plain `INSERT ... OVERRIDING SYSTEM VALUE`
+with `unique_violation` fallback (avoiding `ON CONFLICT ... RETURNING` under `FORCE RLS`),
+so `POST /chat/dm/federated` returns 200 under `setjoin_app` (pinned in
+`tests/conformance/chat/divergences.json`).
 
 Federation room bind/invite/remove/roster call the canonical user-authorized
 reducers; their SECURITY DEFINER ownership remains SQL-owned. Bind takes the

@@ -41,8 +41,10 @@ pub(crate) struct Pipeline {
     pub config: Config,
     pub clamav: Option<Arc<clamav::ClamAv>>,
     pub sandbox: Option<sandbox::Cape>,
-    detectors: std::sync::OnceLock<[bool; 2]>,
+    detectors: std::sync::OnceLock<[bool; 3]>,
     names: tokio::sync::Mutex<Option<(std::time::Instant, Vec<String>)>>,
+    contact_negative:
+        tokio::sync::Mutex<std::collections::HashMap<(i64, String, String), std::time::Instant>>,
 }
 impl Pipeline {
     pub async fn initialize(&self, flags: Option<&dyn crate::submission::Flags>) {
@@ -56,6 +58,7 @@ impl Pipeline {
             [
                 flags.is_some_and(|f| f.enabled("feature.antiphish_display_name")),
                 flags.is_some_and(|f| f.enabled("feature.antiphish_lookalike")),
+                flags.is_some_and(|f| f.enabled("feature.antiphish_contact_graph")),
             ]
         });
     }
@@ -69,6 +72,7 @@ impl Pipeline {
             config,
             detectors: std::sync::OnceLock::new(),
             names: tokio::sync::Mutex::new(None),
+            contact_negative: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 }

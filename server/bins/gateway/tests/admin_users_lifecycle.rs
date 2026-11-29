@@ -163,3 +163,239 @@ fault!(
     "no-audit"
 );
 fault!(secure_no_notify_mutant, "secure", "success", "no-notify");
+
+#[tokio::test]
+async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(
+) -> Result<(), common::BoxError> {
+    use hyper::{Method, Request};
+    use setjoin_conformance::{fixture, harness::Db};
+    use setjoin_gateway::{admin_users_lifecycle::AdminUsersLifecycleRoute, RouteTable};
+    use std::sync::Arc;
+
+    let Some(db) = Db::for_case("admin6-wave7c-177") else {
+        return Ok(());
+    };
+    let owner = db.connect().await?;
+    let a = fixture::account(&owner, "w7c177-admin").await?;
+    let t = fixture::account(&owner, "w7c177-target").await?;
+    let domain: String = owner
+        .query_one("SELECT name FROM domains WHERE id=$1", &[&a.domain])
+        .await?
+        .get(0);
+    let role_id: i64 = owner
+        .query_one(
+            "INSERT INTO admin_role_groups(name,permissions,domain_scope) VALUES($1,'{users.create,users.password_reset}',NULL) RETURNING id",
+            &[&format!("w7c177-role-{}", a.user)],
+        )
+        .await?
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)",
+            &[&a.user, &role_id],
+        )
+        .await?;
+    let ap_id: i64 = owner
+        .query_one(
+            "INSERT INTO app_passwords(user_id,name,token_hash) VALUES($1,'w7c177-ap','x') RETURNING id",
+            &[&t.user],
+        )
+        .await?
+        .get(0);
+    let audit_start: i64 = owner
+        .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
+        .await?
+        .get(0);
+    let trig_schema = format!("w7c177_ap_fault_{}", a.user);
+
+    let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
+        .with_audit_keys("22".repeat(32), String::new());
+    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let dispatcher = setjoin_gateway::webhook::Dispatcher::unguarded_for_tests(
+        setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+        None,
+    );
+    let routes = RouteTable::proxy_all().with(AdminUsersLifecycleRoute {
+        exec,
+        worker,
+        keys: Arc::new(common::recovery_keys()),
+        issuer: "mailserver".into(),
+        authserver_url: String::new(),
+        internal_key: String::new(),
+        authority: None,
+        dispatcher,
+    });
+    let upstream = common::fake_upstream(|_| async {
+        hyper::Response::builder()
+            .status(599)
+            .body(common::full("unexpected forward"))
+            .unwrap()
+    })
+    .await;
+    let gw = common::gateway(upstream, "", routes).await;
+    let token = common::recovery_token_with(
+        a.user,
+        serde_json::json!({"admin": true, "perms": ["forged"]}),
+    );
+
+    let csv_email = format!("w7c177-csv-{}@{domain}", a.user);
+    let result = async {
+        // 1. POST /admin/users with a NUL byte in password returns 400 (not 500 bcrypt crash).
+        let create_body = serde_json::json!({
+            "email": format!("w7c177-nul-{}@{domain}", a.user),
+            "displayName": "Nul User",
+            "password": "Str0ng!\u{0000}Passw0rd"
+        })
+        .to_string();
+        let r1 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/users")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(create_body))?,
+        )
+        .await;
+        let s1 = r1.status().as_u16();
+        let b1 = String::from_utf8(common::body_bytes(r1).await.to_vec())?;
+        assert_eq!(s1, 400, "create with NUL password must be 400: {b1}");
+        assert!(b1.contains("NUL"), "detail should mention NUL: {b1}");
+
+        // 2. PUT /admin/users/{id}/password with a NUL byte returns 400 (not 500).
+        let reset_body = serde_json::json!({
+            "password": "Str0ng!\u{0000}Passw0rd",
+            "mustChange": true
+        })
+        .to_string();
+        let r2 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/api/admin/users/{}/password", t.user))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(reset_body))?,
+        )
+        .await;
+        let s2 = r2.status().as_u16();
+        let b2 = String::from_utf8(common::body_bytes(r2).await.to_vec())?;
+        assert_eq!(s2, 400, "password reset with NUL byte must be 400: {b2}");
+
+        // 3. POST /admin/users/import resolves local domain from canonical address for
+        //    `Name <a@domain>` and rejects a NUL-byte password row cleanly.
+        let boundary = "----w7c177boundary";
+        let csv_content = format!(
+            "email,password,display_name\n\"CSV Quoted <{csv_email}>\",Str0ng!Passw0rd,CSV User\nw7c177-nulcsv@{domain},Str0ng!\0Passw0rd,Nul CSV\n"
+        );
+        let multipart = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"users.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv_content}\r\n--{boundary}--\r\n"
+        );
+        let r3 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/admin/users/import")
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(multipart))?,
+        )
+        .await;
+        let s3 = r3.status().as_u16();
+        let b3 = String::from_utf8(common::body_bytes(r3).await.to_vec())?;
+        assert_eq!(s3, 200, "CSV import must return 200: {b3}");
+        let v3: serde_json::Value = serde_json::from_str(&b3)?;
+        assert_eq!(v3["created"], 1, "canonical RFC 5322 row must succeed: {b3}");
+        let failed = v3["failed"].as_array().ok_or("failed array")?;
+        assert_eq!(failed.len(), 1, "only NUL-password row should fail: {b3}");
+        assert!(
+            failed[0]["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("NUL"),
+            "NUL-password CSV row must report validation error, not hashing failed: {b3}"
+        );
+
+        // 4. DELETE /admin/users/{userId}/app-passwords/{apId}: DB error returns 500 (not 404).
+        owner
+            .batch_execute(&format!(
+                "CREATE SCHEMA {trig_schema}; \
+                 CREATE FUNCTION {trig_schema}.boom() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN IF OLD.id = {ap_id} THEN RAISE EXCEPTION 'simulated db failure' USING ERRCODE = 'XX000'; END IF; RETURN NEW; END $$; \
+                 CREATE TRIGGER {trig_schema}_trg BEFORE UPDATE ON app_passwords FOR EACH ROW EXECUTE FUNCTION {trig_schema}.boom();"
+            ))
+            .await?;
+        let r4 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/admin/users/{}/app-passwords/{ap_id}", t.user))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+        )
+        .await;
+        let s4 = r4.status().as_u16();
+        let b4 = String::from_utf8(common::body_bytes(r4).await.to_vec())?;
+        assert_eq!(s4, 500, "DB error during app-password revoke must return 500, not 404: {b4}");
+
+        // Missing app-password still returns 404.
+        let r5 = common::send(
+            gw,
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/admin/users/{}/app-passwords/99999999", t.user))
+                .header("host", "mail.test")
+                .header("origin", "http://mail.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(common::full(""))?,
+        )
+        .await;
+        assert_eq!(r5.status().as_u16(), 404, "missing app password must still return 404");
+
+        Ok::<_, common::BoxError>(())
+    }
+    .await;
+
+    let _ = owner
+        .batch_execute(&format!(
+            "DROP TRIGGER IF EXISTS {trig_schema}_trg ON app_passwords; \
+             DROP SCHEMA IF EXISTS {trig_schema} CASCADE;"
+        ))
+        .await;
+    if let Ok(Some(row)) = owner
+        .query_opt("SELECT id FROM users WHERE email=$1", &[&csv_email])
+        .await
+    {
+        let uid: i64 = row.get(0);
+        let _ = owner
+            .batch_execute(&format!(
+                "BEGIN; DELETE FROM mailboxes WHERE user_id={uid}; DELETE FROM users WHERE id={uid}; COMMIT;"
+            ))
+            .await;
+    }
+    let _ = owner
+        .batch_execute(&format!(
+            "BEGIN; SET LOCAL session_replication_role=replica; \
+             DELETE FROM app_passwords WHERE id={ap_id}; \
+             DELETE FROM admin_role_assignments WHERE role_group_id={role_id}; \
+             DELETE FROM admin_role_groups WHERE id={role_id}; \
+             DELETE FROM admin_audit_log WHERE id>{audit_start}; \
+             COMMIT;"
+        ))
+        .await;
+    for acct in [&t, &a] {
+        let _ = common::remove_blob_account(&owner, acct).await;
+    }
+    result
+}

@@ -12,7 +12,7 @@ VALUES(:au,'survivor','public-a2',false,'2026-10-01T11:00:00Z') RETURNING id AS 
 INSERT INTO user_smime_certs(user_id,label,cert_pem,is_default)
 VALUES(:bu,'foreign','public-b',true) RETURNING id AS bid \gset
 SELECT isnt(:au::bigint,:amb::bigint,'user and mailbox currency diverge');
-SELECT is(rust_identity_smime_cert_delete(:bu,:aid),'delete','foreign deletion is refused');
+SELECT is(rust_identity_smime_cert_delete(:bu,:aid),'not-found','foreign deletion is refused with not-found');
 SELECT is((SELECT count(*) FROM user_smime_certs WHERE id IN (:aid,:bid) AND is_default),2::bigint,'foreign refusal preserves both defaults');
 CREATE FUNCTION pg_temp.idlogin4_reject_promote() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -29,7 +29,7 @@ SELECT is(rust_identity_smime_cert_delete(:au,:aid),'ok','owned default deletion
 SELECT ok(NOT EXISTS(SELECT 1 FROM user_smime_certs WHERE id=:aid AND user_id=:au),'selected certificate is deleted');
 SELECT ok((SELECT is_default FROM user_smime_certs WHERE id=:sid AND user_id=:au),'newest owned survivor is promoted');
 SELECT ok((SELECT is_default FROM user_smime_certs WHERE id=:bid AND user_id=:bu),'foreign default stays untouched');
-SELECT is(rust_identity_smime_cert_delete(:au,:aid),'delete','repeat keeps Go missing-row verdict');
+SELECT is(rust_identity_smime_cert_delete(:au,:aid),'not-found','repeat returns not-found (#327)');
 SELECT is(rust_identity_smime_cert_delete(:au,:sid),'ok','last owned certificate can be deleted');
 SELECT is((SELECT count(*) FROM user_smime_certs WHERE user_id=:au),0::bigint,'no artificial default is created');
 SELECT * FROM finish();

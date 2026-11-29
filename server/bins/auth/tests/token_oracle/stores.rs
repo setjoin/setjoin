@@ -86,7 +86,7 @@ impl Seed {
                     .await?
                     .get(0);
                 assert_eq!(set, 0, "fixture oidc_tokens rows must not carry a refresh family");
-                "(to_jsonb(t) - 'refresh_family' - 'refresh_family_expires_at')"
+                "(to_jsonb(t) - 'refresh_family' - 'refresh_family_expires_at' - 'auth_time' - 'acr' - 'amr')"
             } else {
                 "to_jsonb(t)"
             };

@@ -38,7 +38,23 @@ BEGIN
 END $$;
 CREATE OR REPLACE FUNCTION rust_smtp_imip_request_apply(p_context jsonb,p_event jsonb,p_recurrence timestamptz)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE AS $$
-DECLARE v_user bigint; v_mailbox bigint; v_master bigint;
+DECLARE
+ v_user bigint;
+ v_mailbox bigint;
+ v_master bigint;
+ v_cal_id bigint;
+ v_event_id bigint;
+ v_old_state bigint;
+ v_new_state bigint;
+ v_rrule_err text;
+ v_org_email text;
+ v_org_name text;
+ v_exdates timestamptz[];
+ v_is_meeting boolean;
+ v_attendee jsonb;
+ v_att_email text;
+ v_att_role text;
+ v_att_status text;
 BEGIN
  SELECT m.id,u.id INTO v_mailbox,v_user FROM mailboxes m JOIN users u ON u.id=m.user_id
  WHERE m.id=(p_context->>'mailbox')::bigint AND u.id=(p_context->>'user')::bigint
@@ -50,12 +66,116 @@ BEGIN
    WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox AND ce.recurrence_override IS NULL LIMIT 1;
   IF v_master IS NOT NULL THEN
    RETURN jmap_calendar_event_set_occurrence(v_mailbox,v_master,p_recurrence,'this',
-     (p_event-'uid'-'timeZone'-'recurrenceRule')||jsonb_build_object('description',coalesce(p_event->>'description',''),'location',coalesce(p_event->>'location','')));
+     (p_event-'uid'-'timeZone'-'recurrenceRule'-'organizerEmail'-'organizerName'-'attendees'-'exdates')||jsonb_build_object('description',coalesce(p_event->>'description',''),'location',coalesce(p_event->>'location','')));
   END IF;
  END IF;
  IF EXISTS(SELECT 1 FROM calendar_events ce JOIN calendars c ON c.id=ce.calendar_id
   WHERE ce.uid=p_event->>'uid' AND c.mailbox_id=v_mailbox) THEN RETURN NULL; END IF;
- RETURN jmap_calendar_event_set_create(v_mailbox,v_user,p_context->>'email',jsonb_build_object('k1',p_event));
+
+ -- Canonical lock order: mailbox (KEY SHARE above) -> default calendar (NO KEY UPDATE).
+ SELECT id INTO v_cal_id FROM calendars
+  WHERE mailbox_id=v_mailbox AND is_default=TRUE
+  ORDER BY id LIMIT 1 FOR NO KEY UPDATE;
+ v_old_state := entity_state(v_mailbox, 'CalendarEvent');
+ IF v_cal_id IS NULL THEN
+  RETURN jsonb_build_object(
+   'accountId', v_mailbox::TEXT,
+   'oldState', v_old_state::TEXT,
+   'newState', v_old_state::TEXT,
+   'created', '{}'::jsonb,
+   'notCreated', jsonb_build_object('k1', jsonb_build_object('type','invalidArguments','description','No default calendar'))
+  );
+ END IF;
+
+ v_rrule_err := validate_rrule(p_event->>'recurrenceRule');
+ IF v_rrule_err IS NOT NULL THEN
+  RETURN jsonb_build_object(
+   'accountId', v_mailbox::TEXT,
+   'oldState', v_old_state::TEXT,
+   'newState', v_old_state::TEXT,
+   'created', '{}'::jsonb,
+   'notCreated', jsonb_build_object('k1', jsonb_build_object('type','invalidArguments','description',v_rrule_err))
+  );
+ END IF;
+
+ -- #325: preserve organizer, attendees, is_meeting, and EXDATE from iMIP REQUEST.
+ v_org_email := NULLIF(btrim(p_event->>'organizerEmail'), '');
+ v_org_name := NULLIF(btrim(p_event->>'organizerName'), '');
+ IF jsonb_typeof(p_event->'exdates') = 'array' AND jsonb_array_length(p_event->'exdates') > 0 THEN
+  SELECT array_agg(elem::timestamptz) INTO v_exdates
+   FROM jsonb_array_elements_text(p_event->'exdates') AS elem;
+ END IF;
+ v_is_meeting := (v_org_email IS NOT NULL)
+  OR (jsonb_typeof(p_event->'attendees') = 'array' AND jsonb_array_length(p_event->'attendees') > 0);
+
+ INSERT INTO calendar_events (
+  calendar_id, uid, title, description, location,
+  start_at, end_at, all_day, timezone, status, transp, classification,
+  rrule, exdate, is_meeting, organizer_email, organizer_name, etag, jmap_state
+ ) VALUES (
+  v_cal_id,
+  coalesce(p_event->>'uid', gen_random_uuid()::TEXT),
+  coalesce(p_event->>'title', 'Untitled'),
+  p_event->>'description',
+  p_event->>'location',
+  coalesce((p_event->>'start')::TIMESTAMPTZ, now()),
+  coalesce((p_event->>'end')::TIMESTAMPTZ, now() + interval '1 hour'),
+  coalesce((p_event->>'isAllDay')::BOOL, FALSE),
+  coalesce(p_event->>'timeZone', 'UTC'),
+  coalesce(p_event->>'status', 'tentative'),
+  'OPAQUE',
+  'PUBLIC',
+  p_event->>'recurrenceRule',
+  v_exdates,
+  v_is_meeting,
+  v_org_email,
+  v_org_name,
+  generate_etag(),
+  (SELECT coalesce(MAX(ce2.jmap_state), 0) + 1
+     FROM calendar_events ce2
+     JOIN calendars c2 ON c2.id = ce2.calendar_id
+    WHERE c2.mailbox_id = v_mailbox)
+ ) RETURNING id INTO v_event_id;
+
+ IF jsonb_typeof(p_event->'attendees') = 'array' THEN
+  FOR v_attendee IN SELECT * FROM jsonb_array_elements(p_event->'attendees')
+  LOOP
+   v_att_email := NULLIF(btrim(v_attendee->>'email'), '');
+   IF v_att_email IS NULL THEN CONTINUE; END IF;
+   v_att_role := CASE lower(coalesce(v_attendee->>'role', ''))
+    WHEN 'organizer' THEN 'organizer'
+    WHEN 'optional' THEN 'optional'
+    WHEN 'resource' THEN 'resource'
+    ELSE 'required'
+   END;
+   v_att_status := CASE lower(coalesce(v_attendee->>'participationStatus', ''))
+    WHEN 'accepted' THEN 'accepted'
+    WHEN 'declined' THEN 'declined'
+    WHEN 'tentative' THEN 'tentative'
+    ELSE 'needs-action'
+   END;
+   INSERT INTO event_attendees (event_id, email, name, role, status, rsvp)
+   VALUES (
+    v_event_id,
+    v_att_email,
+    coalesce(v_attendee->>'name', ''),
+    v_att_role,
+    v_att_status,
+    coalesce((v_attendee->>'expectReply')::BOOL, TRUE)
+   ) ON CONFLICT (event_id, lower(email)) DO NOTHING;
+  END LOOP;
+ END IF;
+
+ PERFORM notify_calendar_state(v_mailbox, v_event_id, v_cal_id, 'event_created');
+ v_new_state := entity_state(v_mailbox, 'CalendarEvent');
+
+ RETURN jsonb_build_object(
+  'accountId', v_mailbox::TEXT,
+  'oldState', v_old_state::TEXT,
+  'newState', v_new_state::TEXT,
+  'created', jsonb_build_object('k1', v_event_id::TEXT),
+  'notCreated', '{}'::jsonb
+ );
 END $$;
 ALTER FUNCTION rust_smtp_imip_request_gate(jsonb,text) OWNER TO setjoin_worker;
 ALTER FUNCTION rust_smtp_imip_request_apply(jsonb,jsonb,timestamptz) OWNER TO setjoin_worker;

@@ -359,8 +359,9 @@ CREATE OR REPLACE FUNCTION jmap_email_submission_get(
   p_ids        BIGINT[] DEFAULT NULL
 ) RETURNS JSONB AS $$
 DECLARE
-  v_list JSONB;
-  v_state BIGINT;
+  v_list      JSONB;
+  v_not_found JSONB := '[]'::JSONB;
+  v_state     BIGINT;
 BEGIN
   SELECT jmap_email_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
 
@@ -381,18 +382,34 @@ BEGIN
     ORDER BY sa.fire_at ASC
   ) sub;
 
+  -- #259: report valid requested IDs not found in this mailbox's pending submissions.
+  IF p_ids IS NOT NULL AND COALESCE(array_length(p_ids, 1), 0) > 0 THEN
+    SELECT COALESCE(jsonb_agg(u.req_id::TEXT ORDER BY u.ord), '[]'::JSONB)
+    INTO v_not_found
+    FROM unnest(p_ids) WITH ORDINALITY AS u(req_id, ord)
+    WHERE NOT EXISTS (
+      SELECT 1
+      FROM scheduled_actions sa
+      WHERE sa.mailbox_id = p_mailbox_id
+        AND sa.action_kind = 'send'
+        AND sa.status IN ('pending', 'enqueued')
+        AND (sa.payload->>'message_id')::BIGINT = u.req_id
+    );
+  END IF;
+
   RETURN jsonb_build_object(
     'accountId', p_mailbox_id::TEXT,
     'state', COALESCE(v_state, 0)::TEXT,
     'list', v_list,
-    'notFound', '[]'::JSONB
+    'notFound', v_not_found
   );
 END;
 $$ LANGUAGE plpgsql;
 
 -- jmap_email_submission_query: return ids of pending/deferred submissions.
--- Ordered by sendAt ascending. Filters strictly by p_mailbox_id (R1).
--- p_filter is reserved (accepted for JMAP shape compatibility, unused in wave-1).
+-- Ordered by sendAt ascending. Filters strictly by p_mailbox_id (R1) and honors
+-- RFC 8621 §7.4 FilterCondition fields (before, after, undoStatus, emailIds,
+-- threadIds, identityIds). Total counts all matching submissions before pagination.
 CREATE OR REPLACE FUNCTION jmap_email_submission_query(
   p_mailbox_id BIGINT,
   p_filter     JSONB DEFAULT NULL,
@@ -400,20 +417,89 @@ CREATE OR REPLACE FUNCTION jmap_email_submission_query(
   p_limit      INT   DEFAULT 50
 ) RETURNS JSONB AS $$
 DECLARE
-  v_ids   JSONB;
-  v_total BIGINT;
-  v_state BIGINT;
+  v_ids    JSONB;
+  v_total  BIGINT;
+  v_state  BIGINT;
+  v_filter JSONB := CASE WHEN p_filter IS NOT NULL AND jsonb_typeof(p_filter) = 'object'
+                         THEN p_filter ELSE '{}'::JSONB END;
+  v_before TIMESTAMPTZ;
+  v_after  TIMESTAMPTZ;
+  v_undo   TEXT;
 BEGIN
   SELECT jmap_email_state INTO v_state FROM mailboxes WHERE id = p_mailbox_id;
 
-  SELECT COALESCE(jsonb_agg(mid ORDER BY fire_at ASC), '[]'::JSONB), count(*)
-  INTO v_ids, v_total
+  IF v_filter ? 'before' AND NULLIF(v_filter->>'before', '') IS NOT NULL THEN
+    v_before := (v_filter->>'before')::TIMESTAMPTZ;
+  END IF;
+  IF v_filter ? 'after' AND NULLIF(v_filter->>'after', '') IS NOT NULL THEN
+    v_after := (v_filter->>'after')::TIMESTAMPTZ;
+  END IF;
+  IF v_filter ? 'undoStatus' AND (v_filter->>'undoStatus') IS NOT NULL THEN
+    v_undo := v_filter->>'undoStatus';
+  END IF;
+
+  -- #259: total counts all matching submissions before OFFSET/LIMIT.
+  SELECT count(*)
+  INTO v_total
+  FROM scheduled_actions sa
+  WHERE sa.mailbox_id = p_mailbox_id           -- R1: ownership
+    AND sa.action_kind = 'send'
+    AND sa.status IN ('pending', 'enqueued')
+    AND (v_before IS NULL OR sa.fire_at < v_before)
+    AND (v_after IS NULL OR sa.fire_at >= v_after)
+    AND (v_undo IS NULL OR v_undo = 'pending')
+    AND (
+      NOT (v_filter ? 'emailIds')
+      OR jsonb_typeof(v_filter->'emailIds') <> 'array'
+      OR (sa.payload->>'message_id') IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
+    )
+    AND (
+      NOT (v_filter ? 'identityIds')
+      OR jsonb_typeof(v_filter->'identityIds') <> 'array'
+      OR p_mailbox_id::TEXT IN (SELECT jsonb_array_elements_text(v_filter->'identityIds'))
+    )
+    AND (
+      NOT (v_filter ? 'threadIds')
+      OR jsonb_typeof(v_filter->'threadIds') <> 'array'
+      OR EXISTS (
+        SELECT 1 FROM messages m
+        WHERE m.mailbox_id = p_mailbox_id
+          AND m.id = (sa.payload->>'message_id')::BIGINT
+          AND m.thread_id IN (SELECT jsonb_array_elements_text(v_filter->'threadIds'))
+      )
+    );
+
+  SELECT COALESCE(jsonb_agg(mid ORDER BY fire_at ASC), '[]'::JSONB)
+  INTO v_ids
   FROM (
     SELECT (sa.payload->>'message_id') AS mid, sa.fire_at
     FROM scheduled_actions sa
     WHERE sa.mailbox_id = p_mailbox_id           -- R1: ownership
       AND sa.action_kind = 'send'
       AND sa.status IN ('pending', 'enqueued')
+      AND (v_before IS NULL OR sa.fire_at < v_before)
+      AND (v_after IS NULL OR sa.fire_at >= v_after)
+      AND (v_undo IS NULL OR v_undo = 'pending')
+      AND (
+        NOT (v_filter ? 'emailIds')
+        OR jsonb_typeof(v_filter->'emailIds') <> 'array'
+        OR (sa.payload->>'message_id') IN (SELECT jsonb_array_elements_text(v_filter->'emailIds'))
+      )
+      AND (
+        NOT (v_filter ? 'identityIds')
+        OR jsonb_typeof(v_filter->'identityIds') <> 'array'
+        OR p_mailbox_id::TEXT IN (SELECT jsonb_array_elements_text(v_filter->'identityIds'))
+      )
+      AND (
+        NOT (v_filter ? 'threadIds')
+        OR jsonb_typeof(v_filter->'threadIds') <> 'array'
+        OR EXISTS (
+          SELECT 1 FROM messages m
+          WHERE m.mailbox_id = p_mailbox_id
+            AND m.id = (sa.payload->>'message_id')::BIGINT
+            AND m.thread_id IN (SELECT jsonb_array_elements_text(v_filter->'threadIds'))
+        )
+      )
     ORDER BY sa.fire_at ASC
     OFFSET GREATEST(p_position, 0)
     LIMIT LEAST(GREATEST(p_limit, 1), 256)

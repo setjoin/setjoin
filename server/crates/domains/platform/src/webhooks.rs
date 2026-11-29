@@ -82,13 +82,15 @@ pub fn event_catalog() -> String {
     done(format!("[{}]", items.join(",")))
 }
 
-/// `GET /admin/webhooks`: every subscription, newest first (`AdminReadTx` crosses RLS).
+/// `GET /admin/webhooks`: organization-wide subscriptions plus the caller's own `self`
+/// subscriptions, newest first (Issue #240).
 pub async fn list(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
+    actor: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(admin, &sql::WEBHOOKS_LIST, &[])
+        .run_admin_read_contract(admin, &sql::WEBHOOKS_LIST, &[&actor])
         .await?;
     let bad = |_| invalid();
     let mut out = Vec::new();
@@ -120,14 +122,16 @@ pub async fn list(
     Ok(done(format!("[{}]", out.join(","))))
 }
 
-/// `GET /admin/webhooks/{id}/deliveries`: the newest 200 attempts of one subscription.
+/// `GET /admin/webhooks/{id}/deliveries`: the newest 200 attempts of an organization-wide
+/// subscription or one owned by the caller (Issue #240).
 pub async fn deliveries(
     factory: &TxFactory,
     admin: &AdminPermissionProof,
     id: i64,
+    actor: i64,
 ) -> Result<String, StatementFailure> {
     let rows = factory
-        .run_admin_read_contract(admin, &sql::WEBHOOKS_DELIVERIES, &[&id])
+        .run_admin_read_contract(admin, &sql::WEBHOOKS_DELIVERIES, &[&id, &actor])
         .await?;
     let bad = |_| invalid();
     let mut out = Vec::new();
@@ -363,6 +367,15 @@ mod tests {
         assert_eq!(
             create_refusal("u", &kinds(&["user.created"]), "organization"),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn control_character_and_html_escaping_matches_go() {
+        let encoded = done(gs("\x00\x08\t\n\x0c\r\x1f\"\\<>&\u{2028}\u{2029}"));
+        assert_eq!(
+            encoded,
+            "\"\\u0000\\u0008\\t\\n\\u000c\\r\\u001f\\\"\\\\\\u003c\\u003e\\u0026\\u2028\\u2029\"\n"
         );
     }
 }

@@ -539,6 +539,26 @@ async fn reload_http_case(receipt: &str) -> Result<(), BoxError> {
         .map_err(|e| e.to_string())
     } else {
         no_go(address).await?;
+        // #284 item 2: reload now refreshes profile-dependent handlers live instead of
+        // leaving /.well-known/setjoin stuck on startup config. Assert the reloaded
+        // hybrid profile before normalizing back to the immutable frozen-Go recording.
+        assert!(
+            observations["before"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("\"crypto_profile\":\"standard\""),
+            "before reload must report startup standard profile: {}",
+            observations["before"]["body"]
+        );
+        for key in ["after", "after-failure"] {
+            let body = observations[key]["body"].as_str().unwrap_or("").to_owned();
+            assert!(
+                body.contains("\"crypto_profile\":\"hybrid\"")
+                    && body.contains("\"features\":[\"jmap\",\"mam\",\"push\",\"hybrid\"]"),
+                "{key} must report reloaded hybrid profile (#284): {body}"
+            );
+            observations[key]["body"] = json!(body.replace("\"hybrid\"", "\"standard\""));
+        }
         let golden: Value = serde_json::from_slice(&std::fs::read(path)?)?;
         setjoin_conformance::golden::compare(&golden["observation"], &observations.into())
     };
@@ -1022,6 +1042,105 @@ async fn legacy_jwt_configuration_serves_config_without_a_jwks_url() -> Result<(
         no_go(address).await
     }.await;
     drop(process);
+    revoke_admin_role(&owner, role).await?;
+    setjoin_conformance::fixture::remove(&owner, &actor).await?;
+    result
+}
+
+#[tokio::test]
+async fn reload_updates_surface_crypto_profile_login_fields_and_network_mode() -> Result<(), BoxError>
+{
+    let _serial = SERIAL.lock().await;
+    let db = Db::for_case("gwconfig-live-surface").expect("required disposable database");
+    let owner = db.connect().await?;
+    let actor = setjoin_conformance::fixture::account(&owner, "gwconfig-surface").await?;
+    let role = grant_admin_role(&owner, actor.user, "surface", &["system.config"]).await?;
+    let before_audit: i64 = owner
+        .query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log", &[])
+        .await?
+        .get(0);
+    let initial_yaml = "\
+network:\n  mode: airgap\n\
+crypto:\n  algorithm_profile: standard\n\
+auth:\n  login_field: email\n  login_domain_hint: before.test\n";
+    let (process, address) = start(&db, initial_yaml).await?;
+    let file = process.dir.join("config.yaml");
+    let token =
+        common::recovery_token_with(actor.user, json!({"admin":true,"perms":["system.config"]}));
+    let result = async {
+        let before = observation(address, "/.well-known/setjoin", "mail.test", None).await?;
+        let before_body: Value = serde_json::from_str(before["body"].as_str().unwrap())?;
+        assert_eq!(before_body["crypto_profile"], "standard");
+        assert_eq!(before_body["login_field"], "email");
+        assert_eq!(before_body["login_domain_hint"], "before.test");
+
+        let dl_before = observation(
+            address,
+            "/downloads/asset/SetJoin_latest_linux-x86_64.deb",
+            "mail.test",
+            None,
+        )
+        .await?;
+        assert_eq!(dl_before["status"], 302);
+        assert_eq!(
+            dl_before["headers"]["location"],
+            "/updates/SetJoin_latest_linux-x86_64.deb"
+        );
+
+        std::fs::write(
+            &file,
+            "\
+network:\n  mode: china\n\
+crypto:\n  algorithm_profile: hybrid\n\
+auth:\n  login_field: upn\n  login_domain_hint: after.test\n",
+        )?;
+        let reloaded = reload_request(address, "POST", "/api/admin/reload", &token).await?;
+        assert_eq!(reloaded["status"], 200);
+
+        let after = observation(address, "/.well-known/setjoin", "mail.test", None).await?;
+        let after_body: Value = serde_json::from_str(after["body"].as_str().unwrap())?;
+        assert_eq!(after_body["crypto_profile"], "hybrid");
+        assert_eq!(after_body["login_field"], "upn");
+        assert_eq!(after_body["login_domain_hint"], "after.test");
+
+        let dl_after = observation(
+            address,
+            "/downloads/asset/SetJoin_latest_linux-x86_64.deb",
+            "mail.test",
+            None,
+        )
+        .await?;
+        assert_eq!(dl_after["status"], 302);
+        assert_ne!(
+            dl_after["headers"]["location"],
+            "/updates/SetJoin_latest_linux-x86_64.deb",
+            "china mode must stop redirecting to airgap /updates"
+        );
+        Ok::<_, BoxError>(())
+    }
+    .await;
+    drop(process);
+    let audit_ids: Vec<i64> = owner
+        .query(
+            "SELECT id FROM admin_audit_log WHERE id>$1 ORDER BY id",
+            &[&before_audit],
+        )
+        .await?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    if !audit_ids.is_empty() {
+        owner
+            .batch_execute("BEGIN; SET LOCAL session_replication_role=replica")
+            .await?;
+        owner
+            .execute(
+                "DELETE FROM admin_audit_log WHERE id=ANY($1)",
+                &[&audit_ids],
+            )
+            .await?;
+        owner.batch_execute("COMMIT").await?;
+    }
     revoke_admin_role(&owner, role).await?;
     setjoin_conformance::fixture::remove(&owner, &actor).await?;
     result

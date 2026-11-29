@@ -438,7 +438,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             }
         }
         let cookie_codec=setjoin_identity::webauthn::CookieCipher::new(keys["secret"].as_str().unwrap().as_bytes());
-        let mut session=json!({"challenge":vector["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["handle"].as_str().unwrap())?),"allowed_credentials":[base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["id"].as_str().unwrap())?)],"expires":"0001-01-01T00:00:00Z"});
+        let mut session=json!({"challenge":vector["challenge"],"rpId":"localhost","user_id":base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["handle"].as_str().unwrap())?),"allowed_credentials":[base64::engine::general_purpose::STANDARD.encode(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(vector["id"].as_str().unwrap())?)],"expires":"2099-01-01T00:00:00Z"});
         if kind=="decimal-handle"{session["user_id"]=json!(base64::engine::general_purpose::STANDARD.encode(a.user.to_string()));}
         let mut cookies=format!("wa_login_sess={}; wa_login_uid={}",cookie_codec.seal(session.to_string().as_bytes())?,cookie_codec.seal((if kind=="cross-tenant"{b.user}else{a.user}).to_string().as_bytes())?);
         if route=="register-finish"{
@@ -487,7 +487,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
                 let nonce=reply["nonce"].as_str().ok_or("nonce")?;
                 assert_eq!(nonce.len(),64);assert!(nonce.bytes().all(|b|b.is_ascii_hexdigit()));
                 let row=c.query_one("SELECT challenge_code,session_id,expires_at>now()+interval '110 seconds' AND expires_at<=now()+interval '121 seconds' FROM push_mfa_challenges WHERE user_id=$1 AND encode(nonce,'hex')=$2",&[&a.user,&nonce]).await?;
-                let code:String=row.get(0);assert_eq!(code.len(),2);assert!(code.bytes().all(|b|b.is_ascii_digit()));assert!(row.get::<_,String>(1).is_empty(),"Go WebAuthn purpose is empty");assert!(row.get::<_,bool>(2));
+                let code:String=row.get(0);assert_eq!(code.len(),2);assert!(code.bytes().all(|b|b.is_ascii_digit()));let sid:String=row.get(1);assert!(!sid.is_empty(),"passkey-first push challenge must bind session_id to mfa_token (#299)");assert_eq!(sid,reply["mfa_token"].as_str().unwrap_or(""));assert!(row.get::<_,bool>(2));
                 assert!(reply.get("code").is_none());raw=raw.replace(nonce,"<nonce>");
             }
         }
@@ -496,7 +496,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         if let Some(claims)=issued_claims{actual["observation"]["issued_claims"]=claims;}
         if let Some(transport)=transport{actual["observation"]["transport"]=transport;}
         actual["observation"]["effects"]=stores(&c,&a,&b).await?;
-        let protected=(route=="login-finish"&&matches!(kind,"counter-regression"|"zero-count"|"repeat")||route=="register-finish"&&kind=="safetynet")&&record.is_none();
+        let protected=(route=="login-begin"||route=="login-finish"&&matches!(kind,"counter-regression"|"zero-count"|"repeat"|"backup-eligible"|"pending-push"|"pending-push-only"|"pending-push-limit"|"pending-push-only-limit")||route=="register-finish"&&matches!(kind,"safetynet"|"malformed-key"|"compound"))&&record.is_none();
         let legacy_file=corpus().join(format!("{route}-{kind}.json"));
         if legacy_file.exists()&&!mutant&&!protected{golden::compare(&serde_json::from_str::<Value>(&std::fs::read_to_string(&legacy_file)?)?,&actual)?;}
         let registered=if route=="revoke"{"/auth/webauthn/credential/{id}"}else if route=="name"{"/auth/webauthn/credential/{id}/name"}else if route=="login-begin"{"/auth/webauthn/login/begin"}else{path};
@@ -642,7 +642,12 @@ async fn full_stores(
         "session_revocations",
     ] {
         let column = if table == "users" { "id" } else { "user_id" };
-        let sql=format!("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY {column},to_jsonb(t)::text),'[]')::text FROM {table} t WHERE {column}=ANY($1::bigint[])");
+        let proj = if table == "passkey_credentials" {
+            "(to_jsonb(t)-'backup_eligible')"
+        } else {
+            "to_jsonb(t)"
+        };
+        let sql=format!("SELECT COALESCE(jsonb_agg({proj} ORDER BY {column},{proj}::text),'[]')::text FROM {table} t WHERE {column}=ANY($1::bigint[])");
         let raw: String = c.query_one(&sql, &[&vec![a.user, b.user]]).await?.get(0);
         let mut rows: Value = serde_json::from_str(&raw)?;
         if table == "admin_audit_log" && !rows.as_array().unwrap().is_empty() {
@@ -831,6 +836,17 @@ async fn begin_transport(
         session["allowed_credentials"][0] = json!("<decoy-id>");
         *raw = raw.replace(id, "<decoy-id>");
     }
+    let expires_str = session["expires"].as_str().ok_or("missing session expires")?;
+    let expires_dt = chrono::DateTime::parse_from_rfc3339(expires_str)
+        .map_err(|_| "session expires is not RFC3339")?;
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let delta = expires_dt.timestamp() - now_ts;
+    if !(280..=320).contains(&delta) {
+        return Err(format!("login session expires delta out of range: {delta}s ({expires_str})").into());
+    }
+    session["expires"] = json!("<expires+300s>");
     session["challenge"] = json!("<challenge>");
     *raw = raw.replace(&challenge, "<challenge>");
     Ok(json!({"session":session,"principal":principal}))
@@ -1349,7 +1365,11 @@ async fn mutant_login_assertion_replay_restores_go_bug() {
 
 async fn push_rows(c: &tokio_postgres::Client, user: i64) -> Result<Value, Err> {
     let rows=c.query("SELECT session_id,verified_at IS NOT NULL,failed_attempts,expires_at>now() FROM push_mfa_challenges WHERE user_id=$1 ORDER BY id",&[&user]).await?;
-    Ok(json!(rows.iter().map(|r|json!({"session":r.get::<_,String>(0),"verified":r.get::<_,bool>(1),"failures":r.get::<_,i32>(2),"live":r.get::<_,bool>(3)})).collect::<Vec<_>>()))
+    Ok(json!(rows.iter().map(|r|{
+        let s: String = r.get(0);
+        let session = if s.is_empty() || s == "preseed" { s } else { "<mfa_token>".to_owned() };
+        json!({"session":session,"verified":r.get::<_,bool>(1),"failures":r.get::<_,i32>(2),"live":r.get::<_,bool>(3)})
+    }).collect::<Vec<_>>()))
 }
 finish_case!(login_finish_pending_push, "pending-push");
 finish_case!(login_finish_pending_push_only, "pending-push-only");
@@ -1584,7 +1604,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
             "rpId": "localhost",
             "user_id": base64::engine::general_purpose::STANDARD.encode(&handle),
             "credParams": cred_params,
-            "expires": "0001-01-01T00:00:00Z"
+            "expires": "2099-01-01T00:00:00Z"
         });
         let reg_cookie = format!("wa_reg_sess={}", cookie_codec.seal(reg_sess.to_string().as_bytes())?);
         let reg_body = vector["registration"].to_string();
@@ -1671,7 +1691,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
             "rpId": "localhost",
             "user_id": base64::engine::general_purpose::STANDARD.encode(&handle),
             "allowed_credentials": [base64::engine::general_purpose::STANDARD.encode(&cred_id)],
-            "expires": "0001-01-01T00:00:00Z"
+            "expires": "2099-01-01T00:00:00Z"
         });
         let login_cookies = format!(
             "wa_login_sess={}; wa_login_uid={}",

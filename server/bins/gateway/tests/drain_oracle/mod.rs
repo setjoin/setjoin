@@ -142,7 +142,11 @@ pub fn golden_path(case: &str) -> std::path::PathBuf {
 }
 
 /// Record (never overwriting) or compare one case's observation.
+/// Baselines pinned in `tests/conformance/drain/divergences.json` (with matching
+/// SHA-256 of the immutable frozen-Go golden and `"reviewed": true`) compare
+/// against their reviewed expectation under `tests/conformance/drain/security/`.
 pub fn settle(case: &str, observation: Value, recording: bool) -> Result<(), BoxError> {
+    use sha2::{Digest, Sha256};
     let path = golden_path(case);
     if recording {
         let _ = std::fs::remove_file(&path);
@@ -154,7 +158,48 @@ pub fn settle(case: &str, observation: Value, recording: bool) -> Result<(), Box
         let Ok(bytes) = std::fs::read(&path) else {
             return Err(format!("no golden for {case}; native observation: {observation}").into());
         };
-        let golden: Value = serde_json::from_slice(&bytes)?;
+        let family = path.parent().unwrap().parent().unwrap();
+        let relative = path.strip_prefix(family).unwrap().to_str().unwrap();
+        let pinned_entry = std::fs::read_to_string(family.join("divergences.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|entries| {
+                entries
+                    .as_array()?
+                    .iter()
+                    .find(|e| e["baseline"] == relative)
+                    .cloned()
+            });
+        let golden: Value = if let Some(entry) = pinned_entry {
+            if std::env::var_os("SECFIX3_WRITE_SECURITY").is_some() {
+                std::fs::create_dir_all(family.join("security"))?;
+                let doc = json!({"format": 1, "case": case, "observation": observation});
+                std::fs::write(
+                    family.join("security").join(path.file_name().unwrap()),
+                    format!("{}\n", serde_json::to_string_pretty(&doc)?),
+                )?;
+                return Err(
+                    "SECFIX3_WRITE_SECURITY wrote expectation; review diff and rerun without it"
+                        .into(),
+                );
+            }
+            assert_eq!(entry["reviewed"], true);
+            let reason = entry["reason"].as_str().unwrap();
+            assert!(
+                reason.contains("owner-approved post-parity fix 2026-11-28"),
+                "unreviewed divergence reason: {reason}"
+            );
+            assert_eq!(
+                entry["sha256"],
+                format!("{:x}", Sha256::digest(&bytes)),
+                "baseline sha256 mismatch for {relative}"
+            );
+            serde_json::from_str(&std::fs::read_to_string(
+                family.join(entry["expectation"].as_str().unwrap()),
+            )?)?
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         setjoin_conformance::golden::compare(&golden["observation"], &observation)?;
         println!("GOLDEN-REPLAY: drain {case} :: seed-plus-one-tick");
     }

@@ -291,9 +291,9 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                         reply.headers_mut().remove(hyper::header::CONTENT_TYPE);
                         reply
                     }
+                    CommandOutcome::Committed(false) => bare(404, "not found", &c, &id),
+                    CommandOutcome::RolledBack(_) => bare(500, "database error", &c, &id),
                     CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
-                    // Go discards the SQL error and inspects an empty command tag.
-                    _ => bare(404, "not found", &c, &id),
                 };
             }
             if crate::inventory::path_score("/auth/me/webhooks", r.uri().path()).is_some() {

@@ -138,6 +138,27 @@ pub(crate) fn canonical_mailbox(name: &str) -> String {
     }
 }
 
+/// Split an IMAP command line into `(tag, cmd, raw_args)` while preserving
+/// repeated internal whitespace in `raw_args` (e.g. quoted LOGIN passwords
+/// containing consecutive spaces, #224).
+pub(crate) fn split_command_line(line: &str) -> Option<(&str, &str, &str)> {
+    let rest = line.trim_start();
+    let tag_end = rest.find(char::is_whitespace)?;
+    let tag = &rest[..tag_end];
+    let after_tag = rest[tag_end..].trim_start();
+    if after_tag.is_empty() {
+        return None;
+    }
+    match after_tag.find(char::is_whitespace) {
+        Some(cmd_end) => {
+            let cmd = &after_tag[..cmd_end];
+            let args = after_tag[cmd_end..].trim_start();
+            Some((tag, cmd, args))
+        }
+        None => Some((tag, after_tag, "")),
+    }
+}
+
 struct QResyncSelectSnapshot {
     total: i64,
     uid_validity: i64,
@@ -170,7 +191,7 @@ impl Session {
     }
 
     pub(crate) fn capabilities(&self) -> String {
-        let mut caps = String::from("IMAP4rev2 LOGIN-REFERRALS ID ENABLE");
+        let mut caps = String::from("IMAP4rev1 IMAP4rev2 LOGIN-REFERRALS ID ENABLE");
         if self.authed {
             caps.push_str(" CONDSTORE QRESYNC");
         }
@@ -282,18 +303,23 @@ impl Session {
         }
     }
 
-    /// Continuation line of AUTHENTICATE (`readLineLimited`, no reply on failure).
-    pub(crate) async fn continuation(&mut self) -> Option<String> {
+    /// Continuation line of AUTHENTICATE (`readLineLimited`). Returns `Err(LineError::TooLong)`
+    /// or `Err(LineError::Closed)` so the caller can reject oversized lines and close the
+    /// connection rather than parsing trailing bytes as new commands (#224).
+    pub(crate) async fn continuation(&mut self) -> Result<String, LineError> {
         if !self.flush().await {
-            return None;
+            return Err(LineError::Closed);
         }
         let mut closed = self.close_rx.clone();
         let line = tokio::select! {
-            _ = async { let _ = closed.wait_for(|v| *v).await; } => return None,
+            _ = async { let _ = closed.wait_for(|v| *v).await; } => return Err(LineError::Closed),
             line = timeout(READ_TIMEOUT, self.conn.read_line()) => line,
         };
-        let Ok(Ok(line)) = line else { return None };
-        Some(String::from_utf8_lossy(&line).trim().to_string())
+        match line {
+            Ok(Ok(line)) => Ok(String::from_utf8_lossy(&line).trim().to_string()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(LineError::Closed),
+        }
     }
 
     async fn run(&mut self) {
@@ -311,17 +337,15 @@ impl Session {
             if line.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 2 {
-                self.reply(parts[0], "BAD Command not understood");
+            let Some((tag, raw_cmd, args)) = split_command_line(line) else {
+                let tag = line.split_whitespace().next().unwrap_or("*");
+                self.reply(tag, "BAD Command not understood");
                 if !self.flush().await {
                     return;
                 }
                 continue;
-            }
-            let tag = parts[0];
-            let cmd = parts[1].to_uppercase();
-            let args = parts[2..].join(" ");
+            };
+            let cmd = raw_cmd.to_uppercase();
             let mut quit = false;
             match cmd.as_str() {
                 "CAPABILITY" => {
@@ -335,9 +359,13 @@ impl Session {
                     self.reply(tag, "OK LOGOUT completed");
                     quit = true;
                 }
-                "LOGIN" => auth::login(self, tag, &args).await,
-                "AUTHENTICATE" => auth::authenticate(self, tag, &args).await,
-                "SELECT" | "EXAMINE" => self.select(tag, &cmd, &args).await,
+                "LOGIN" => auth::login(self, tag, args).await,
+                "AUTHENTICATE" => {
+                    if !auth::authenticate(self, tag, args).await {
+                        return;
+                    }
+                }
+                "SELECT" | "EXAMINE" => self.select(tag, &cmd, args).await,
                 "LSUB" => self.reply(tag, "OK LSUB completed"),
                 "NAMESPACE" => {
                     self.reply("*", "NAMESPACE ((\"\" \"/\")) NIL NIL");
@@ -345,11 +373,10 @@ impl Session {
                 }
                 "SUBSCRIBE" | "UNSUBSCRIBE" => self.reply(tag, &format!("OK {cmd} completed")),
                 "ID" => self.reply(tag, "OK ID completed"),
-                "ENABLE" => self.enable(tag, &args),
+                "ENABLE" => self.enable(tag, args),
                 "UNSELECT" => {
                     self.reply("*", "OK [CLOSED] Previous mailbox closed");
-                    self.selected.clear();
-                    self.mailbox_id = 0;
+                    self.reset_selected();
                     self.reply(tag, "OK UNSELECT completed");
                 }
                 "STARTTLS" => {
@@ -357,21 +384,21 @@ impl Session {
                         return;
                     }
                 }
-                "FETCH" => self.fetch(tag, &args, false).await,
-                "SEARCH" => self.search(tag, false, &args).await,
-                "STORE" => self.store(tag, false, &args).await,
-                "UID" => self.uid_command(tag, &args).await,
+                "FETCH" => self.fetch(tag, args, false).await,
+                "SEARCH" => self.search(tag, false, args).await,
+                "STORE" => self.store(tag, false, args).await,
+                "UID" => self.uid_command(tag, args).await,
                 "LIST" => self.list(tag).await,
-                "STATUS" => self.status(tag, &args).await,
+                "STATUS" => self.status(tag, args).await,
                 "EXPUNGE" => self.expunge(tag).await,
                 "CLOSE" => self.close(tag).await,
-                "CREATE" => self.create(tag, &args).await,
-                "DELETE" => self.delete(tag, &args).await,
-                "RENAME" => self.rename(tag, &args).await,
-                "MOVE" => self.transfer(tag, &args, false, true).await,
-                "COPY" => self.transfer(tag, &args, false, false).await,
+                "CREATE" => self.create(tag, args).await,
+                "DELETE" => self.delete(tag, args).await,
+                "RENAME" => self.rename(tag, args).await,
+                "MOVE" => self.transfer(tag, args, false, true).await,
+                "COPY" => self.transfer(tag, args, false, false).await,
                 "APPEND" => {
-                    if !self.append(tag, &args).await {
+                    if !self.append(tag, args).await {
                         return;
                     }
                 }
@@ -523,6 +550,10 @@ impl Session {
             return;
         }
         let folder = req.folder;
+        if folder.is_empty() {
+            self.reply(tag, "NO No such mailbox");
+            return;
+        }
         self.read_only = cmd == "EXAMINE";
         if let Some(qr) = req.qresync {
             self.select_with_qresync(tag, folder, qr).await;
@@ -537,6 +568,7 @@ impl Session {
         };
         // Run SELECT/EXAMINE tag lookup under UserPrincipal (app.current_user_id only)
         // so secondary owned mailboxes remain visible under V287 FORCE RLS on `tags`.
+        // NULLIF(t.imap_name, '') prevents SELECT "" from matching an empty alias (#224).
         let rows = tx_factory
             .run_user_read_pipelined(
                 &user_principal,
@@ -548,7 +580,7 @@ impl Session {
                  AND COALESCE((imap_membership_uid_readiness(t.id)->>'ready')::boolean,FALSE), \
                  (COALESCE(m.jmap_email_state, 0) + 1)::bigint \
                  FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND (t.name = $2 OR t.imap_name = $2) \
+                 WHERE m.user_id = $1 AND (t.name = $2 OR NULLIF(t.imap_name, '') = $2) \
                    AND t.imap_expose = TRUE LIMIT 1",
                 &[(&self.user_id, Type::INT8), (&folder, Type::TEXT)],
             )
@@ -641,7 +673,7 @@ impl Session {
                 &user_principal,
                 "SELECT t.id, t.mailbox_id \
                  FROM tags t JOIN mailboxes m ON m.id = t.mailbox_id \
-                 WHERE m.user_id = $1 AND (t.name = $2 OR t.imap_name = $2) \
+                 WHERE m.user_id = $1 AND (t.name = $2 OR NULLIF(t.imap_name, '') = $2) \
                    AND t.imap_expose = TRUE LIMIT 1",
                 &[(&self.user_id, Type::INT8), (&folder, Type::TEXT)],
             )

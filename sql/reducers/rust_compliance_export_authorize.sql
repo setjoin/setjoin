@@ -6,6 +6,7 @@ CREATE OR REPLACE FUNCTION rust_compliance_export_authorize(
 DECLARE v_status text; v_complete boolean; v_count bigint;
 BEGIN
  IF p_actor<=0 THEN RETURN '403:Forbidden'; END IF;
+ IF p_ids IS NULL OR cardinality(p_ids)=0 THEN RETURN '400:1-500 ids required'; END IF;
  SELECT c.status,EXISTS(SELECT 1 FROM ediscovery_searches s WHERE s.case_id=c.id AND s.status='complete')
  INTO v_status,v_complete FROM ediscovery_cases c WHERE c.id=p_case AND p_actor>0;
  IF NOT FOUND THEN RETURN '404:case not found'; END IF;

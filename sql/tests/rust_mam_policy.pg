@@ -1,11 +1,11 @@
--- Frozen-Go MAM data-transaction seam: NULL-distinct global policy keys.
+-- MAM data-transaction seam (#217): deduplicated global policy upserts.
 BEGIN;
 SELECT plan(15);
 DELETE FROM device_policy;
 SELECT is(rust_mam_global_policy_set('{}'),0::bigint,'empty policy update reports the global row count');
 SELECT is(rust_mam_global_policy_set('{"require_pin":"true"}'),1::bigint,'first policy is inserted');
-SELECT is(rust_mam_global_policy_set('{"require_pin":"false"}'),2::bigint,'Go NULL-key upsert inserts a duplicate');
-SELECT is((SELECT array_agg(policy_value ORDER BY id) FROM device_policy WHERE device_id IS NULL),ARRAY['true','false'],'both values remain as in the Go recording');
+SELECT is(rust_mam_global_policy_set('{"require_pin":"false"}'),1::bigint,'repeated global policy upsert updates in place without duplicating');
+SELECT is((SELECT array_agg(policy_value ORDER BY id) FROM device_policy WHERE device_id IS NULL),ARRAY['false'],'updated global value replaces the prior value');
 DELETE FROM device_policy_groups;
 SELECT ok(rust_mam_group_policy_set('role',5,'{"pin_length":"6"}'),'group policy is inserted');
 SELECT ok(rust_mam_group_policy_set('role',5,'{"pin_length":"8"}'),'group policy is updated');

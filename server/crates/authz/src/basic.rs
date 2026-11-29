@@ -147,8 +147,20 @@ pub(crate) async fn verify_with_pre_auth(
         policy.accept,
         Accept::AppPassword | Accept::AppPasswordThenAccountPassword
     ) {
-        if let Some(user) =
-            app_password(pre_auth, exec, email, secret, policy.guest_app_passwords).await
+        // Only record a terminal `login_failed`/`app_password` audit row when
+        // app passwords are the sole accepted credential; when falling through
+        // to account-password verification, writing a failure row on every
+        // normal password login pollutes auth_event_log (#224).
+        let log_miss = policy.accept == Accept::AppPassword;
+        if let Some(user) = app_password(
+            pre_auth,
+            exec,
+            email,
+            secret,
+            policy.guest_app_passwords,
+            log_miss,
+        )
+        .await
         {
             return Verdict::AppPassword(user);
         }
@@ -204,6 +216,7 @@ async fn app_password(
     email: &str,
     token: &str,
     guests: GuestAppPasswords,
+    log_miss: bool,
 ) -> Option<Verified> {
     let hash: String = Sha256::digest(token.as_bytes())
         .iter()
@@ -223,11 +236,15 @@ async fn app_password(
     .ok()
     .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, i64>(0).ok()));
     let Some(user) = found else {
-        record_event(exec, None, "login_failed", "app_password", email, None).await;
+        if log_miss {
+            record_event(exec, None, "login_failed", "app_password", email, None).await;
+        }
         return None;
     };
     if guests == GuestAppPasswords::Refuse && !not_guest(exec, user).await {
-        record_event(exec, None, "login_failed", "app_password", email, None).await;
+        if log_miss {
+            record_event(exec, None, "login_failed", "app_password", email, None).await;
+        }
         return None;
     }
     let _ = exec.touch_app_password(user, &hash).await;
@@ -287,10 +304,15 @@ async fn account_password(
         }
         return None;
     };
-    // Owner ruling (#355-0 F1): checked on every call, before the cache and
-    // before any hash work, so neither a warm cache nor a password oracle
-    // remains for TOTP users.
+    // Owner ruling (#355-0 F1, #393 F7/N3): checked on every call, before the
+    // cache and before any real hash work, so neither a warm cache nor a
+    // password oracle remains for TOTP users. Spend one constant-time dummy
+    // hash verify so a TOTP user is not distinguishable by timing from an
+    // unknown account or wrong-password non-TOTP account.
     if totp_enabled && totp == TotpAccountPassword::Refuse {
+        if run_dummy_hash {
+            cache.spend_dummy_hash(password).await;
+        }
         return None;
     }
     let tag = cache.tag(id, email, &hash, password);

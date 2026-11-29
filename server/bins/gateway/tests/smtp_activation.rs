@@ -87,8 +87,12 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     assert_eq!(read_reply(&mut mta).await, "220 mailserver ESMTP\r\n");
     mta.get_mut().write_all(b"EHLO peer\r\n").await.unwrap();
     let ehlo = read_reply(&mut mta).await;
-    // Go's :25 listener has no STARTTLS and never offers AUTH.
-    assert!(!ehlo.contains("STARTTLS") && !ehlo.contains("AUTH"), "{ehlo}");
+    // #309 item 3: :25 offers opportunistic STARTTLS when TLS cert/key are
+    // configured, and never offers AUTH.
+    assert!(
+        ehlo.contains("250-STARTTLS") && !ehlo.contains("AUTH"),
+        "{ehlo}"
+    );
 
     let mut msa = BufReader::new(TcpStream::connect(submission_addr).await.unwrap());
     assert_eq!(

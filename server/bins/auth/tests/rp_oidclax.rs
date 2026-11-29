@@ -63,11 +63,13 @@ async fn a_cross_site_idp_redirect_carrying_only_lax_cookies_completes_the_login
         let cookie = browser_cookies(&set);
         assert!(!cookie.contains("access_token"), "{cookie}");
         let done = request(env.gw.addr, "GET", &path, String::new(), &[("cookie", &cookie)]).await?;
-        assert_eq!(done.0, 200, "the cross-site callback must complete the login: {}", done.2);
-        assert!(done.2.contains("access_token"), "{}", done.2);
+        assert_eq!(done.0, 303, "the cross-site callback must redirect to /apps on login: {}", done.2);
+        assert_eq!(done.1["location"].as_str(), Some("/apps"));
+        assert!(done.2.is_empty(), "303 callback must not leak JSON tokens in body: {}", done.2);
+        let after = set_cookies(&done.1);
+        assert!(after.iter().any(|c| c.starts_with("access_token=") && c.contains("HttpOnly")), "session cookie missing: {after:?}");
         // The single-use flow cookies are cleared with the same Lax attribute they were set
         // with (consistency; browsers store any SameSite value on a top-level navigation response).
-        let after = set_cookies(&done.1);
         for name in FLOW {
             let clear = after.iter().find(|c| c.starts_with(&format!("{name}=;"))).ok_or(format!("{name} not cleared"))?;
             assert!(clear.contains("SameSite=Lax") && !clear.contains("SameSite=Strict"), "flow clear must be SameSite=Lax: {clear}");

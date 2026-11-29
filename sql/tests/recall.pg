@@ -1,6 +1,6 @@
 -- pgTAP: recall.sql — message recall reducer (Stage 1.7)
 BEGIN;
-SELECT plan(16);
+SELECT plan(20);
 
 INSERT INTO domains (name, is_local) VALUES ('recall.test', TRUE);
 
@@ -192,6 +192,51 @@ SELECT is(
   recall_message('<nonexistent@recall.test>', 107001, 7001, 'user')->>'type',
   'notFound',
   'unknown message-id returns notFound'
+);
+
+-- Test 5 (#259): repeated recall on an already-recalled message returns alreadyRecalled
+-- and does not insert duplicate recall-notice stubs.
+CREATE TEMP TABLE _recall_repeat AS
+SELECT recall_message('<msg-1@recall.test>', 107001, 7001, 'user') AS v;
+SELECT is(
+  (SELECT v->>'type' FROM _recall_repeat),
+  'alreadyRecalled',
+  'repeated recall returns alreadyRecalled (#259)'
+);
+SELECT is(
+  (SELECT (v->>'recalled')::BOOL FROM _recall_repeat),
+  FALSE,
+  'repeated recall reports recalled=false (#259)'
+);
+SELECT is(
+  (SELECT count(*)::INT FROM messages WHERE mailbox_id = 7002 AND message_id = 'recall-<msg-1@recall.test>'),
+  1,
+  'repeated recall does not insert a duplicate recall stub (#259)'
+);
+
+-- Test 6 (#259): an Inbox-only message in sender mailbox (not in Sent) returns notFound.
+INSERT INTO messages (id, mailbox_id, message_id, from_addr, to_addrs, subject,
+  body_text, size_bytes, sent_at, received_at, is_read, raw_ref,
+  thread_id, has_attachments, folder_id)
+VALUES (
+  7004, 7001,
+  '<inbox-only@recall.test>',
+  'sender@recall.test',
+  '[{"email":"rcpt@recall.test"}]'::JSONB,
+  'Inbox only',
+  'Body',
+  0,
+  now(), now(),
+  TRUE,
+  'raw-ref-7004',
+  '<inbox-only@recall.test>',
+  FALSE,
+  (SELECT id FROM tags WHERE name = 'Inbox' AND mailbox_id = 7001)
+);
+SELECT is(
+  recall_message('<inbox-only@recall.test>', 107001, 7001, 'user')->>'type',
+  'notFound',
+  'recall refuses an Inbox-only source message not in Sent (#259)'
 );
 
 SELECT * FROM finish();

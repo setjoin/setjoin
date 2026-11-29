@@ -72,6 +72,19 @@ impl<T> Cache<T> {
         self.state.read().unwrap().entries.get(name).cloned()
     }
 
+    pub(super) fn keys(&self) -> Vec<String> {
+        self.state.read().unwrap().entries.keys().cloned().collect()
+    }
+
+    pub(super) fn single(&self) -> Option<Arc<T>> {
+        let state = self.state.read().unwrap();
+        if state.entries.len() == 1 {
+            state.entries.values().next().cloned()
+        } else {
+            None
+        }
+    }
+
     fn begin_connection(&self) -> u64 {
         let mut state = self.state.write().unwrap();
         state.epoch += 1;

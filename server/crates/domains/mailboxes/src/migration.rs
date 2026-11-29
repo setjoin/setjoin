@@ -81,35 +81,41 @@ fn opt(v: &Option<String>) -> String {
     v.as_deref().map_or("null".to_owned(), s)
 }
 
-/// `GET /admin/migration/jobs`: Go's struct order; rows it cannot scan are skipped.
+/// `GET /admin/migration/jobs`: propagates query and row-decode errors (#212).
 pub async fn list(
     factory: &TxFactory,
     proof: &AdminPermissionProof,
     status: &str,
     user: &str,
 ) -> Result<String, StatementFailure> {
-    // pgx reports a text that is not a bigint while iterating the rows, which Go's
-    // handler never checks: the answer is an empty list.
-    let rows = match factory
+    let rows = factory
         .run_admin_read_contract(proof, &sql::MIGRATION_JOBS_LIST, &[&status, &user])
-        .await
-    {
-        Ok(rows) => rows,
-        Err(e) if matches!(e.sqlstate.as_deref(), Some("22P02" | "22003")) => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    let items: Vec<String> = rows
-        .iter()
-        .filter_map(job)
-        .map(|j| {
-            format!(
-                "{{\"id\":{},\"user_id\":{},\"source_type\":{},\"status\":{},\"conflict_strategy\":{},\"progress\":{},\"error_log\":{},\"started_at\":{},\"completed_at\":{},\"created_at\":{}}}",
-                j.id, j.user, s(&j.source), s(&j.status), s(&j.strategy), compact(&j.progress), compact(&j.errors),
-                opt(&j.started), opt(&j.completed), s(&j.created)
-            )
-        })
-        .collect();
+        .await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let j = job(row).ok_or_else(invalid)?;
+        items.push(format!(
+            "{{\"id\":{},\"user_id\":{},\"source_type\":{},\"status\":{},\"conflict_strategy\":{},\"progress\":{},\"error_log\":{},\"started_at\":{},\"completed_at\":{},\"created_at\":{}}}",
+            j.id, j.user, s(&j.source), s(&j.status), s(&j.strategy), compact(&j.progress), compact(&j.errors),
+            opt(&j.started), opt(&j.completed), s(&j.created)
+        ));
+    }
     Ok(super::done(format!("[{}]", items.join(","))))
+}
+
+/// Current status of a migration job, or `None` when no row exists (#212).
+pub async fn job_status(
+    factory: &TxFactory,
+    proof: &AdminPermissionProof,
+    id: i64,
+) -> Result<Option<String>, StatementFailure> {
+    let rows = factory
+        .run_admin_read_contract(proof, &sql::MIGRATION_JOB_STATUS, &[&id])
+        .await?;
+    match rows.first() {
+        None => Ok(None),
+        Some(row) => row.try_get::<_, String>(0).map(Some).map_err(|_| invalid()),
+    }
 }
 
 /// `GET /admin/migration/jobs/{id}`: a Go `map`, so keys are sorted. Any failure is "not found".

@@ -26,12 +26,18 @@ shared Dispatcher adapter.
 
 A nullable message surrogate/received_at/mailbox link suppresses only the
 best-effort per-recipient delivery-attempt log. Accepted/deferred/rejected/error
-outcomes follow Go's SMTP-code mapping. Any accepted recipient marks the whole
-queue item delivered, increments attempt_count once and writes one message-level
-trace naming the first accepted recipient. All failures defer until attempt 20,
-then bounce; even 5xx responses retry. Backoff is 1 minute, 15 from attempt 2,
-240 from attempt 5, 1440 from attempt 10. Only the bounce writes a bounced trace.
-These independent best-effort statements deliberately retain Go's failure cuts.
+outcomes follow SMTP-code mapping, except only a successful `DATA` completion
+counts as `"accepted"` (`RCPT TO` `250`/`251` both proceed to `DATA`, `#278`).
+Full acceptance commits `outbound_queue.status = 'delivered'` and the
+`message_trace` `delivered` row in one atomic CTE statement (retried once on
+transient DB failure, falling back to `failed` on persistent error so no orphan
+trace commits and no row stays stuck in `sending`). Partial acceptance records
+the delivered trace for accepted recipients, narrows `outbound_queue.rcpt_addrs`
+to only the remaining failed recipients, and defers/bounces the queue row so
+subsequent ticks retry only failed recipients without duplicating delivered ones
+(`#278`). All failures defer until attempt 20, then bounce; backoff is 1 minute,
+15 from attempt 2, 240 from attempt 5, 1440 from attempt 10. Only the bounce
+writes a bounced trace.
 
 DANE/MTA-STS policy (#351) participates before pooled reuse and envelope I/O;
 final inbound/submission listener activation remains staged for #351, and
@@ -53,13 +59,14 @@ Run the `setjoin-smtp --test outbound` target serially with REQUIRE_DB=1 and the
 assigned disposable DSNs. The complete protocol suite also runs the existing
 `test-smtp` container clients. Record and replay only on the ticket's own database.
 
-Fatal database-session faults retain Go's independent statement behavior:
-`Statements` drops a failed session without retrying its statement, then opens a
-new worker session for the next independent write. A failed sending transition
-can therefore defer on a new connection; failed attempt logging does not prevent
-a delivered update/trace; a failed delivered update can leave `sending` while
-its independently committed trace exists. `outbound-db-fault` records all four
-cuts by terminating only the fixture worker's own backend in temporary triggers.
+Fatal database-session faults: `Statements` drops a failed session without
+retrying arbitrary statements and opens a new worker session for subsequent
+writes. A failed sending transition defers on a new connection and failed
+attempt logging does not prevent delivery, while full-delivery status+trace
+updates commit atomically via a single CTE statement and defer on persistent DB
+failure (`#278`). `outbound-db-fault` exercises all four cuts via temporary
+triggers and asserts the fixed atomic behavior before normalizing to the
+immutable frozen-Go recording.
 
 The gateway `smtp_outbound::BlobSource` uses the native S3 client. It preserves
 MinIO's missing-object XML message and requires a valid Last-Modified header on
@@ -85,10 +92,9 @@ HTML contexts keep redirects as Go does; decode/frame errors retain the original
 base64/QP, nested MIME, expiry/foreign/control refusals and retiring keys.
 
 The backlog count includes future-due pending/deferred rows. Above 1000 it logs
-`outbound queue backlog` and depth. Parity: Go's ignored polymorphic
-`json_build_object(...,$1)` statement fails PostgreSQL type inference (42P18),
-so it emits no admin:alert. `outbound-backlog` records that absence and warning;
-the real gateway process test verifies the warning and normal ten-second tick.
+`outbound queue backlog` with depth and emits `pg_notify('admin:alert', ...)`
+using `$1::bigint` (fixing Go's `42P18` polymorphic parameter error, `#278`).
+`outbound-backlog` verifies both the alert payload and the backlog warning.
 
 `outbound-preparation-edge` retains invalid UTF-8 outside rewritten plain links,
 unknown MIME contexts and malformed encodings. The replay reads DATA as bytes.
@@ -123,22 +129,23 @@ RD and EDNS DO with a 1232-byte payload; no new DNSSEC validation or TCP retry i
 invented. `transport_dns` verifies the actual UDP request and returned answers.
 Hickory owns random IDs/ports and response-source/question validation.
 
-`transport-mta-cache` records twelve queue ticks with persisted policies. Cache
-load tolerates malformed rows and preserves Go's duration overflow behavior,
-case-sensitive domain keys, case-insensitive exact MX comparison (including
-its lack of wildcard matching), unknown-mode handling and expired-policy miss.
-Enforce policy participates before connecting/reusing and combines with the
-admin policy; cached version strings are not revalidated by Go. This cache
-uses the worker credential against global transport metadata, with no invented
-mailbox/auth context. `transport-mta-cache-edge` adds four cases for Go JSON
-case aliases, null scalar/slice handling and typed decoding errors.
+`transport-mta-cache` records twelve queue ticks with persisted policies (`#282`):
+cache load tolerates malformed rows, re-validates cached `Version == "STSv1"`,
+mode (`enforce|testing|none`), and non-empty MX entries, and matches leftmost
+single-label wildcards (`*.example.com`, RFC 8461 §4.1). `MtaSts::lookup`
+re-checks `_mta-sts.<domain>` TXT `id` and re-fetches when DNS advertises a new
+policy version even before `max_age` expires. Enforce policy participates before
+connecting/reusing and combines with the admin policy. This cache uses the worker
+credential against global transport metadata, with no invented mailbox/auth
+context. `transport-mta-cache-edge` covers JSON aliases, null slices and typed
+decoding errors.
 
 MTA-STS HTTPS inputs: `transport-mta-fetch` and `transport-mta-errors` record 22
 queue ticks, comparing policy GET targets, SMTP wire, policy persistence and
-all original queue/effect observers. Only non-`none` valid fetched policies are
-cached; failed persistence still leaves the in-process entry. Go accepts any
-TXT containing a final nonempty `id=`, unknown modes, partial max_age integers
-and empty MX entries; those behaviors and the 64 KiB body limit are preserved.
+all original queue/effect observers. Only valid non-`none` policies are cached
+(`#282`: TXT records must start with exact `v=STSv1` and a non-empty `id=`;
+unknown modes and empty `mx:` entries are rejected; the 64 KiB body limit is
+preserved). Failed persistence still leaves the in-process entry.
 `PolicyFetch` is an HTTP I/O seam, not a policy verdict. The gateway supplies
 the shared SSRF-guarded client; direct fixtures return the recorded raw body.
 
@@ -160,13 +167,17 @@ production private-target/scheme rejection.
 
 `transport-report` and `transport-report-matrix` record fourteen TLS-RPT cases: URI
 discovery, repeated aggregation, every delivered MX attempt, failures, disabled
-reporting and skipped MTA-STS MXes. Writes remain independent best-effort worker
-statements; existing rows retain their first failure/URI on conflict. Go's error
-substring classification is preserved, including certificate mismatch reported
-as expired. The active schema lacks `tls_rpt_sessions`, so normal inserts still
-fail silently as in Go. Tests create/drop an archived-shape compatibility table
-only on their disposable DB; the no-table case retains active-schema behavior.
-Report submission/scheduling already belongs to #323; no second worker is added.
+reporting and skipped MTA-STS MXes (`#282`). `_smtp._tls` TXT discovery requires
+exact `v=TLSRPTv1` (rejecting malformed suffixes like `v=TLSRPTv1junk`),
+`classify_tls_error` maps RFC 8460 §4.3 categories (`tlsa-invalid`,
+`dnssec-invalid`, `dane-required`, `starttls-not-supported`,
+`certificate-host-mismatch`, `certificate-expired`, `certificate-not-trusted`,
+`validation-failure`), and post-TLS SMTP 4xx/5xx rejections are not misclassified
+as TLS failures. Writes remain independent best-effort worker statements (logging
+DB errors including missing `tls_rpt_sessions` instead of swallowing them);
+existing rows retain their first failure/URI on conflict. Active schema still
+lacks `tls_rpt_sessions`; tests create/drop the compatibility table on disposable
+DBs. Report submission/scheduling belongs to #323 (`setjoin-gateway::tls_rpt`).
 
 `with_live_features` reloads the four flags from the authoritative registry state
 and rows. Invalid/missing registry state rejects production worker startup. A

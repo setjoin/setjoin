@@ -587,7 +587,7 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
                 && value.as_bytes().get(4) == Some(&b'-')
                 && value.as_bytes().get(7) == Some(&b'-')
                 && chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok();
-            if !valid_go_rfc3339(&value) && !bare {
+            if crate::go_time::parse_rfc3339(&value).is_err() && !bare {
                 return Err(detail);
             }
             query[key] = serde_json::json!(value);
@@ -596,34 +596,6 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
     Ok(
         serde_json::json!({"caseId":case,"query":query,"beforeId":before,"limit":limit.unwrap_or(50),"han":terms.chars().any(setjoin_contracts::han::contains)}),
     )
-}
-
-// `time.Parse` accepts hour24/minute60 offsets. Chrono's FixedOffset cannot
-// represent >=24h, but this seam only validates: PostgreSQL still decides
-// whether the original, unchanged date is a valid search bound.
-fn valid_go_rfc3339(value: &str) -> bool {
-    if crate::go_time::parse_rfc3339(value).is_ok() {
-        return true;
-    }
-    let bytes = value.as_bytes();
-    if bytes.len() < 6 {
-        return false;
-    }
-    let at = bytes.len() - 6;
-    let zone = &bytes[at..];
-    if !matches!(zone[0], b'+' | b'-')
-        || zone[3] != b':'
-        || ![zone[1], zone[2], zone[4], zone[5]]
-            .iter()
-            .all(u8::is_ascii_digit)
-    {
-        return false;
-    }
-    let hour = (zone[1] - b'0') * 10 + zone[2] - b'0';
-    let minute = (zone[4] - b'0') * 10 + zone[5] - b'0';
-    hour <= 24
-        && minute <= 60
-        && crate::go_time::parse_rfc3339(&format!("{}+00:00", &value[..at])).is_ok()
 }
 
 fn optional_query(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {

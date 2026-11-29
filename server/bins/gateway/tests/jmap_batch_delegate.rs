@@ -548,8 +548,8 @@ wave1_case!(http_multicall_batch_result_ref_and_created_ids, |e| {
     assert_eq!(resps[4][0], "Email/set");
     assert!(
         resps[4][1]["updated"]
-            .as_array()
-            .is_some_and(|a| a.contains(&json!(e.a.two_labels))),
+            .as_object()
+            .is_some_and(|m| m.get(&e.a.two_labels.to_string()) == Some(&Value::Null)),
         "second mutator in batch must commit with its own OperationId: {body}"
     );
     assert_eq!(resps[5][0], "Core/echo");
@@ -902,7 +902,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         "urn:ietf:params:jmap:error:forbidden"
     );
 
-    // 5. Personal Gate methods without parseAccountID (Identity/get, Core/echo) & disabled Email/recoveryReceipt.
+    // 5. Personal Gate enforcement on Identity/get (#261) & disabled Email/recoveryReceipt.
     let (status, body, hit) = e
         .post(
             &delegate_token,
@@ -914,9 +914,12 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
         )
         .await;
     assert_eq!((status, hit), (200, false));
+    let id_get_doc: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(id_get_doc["methodResponses"][0][0], "error", "{body}");
     assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["methodResponses"][0][0],
-        "Identity/get"
+        id_get_doc["methodResponses"][0][1]["type"],
+        "urn:ietf:params:jmap:error:forbidden",
+        "{body}"
     );
 
     let (status, body, hit) = e
@@ -1117,8 +1120,8 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     );
     assert_eq!(e.audit_rows(e.a.mailbox).await, audit0 + 2);
 
-    // 3. Q1 updated shapes:
-    // 3a. Pure ordinary update -> updated array.
+    // 3. Q1 updated shapes (RFC 8620 §5.3 object {"<id>": null}, #263):
+    // 3a. Pure ordinary update -> updated object.
     let pure_ord_req = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [[
@@ -1134,9 +1137,13 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     let (status, body, hit) = e.post(&token, &pure_ord_req).await;
     assert_eq!((status, hit), (200, false));
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert!(doc["methodResponses"][0][1]["updated"].is_array(), "{doc}");
+    assert_eq!(
+        doc["methodResponses"][0][1]["updated"],
+        json!({ e.a.inbox_only.to_string(): Value::Null }),
+        "{doc}"
+    );
 
-    // 3b. Ordinary + all-failed snooze -> updated remains array + notUpdated has failed snooze.
+    // 3b. Ordinary + all-failed snooze -> updated remains object + notUpdated has failed snooze.
     let future = (chrono::Utc::now() + chrono::Duration::hours(2))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let ord_plus_bad_snooze = json!({
@@ -1157,7 +1164,11 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     let (status, body, hit) = e.post(&token, &ord_plus_bad_snooze).await;
     assert_eq!((status, hit), (200, false));
     let doc: Value = serde_json::from_str(&body).unwrap();
-    assert!(doc["methodResponses"][0][1]["updated"].is_array(), "{doc}");
+    assert_eq!(
+        doc["methodResponses"][0][1]["updated"],
+        json!({ e.a.inbox_only.to_string(): Value::Null }),
+        "{doc}"
+    );
     assert_eq!(
         doc["methodResponses"][0][1]["notUpdated"]["not-an-id"]["type"], "invalidArguments",
         "{doc}"
@@ -1241,7 +1252,11 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     let doc: Value = serde_json::from_str(&body).unwrap();
     let mres = &doc["methodResponses"][0][1];
     assert!(mres["created"]["c2"]["id"].is_string(), "{doc}");
-    assert!(mres["updated"].is_array(), "{doc}");
+    assert_eq!(
+        mres["updated"],
+        json!({ e.a.inbox_only.to_string(): Value::Null }),
+        "{doc}"
+    );
     assert_eq!(
         mres["notDestroyed"]["bad-destroy"]["type"], "notFound",
         "{doc}"

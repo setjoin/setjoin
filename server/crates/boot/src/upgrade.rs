@@ -1,8 +1,11 @@
 //! Organization-config startup upgrade, preserving Go's two transaction cuts.
-use setjoin_config_secret::{is_config_secret_envelope, keyring_from_env, ConfigSecretCodec};
+use setjoin_config_secret::{is_config_secret_envelope, keyring_from_lookup, ConfigSecretCodec};
 use setjoin_pg::{workers::WorkerConnection, Type};
 
-pub(crate) async fn run(db: &WorkerConnection) -> Result<usize, String> {
+pub(crate) async fn run(
+    db: &WorkerConnection,
+    generated_db_key: Option<&str>,
+) -> Result<usize, String> {
     let deployment = db
         .query(
             "SELECT value #>> '{}' FROM system_config WHERE key='identity.deployment_id'",
@@ -14,8 +17,19 @@ pub(crate) async fn run(db: &WorkerConnection) -> Result<usize, String> {
         .ok_or("identity deployment ID missing")?
         .get::<_, Option<String>>(0)
         .unwrap_or_default();
-    let codec = ConfigSecretCodec::new(keyring_from_env(&deployment).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let keyring = keyring_from_lookup(&deployment, |name| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                (name == "DB_ENCRYPTION_KEY")
+                    .then_some(generated_db_key)
+                    .flatten()
+                    .map(str::to_owned)
+            })
+    })
+    .map_err(|e| e.to_string())?;
+    let codec = ConfigSecretCodec::new(keyring).map_err(|e| e.to_string())?;
     let connectors = batch(db, &codec, false).await?;
     let named = batch(db, &codec, true).await?;
     Ok(connectors + named)

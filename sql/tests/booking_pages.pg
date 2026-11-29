@@ -2,7 +2,7 @@
 -- (no-leak), and the booking state machine (double-booking, verification,
 -- confirm/cancel/expire). See retired-docs:superpowers/plans/archive/2026-07-08-self-service-booking-pages.md.
 BEGIN;
-SELECT plan(20);
+SELECT plan(21);
 
 -- Two owners, divergent user/mailbox ids (ADR-003 discipline).
 SELECT mk_account('bkowner-a') AS mbox_a \gset
@@ -143,6 +143,19 @@ VALUES (:page_a_id, :mbox_a, 'stale@example.org', now() + interval '10 days',
         encode(sha256('stale-tok'::bytea),'hex'), now() - interval '1 minute');
 
 SELECT is(booking_expire_due(), 1, 'expired pending swept');
+
+-- #205: JSON null answers coalesce to '{}' rather than storing JSON null.
+SELECT (s.v->>'start')::timestamptz AS slot_null_ans
+  FROM jsonb_array_elements(booking_slots('jane-30', current_date + 4, current_date + 10)) s(v)
+ ORDER BY s.v->>'start' LIMIT 1 \gset
+
+SELECT booking_create('jane-30', :'slot_null_ans', 'nullans@example.org', 'Null Ans', 'null'::jsonb,
+                      encode(sha256('tok-nullans'::bytea), 'hex'), '203.0.113.10'::inet);
+SELECT is(
+  (SELECT answers FROM booking_requests WHERE booker_email = 'nullans@example.org'),
+  '{}'::jsonb,
+  'JSON null answers coalesce to empty object (#205)'
+);
 
 -- Security posture: tokens are stored hashed, never raw, incl. the used: prefix.
 SELECT ok(

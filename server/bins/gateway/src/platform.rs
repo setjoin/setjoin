@@ -27,13 +27,22 @@ pub struct PlatformRoute<K: KeySource + 'static> {
     configuration: Option<Arc<crate::configuration::Runtime>>,
 }
 
-/// Go's `health.Handler` verdict cache and admission bucket (process local).
-#[derive(Default)]
+/// Shared health verdict cache and admission bucket (process local), backed by the
+/// same [`setjoin_static::health::HealthGate`] used by public `/health` (#295).
 struct HealthState {
-    cache: tokio::sync::Mutex<Option<(Instant, health::Verdict)>>,
-    bucket: std::sync::Mutex<health::Bucket>,
+    gate: Arc<setjoin_static::health::HealthGate>,
     alerts: Option<health::Alerts>,
     boot_posture: Option<Arc<setjoin_pg::rls_preflight::BootPosture>>,
+}
+
+impl Default for HealthState {
+    fn default() -> Self {
+        Self {
+            gate: Arc::new(setjoin_static::health::HealthGate::new(false)),
+            alerts: None,
+            boot_posture: None,
+        }
+    }
 }
 
 impl<K: KeySource + 'static> PlatformRoute<K> {
@@ -64,13 +73,25 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
         self.overrides = overrides;
         self
     }
-    /// Where an ok-to-error transition seen by `/admin/health` raises `system.health_alert`.
-    pub fn with_health_alerts(mut self, alerts: health::Alerts) -> Self {
+    /// Share one [`setjoin_static::health::HealthGate`] with public `/health` (#295).
+    pub fn with_health_gate(mut self, gate: Arc<setjoin_static::health::HealthGate>) -> Self {
+        let alerts = self.health.alerts.clone();
         let boot_posture = self.health.boot_posture.clone();
         self.health = Arc::new(HealthState {
+            gate,
+            alerts,
+            boot_posture,
+        });
+        self
+    }
+    /// Where an ok-to-error transition seen by `/admin/health` raises `system.health_alert`.
+    pub fn with_health_alerts(mut self, alerts: health::Alerts) -> Self {
+        let gate = self.health.gate.clone();
+        let boot_posture = self.health.boot_posture.clone();
+        self.health = Arc::new(HealthState {
+            gate,
             alerts: Some(alerts),
             boot_posture,
-            ..HealthState::default()
         });
         self
     }
@@ -80,11 +101,12 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
         mut self,
         boot_posture: Arc<setjoin_pg::rls_preflight::BootPosture>,
     ) -> Self {
+        let gate = self.health.gate.clone();
         let alerts = self.health.alerts.clone();
         self.health = Arc::new(HealthState {
+            gate,
             alerts,
             boot_posture: Some(boot_posture),
-            ..HealthState::default()
         });
         self
     }
@@ -413,14 +435,23 @@ async fn run_import<K: KeySource + 'static>(
             *response.status_mut() = hyper::StatusCode::FORBIDDEN;
             return Import::Refused(response);
         }
-        let Some(value) = object
-            .get("value")
-            .and_then(|v| v.as_str())
-            .filter(|v| *v != config::REDACTED)
-        else {
+        let Some(raw_value) = object.get("value") else {
+            eprintln!("setjoin-gateway: config import skipped key={key:?} reason=missing_value");
             skipped += 1;
             continue;
         };
+        let Some(value) = raw_value.as_str() else {
+            eprintln!("setjoin-gateway: config import skipped key={key:?} reason=non_string_value");
+            skipped += 1;
+            continue;
+        };
+        if value == config::REDACTED {
+            eprintln!(
+                "setjoin-gateway: config import skipped key={key:?} reason=redacted_placeholder"
+            );
+            skipped += 1;
+            continue;
+        }
         // pgx cannot encode a non-string, non-null description into a text parameter.
         let description = match object.get("description") {
             None | Some(serde_json::Value::Null) => Some(None),
@@ -428,6 +459,9 @@ async fn run_import<K: KeySource + 'static>(
             Some(_) => None,
         };
         let Some(description) = description else {
+            eprintln!(
+                "setjoin-gateway: config import skipped key={key:?} reason=non_string_description"
+            );
             skipped += 1;
             continue;
         };
@@ -435,7 +469,22 @@ async fn run_import<K: KeySource + 'static>(
         op[14..16].copy_from_slice(&((imported + skipped) as u16).to_be_bytes());
         match config::import_item(factory, user, admin, key, value, description, op).await {
             CommandOutcome::Committed(()) => imported += 1,
-            CommandOutcome::RolledBack(_) => skipped += 1,
+            CommandOutcome::RolledBack(rejection) => {
+                let reason = match &rejection {
+                    setjoin_pg::Rejection::Statement(e) | setjoin_pg::Rejection::Body(e) => {
+                        format!(
+                            "sqlstate={} message={}",
+                            e.sqlstate.as_deref().unwrap_or("none"),
+                            e.message
+                        )
+                    }
+                    other => format!("{other:?}"),
+                };
+                eprintln!(
+                    "setjoin-gateway: config import skipped key={key:?} reason=db_rejected ({reason})"
+                );
+                skipped += 1;
+            }
             CommandOutcome::Unknown { operation } => {
                 return Import::Refused(unknown_outcome(operation, c, id))
             }
@@ -491,6 +540,7 @@ fn is_group_b(what: Action) -> bool {
 /// What a group-1b handler needs from the request.
 struct Call<'a> {
     factory: &'a setjoin_authz::principals::TxFactory,
+    worker: &'a ScopedExecutor,
     user: &'a setjoin_authz::principals::UserPrincipal,
     admin: &'a setjoin_authz::principals::AdminPermissionProof,
     operation: [u8; 16],
@@ -628,39 +678,64 @@ fn probe(
     }
 }
 
-/// Go's `serveVerdict`: cached, throttled and serialised.
+fn verdict_to_public(v: &health::Verdict) -> setjoin_static::health::Outcome {
+    match v {
+        health::Verdict::Internal => setjoin_static::health::Outcome::Internal,
+        health::Verdict::Json { status, body } => {
+            // `evaluate_with_boot_posture` emits `{"checks":[...],"status":"<overall>"}\n`.
+            // Anchor on the trailing top-level status field so check details cannot spoof it.
+            let overall = if body.ends_with("\"status\":\"error\"}\n") {
+                "error"
+            } else if body.ends_with("\"status\":\"warn\"}\n") {
+                "warn"
+            } else {
+                "ok"
+            };
+            setjoin_static::health::Outcome::Json {
+                status: *status,
+                overall,
+            }
+        }
+    }
+}
+
+/// Go's `serveVerdict`: cached, throttled and serialised through the shared [`HealthGate`]
+/// so `/health` and `/admin/health` share one 5 s cache and token bucket (#295).
 async fn verdict(
     factory: &setjoin_authz::principals::TxFactory,
     admin: &setjoin_authz::principals::AdminPermissionProof,
     livekit: Option<&crate::meet_livekit::LiveKit>,
     state: &HealthState,
 ) -> health::Verdict {
-    let admitted = state.bucket.lock().expect("bucket").allow(Instant::now());
-    let mut cache = state.cache.lock().await;
-    if let Some((at, cached)) = cache.as_ref() {
-        if !admitted || at.elapsed() < health::EVAL_TTL {
-            return cached.clone();
+    match state
+        .gate
+        .admin(|| async {
+            let probes = probes(livekit).await;
+            let fresh = health::evaluate_with_boot_posture(
+                factory,
+                admin,
+                &probes,
+                state.boot_posture.as_deref(),
+                &now_rfc3339(),
+                state.alerts.as_ref(),
+            )
+            .await;
+            let public = verdict_to_public(&fresh);
+            let cached = match fresh {
+                health::Verdict::Json { status, body } => {
+                    setjoin_static::health::CachedAdmin::Json { status, body }
+                }
+                health::Verdict::Internal => setjoin_static::health::CachedAdmin::Internal,
+            };
+            (public, cached)
+        })
+        .await
+    {
+        setjoin_static::health::CachedAdmin::Json { status, body } => {
+            health::Verdict::Json { status, body }
         }
+        setjoin_static::health::CachedAdmin::Internal => health::Verdict::Internal,
     }
-    if !admitted {
-        return health::throttled();
-    }
-    let probes = probes(livekit).await;
-    let fresh = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        health::evaluate_with_boot_posture(
-            factory,
-            admin,
-            &probes,
-            state.boot_posture.as_deref(),
-            &now_rfc3339(),
-            state.alerts.as_ref(),
-        ),
-    )
-    .await
-    .unwrap_or(health::Verdict::Internal);
-    *cache = Some((Instant::now(), fresh.clone()));
-    fresh
 }
 
 /// Go's validated `X-Audit-Reason` (`validatedFeatureReason`): the trimmed value, or the
@@ -908,14 +983,16 @@ async fn serve_b(
             if body.subject.is_empty() || body.body_text.is_empty() {
                 return call.error(400, "subject and plain-text body are required");
             }
-            match welcome::test_send(
-                factory,
-                user,
+            let actor_id = user.user().get();
+            match crate::mailboxes::worker_write_contract_family(
+                call.worker,
                 admin,
-                &body.subject,
-                &body.body_text,
-                &body.body_html,
+                setjoin_platform::FAMILY,
+                "welcome_email_test_send",
+                &setjoin_platform::sql::WELCOME_TEST_SEND,
+                &[&actor_id, &body.subject, &body.body_text, &body.body_html],
                 call.operation,
+                welcome::parse_test_send,
             )
             .await
             {
@@ -1027,10 +1104,10 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(
-                &exec,
-                Some(worker.as_ref().unwrap_or(&exec)),
-            ) else {
+            let worker_exec = worker.as_ref().unwrap_or(&exec);
+            let Some(factory) =
+                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
+            else {
                 return bare(503, "service unavailable", &c, &id);
             };
             let ip = c.identity.client_ip.to_string();
@@ -1122,6 +1199,7 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
             if is_group_b(what) {
                 let call = Call {
                     factory: &factory,
+                    worker: worker_exec,
                     user: &user_principal,
                     admin: &admin_proof,
                     operation,
@@ -1293,5 +1371,52 @@ impl<K: KeySource + 'static> Intercept for PlatformRoute<K> {
                 }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verdict_to_public_anchors_on_top_level_trailing_status_295() {
+        // A check's details containing `"status":"error"` must not flip a top-level `"ok"` verdict.
+        let spoofed_ok = health::Verdict::Json {
+            status: 200,
+            body: "{\"checks\":[{\"check_name\":\"x\",\"status\":\"ok\",\"details\":\"seen \\\"status\\\":\\\"error\\\" earlier\"}],\"status\":\"ok\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&spoofed_ok),
+            setjoin_static::health::Outcome::Json {
+                status: 200,
+                overall: "ok",
+            }
+        );
+        let warn = health::Verdict::Json {
+            status: 200,
+            body: "{\"checks\":[],\"status\":\"warn\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&warn),
+            setjoin_static::health::Outcome::Json {
+                status: 200,
+                overall: "warn",
+            }
+        );
+        let err = health::Verdict::Json {
+            status: 503,
+            body: "{\"checks\":[],\"status\":\"error\"}\n".into(),
+        };
+        assert_eq!(
+            verdict_to_public(&err),
+            setjoin_static::health::Outcome::Json {
+                status: 503,
+                overall: "error",
+            }
+        );
+        assert_eq!(
+            verdict_to_public(&health::Verdict::Internal),
+            setjoin_static::health::Outcome::Internal
+        );
     }
 }

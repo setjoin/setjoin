@@ -13,6 +13,7 @@ Root `AGENTS.md` rules apply unchanged. Preserve credential-separated allowlist 
 - [Native updater/recovery installation (#359)](DOX.md#native-updaterrecovery-installation-359)
 - [Native SMTP deployment (#501 / #526)](DOX.md#native-smtp-deployment-501--526)
 - [Native IMAP deployment (#202)](DOX.md#native-imap-deployment-202)
+- [Mirror-agnostic image registry & release mirrors (#147)](DOX.md#mirror-agnostic-image-registry--release-mirrors-147)
 
 ## Verification
 

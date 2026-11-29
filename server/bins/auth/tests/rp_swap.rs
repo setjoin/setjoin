@@ -41,10 +41,17 @@ async fn fresh(env: &flows::Env, addr: std::net::SocketAddr, email: &str) -> Res
         false,
     );
     let response = request(addr, "GET", &path, String::new(), &[("cookie", &cookie)]).await?;
-    if response.0 != 200 {
+    if response.0 != 303 {
         return Err(format!("swap callback {} {}", response.0, response.2).into());
     }
-    Ok(serde_json::from_str(&response.2)?)
+    let access = response.1["set-cookie"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find_map(|c| c.strip_prefix("access_token=").and_then(|s| s.split(';').next()))
+        .ok_or("missing access_token cookie on swap callback")?;
+    Ok(json!({"access_token": access}))
 }
 #[tokio::test]
 async fn first_party_tokens_survive_the_rp_process_swap() {

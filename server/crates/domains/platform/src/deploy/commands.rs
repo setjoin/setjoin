@@ -12,6 +12,13 @@ pub(super) const STAGES: [(&str, &str); 7] = [
     ("start_services", "Start all services"),
     ("verify", "Verify cluster health"),
 ];
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VerifyKind {
+    None,
+    PrimaryReplication,
+    StandbyRecovery,
+}
+
 pub(super) struct Job {
     pub node: usize,
     pub credentials: usize,
@@ -21,6 +28,7 @@ pub(super) struct Job {
     pub suffix: &'static str,
     pub secrets: Vec<String>,
     pub nonfatal: bool,
+    pub verify: VerifyKind,
 }
 fn job(
     node: usize,
@@ -39,6 +47,7 @@ fn job(
         suffix,
         secrets: vec![],
         nonfatal: false,
+        verify: VerifyKind::None,
     }
 }
 fn quote(text: &str) -> String {
@@ -253,9 +262,31 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
         }
         2 => {
             let primary = primary.ok_or("no primary node found")?;
+            // #323: strip optional SSH `:port` (and IPv6 brackets) for PostgreSQL `-h`/`host=`,
+            // and use each standby node's own SSH credentials (`i`, not `0`).
+            let pg_host = super::host_only(&nodes[primary].host);
+            let host = super::sh_quote(pg_host);
             for i in standbys {
-                let host = &super::sh_quote(&nodes[primary].host);
-                for(j,command)in ["systemctl stop postgresql".into(),"rm -rf /var/lib/postgresql/18/main".into(),format!("pg_basebackup -h {host} -D /var/lib/postgresql/18/main -U replicator -P -X stream"),"touch /var/lib/postgresql/18/main/standby.signal".into(),format!("echo 'primary_conninfo = host={} port=5432 user=replicator' >> /var/lib/postgresql/18/main/postgresql.auto.conf",nodes[primary].host),"systemctl start postgresql".into()].into_iter().enumerate(){jobs.push(job(i,0,command,format!("replication step {j} on {}: ",nodes[i].host),"\n",""));}
+                for (j, command) in [
+                    "systemctl stop postgresql".into(),
+                    "rm -rf /var/lib/postgresql/18/main".into(),
+                    format!("pg_basebackup -h {host} -D /var/lib/postgresql/18/main -U replicator -P -X stream"),
+                    "touch /var/lib/postgresql/18/main/standby.signal".into(),
+                    format!("echo 'primary_conninfo = host={pg_host} port=5432 user=replicator' >> /var/lib/postgresql/18/main/postgresql.auto.conf"),
+                    "systemctl start postgresql".into(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    jobs.push(job(
+                        i,
+                        i,
+                        command,
+                        format!("replication step {j} on {}: ", nodes[i].host),
+                        "\n",
+                        "",
+                    ));
+                }
             }
         }
         3 => {
@@ -402,17 +433,28 @@ pub(super) fn build(stage: usize, nodes: &[Node], config: &Config) -> Result<Vec
                 return Err("no nodes to verify".into());
             }
             if let Some(i) = primary {
-                jobs.push(job(i,0,"psql -U mail -d mailserver -c \"SELECT usename, application_name, state, sync_state, sync_priority FROM pg_stat_replication;\"".into(),format!("verify replication on primary {}: ",nodes[i].host),"\n",""));
+                let mut task = job(
+                    i,
+                    i,
+                    "psql -U mail -d mailserver -c \"SELECT usename, application_name, state, sync_state, sync_priority FROM pg_stat_replication;\"".into(),
+                    format!("verify replication on primary {}: ", nodes[i].host),
+                    "\n",
+                    "",
+                );
+                task.verify = VerifyKind::PrimaryReplication;
+                jobs.push(task);
             }
             for i in standbys {
-                jobs.push(job(
+                let mut task = job(
                     i,
-                    0,
+                    i,
                     "psql -U mail -d mailserver -c \"SELECT pg_is_in_recovery();\"".into(),
                     format!("verify recovery on standby {}: ", nodes[i].host),
                     "\n",
                     "",
-                ));
+                );
+                task.verify = VerifyKind::StandbyRecovery;
+                jobs.push(task);
             }
         }
         _ => unreachable!(),

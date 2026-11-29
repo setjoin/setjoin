@@ -29,11 +29,15 @@ each to be rejected by its secure test, then runs the same tests on the ordinary
 | #465 | S/MIME trust pools (mail-security `TrustCache`, gateway `smime_trust.rs`): no cached pool while the LISTEN connection is down, cache cleared when it is back, an invalidation racing a read wins | `SETJOIN_MAILSEC_MUTANT`: `smime-no-reconnect-reload`, `smime-cache-while-deaf` |
 
 Not fixed here (still frozen-Go behaviour, stated so nobody assumes otherwise):
-#488 item 4 (recipient commits survive another recipient's DATA failure; the reply is
-never 250 but a retry duplicates) and item 6 (ported in #526: an anti-phish-only rejection silently drops mail with SMTP250,
-mirroring Go pending its dedicated security fix); DANE-EE
-cannot use a self-signed leaf that sets `CA:TRUE` (webpki refuses a CA as end entity).
+DANE-EE cannot use a self-signed leaf that sets `CA:TRUE` (webpki refuses a CA as end entity).
 Functional items of #493/#500 (MTA-STS, TLS-RPT) are untouched.
+
+Wave 6A (`#270`, `#271`, `#309`, `#325`, `#393`, `tests/secfix_wave6a.rs` + `tests/submission.rs`):
+- `#270` item 4 (multi-recipient `DATA` commits all recipients in one atomic transaction sorted by `mailbox_id`, rolling back all on any recipient error) and `#270` item 6 / `#544` (anti-phish rejects `550`) are now fixed.
+- `#271` items 1–8: `MAIL FROM:<>` proceeds to `RCPT`; bare-LF blank line keeps `DotState::Begin`; implicit TLS sets `upgraded = true` and satisfies `tls_enforce`; `STARTTLS` resets `EHLO` state (RFC 3207); expired 1-min rate windows reset `count = 1`; direct/catch-all recipients resolve sender lists; enabled audit writes baseline `message_delivered` rows in `smtp_inbound_deliver`; `smtp_sessions` tracks state & `bytes_received`.
+- `#309` items 3–5: inbound `:25` opportunistic `STARTTLS`; `AUTH PLAIN` without trailing space replies `334` and case-insensitive `auth plain <b64>` authenticates; `MAIL FROM` clears prior recipients.
+- `#325`: `ALL_CAPS` checks raw Subject; contact-graph anti-phish runs with resolved `mailbox_id`; direct/catch-all recipients run sender lists, FTRL, link-protection mailbox binding, S/MIME harvest, and iMIP occurrence cancel; LF warning injection handles `\n\n`; FTRL `hits` and multi-model `resident_models` release fixed; ClamAV retries once after remotely closed cached `PING` socket; CAPE rejects non-2xx view status; sandbox `reject` returns `550 5.7.1`; `x-pkcs7` sets `crypto_type`; CMS rejects trailing octets; stored bodies decode base64/QP CTE; outbound forward unwrap handles `lowsrc` and lossless QP high bytes; iMIP `REQUEST` persists organizer, attendees, `is_meeting`, and `exdate`, decodes `text/calendar` CTE+charset, and matches all S/MIME certificate SANs.
+- `#393`: SMTP submission uses shared `setjoin_authz::basic::verify_with_dummy` with TOTP account-password refusal spending a constant-time dummy hash (F7/N3).
 
 DNS plumbing: `mail_auth/bridge.rs` fetches every DKIM/ARC key through the injectable
 `Dns` trait into a total `ResolverCache`, so mail-auth never uses its own resolver.

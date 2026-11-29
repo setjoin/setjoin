@@ -522,36 +522,9 @@ pub fn parse_rfc3339(text: &str) -> Option<String> {
     Some(format!("{}T{}{fraction}{zone}", &text[..10], &text[11..19]))
 }
 
-/// Go's `uuid.Parse`: 36 hyphenated, 32 hex, braced or `urn:uuid:` forms.
+/// Go's `uuid.Parse`: 36 hyphenated, 32 hex, 38-byte wrapped or `urn:uuid:` forms (#323).
 pub fn parse_uuid(text: &str) -> Option<String> {
-    let inner = match text.len() {
-        36 => text,
-        38 if text.starts_with('{') && text.ends_with('}') => &text[1..37],
-        45 if text.get(..9)?.eq_ignore_ascii_case("urn:uuid:") => &text[9..],
-        32 => {
-            return text.bytes().all(|c| c.is_ascii_hexdigit()).then(|| {
-                format!(
-                    "{}-{}-{}-{}-{}",
-                    &text[0..8],
-                    &text[8..12],
-                    &text[12..16],
-                    &text[16..20],
-                    &text[20..32]
-                )
-            });
-        }
-        _ => return None,
-    };
-    let b = inner.as_bytes();
-    let dashes = [8usize, 13, 18, 23];
-    let ok = b.iter().enumerate().all(|(i, c)| {
-        if dashes.contains(&i) {
-            *c == b'-'
-        } else {
-            c.is_ascii_hexdigit()
-        }
-    });
-    ok.then(|| inner.to_ascii_lowercase())
+    setjoin_contracts::ids::go_uuid(text)
 }
 
 /// One page of a list: the encoded body and nothing else (the adapter adds the
@@ -990,5 +963,29 @@ pub async fn conflict(
             .try_get::<_, String>(0)
             .map(Some)
             .map_err(|_| failed("identity conflict read failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_uuid_delegates_to_go_uuid() {
+        let canonical = "45500000-0000-4000-8000-000000000001";
+        assert_eq!(parse_uuid(canonical).as_deref(), Some(canonical));
+        assert_eq!(
+            parse_uuid("45500000000040008000000000000001").as_deref(),
+            Some(canonical)
+        );
+        assert_eq!(
+            parse_uuid("urn:uuid:45500000-0000-4000-8000-000000000001").as_deref(),
+            Some(canonical)
+        );
+        assert_eq!(
+            parse_uuid("{45500000-0000-4000-8000-000000000001}").as_deref(),
+            Some(canonical)
+        );
+        assert_eq!(parse_uuid("not-a-uuid"), None);
     }
 }

@@ -46,5 +46,95 @@
     "review": "owner-approved security fix 2026-11-05",
     "secure_test": "bins/gateway/tests/scim.rs::groups_create_rls_members",
     "mutant": "scim-members-request-pool"
+  },
+  {
+    "baseline": "goldens/groups-list-page.json",
+    "sha256": "05e658166a74ac234cfab3031fc3530f92e97fdce518f8edad0c5d14d52831c1",
+    "expectation": "security/groups-list-page.json",
+    "reason": "post-Go fix 2026-11-28 (#172): empty SCIM ListResponse always serializes Resources as [] instead of null",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-list-filter-empty.json",
+    "sha256": "caa06248f16f73bea6cc680f201f50e8e9b7caa6438b3913c60ede83c358940f",
+    "expectation": "security/users-list-filter-empty.json",
+    "reason": "post-Go fix 2026-11-28 (#172): empty SCIM ListResponse always serializes Resources as [] instead of null",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-list-filter-bad-bool.json",
+    "sha256": "c84c4050016ddad5f9a19be8777c72f4f0a4278a9cc621965d6c8fe73112fd8d",
+    "expectation": "security/users-list-filter-bad-bool.json",
+    "reason": "post-Go fix 2026-11-28 (#172): invalid boolean value in SCIM active filter returns 400 invalidFilter instead of 500",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-list-filter-co-bool.json",
+    "sha256": "03ce4334aab7810faf6185ffa30623ced4b941b754a8fa1c9f8b6c46d35be907",
+    "expectation": "security/users-list-filter-co-bool.json",
+    "reason": "post-Go fix 2026-11-28 (#172): non-text operator (co/sw) on SCIM boolean attribute returns 400 invalidFilter instead of 500",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-list-sync-bad.json",
+    "sha256": "8523525bb3671fc8a9ba207a6ae5b8f17e5fa87e5bdb0c714a06d1fd0d99a89c",
+    "expectation": "security/users-list-sync-bad.json",
+    "reason": "post-Go fix 2026-11-28 (#172): malformed SCIM syncToken returns 400 invalidValue instead of 500",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-list-sync-foreign.json",
+    "sha256": "0f8afc1d5114da843a342effd3c1648370122e5078b29042e60d156fce5b4268",
+    "expectation": "security/users-list-sync-foreign.json",
+    "reason": "post-Go fix 2026-11-28 (#172): foreign/invalid SCIM syncToken returns 400 invalidValue instead of 500",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-create-disabled-on-create.json",
+    "sha256": "7be8402e0e2d66bc089d9a5f8b39d3d71e966ba5a86379b84ffa45a9a36151fa",
+    "expectation": "security/users-create-disabled-on-create.json",
+    "reason": "post-Go fix 2026-11-28 (#172): POST /scim/v2/Users with active=false creates a disabled account (201) via upsert without welcome email instead of failing 500",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-create-disabled-on-create-row-effects.json",
+    "sha256": "e63a9a1cf5f6e642427741e48943dd2b736877850c460b4705ff118a64bca24b",
+    "expectation": "security/users-create-disabled-on-create-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#172): POST /scim/v2/Users with active=false creates a disabled account row (row effects)",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-patch-null-active.json",
+    "sha256": "3ad4593d3285cdce9fc87fedb4053ef5a28c469c709d0ea0a3cfa988671faa35",
+    "expectation": "security/users-patch-null-active.json",
+    "reason": "post-Go fix 2026-11-28 (#172): PATCH /scim/v2/Users replace active=null is rejected with 400 invalidValue instead of deactivating the user",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
+  },
+  {
+    "baseline": "goldens/users-patch-null-active-row-effects.json",
+    "sha256": "5d8f767cc328e799c709a4951d17c199cd8a22e8163f61beaab5a24a7e940504",
+    "expectation": "security/users-patch-null-active-row-effects.json",
+    "reason": "post-Go fix 2026-11-28 (#172): PATCH /scim/v2/Users replace active=null leaves the user active and sessions intact (row effects)",
+    "issue": "#172",
+    "reviewer": "Wave 6C post-Go fix review 2026-11-28",
+    "reviewed": true
   }
 ]

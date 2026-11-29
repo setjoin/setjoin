@@ -35,12 +35,14 @@ pub async fn search(
         .await
     };
     let _ = tx.finish().await;
-    // pgx describes the statement before binding parameter data. These errors
-    // surface as ignored Rows.Err in Go, even when the unnamed Rust plan fails
-    // before RowDescription (for example an invalid timestamp array element).
+    // Surface PostgreSQL 22xxx data/date errors as client validation errors
+    // rather than swallowing them as empty 200 results (#219).
     let rows = match rows {
         Ok(rows) => rows,
-        Err(e) if e.sqlstate.as_deref().is_some_and(|s| s.starts_with("22")) => Vec::new(),
+        Err(mut e) if e.sqlstate.as_deref().is_some_and(|s| s.starts_with("22")) => {
+            e.hint = Some("invalid-query-data".into());
+            return Err(e);
+        }
         Err(e) => return Err(e),
     };
     let mut results = Vec::new();

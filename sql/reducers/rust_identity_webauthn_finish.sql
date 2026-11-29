@@ -1,7 +1,8 @@
 -- #335: called only after attestation verification under registration_read's retained fence.
 CREATE OR REPLACE FUNCTION rust_identity_webauthn_finish(
     p_user_id bigint,p_claims jsonb,p_token_hash text,p_challenge_hash text,
-    p_id bytea,p_key bytea,p_attestation text,p_count integer,p_uv boolean,p_ip text
+    p_id bytea,p_key bytea,p_attestation text,p_count integer,p_uv boolean,p_ip text,
+    p_backup_eligible boolean DEFAULT NULL
 ) RETURNS jsonb LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$
 DECLARE v_fence jsonb;v_grant mfa_reauth_step_ups%ROWTYPE;v_jti text:=COALESCE(p_claims->>'jti','');
     v_live boolean:=TRUE;v_has_grant boolean;
@@ -40,9 +41,9 @@ BEGIN
             AND session_jti=v_jti AND expires_at>now();
         RETURN jsonb_build_object('status','reauth_gate');
     END IF;
-    INSERT INTO passkey_credentials(id,user_id,public_key,attestation_type,sign_count,device_name,created_at,uv_capable)
-        VALUES(p_id,p_user_id,p_key,p_attestation,p_count,'',now(),p_uv)
-        ON CONFLICT(id) DO UPDATE SET public_key=p_key,sign_count=p_count,last_used_at=now(),uv_capable=p_uv
+    INSERT INTO passkey_credentials(id,user_id,public_key,attestation_type,sign_count,device_name,created_at,uv_capable,backup_eligible)
+        VALUES(p_id,p_user_id,p_key,p_attestation,p_count,'',now(),p_uv,p_backup_eligible)
+        ON CONFLICT(id) DO UPDATE SET public_key=p_key,sign_count=p_count,last_used_at=now(),uv_capable=p_uv,backup_eligible=p_backup_eligible
         WHERE passkey_credentials.user_id=EXCLUDED.user_id;
     IF NOT FOUND THEN RAISE unique_violation USING MESSAGE='credential id already registered to another account'; END IF;
     UPDATE users SET factor_generation=factor_generation+1 WHERE id=p_user_id;

@@ -14,6 +14,18 @@ use std::{
     time::Duration,
 };
 
+/// Default server-side minimum SSE keepalive interval (#390).
+/// Keeps idle streams alive across load-balancer/NAT idle timers (AWS ALB 60s,
+/// Azure LB 4m, NAT 350s) using SSE comment frames (`: keepalive\n\n`) when the
+/// client sends no `ping` query parameter or a larger interval.
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default per-write stall timeout for SSE frames (120 s).
+/// Applies per individual write so healthy idle streams survive past 120 s across
+/// 30 s keepalives and reach jittered periodic re-validation (`[240s, 360s]`),
+/// while genuinely stalled slow-client writes still abort (#390).
+pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct EventSourceRoute<K: KeySource + 'static> {
     pub commands: Arc<JmapCommands<K>>,
     pub hub: Arc<super::hub::PushHub>,
@@ -26,6 +38,8 @@ pub struct EventSourceRoute<K: KeySource + 'static> {
     max_clients: usize,
     production: bool,
     allowed_host: String,
+    keepalive_interval: Option<Duration>,
+    stream_write_deadline: Option<Duration>,
 }
 impl<K: KeySource + 'static> EventSourceRoute<K> {
     pub fn new(ws: &WebSocketRoute<K>) -> Self {
@@ -41,7 +55,21 @@ impl<K: KeySource + 'static> EventSourceRoute<K> {
             max_clients: ws.max_clients,
             production: ws.production,
             allowed_host: ws.allowed_host.clone(),
+            keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
+            stream_write_deadline: None,
         }
+    }
+
+    pub fn with_keepalive_interval(mut self, interval: Option<Duration>) -> Self {
+        self.keepalive_interval = interval.filter(|d| !d.is_zero());
+        self
+    }
+
+    /// Optional whole-stream write deadline (used for frozen-Go `http.Server.WriteTimeout`
+    /// conformance replays). Production defaults to `None` (per-write `DEFAULT_WRITE_TIMEOUT`).
+    pub fn with_stream_write_deadline(mut self, deadline: Option<Duration>) -> Self {
+        self.stream_write_deadline = deadline.filter(|d| !d.is_zero());
+        self
     }
 
     pub fn with_sync_hub(mut self, sync_hub: Arc<super::sync_hub::SyncWakeupHub>) -> Self {
@@ -88,8 +116,10 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
         };
         let production = self.production;
         let allowed_host = self.allowed_host.clone();
+        let keepalive_interval = self.keepalive_interval;
+        let stream_write_deadline = self.stream_write_deadline;
         Box::pin(async move {
-            let write_deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+            let stream_deadline = stream_write_deadline.map(|d| tokio::time::Instant::now() + d);
             let bearer = r
                 .headers()
                 .get("authorization")
@@ -260,10 +290,8 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                             .collect(),
                     )
                 };
-            let ping_secs = query(r.uri().query().unwrap_or(""), "ping")
-                .parse::<i64>()
-                .unwrap_or(0);
-            let ping_nanos = ping_secs.wrapping_mul(1_000_000_000);
+            let ping_duration = ping_interval(&query(r.uri().query().unwrap_or(""), "ping"));
+            let ping_secs = ping_duration.map_or(0, |d| d.as_secs());
             let mut initial = String::new();
             if let Some(scope) = &scope {
                 let tokens = super::push_tokens(&commands.exec, scope).await;
@@ -277,7 +305,8 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
             let aborted = Arc::new(AtomicBool::new(false));
             let output = StreamOutput {
                 send,
-                deadline: write_deadline,
+                stream_deadline,
+                write_timeout: DEFAULT_WRITE_TIMEOUT,
                 aborted: aborted.clone(),
             };
             let task = tokio::spawn(async move {
@@ -312,29 +341,23 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 if close_after {
                     return;
                 }
-                if ping_secs > 0 && ping_nanos <= 0 {
-                    let _ = output
-                        .send
-                        .send(Err(
-                            std::io::Error::other("non-positive ping interval").into()
-                        ))
-                        .await;
-                    return;
-                }
-                let mut ping = if ping_secs > 0 {
-                    let duration = Duration::from_nanos(ping_nanos as u64);
+                let mut ping = ping_duration.map(|duration| {
                     let mut timer =
                         tokio::time::interval_at(tokio::time::Instant::now() + duration, duration);
                     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    Some(timer)
-                } else {
-                    None
-                };
-                let mut revalidate = tokio::time::interval_at(
-                    tokio::time::Instant::now() + Duration::from_secs(300),
-                    Duration::from_secs(300),
-                );
-                revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    timer
+                });
+                let mut keepalive =
+                    effective_keepalive(keepalive_interval, ping_duration).map(|duration| {
+                        let mut timer = tokio::time::interval_at(
+                            tokio::time::Instant::now() + duration,
+                            duration,
+                        );
+                        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        timer
+                    });
+                let mut revalidate_at =
+                    tokio::time::Instant::now() + super::push::jittered_revalidate_interval();
                 loop {
                     let event = tokio::select! {
                         biased;
@@ -362,7 +385,12 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                                 }
                                 super::sync_hub::ControlMessage::SessionRevoked
                                 | super::sync_hub::ControlMessage::Restart(_) => break,
-                                super::sync_hub::ControlMessage::OfflineWipe(_) => continue,
+                                super::sync_hub::ControlMessage::OfflineWipe(payload) => {
+                                    if !write(&output, &mut closed, sse_frame("offline.wipe", &payload)).await {
+                                        break;
+                                    }
+                                    continue;
+                                }
                             }
                         }
                         wakeup = async {
@@ -394,13 +422,14 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                             }
                         } => {
                             if let Some(payload) = ephem {
-                                if !write(&output, &mut closed, format!("event: chat\ndata: {payload}\n\n")).await {
+                                if !write(&output, &mut closed, sse_frame("chat", &payload)).await {
                                     break;
                                 }
                             }
                             continue;
                         }
-                        _=revalidate.tick()=>{
+                        _=tokio::time::sleep_until(revalidate_at)=>{
+                            revalidate_at = tokio::time::Instant::now() + super::push::jittered_revalidate_interval();
                             if auth.expires_at().is_none_or(|exp|chrono::Utc::now().timestamp()>=exp){break}
                             let mut allowed=true;
                             if let Some(mb) = mailbox {
@@ -419,6 +448,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                             }
                             continue
                         },
+                        _=async {match &mut keepalive {Some(timer)=>{timer.tick().await;},None=>std::future::pending().await}}=>{if !write(&output,&mut closed,": keepalive\n\n".to_owned()).await{break}continue},
                         _=async {match &mut ping {Some(timer)=>{timer.tick().await;},None=>std::future::pending().await}}=>{if !write(&output,&mut closed,format!("event: ping\ndata: {{\"interval\":{ping_secs}}}\n\n")).await{break}continue},
                         event=subscription.events.recv()=>match event {Some(e)=>e,None=>break},
                     };
@@ -469,7 +499,9 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                                             }
                                             super::sync_hub::ControlMessage::SessionRevoked
                                             | super::sync_hub::ControlMessage::Restart(_) => return,
-                                            super::sync_hub::ControlMessage::OfflineWipe(_) => {}
+                                            super::sync_hub::ControlMessage::OfflineWipe(payload) => {
+                                                priority_controls.push(sse_frame("offline.wipe", &payload));
+                                            }
                                         }
                                     }
                                 }
@@ -490,11 +522,14 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                             for frame in
                                 super::push::state_frames(&commands.exec, scope, &batch).await
                             {
-                                if frame.starts_with("{\"@type\":\"StateChange\"") {
-                                    if let Some(event) = state_event(&frame, filter.as_ref()) {
-                                        if !write(&output, &mut closed, event).await {
-                                            return;
-                                        }
+                                let formatted = if frame.starts_with("{\"@type\":\"StateChange\"") {
+                                    state_event(&frame, filter.as_ref())
+                                } else {
+                                    control_event(&frame)
+                                };
+                                if let Some(event) = formatted {
+                                    if !write(&output, &mut closed, event).await {
+                                        return;
                                     }
                                 }
                             }
@@ -560,12 +595,16 @@ impl Drop for StreamTask {
 type StreamFrame = Result<hyper::body::Frame<bytes::Bytes>, crate::BoxError>;
 struct StreamOutput {
     send: tokio::sync::mpsc::Sender<StreamFrame>,
-    deadline: tokio::time::Instant,
+    stream_deadline: Option<tokio::time::Instant>,
+    write_timeout: Duration,
     aborted: Arc<AtomicBool>,
 }
 impl Drop for StreamOutput {
     fn drop(&mut self) {
-        if tokio::time::Instant::now() >= self.deadline {
+        if self
+            .stream_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+        {
             self.aborted.store(true, Ordering::SeqCst);
         }
     }
@@ -575,12 +614,24 @@ async fn write(
     closed: &mut tokio::sync::watch::Receiver<bool>,
     data: String,
 ) -> bool {
-    if *closed.borrow() || tokio::time::Instant::now() >= output.deadline {
+    if *closed.borrow() {
+        return false;
+    }
+    let now = tokio::time::Instant::now();
+    let per_write = now + output.write_timeout;
+    let deadline = output
+        .stream_deadline
+        .map_or(per_write, |stream| stream.min(per_write));
+    if now >= deadline {
+        output.aborted.store(true, Ordering::SeqCst);
         return false;
     }
     tokio::select! {
      biased;
-     _=tokio::time::sleep_until(output.deadline)=>false,
+     _=tokio::time::sleep_until(deadline)=>{
+         output.aborted.store(true, Ordering::SeqCst);
+         false
+     },
      _=closed.changed()=>false,
      result=output.send.send(Ok(hyper::body::Frame::data(bytes::Bytes::from(data))))=>result.is_ok(),
     }
@@ -594,6 +645,45 @@ async fn drive_admin(exec: &setjoin_pg::ScopedExecutor, actor: ActorId) -> bool 
     )
     .await
     .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
+}
+
+/// Maximum SSE ping interval (24 hours). Bounds `?ping=` so duration arithmetic
+/// and `tokio::time::Instant` addition can never overflow or panic (#264).
+const MAX_PING_SECS: u64 = 86_400;
+
+fn ping_interval(raw: &str) -> Option<Duration> {
+    let secs = raw.parse::<i64>().ok()?;
+    let positive = u64::try_from(secs).ok().filter(|&s| s > 0)?;
+    Some(Duration::from_secs(positive.min(MAX_PING_SECS)))
+}
+
+/// Format one SSE frame per the WHATWG EventSource spec: normalize CRLF/CR to LF
+/// and prefix every line of a multiline payload with `data: ` (#264).
+fn sse_frame(event: &str, payload: &str) -> String {
+    let normalized = payload.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(event.len() + normalized.len() + 24);
+    out.push_str("event: ");
+    out.push_str(event);
+    out.push('\n');
+    for line in normalized.split('\n') {
+        out.push_str("data: ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    out
+}
+
+/// Format a non-StateChange control notification (`offline.wipe`, `capsChanged`,
+/// `MailWorkEvent`) as an SSE frame instead of discarding it (#264).
+fn control_event(frame: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(frame).ok()?;
+    let kind = value.get("type")?.as_str()?;
+    if matches!(kind, "offline.wipe" | "capsChanged" | "MailWorkEvent") {
+        Some(sse_frame(kind, frame))
+    } else {
+        None
+    }
 }
 
 fn raw(event: &super::hub::Event) -> Option<String> {
@@ -613,7 +703,7 @@ fn raw(event: &super::hub::Event) -> Option<String> {
         return None;
     };
     let data = serde_json::from_str::<&serde_json::value::RawValue>(&event.payload).ok()?;
-    Some(format!("event: {name}\ndata: {}\n\n", data.get()))
+    Some(sse_frame(name, data.get()))
 }
 fn query(raw: &str, key: &str) -> String {
     for field in raw.split('&') {
@@ -661,5 +751,82 @@ fn state_event(frame: &str, filter: Option<&HashSet<String>>) -> Option<String> 
             return None;
         }
     }
-    Some(format!("event: state\ndata: {data}\n\n"))
+    Some(sse_frame("state", &data.to_string()))
+}
+
+fn effective_keepalive(
+    keepalive_interval: Option<Duration>,
+    ping_duration: Option<Duration>,
+) -> Option<Duration> {
+    keepalive_interval.filter(|min_interval| ping_duration.is_none_or(|d| d > *min_interval))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_keepalive_applies_only_when_ping_is_absent_or_larger() {
+        let min = Some(DEFAULT_KEEPALIVE_INTERVAL);
+        assert_eq!(effective_keepalive(min, None), min);
+        assert_eq!(effective_keepalive(min, Some(Duration::from_secs(1))), None);
+        assert_eq!(
+            effective_keepalive(min, Some(Duration::from_secs(30))),
+            None
+        );
+        assert_eq!(effective_keepalive(min, Some(Duration::from_secs(31))), min);
+        assert_eq!(effective_keepalive(min, Some(Duration::from_secs(60))), min);
+        assert_eq!(effective_keepalive(None, None), None);
+    }
+
+    #[test]
+    fn sse_frame_prefixes_every_line_of_multiline_payload() {
+        let frame = sse_frame("chat", "{\n  \"marker\": \"<>&雪\"\n}");
+        assert_eq!(
+            frame,
+            "event: chat\ndata: {\ndata:   \"marker\": \"<>&雪\"\ndata: }\n\n"
+        );
+        let crlf = sse_frame("chat", "line1\r\nline2\rline3");
+        assert_eq!(
+            crlf,
+            "event: chat\ndata: line1\ndata: line2\ndata: line3\n\n"
+        );
+    }
+
+    #[test]
+    fn control_event_formats_known_controls_and_ignores_unknown() {
+        let wipe = control_event(r#"{"type":"offline.wipe","why":"revoked"}"#).unwrap();
+        assert_eq!(
+            wipe,
+            "event: offline.wipe\ndata: {\"type\":\"offline.wipe\",\"why\":\"revoked\"}\n\n"
+        );
+        let caps = control_event(r#"{"type":"capsChanged"}"#).unwrap();
+        assert_eq!(
+            caps,
+            "event: capsChanged\ndata: {\"type\":\"capsChanged\"}\n\n"
+        );
+        let work = control_event(r#"{"type":"MailWorkEvent","id":1}"#).unwrap();
+        assert_eq!(
+            work,
+            "event: MailWorkEvent\ndata: {\"type\":\"MailWorkEvent\",\"id\":1}\n\n"
+        );
+        assert!(control_event(r#"{"type":"unknown"}"#).is_none());
+    }
+
+    #[test]
+    fn ping_interval_handles_extreme_values_without_overflow() {
+        assert_eq!(ping_interval(""), None);
+        assert_eq!(ping_interval("0"), None);
+        assert_eq!(ping_interval("-1"), None);
+        assert_eq!(ping_interval("-9223372036854775808"), None);
+        assert_eq!(ping_interval("not-an-integer"), None);
+        assert_eq!(ping_interval("1"), Some(Duration::from_secs(1)));
+        assert_eq!(ping_interval("30"), Some(Duration::from_secs(30)));
+        assert_eq!(
+            ping_interval("9223372036854775807"),
+            Some(Duration::from_secs(MAX_PING_SECS))
+        );
+        // Overflowing i64::MAX in string form is rejected safely instead of panicking.
+        assert_eq!(ping_interval("99999999999999999999999"), None);
+    }
 }

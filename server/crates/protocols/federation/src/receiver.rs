@@ -58,9 +58,9 @@ impl Receiver {
             .map_err(|e| FedError::other(format!("federation: unmarshal msg envelope: {e}")))?;
         let payload_len = env.payload.as_ref().map_or(0, Vec::len);
 
-        // Go attempts the redacted stand-in for NUL stanzaId/contentType,
-        // but still binds the original NUL text. PostgreSQL rejects the call
-        // before bookkeeping, so the stream closes without an ack (parity).
+        // Sanitize NULs in stanzaId/contentType before binding to PostgreSQL (#257)
+        // so the redacted stand-in consumes the sequence and acks the peer instead
+        // of aborting the DB call and disconnecting the stream.
         if f.stanza_id.contains('\0') || env.content_type.contains('\0') {
             self.log.warn(format!(
                 "federation: frame carries NUL in stanzaId/contentType — consuming seq via redacted stand-in, then acking peer={} seq={} contentType={}",
@@ -122,13 +122,17 @@ impl Receiver {
     }
 
     /// `federation_apply_inbound` with the redacted stand-in; Ok(applied).
+    /// NUL bytes in `stanza_id` or `content_type` are replaced with U+FFFD so
+    /// PostgreSQL `TEXT`/`JSONB` columns always accept the stand-in (#257).
     async fn apply_redacted_applied(
         &self,
         f: &Frame,
         env: &MsgEnvelope,
         payload_len: usize,
     ) -> Result<bool, String> {
-        let redacted = wire::encode_redacted(&env.content_type, payload_len);
+        let safe_stanza = f.stanza_id.replace('\0', "\u{FFFD}");
+        let safe_ct = env.content_type.replace('\0', "\u{FFFD}");
+        let redacted = wire::encode_redacted(&safe_ct, payload_len);
         let rows = self
             .db
             .query(
@@ -136,8 +140,8 @@ impl Receiver {
                 &[
                     (&self.peer, Type::TEXT),
                     (&env.peer_seq, Type::INT8),
-                    (&f.stanza_id, Type::TEXT),
-                    (&env.content_type, Type::TEXT),
+                    (&safe_stanza, Type::TEXT),
+                    (&safe_ct, Type::TEXT),
                     (&RawJsonb(&redacted), Type::JSONB),
                 ],
             )

@@ -38,6 +38,6 @@ CREATE TRIGGER gofree_compl2_tap_config_fault BEFORE INSERT OR UPDATE ON system_
 SELECT throws_ok(format('SELECT rust_compliance_log_retention_set(%s,ARRAY[7,8,9,10]::bigint[])',(SELECT actor FROM compl2_ids)),'P0001','compl2 tap config fault','later config failure aborts all four writes');
 SELECT is((SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY key),'[]') FROM system_config t WHERE key LIKE 'log_retention_%'),(SELECT value FROM compl2_config_before),'earlier config writes rolled back');
 INSERT INTO system_config(key,value) VALUES('log_retention_message_trace_days','"bad"'::jsonb) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value;
-SELECT is((SELECT count(*)::int FROM rust_compliance_log_prune((SELECT actor FROM compl2_ids))),0,'prune runtime failure preserves Go empty result');
+SELECT throws_ok(format('SELECT * FROM rust_compliance_log_prune(%s)',(SELECT actor FROM compl2_ids)),'22P02',NULL,'prune runtime failure propagates instead of returning empty 200');
 SELECT * FROM finish();
 ROLLBACK;

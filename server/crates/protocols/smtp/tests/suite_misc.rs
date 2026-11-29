@@ -34,6 +34,8 @@ mod outbound_recording;
 mod pem_hot_reload;
 #[path = "secfix_inbound.rs"]
 mod secfix_inbound;
+#[path = "secfix_wave6a.rs"]
+mod secfix_wave6a;
 #[path = "session.rs"]
 mod session;
 #[path = "submission.rs"]

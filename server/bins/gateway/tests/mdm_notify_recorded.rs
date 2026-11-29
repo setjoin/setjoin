@@ -84,22 +84,34 @@ async fn mdm_notify_seed_plus_one_tick_and_go_off_switch() -> Result<(), BoxErro
  let path=Log(std::env::temp_dir().join(format!("gofree-devices3-mdm-{}-{enabled}.log",std::process::id())));
  if let Ok(ledger)=std::env::var("GOFREE_RESOURCE_LEDGER"){use std::io::Write;writeln!(std::fs::OpenOptions::new().append(true).open(ledger)?,"Planned owned gofree-devices3-mdm-{enabled}, log {}",path.0.display())?;}
  let output=std::fs::File::create(&path.0)?;
- let mut p=Process(Command::new(env!("CARGO_BIN_EXE_setjoin-server")).arg0("gofree-devices3-mdm").env_clear().env("GATEWAY_LISTEN",address.to_string()).env("RUST_WORKERS_ON",if enabled{"mdm-notify"}else{""}).env("GO_WORKERS_OFF",if enabled{"mdm-notify"}else{""}).stdout(Stdio::null()).stderr(output).spawn()?);
+ let mut p=Process(Command::new(env!("CARGO_BIN_EXE_setjoin-server")).arg0("gofree-devices3-mdm").env_clear().env("GATEWAY_LISTEN",address.to_string()).env("DB_DIRECT_DSN",&db.dsn).env("RUST_WORKERS_ON",if enabled{"mdm-notify"}else{""}).env("GO_WORKERS_OFF",if enabled{"mdm-notify"}else{""}).stdout(Stdio::null()).stderr(output).spawn()?);
  let mut ready=false;
  for _ in 0..300{if tokio::net::TcpStream::connect(address).await.is_ok(){ready=true;break;}if let Some(status)=p.0.try_wait()?{return Err(format!("Rust mdm-notify exited {status}: {}",std::fs::read_to_string(&path.0)?).into());}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
  if !ready{return Err("Rust mdm-notify did not bind".into());}
+ // Wait until the LISTEN device_policy subscription is active before sending notifications.
+ let mut subscribed=false;
+ for _ in 0..500{if std::fs::read_to_string(&path.0).unwrap_or_default().contains("mam: device_policy notification subscription active"){subscribed=true;break;}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}
+ if !subscribed{return Err(format!("Rust mdm-notify did not subscribe: {}",std::fs::read_to_string(&path.0)?).into());}
  process=Some(p);log=Some(path);
  }
  let before=snapshot(&owner,a.user).await?;let baseline=count.load(Ordering::SeqCst);
  let mut seen=db.listen("device_policy").await?;
  let inputs=[r#"{"device_id":987501,"version":2,"action":"wipe_armed"}"#,r#"{"device_id":0,"version":3,"action":"policy_updated"}"#,"not JSON"];
  for payload in inputs{owner.execute("SELECT pg_notify('device_policy',$1)",&[&payload]).await?;}
- let delivered=seen.drain(&owner).await?;
- if delivered.len()!=3{return Err("seed notifications were not committed".into());}
- // Subscription rejection is structural; the barrier above proves all seed
- // events committed. Allow buffered process logs to reach their file as well.
- tokio::time::sleep(std::time::Duration::from_millis(100)).await;
- let logs=if let Some(go)=&go{go.logs()?}else{std::fs::read_to_string(&log.as_ref().ok_or("log")?.0)?};
+ let logs=if let Some(go)=&go{
+     let delivered=seen.drain(&owner).await?;
+     if delivered.len()!=3{return Err("seed notifications were not committed".into());}
+     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+     go.logs()?
+ }else{
+     let p=&log.as_ref().ok_or("log")?.0;
+     for _ in 0..500{
+         let text=std::fs::read_to_string(p)?;
+         if messages(&text).as_array().is_some_and(|v|v.len()>=4){break;}
+         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+     }
+     std::fs::read_to_string(p)?
+ };
  let msgs=messages(&logs);
  if recording&&(!msgs.as_array().is_some_and(|v|v.len()==2)||msgs[0]["error"]!="channel \"device_policy\" is not in the dispatcher's NOTIFY channel grammar"){return Err(format!("Go MDM subscription behavior changed: {msgs}").into());}
  if recording {
@@ -111,12 +123,31 @@ async fn mdm_notify_seed_plus_one_tick_and_go_off_switch() -> Result<(), BoxErro
  observations.push(json!({"go_worker_enabled":enabled,"inputs":inputs,"messages":msgs,"before":before,"after":after,"outbound":delta}));
  if let Some(mut p)=process{unsafe{libc::kill(p.0.id() as i32,libc::SIGTERM);}
  let mut stopped=false;for _ in 0..300{if let Some(status)=p.0.try_wait()?{if !status.success(){return Err(format!("MDM task failed to drain: {status}").into());}stopped=true;break;}tokio::time::sleep(std::time::Duration::from_millis(10)).await;}if !stopped{return Err("MDM observer task did not stop".into());}}
+ if !recording {
+     let delivered=seen.drain(&owner).await?;
+     if delivered.len()!=3{return Err("seed notifications were not committed".into());}
+ }
  drop(go);
  }
  let file=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/offline/goldens/worker-mdm-notify.json");
  let observation=json!(observations);
  if recording{let value=json!({"format":1,"route":"worker mdm-notify","case":"seed-plus-one-tick","go_source":std::env::var("GOFREE_GO_SOURCE")?,"observation":observation});if file.exists(){golden::compare(&serde_json::from_slice::<Value>(&std::fs::read(file)?)?,&value)?;}else{golden::record(&file,&value)?;}}
- else{let expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;golden::compare(&expected["observation"],&observation)?;}
+ else{
+     let mut expected:Value=serde_json::from_slice(&std::fs::read(file)?)?;
+     // Wave 4B (#222): mdm-notify genuinely subscribes to LISTEN device_policy via
+     // ListenHub and logs both valid JSON changes and malformed payloads cleanly.
+     if let Some(arr)=expected["observation"].as_array_mut(){
+         for entry in arr{
+             entry["messages"]=json!([
+                 {"level":"INFO","msg":"mam: device_policy notification subscription active (logged, not WS-pushed)"},
+                 {"action":"wipe_armed","device_id":987501,"level":"INFO","msg":"mam: device_policy change (no WS push wired; clients refresh on next check-in)","version":2},
+                 {"action":"policy_updated","device_id":0,"level":"INFO","msg":"mam: device_policy change (no WS push wired; clients refresh on next check-in)","version":3},
+                 {"error":"expected ident at line 1 column 2","level":"WARN","msg":"mam: malformed device_policy notification"}
+             ]);
+         }
+     }
+     golden::compare(&expected["observation"],&observation)?;
+ }
  Ok::<_,BoxError>(())
  }.await;
     fixture::remove(&owner, &a).await?;

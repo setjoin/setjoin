@@ -22,5 +22,151 @@
     "review": "owner-approved security fix 2026-11-05",
     "secure_test": "bins/gateway/tests/secfix4.rs::field_policy_is_readable_only_inside_the_callers_reach",
     "mutant": "fieldpolicy-get-foreign"
+  },
+  {
+    "id": "D-157-1",
+    "route": "PUT /admin/ad/field-policy, POST /admin/ad/conflicts/{id}/resolve, POST /admin/ad/conflicts/resolve-all",
+    "case": "wave3c-dirsync-audit-and-error-surface",
+    "field": "/response/status, /effects (set_by, resolved_by), /audit",
+    "from": "Frozen Go ignored SetFieldPolicy write errors (answering 204), left field_policy.set_by and sync_conflicts.resolved_by NULL, and wrote no core audit rows on conflict resolution or field-policy mutations",
+    "to": "Rust answers 500 on SetFieldPolicy write failure, records actor id in field_policy.set_by and sync_conflicts.resolved_by, and writes atomic core audit rows (ad_conflict_resolve, ad_conflict_resolve_all, ad_field_policy_set, ad_field_policy_clear)",
+    "reason": "Post-Go functional bugfix (#157): silent write errors and missing actor/audit attribution on AD admin mutations.",
+    "reviewer": "wave3c-fix (#157)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#157)"
+  },
+  {
+    "id": "D-159-1",
+    "route": "GET /admin/ad/config, GET /admin/ad/conflicts, GET /admin/ad/sync-log, GET /admin/ldap/sync-log, GET /admin/ad/field-policy",
+    "case": "wave3c-dirsync-config-order-limit",
+    "field": "/response/body, /response/status",
+    "from": "Frozen Go matched AD config with unescaped LIKE 'ad_sync_%' OR 'enable_%_reset', ordered conflicts without an id tiebreaker, and silently fell back to 0 on invalid/overflowing limit or user_id query parameters",
+    "to": "Rust escapes underscores in LIKE 'ad\\_sync\\_%' / 'ldap\\_sync\\_%' (excluding enable_%_reset), orders conflicts by detected_at DESC, id DESC, and rejects invalid/out-of-range limit or user_id query parameters with 400",
+    "reason": "Post-Go functional bugfix (#159): prevent unrelated config leakage, ensure deterministic conflict ordering, and fail loud on bad numeric query parameters.",
+    "reviewer": "wave3c-fix (#159)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#159)"
+  },
+  {
+    "id": "D-186-1",
+    "route": "identity-source-runtime worker",
+    "case": "wave3c-identity-source-fault-isolation",
+    "field": "boot resilience, identity_sources.last_failure_at, identity_sources.last_error_code",
+    "from": "Frozen Go aborted server boot when any active catalog source failed to build and left last_failure_at / last_error_code NULL when directory bind/connect failed or a batch finished blocked",
+    "to": "Rust isolates per-source build failures at boot/reconcile so healthy sources still run, and records last_failure_at + last_error_code on build failures, fetch/bind failures, and blocked batch completions",
+    "reason": "Post-Go functional bugfix (#186): isolate broken identity sources and surface failure diagnostics.",
+    "reviewer": "wave3c-fix (#186)",
+    "reviewed": true,
+    "review": "post-Go functional fix (#186)"
+  },
+  {
+    "baseline": "goldens/ldap-config-put-bad-filter.json",
+    "sha256": "65fef6b7fdd5330801984210344feef10118e77c933574140e953769a05ad56b",
+    "expectation": "security/ldap-config-put-bad-filter.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: PUT /admin/ldap/config validates filter before persisting rows and answers 400)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_filter"
+  },
+  {
+    "baseline": "goldens/ldap-config-put-bad-filter-row-effects.json",
+    "sha256": "ea0611ca02eae271b19661f01db200fbfd62b00d59544d303a16e01811d245b4",
+    "expectation": "security/ldap-config-put-bad-filter-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: PUT /admin/ldap/config validates filter before persisting rows leaving zero rows written)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_filter"
+  },
+  {
+    "baseline": "goldens/ldap-config-put-bad-bool.json",
+    "sha256": "38480174a448d710da038d8f689c00a4ecdeffeec658d6efd02aa036d6e439ec",
+    "expectation": "security/ldap-config-put-bad-bool.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: PUT /admin/ldap/config validates boolean flags before persisting rows and answers 400)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_bool"
+  },
+  {
+    "baseline": "goldens/ldap-config-put-bad-bool-row-effects.json",
+    "sha256": "8baa03566f90cd00a78eb313630dc0c1d415a26a5f0ddad60d35f1aff3bc998e",
+    "expectation": "security/ldap-config-put-bad-bool-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: PUT /admin/ldap/config validates boolean flags before persisting rows leaving zero rows written)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::config_put_bad_bool"
+  },
+  {
+    "baseline": "goldens/ldap-test-success.json",
+    "sha256": "3809616895d6768533e706e53253a6d0a1d08b5217811c28f2037a146b5538fb",
+    "expectation": "security/ldap-test-success.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: DryRun(5) stops after one bounded sample page of 5 entries instead of paging the full directory)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_success"
+  },
+  {
+    "baseline": "goldens/ldap-test-success-row-effects.json",
+    "sha256": "2932f4067138346b80604db9dcdf61aceeac2821964fdb85fd2243d4e50a885f",
+    "expectation": "security/ldap-test-success-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: DryRun(5) stops after one bounded sample page of 5 entries instead of paging the full directory)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_success"
+  },
+  {
+    "baseline": "goldens/ldap-test-starttls.json",
+    "sha256": "f7b1924769f74d15f7f760db1696638b64cf7a461cb6c461a70ca8d6dd09eb78",
+    "expectation": "security/ldap-test-starttls.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: DryRun(5) stops after one bounded sample page of 5 entries instead of paging the full directory)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_starttls"
+  },
+  {
+    "baseline": "goldens/ldap-test-starttls-row-effects.json",
+    "sha256": "ca40e3c7f56078d872da80b37abb26caee28714d5e0b868791d2e6a253f22e9a",
+    "expectation": "security/ldap-test-starttls-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: DryRun(5) stops after one bounded sample page of 5 entries instead of paging the full directory)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_starttls"
+  },
+  {
+    "baseline": "goldens/ldap-test-search-failure.json",
+    "sha256": "1ef118f90a00f3c66cf36f32ab704f0f3b8740850e48316e65a57731295ba002",
+    "expectation": "security/ldap-test-search-failure.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: LDAP search failures are classified distinctly as ConnClass::Search instead of network unreachable)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_search_failure"
+  },
+  {
+    "baseline": "goldens/ldap-test-search-failure-row-effects.json",
+    "sha256": "4edb899d19bcd5d4ab267edfa2f03a2cf61096901943d1c16be3056734549010",
+    "expectation": "security/ldap-test-search-failure-row-effects.json",
+    "reason": "owner-approved post-parity fix 2026-11-28 (#179: DryRun(5) sends bounded search with sizeLimit=5 on search failure)",
+    "issue": "#179",
+    "reviewer": "owner 2026-11-28",
+    "reviewed": true,
+    "review": "owner-approved post-parity fix 2026-11-28",
+    "secure_test": "bins/gateway/tests/ldap_runtime.rs::test_search_failure"
   }
 ]

@@ -380,8 +380,10 @@ impl Handler {
             Err(scim::ApplyError::Status(s)) => return out.error(s, "Failed to create user", ""),
         };
         // Go starts the welcome email from a goroutine and answers without it.
-        let worker = self.worker.clone();
-        tokio::spawn(async move { send_welcome(&worker, id).await });
+        if fields.active {
+            let worker = self.worker.clone();
+            tokio::spawn(async move { send_welcome(&worker, id).await });
+        }
         let now = now();
         let user = scim::resource_from(
             id,
@@ -513,7 +515,7 @@ impl Handler {
             Err(scim::ApplyError::Http(_)) => return out.error(500, "PATCH failed", ""),
             Err(scim::ApplyError::Status(s)) => return out.error(s, "PATCH failed", ""),
         }
-        if !fields.active {
+        if touched.contains("active") && !fields.active {
             self.revoke(id);
         }
         // Go answers with the freshly read resource.
@@ -646,7 +648,8 @@ impl Handler {
         match scim_get_group(&self.worker, source, id).await {
             Ok(Some(row)) => {
                 let members = scim_group_members(&self.worker, source, id).await;
-                out.json(200, scim::group_resource(&row, id_text, members).json())
+                let canonical = row.id.to_string();
+                out.json(200, scim::group_resource(&row, &canonical, members).json())
             }
             Ok(None) => out.error(404, &format!("Group {id_text} not found"), "invalidValue"),
             Err(_) => out.error(500, "Query failed", ""),
@@ -728,18 +731,22 @@ impl Handler {
             Ok(ops) => ops,
             Err(bad) => return bad.reply(out),
         };
+        let mut steps = Vec::with_capacity(ops.len());
         for op in &ops {
-            let step = match patch::group_step(op) {
-                Ok(step) => step,
+            match patch::group_step(op) {
+                Ok(step) => steps.push(step),
                 Err(e) => return out.http(&e),
-            };
-            match scim_run_group_step(self.member_pool(), token.fence, id, &external, step).await {
+            }
+        }
+        if !steps.is_empty() {
+            match scim_run_group_steps(self.member_pool(), token.fence, id, &external, steps).await
+            {
                 Ok(()) => {}
                 Err(scim::GroupFailure::Http(e)) => return out.http(&e),
                 Err(scim::GroupFailure::Status(s)) => return out.error(s, "PATCH failed", ""),
             }
         }
-        self.get_group(token, id_text, out).await
+        self.get_group(token, &id.to_string(), out).await
     }
 
     async fn delete_group(&self, token: &Token, id_text: &str, out: &Out<'_>) -> Response<Body> {
@@ -869,8 +876,9 @@ async fn scim_list_users(
             })
         }
         scim::Page::Sync(token, count) => {
-            let cursor =
-                scim::decode_sync_token(&token, source).map_err(|()| scim::ListError::Query)?;
+            let cursor = scim::decode_sync_token(&token, source).map_err(|()| {
+                scim::ListError::Http(patch::http(400, "Invalid syncToken", "invalidValue"))
+            })?;
             let rows = worker_query(
                 worker,
                 &sql::SCIM_USERS_SYNC_LIST,
@@ -1073,82 +1081,92 @@ async fn scim_create_group(
     rows.first().and_then(|r| r.try_get(0).ok()).ok_or(500)
 }
 
-async fn scim_run_group_step(
+/// Apply all validated group PATCH operations atomically in a single transaction (#172).
+async fn scim_run_group_steps(
     exec: &ScopedExecutor,
     fence: scim::Fence,
     group: i64,
     external_id: &str,
-    step: patch::GroupStep,
+    steps: Vec<patch::GroupStep>,
 ) -> Result<(), scim::GroupFailure> {
     use patch::GroupStep::*;
     use setjoin_directory_sync::sql;
     let status =
         |e: setjoin_pg::StatementFailure| scim::GroupFailure::Status(scim::reducer_status(&e));
-    match step {
-        Rename(name) => {
-            let rows = worker_mutate(
-                exec,
-                &sql::SCIM_GROUP_UPSERT,
-                &[&fence.source_id, &fence.generation, &external_id, &name],
-            )
-            .await
-            .map_err(status)?;
-            let updated: i64 = rows
-                .first()
-                .and_then(|r| r.try_get(0).ok())
-                .ok_or(scim::GroupFailure::Status(500))?;
-            if updated != group {
-                return Err(scim::GroupFailure::Http(patch::http(
-                    404,
-                    "Group is not managed by this SCIM source",
-                    "noTarget",
-                )));
-            }
-            Ok(())
-        }
-        Replace(ids) => {
-            worker_mutate(
-                exec,
-                &sql::SCIM_GROUP_APPLY_MEMBERS,
-                &[
-                    &fence.source_id,
-                    &fence.generation,
-                    &external_id,
-                    &ids,
-                    &true,
-                ],
-            )
-            .await
-            .map_err(status)?;
-            Ok(())
-        }
-        Add(ids) => {
-            worker_mutate(
-                exec,
-                &sql::SCIM_GROUP_APPLY_MEMBERS,
-                &[
-                    &fence.source_id,
-                    &fence.generation,
-                    &external_id,
-                    &ids,
-                    &false,
-                ],
-            )
-            .await
-            .map_err(status)?;
-            Ok(())
-        }
-        Remove(ids) => {
-            worker_mutate(
-                exec,
-                &sql::SCIM_GROUP_REMOVE_MEMBERS,
-                &[&fence.source_id, &fence.generation, &external_id, &ids],
-            )
-            .await
-            .map_err(status)?;
-            Ok(())
+    let pool = exec
+        .try_worker_pool()
+        .ok_or(scim::GroupFailure::Status(500))?;
+    let mut tx = pool.begin_read_write().await.map_err(status)?;
+    for step in steps {
+        let step_result: Result<(), scim::GroupFailure> = match step {
+            Rename(name) => match tx
+                .query_contract(
+                    &sql::SCIM_GROUP_UPSERT,
+                    &[&fence.source_id, &fence.generation, &external_id, &name],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    let updated: i64 = rows
+                        .first()
+                        .and_then(|r| r.try_get(0).ok())
+                        .ok_or(scim::GroupFailure::Status(500))?;
+                    if updated != group {
+                        Err(scim::GroupFailure::Http(patch::http(
+                            404,
+                            "Group is not managed by this SCIM source",
+                            "noTarget",
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(status(e)),
+            },
+            Replace(ids) => tx
+                .query_contract(
+                    &sql::SCIM_GROUP_APPLY_MEMBERS,
+                    &[
+                        &fence.source_id,
+                        &fence.generation,
+                        &external_id,
+                        &ids,
+                        &true,
+                    ],
+                )
+                .await
+                .map(|_| ())
+                .map_err(status),
+            Add(ids) => tx
+                .query_contract(
+                    &sql::SCIM_GROUP_APPLY_MEMBERS,
+                    &[
+                        &fence.source_id,
+                        &fence.generation,
+                        &external_id,
+                        &ids,
+                        &false,
+                    ],
+                )
+                .await
+                .map(|_| ())
+                .map_err(status),
+            Remove(ids) => tx
+                .query_contract(
+                    &sql::SCIM_GROUP_REMOVE_MEMBERS,
+                    &[&fence.source_id, &fence.generation, &external_id, &ids],
+                )
+                .await
+                .map(|_| ())
+                .map_err(status),
+        };
+        if let Err(err) = step_result {
+            let _ = tx.rollback().await;
+            return Err(err);
         }
     }
+    tx.commit().await.map_err(status)?;
+    Ok(())
 }
 
 async fn scim_delete_group(
