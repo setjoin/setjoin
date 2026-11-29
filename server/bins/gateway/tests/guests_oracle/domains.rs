@@ -87,7 +87,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
   let expected=if kind=="off"{404}else if kind=="foreign"{403}else if matches!(kind,"invalid"|"bad-json"){400}else if action=="remove"{204}else{201};
   if recording&&status!=expected{return Err(format!("Go domain {action} expected 201 got {status}: {raw}").into())}
   let audit=owner.query("SELECT to_jsonb(t)::text FROM admin_audit_log t WHERE id>$1 ORDER BY id",&[&cursor]).await?.iter().map(|r|serde_json::from_str(&r.get::<_,String>(0))).collect::<Result<Vec<Value>,_>>()?;
-  let normalized=raw.replace(&domain,"invite.test");if let Some(date)=headers.get_mut("date"){chrono::DateTime::parse_from_rfc2822(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("bad wire length".into())}*length=json!([normalized.len().to_string()]);}
+  let normalized=raw.replace(&domain,"invite.test");if let Some(date)=headers.get_mut("date"){jiff::fmt::rfc2822::parse(date[0].as_str().ok_or("date")?)?;*date=json!(["<timestamp>"]);}if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("bad wire length".into())}*length=json!([normalized.len().to_string()]);}
   let mut observation=json!({"request":{"method":method,"path":pattern,"external_path":format!("/api{pattern}"),"body":body.replace(&domain.to_uppercase(),"INVITE.TEST")},"response":{"status":status,"headers":headers,"body":normalized},"effects":[{"table":"guest_invite_domains","before":before,"after":after},{"table":"mailbox_state","before":state_before,"after":states(&owner,&[a.mailbox,b.mailbox]).await?}],"audit":audit,"notify":[]});
   normalize(&mut observation,"",&domain,&email,&a,&b)?;replace(&mut observation,&other_email);
   if !recording{super::probe::no_go(address).await?;}server.abort();let route=format!("{method} {pattern}");let dir=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/guests/goldens");let file=dir.join(format!("domain-{action}-{kind}.json"));let row_file=dir.join(format!("domain-{action}-{kind}-row-effects.json"));
@@ -191,7 +191,7 @@ fn normalize(
         }
         Value::String(s) => {
             if matches!(key, "created_at" | "occurred_at") {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 *s = "<timestamp>".into();
             } else if key == "checksum" {
                 if s.is_empty() {

@@ -23,7 +23,7 @@ use crate::tokenizers::{
 };
 use crate::two_tier::FreshnessFence;
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -66,7 +66,7 @@ pub struct EpochManifest {
     pub epoch: u64,
     pub schema_hash: String,
     pub generation: u64,
-    pub watermark_ts: Option<DateTime<Utc>>,
+    pub watermark_ts: Option<Timestamp>,
     pub clean_shutdown: bool,
 }
 
@@ -565,7 +565,7 @@ impl TantivySearchEngine {
         &self,
         docs: &[IndexDocument],
         generation: u64,
-        watermark_ts: Option<DateTime<Utc>>,
+        watermark_ts: Option<Timestamp>,
     ) -> Result<EpochManifest, SearchError> {
         self.state
             .rebuild_epoch_sync(docs, generation, watermark_ts)
@@ -590,7 +590,7 @@ impl TantivySearchEngine {
     pub fn commit_rebuild(
         &self,
         staging: StagingEpoch,
-        watermark_ts: Option<DateTime<Utc>>,
+        watermark_ts: Option<Timestamp>,
     ) -> Result<EpochManifest, SearchError> {
         self.state.commit_rebuild_sync(staging, watermark_ts, true)
     }
@@ -602,7 +602,7 @@ impl TantivySearchEngine {
     pub fn commit_rebuild_online(
         &self,
         staging: StagingEpoch,
-        watermark_ts: Option<DateTime<Utc>>,
+        watermark_ts: Option<Timestamp>,
     ) -> Result<EpochManifest, SearchError> {
         self.state.commit_rebuild_sync(staging, watermark_ts, false)
     }
@@ -812,7 +812,7 @@ impl SharedState {
         &self,
         docs: &[IndexDocument],
         generation: u64,
-        watermark_ts: Option<DateTime<Utc>>,
+        watermark_ts: Option<Timestamp>,
     ) -> Result<EpochManifest, SearchError> {
         // Validate batch bounds BEFORE creating any directory or touching disk.
         validate_batch_bounds(docs)?;
@@ -958,7 +958,7 @@ impl SharedState {
     fn commit_rebuild_sync(
         &self,
         mut staging: StagingEpoch,
-        watermark_ts: Option<DateTime<Utc>>,
+        watermark_ts: Option<Timestamp>,
         prune_old: bool,
     ) -> Result<EpochManifest, SearchError> {
         let _guard = self
@@ -1330,7 +1330,7 @@ impl SharedState {
             .saturating_add(1);
         let mut updated = old_manifest;
         updated.generation = next_gen;
-        updated.watermark_ts = Some(Utc::now());
+        updated.watermark_ts = Some(Timestamp::now());
         updated.clean_shutdown = true;
 
         drop(snapshot);
@@ -1439,7 +1439,7 @@ impl SharedState {
         let next_gen = epoch.manifest.generation.max(disk_gen).saturating_add(1);
         let mut updated = epoch.manifest.clone();
         updated.generation = next_gen;
-        updated.watermark_ts = Some(Utc::now());
+        updated.watermark_ts = Some(Timestamp::now());
         updated.clean_shutdown = true;
         let reloaded = open_loaded_epoch(
             &epoch.epoch_dir,

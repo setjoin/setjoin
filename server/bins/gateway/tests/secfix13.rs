@@ -21,23 +21,36 @@ struct World {
     saved_defaults: Option<(String, bool)>,
 }
 async fn world(case: &str) -> Result<Option<World>, BoxError> {
-    let Some(db) = Db::for_case(case) else { return Ok(None) };
+    let Some(db) = Db::for_case(case) else {
+        return Ok(None);
+    };
     let owner = db.connect().await?;
     cleanup_leftovers(&owner).await?;
     let a = fixture::account(&owner, "secfix13-a").await?;
     let saved_defaults = owner
-        .query_opt("SELECT value::text,encrypted FROM system_config WHERE key='imap.defaults'", &[])
+        .query_opt(
+            "SELECT value::text,encrypted FROM system_config WHERE key='imap.defaults'",
+            &[],
+        )
         .await?
         .map(|r| (r.get::<_, String>(0), r.get::<_, bool>(1)));
     // A failed run (a restored-bug mutant) skips `finish`: what it left is not the original.
     let saved_defaults = match saved_defaults {
         Some((text, _)) if text.contains("secfix13.test") => {
-            owner.execute("DELETE FROM system_config WHERE key='imap.defaults'", &[]).await?;
+            owner
+                .execute("DELETE FROM system_config WHERE key='imap.defaults'", &[])
+                .await?;
             None
         }
         other => other,
     };
-    Ok(Some(World { owner, app_dsn: db.app.clone().unwrap_or_else(|| db.dsn.clone()), dsn: db.dsn.clone(), a, saved_defaults }))
+    Ok(Some(World {
+        owner,
+        app_dsn: db.app.clone().unwrap_or_else(|| db.dsn.clone()),
+        dsn: db.dsn.clone(),
+        a,
+        saved_defaults,
+    }))
 }
 async fn cleanup_leftovers(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
     for row in owner
@@ -97,7 +110,10 @@ impl World {
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            let mailserver = r["sources"].as_array().is_some_and(|xs| xs.iter().any(|x| x.as_str().is_some_and(|s| s.starts_with("mailserver/"))));
+            let mailserver = r["sources"].as_array().is_some_and(|xs| {
+                xs.iter()
+                    .any(|x| x.as_str().is_some_and(|s| s.starts_with("mailserver/")))
+            });
             if mailserver && r["path"].as_str().unwrap_or("").starts_with("/auth/me/") {
                 r["state"] = json!("ON");
                 r["upstream"] = json!("local-rust");
@@ -118,7 +134,13 @@ impl World {
         let address = listener.local_addr()?;
         Ok((address, tokio::spawn(gateway.serve(listener))))
     }
-    async fn call(&self, addr: std::net::SocketAddr, method: &str, path: &str, body: String) -> Result<(u16, String), BoxError> {
+    async fn call(
+        &self,
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        body: String,
+    ) -> Result<(u16, String), BoxError> {
         let token = common::recovery_token(self.a.user);
         let response = common::send(
             addr,
@@ -133,7 +155,10 @@ impl World {
         )
         .await;
         let status = response.status().as_u16();
-        Ok((status, String::from_utf8(common::body_bytes(response).await.to_vec())?))
+        Ok((
+            status,
+            String::from_utf8(common::body_bytes(response).await.to_vec())?,
+        ))
     }
 }
 
@@ -141,7 +166,11 @@ impl World {
 struct Table(Vec<(&'static str, Vec<&'static str>)>);
 impl HostResolver for Table {
     fn resolve(&self, host: String) -> BoxFuture<Option<Vec<std::net::IpAddr>>> {
-        let found = self.0.iter().find(|(name, _)| *name == host).map(|(_, ips)| ips.iter().map(|ip| ip.parse().unwrap()).collect());
+        let found = self
+            .0
+            .iter()
+            .find(|(name, _)| *name == host)
+            .map(|(_, ips)| ips.iter().map(|ip| ip.parse().unwrap()).collect());
         Box::pin(async move { found })
     }
 }
@@ -149,7 +178,10 @@ impl HostResolver for Table {
 fn padded(prefix: &str, to: usize) -> String {
     // A valid JSON object whose last member is `pad`, `to` bytes long in all.
     let used = prefix.len() + 9;
-    format!("{prefix}\"pad\":\"{}\"}}", "a".repeat(to.saturating_sub(used)))
+    format!(
+        "{prefix}\"pad\":\"{}\"}}",
+        "a".repeat(to.saturating_sub(used))
+    )
 }
 
 /// #547 item 8: a webhook URL whose NAME resolves to a non-public address is refused at
@@ -158,9 +190,12 @@ fn padded(prefix: &str, to: usize) -> String {
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
-async fn webhook_registration_resolves_the_host_and_refuses_non_public_answers() -> Result<(), BoxError> {
+async fn webhook_registration_resolves_the_host_and_refuses_non_public_answers(
+) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix13-webhook-dns").await? else { return Ok(()) };
+    let Some(w) = world("secfix13-webhook-dns").await? else {
+        return Ok(());
+    };
     let result = async {
         let resolver = Arc::new(Table(vec![
             ("public.hooks.test", vec!["93.184.216.34"]),
@@ -181,13 +216,24 @@ async fn webhook_registration_resolves_the_host_and_refuses_non_public_answers()
             "https://unresolvable.hooks.test/x",
             "http://127.0.0.1/x",
         ] {
-            let (status, text) = w.call(addr, "POST", "/auth/me/webhooks", register(url)).await?;
+            let (status, text) = w
+                .call(addr, "POST", "/auth/me/webhooks", register(url))
+                .await?;
             assert_eq!(status, 400, "{url} must be refused at registration: {text}");
         }
-        let stored: i64 = w.owner.query_one("SELECT count(*) FROM webhook_subscriptions WHERE user_id=$1", &[&w.a.user]).await?.get(0);
+        let stored: i64 = w
+            .owner
+            .query_one(
+                "SELECT count(*) FROM webhook_subscriptions WHERE user_id=$1",
+                &[&w.a.user],
+            )
+            .await?
+            .get(0);
         assert_eq!(stored, 0, "a refused registration stores nothing");
         for url in ["https://public.hooks.test/x", "http://93.184.216.34/x"] {
-            let (status, text) = w.call(addr, "POST", "/auth/me/webhooks", register(url)).await?;
+            let (status, text) = w
+                .call(addr, "POST", "/auth/me/webhooks", register(url))
+                .await?;
             assert_eq!(status, 201, "control: {url} is public: {text}");
         }
         server.abort();
@@ -203,7 +249,9 @@ async fn webhook_registration_resolves_the_host_and_refuses_non_public_answers()
 #[tokio::test]
 async fn self_service_json_bodies_are_capped_at_one_mebibyte() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix13-body-cap").await? else { return Ok(()) };
+    let Some(w) = world("secfix13-body-cap").await? else {
+        return Ok(());
+    };
     let result = async {
         let (addr, server) = w.serve(None, Arc::new(Table(vec![("public.hooks.test", vec!["93.184.216.34"])]))).await?;
         let big = 1 << 20;
@@ -245,8 +293,14 @@ fn orchestrator(
     use setjoin_gateway::migration_runner::{Config as RunnerConfig, Orchestrator};
     Ok(setjoin_gateway::migration::Runner {
         orchestrator: Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&w.dsn)?.with_audit_keys("22".repeat(32), String::new()),
-            store: Arc::new(setjoin_gateway::recovery_worker::S3Store::new("http://127.0.0.1:1", "mailblobs", "test-access", "test-secret")?),
+            db: setjoin_pg::workers::WorkerDatabase::new(&w.dsn)?
+                .with_audit_keys("22".repeat(32), String::new()),
+            store: Arc::new(setjoin_gateway::recovery_worker::S3Store::new(
+                "http://127.0.0.1:1",
+                "mailblobs",
+                "test-access",
+                "test-secret",
+            )?),
             root: "22".repeat(32),
             dialer,
             dispatcher: None,
@@ -259,7 +313,9 @@ fn orchestrator(
 #[tokio::test]
 async fn self_service_imap_refuses_plaintext_tls_mode() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix13-plaintext").await? else { return Ok(()) };
+    let Some(w) = world("secfix13-plaintext").await? else {
+        return Ok(());
+    };
     let result = async {
         let table = Arc::new(Table(vec![]));
         // test-imap without a runner answers 503 once it passes validation (the control).
@@ -308,9 +364,12 @@ async fn self_service_imap_refuses_plaintext_tls_mode() -> Result<(), BoxError> 
 /// inherit the administrator's private-network allowlist (the user names the host). The same job
 /// created by an administrator (`self_service: false`) still does.
 #[tokio::test]
-async fn self_service_migration_never_inherits_the_admin_private_allowlist() -> Result<(), BoxError> {
+async fn self_service_migration_never_inherits_the_admin_private_allowlist() -> Result<(), BoxError>
+{
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix13-allowlist").await? else { return Ok(()) };
+    let Some(w) = world("secfix13-allowlist").await? else {
+        return Ok(());
+    };
     let result = async {
         let imap = fake_imap::FakeImap::start("127.0.0.1:0", "alice", "pw", vec![fake_imap::folder("INBOX", &[], 1, vec![])]).await?;
         let target = imap.address;
@@ -386,17 +445,30 @@ async fn run_job(
     runner: &setjoin_gateway::migration::Runner,
     config: Value,
 ) -> Result<(String, String), BoxError> {
-    let key = setjoin_mailboxes::migration::derive_key(&"22".repeat(32), "migration").ok_or("key")?;
-    let sealed = setjoin_mailboxes::migration::seal(config.to_string().as_bytes(), &key).ok_or("seal")?;
-    w.owner.execute("DELETE FROM migration_jobs WHERE user_id=$1", &[&w.a.user]).await?;
+    let key =
+        setjoin_mailboxes::migration::derive_key(&"22".repeat(32), "migration").ok_or("key")?;
+    let sealed =
+        setjoin_mailboxes::migration::seal(config.to_string().as_bytes(), &key).ok_or("seal")?;
+    w.owner
+        .execute("DELETE FROM migration_jobs WHERE user_id=$1", &[&w.a.user])
+        .await?;
     let job: i64 = w.owner.query_one(
         "INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,source_config_enc) VALUES($1,'imap',$2,'pending',$3) RETURNING id",
         &[&w.a.user, &w.a.mailbox, &sealed],
     ).await?.get(0);
-    runner.orchestrator.start_job(job).map_err(|e| BoxError::from(format!("{e:?}")))?;
+    runner
+        .orchestrator
+        .start_job(job)
+        .map_err(|e| BoxError::from(format!("{e:?}")))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let row = w.owner.query_one("SELECT status,error_log::text FROM migration_jobs WHERE id=$1", &[&job]).await?;
+        let row = w
+            .owner
+            .query_one(
+                "SELECT status,error_log::text FROM migration_jobs WHERE id=$1",
+                &[&job],
+            )
+            .await?;
         let status: String = row.get(0);
         if matches!(status.as_str(), "completed" | "failed" | "cancelled") {
             return Ok((status, row.get::<_, String>(1)));
@@ -415,7 +487,9 @@ async fn run_job(
 #[tokio::test]
 async fn self_service_jobs_never_run_plaintext_imap() -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
-    let Some(w) = world("secfix13-runner-plaintext").await? else { return Ok(()) };
+    let Some(w) = world("secfix13-runner-plaintext").await? else {
+        return Ok(());
+    };
     let result = async {
         let imap = fake_imap::FakeImap::start("127.0.0.1:0", "alice", "pw", vec![fake_imap::folder("INBOX", &[], 1, vec![])]).await?;
         let target = imap.address;

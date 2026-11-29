@@ -73,7 +73,7 @@ fn verify(mut f: BTreeMap<String, String>) -> Result<()> {
     };
     #[cfg(debug_assertions)]
     if let Some(now) = f.remove("--now") {
-        options.now = chrono::DateTime::parse_from_rfc3339(&now)?.into();
+        options.now = now.parse()?;
     }
     if let Some(n) = f.remove("--minimum-threshold") {
         options.minimum_threshold = effective_threshold(n.parse()?, cfg!(debug_assertions));

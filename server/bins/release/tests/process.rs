@@ -147,13 +147,14 @@ fn offline_verify_enforces_dual_control_and_artifact_bytes() {
     let key2 = Ed25519KeyPair::from_seed_unchecked(&[29; 32]).unwrap();
     let mut manifest =
         setjoin_release_format::Manifest::parse(include_bytes!("goldens/go-built.json")).unwrap();
-    let now = chrono::Utc::now();
-    manifest.published_at = (now - chrono::Duration::hours(1))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
-    manifest.expires_at = (now + chrono::Duration::hours(1))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string();
+    let now = jiff::Timestamp::now();
+    let fmt = |t: jiff::Timestamp| {
+        t.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    manifest.published_at = fmt(now - jiff::SignedDuration::from_hours(1));
+    manifest.expires_at = fmt(now + jiff::SignedDuration::from_hours(1));
     for a in manifest.artifacts.as_ref().unwrap() {
         fs::write(dir.path().join(&a.id), b"abc").unwrap();
     }
@@ -243,15 +244,14 @@ fn signing_pipeline_runs_rust_build_sign_verify_before_publishing_manifest() {
         .unwrap();
     let root = dir.path();
     let mut m: Value = serde_json::from_slice(include_bytes!("goldens/go-built.json")).unwrap();
-    let now = chrono::Utc::now();
-    m["published_at"] = (now - chrono::Duration::hours(1))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
-        .into();
-    m["expires_at"] = (now + chrono::Duration::hours(1))
-        .format("%Y-%m-%dT%H:%M:%SZ")
-        .to_string()
-        .into();
+    let now = jiff::Timestamp::now();
+    let fmt = |t: jiff::Timestamp| {
+        t.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    };
+    m["published_at"] = fmt(now - jiff::SignedDuration::from_hours(1)).into();
+    m["expires_at"] = fmt(now + jiff::SignedDuration::from_hours(1)).into();
     for a in m["artifacts"].as_array_mut().unwrap() {
         fs::write(root.join(a["id"].as_str().unwrap()), b"abc").unwrap();
         a["size"] = 0.into();

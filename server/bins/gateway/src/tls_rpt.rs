@@ -62,9 +62,8 @@ struct Session {
 /// so neither email addresses nor domain names can inject SMTP/MIME headers (B3).
 fn is_safe_header_token(s: &str) -> bool {
     !s.is_empty()
-        && s.bytes().all(|b| {
-            (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b',' | b'\\')
-        })
+        && s.bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'"' | b'<' | b'>' | b',' | b'\\'))
 }
 
 fn is_valid_domain(domain: &str) -> bool {
@@ -148,7 +147,7 @@ fn build_mailto_mime(
     to: &str,
     data: &str,
     date: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
     max_bytes: Option<usize>,
 ) -> Result<(String, String, String), String> {
     use base64::Engine;
@@ -163,9 +162,9 @@ fn build_mailto_mime(
         return Err(format!("invalid recipient '{to}'"));
     }
     let report_id = format!("{}.{domain}", date.replace('-', ""));
-    let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.timestamp());
+    let message_id = format!("<tls-rpt-{domain}-{date}-{}@{hostname}>", now.as_second());
     let from = format!("tls-rpt@{hostname}");
-    let boundary = format!("tlsrpt-{}", now.timestamp_nanos_opt().unwrap_or(0));
+    let boundary = format!("tlsrpt-{}", now.as_nanosecond());
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     let compressed = gz.finish().map_err(|e| e.to_string())?;
@@ -194,7 +193,8 @@ Content-Transfer-Encoding: base64\r\n\
 \r\n\
 {encoded}\r\n\
 --{boundary}--\r\n",
-        now.format("%a, %d %b %Y %H:%M:%S +0000"),
+        now.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%a, %d %b %Y %H:%M:%S +0000"),
     );
     if let Some(limit) = max_bytes {
         if raw.len() > limit {
@@ -274,8 +274,9 @@ impl TlsRptReport {
     /// Go's `sendReports` for the current UTC day: the oracle seam.
     pub async fn tick(&self) {
         let _guard = self.running.lock().await;
-        let yesterday = (chrono::Utc::now() - chrono::Duration::days(1))
-            .format("%Y-%m-%d")
+        let yesterday = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%d")
             .to_string();
         let connection = match self.db.connect().await {
             Ok(connection) => connection,
@@ -356,17 +357,18 @@ impl TlsRptReport {
                 }));
             }
         }
-        let day = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-        let start = day.and_hms_opt(0, 0, 0)?;
-        let rfc = |t: chrono::NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let day = jiff::civil::Date::strptime("%Y-%m-%d", date).ok()?;
+        let start = day.at(0, 0, 0, 0);
+        let next = day.tomorrow().ok()?.at(0, 0, 0, 0);
+        let rfc = |t: jiff::civil::DateTime| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
         let report = json!({
             "organization-name": self.hostname,
             "date-range": {
                 "start-datetime": rfc(start),
-                "end-datetime": rfc(start + chrono::Duration::days(1)),
+                "end-datetime": rfc(next),
             },
             "contact-info": format!("tls-rpt@{}", self.hostname),
-            "report-id": format!("{}.{}", day.format("%Y%m%d"), domain),
+            "report-id": format!("{}.{}", day.strftime("%Y%m%d"), domain),
             "policies": [{
                 "policy": {
                     "policy-type": "sts",
@@ -493,7 +495,7 @@ impl TlsRptReport {
             to,
             data,
             date,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             max_bytes,
         )?;
         let rcpts = vec![to.to_owned()];
@@ -531,7 +533,10 @@ mod tests {
             parse_mailto_target("a@x.test!4096").unwrap(),
             ("a@x.test".into(), Some(4096))
         );
-        assert_eq!(parse_mailto_target("a@x.test").unwrap(), ("a@x.test".into(), None));
+        assert_eq!(
+            parse_mailto_target("a@x.test").unwrap(),
+            ("a@x.test".into(), None)
+        );
         // Reject zero, overflow, unknown units, and malformed/injected addresses (B3).
         assert!(parse_mailto_target("a@x.test!0").is_err());
         assert!(parse_mailto_target("a@x.test!0m").is_err());
@@ -549,7 +554,7 @@ mod tests {
 
     #[test]
     fn mailto_mime_rejects_crlf_wraps_base64_and_enforces_size_limit() {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         // CRLF / header injection in domain or recipient is refused.
         assert!(build_mailto_mime(
             "mx.test",
@@ -597,8 +602,13 @@ mod tests {
             .next()
             .unwrap();
         let lines: Vec<&str> = b64_section.split("\r\n").collect();
-        assert!(lines.len() >= 2, "expected wrapped base64 lines: {b64_section}");
-        assert!(lines.iter().all(|line| !line.is_empty() && line.len() <= 76));
+        assert!(
+            lines.len() >= 2,
+            "expected wrapped base64 lines: {b64_section}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| !line.is_empty() && line.len() <= 76));
 
         // Too-small !size cap refuses enqueue.
         assert!(build_mailto_mime(

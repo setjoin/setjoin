@@ -1298,7 +1298,10 @@ pub(crate) async fn send_welcome(worker: &ScopedExecutor, user: i64) {
 const PROVIDER_CONFIG: &str = "{\"authenticationSchemes\":[{\"description\":\"SCIM API token\",\"name\":\"OAuth Bearer Token\",\"primary\":true,\"specUri\":\"http://tools.ietf.org/html/rfc6750\",\"type\":\"oauthbearertoken\"}],\"bulk\":{\"maxOperations\":0,\"maxPayloadSize\":0,\"supported\":false},\"changePassword\":{\"supported\":false},\"documentationUri\":\"\",\"etag\":{\"supported\":false},\"filter\":{\"maxResults\":1000,\"supported\":true},\"patch\":{\"supported\":true},\"schemas\":[\"urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig\"],\"sort\":{\"supported\":false}}";
 
 fn now() -> String {
-    chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+    jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 
 fn uuid(mut b: [u8; 16]) -> String {

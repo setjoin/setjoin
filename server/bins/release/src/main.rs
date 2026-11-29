@@ -51,11 +51,14 @@ fn run(args: Vec<String>) -> Result<()> {
                     (1..=3650).contains(&days),
                     "--expiry-days must be between 1 and 3650"
                 );
-                let published = chrono::DateTime::parse_from_rfc3339(&manifest.published_at)
-                    .context("invalid published_at in draft")?
-                    .with_timezone(&chrono::Utc);
-                manifest.not_after = (published + chrono::Duration::days(days))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                let published: jiff::Timestamp = manifest
+                    .published_at
+                    .parse()
+                    .context("invalid published_at in draft")?;
+                manifest.not_after = (published + jiff::SignedDuration::from_hours(days * 24))
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string();
             }
             let root = Path::new(required(&flags, "artifacts-dir")?);
             let output = required(&flags, "output")?;

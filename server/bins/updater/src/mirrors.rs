@@ -641,7 +641,7 @@ pub async fn execute_fetch(mut f: BTreeMap<String, String>) -> Result<()> {
     };
     #[cfg(debug_assertions)]
     if let Some(now) = f.remove("--now") {
-        options.now = chrono::DateTime::parse_from_rfc3339(&now)?.into();
+        options.now = now.parse()?;
     }
     if let Some(n) = f.remove("--minimum-threshold") {
         options.minimum_threshold = crate::effective_threshold(n.parse()?, cfg!(debug_assertions));
@@ -955,9 +955,7 @@ mod tests {
         let list = MirrorList::new(&origin_url, &[m1_url.clone(), m2_url.clone()]).unwrap();
         let fetcher = ReleaseFetcher::new(list, Duration::from_secs(5)).unwrap();
         let options = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z")
-                .unwrap()
-                .into(),
+            now: "2026-11-10T00:00:00Z".parse().unwrap(),
             minimum_threshold: 2,
             ..Default::default()
         };
@@ -1028,9 +1026,7 @@ mod tests {
 
         // 1. Expired (now > not_after, even though now < expires_at) is refused!
         let expired_opts = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339("2026-11-11T00:00:00Z")
-                .unwrap()
-                .into(),
+            now: "2026-11-11T00:00:00Z".parse().unwrap(),
             minimum_threshold: 2,
             ..Default::default()
         };
@@ -1043,9 +1039,7 @@ mod tests {
 
         // 2. Older than installed version is refused on Upgrade...
         let valid_opts = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339("2026-11-05T00:00:00Z")
-                .unwrap()
-                .into(),
+            now: "2026-11-05T00:00:00Z".parse().unwrap(),
             minimum_threshold: 2,
             ..Default::default()
         };
@@ -1157,9 +1151,7 @@ mod tests {
         let link_dest = tmp.path().join("dest-link");
         std::os::unix::fs::symlink(&real_target, &link_dest).unwrap();
         let opts = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339("2026-11-10T00:00:00Z")
-                .unwrap()
-                .into(),
+            now: "2026-11-10T00:00:00Z".parse().unwrap(),
             minimum_threshold: 2,
             ..Default::default()
         };

@@ -52,9 +52,7 @@ fn go_release_vectors_verify_and_reject() {
         };
         let store = TrustStore::new(vec![key], false).unwrap();
         let options = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339(input["now"].as_str().unwrap())
-                .unwrap()
-                .into(),
+            now: input["now"].as_str().unwrap().parse().unwrap(),
             minimum_threshold: input["minimum_threshold"].as_u64().unwrap() as usize,
             ..Default::default()
         };
@@ -103,9 +101,7 @@ fn updater_fixture_manifests_verify_and_resign_byte_for_byte() {
             keys.push(second);
         }
         let options = VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339(fixtures["now"].as_str().unwrap())
-                .unwrap()
-                .into(),
+            now: fixtures["now"].as_str().unwrap().parse().unwrap(),
             ..Default::default()
         };
         let verified = TrustStore::new(keys.clone(), true)
@@ -186,11 +182,7 @@ fn json_parsing_matches_recorded_go_edge_cases() {
         } else {
             edge["accepted"].as_bool().unwrap()
         };
-        assert_eq!(
-            result.is_ok(),
-            expected_accepted,
-            "{name}: {result:?}"
-        );
+        assert_eq!(result.is_ok(), expected_accepted, "{name}: {result:?}");
         if let Ok(m) = result {
             assert_eq!(
                 String::from_utf8(m.canonical().unwrap()).unwrap(),

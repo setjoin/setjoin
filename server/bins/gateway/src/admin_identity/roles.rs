@@ -416,11 +416,12 @@ pub(super) async fn serve(
             let Some(role) = role_id(4) else {
                 return full(400, "invalid role id");
             };
-            let (held, role_domain_scope) = match db::role_permissions(factory, admin_proof, role).await {
-                Ok(Some(found)) => found,
-                Ok(None) => return full(404, "role not found"),
-                Err(_) => return db_failed(),
-            };
+            let (held, role_domain_scope) =
+                match db::role_permissions(factory, admin_proof, role).await {
+                    Ok(Some(found)) => found,
+                    Ok(None) => return full(404, "role not found"),
+                    Err(_) => return db_failed(),
+                };
             if let Some(missing) = held.iter().find(|p| !authority.has_permission(p)) {
                 return full(
                     403,
@@ -452,7 +453,7 @@ pub(super) async fn serve(
                     let Some(at) = input::rfc3339(raw) else {
                         return full(400, "expiresAt must be RFC3339");
                     };
-                    if at < chrono::Utc::now() {
+                    if at < jiff::Timestamp::now() {
                         return full(400, "expiresAt must be in the future");
                     }
                     expires_at = Some(input::timestamptz(at));

@@ -90,10 +90,13 @@ async fn evidence(
         };
         units.insert(unit, state);
     }
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let value = Evidence {
         schema_version: 1,
-        recorded_at: now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        recorded_at: now
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         phase,
         reason,
         forced,
@@ -109,7 +112,8 @@ async fn evidence(
         + "\n";
     let name = format!(
         "recovery-{}-{phase}-{}.json",
-        now.format("%Y%m%dT%H%M%SZ"),
+        now.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ"),
         &setjoin_release_format::sha256(raw.as_bytes())[..12]
     );
     let path = dir.join(name);

@@ -384,32 +384,35 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 return crate::compliance::json_response(200, body, &c, id);
             }
             if path == "/admin/chat-compliance/overview" {
-                let now = chrono::Local::now();
+                let tz = jiff::tz::TimeZone::system();
+                let now = jiff::Timestamp::now().to_zoned(tz.clone());
                 // Go time.Date chooses its offset by looking up the naive UTC instant,
                 // then looking up the candidate UTC instant if it crosses a transition.
-                let naive = now
-                    .date_naive()
-                    .and_hms_opt(2, 50, 0)
+                let naive = jiff::tz::Offset::UTC
+                    .to_timestamp(now.date().at(2, 50, 0, 0))
                     .expect("valid clock")
-                    .and_utc()
-                    .timestamp();
-                let local_at = |unix| {
-                    chrono::DateTime::from_timestamp(unix, 0)
-                        .expect("current date")
-                        .with_timezone(&chrono::Local)
+                    .as_second();
+                let local_offset = |unix| {
+                    tz.to_offset(jiff::Timestamp::from_second(unix).expect("current date"))
+                        .seconds()
                 };
-                let first = local_at(naive).offset().local_minus_utc();
-                let offset = local_at(naive - i64::from(first))
-                    .offset()
-                    .local_minus_utc();
-                let mut next = local_at(naive - i64::from(offset));
+                let first = local_offset(naive);
+                let offset = local_offset(naive - i64::from(first));
+                let mut next = jiff::Timestamp::from_second(naive - i64::from(offset))
+                    .expect("current date")
+                    .to_zoned(tz.clone());
                 if next <= now {
-                    next += chrono::Duration::hours(24);
+                    next = (next.timestamp() + jiff::SignedDuration::from_hours(24)).to_zoned(tz);
                 }
+                let next_rfc3339 = if next.offset().seconds() == 0 {
+                    format!("{}Z", next.strftime("%Y-%m-%dT%H:%M:%S"))
+                } else {
+                    next.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+                };
                 let result = setjoin_compliance::chat::overview(
                     &factory,
                     &admin,
-                    &next.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    &next_rfc3339,
                 )
                 .await;
                 return match result {
@@ -586,7 +589,7 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
             let bare = value.len() == 10
                 && value.as_bytes().get(4) == Some(&b'-')
                 && value.as_bytes().get(7) == Some(&b'-')
-                && chrono::NaiveDate::parse_from_str(&value, "%Y-%m-%d").is_ok();
+                && value.parse::<jiff::civil::Date>().is_ok();
             if crate::go_time::parse_rfc3339(&value).is_err() && !bare {
                 return Err(detail);
             }

@@ -53,7 +53,14 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
             keys,
             issuer,
             started: Instant::now(),
-            started_at: chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            started_at: {
+                let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
+                if now.offset().seconds() == 0 {
+                    format!("{}Z", now.strftime("%Y-%m-%dT%H:%M:%S"))
+                } else {
+                    now.strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
+                }
+            },
             overrides: features::Overrides::default(),
             livekit: None,
             health: Arc::new(HealthState::default()),
@@ -624,11 +631,7 @@ fn mapped<T, U, E>(outcome: CommandOutcome<T, E>, f: impl FnOnce(T) -> U) -> Com
 
 /// Go's `time.Now()` as `encoding/json` writes it (UTC, trimmed fraction).
 fn now_rfc3339() -> String {
-    let now = chrono::Utc::now();
-    let fraction = format!("{:09}", now.timestamp_subsec_nanos());
-    let fraction = fraction.trim_end_matches('0');
-    let dot = if fraction.is_empty() { "" } else { "." };
-    format!("{}{dot}{fraction}Z", now.format("%Y-%m-%dT%H:%M:%S"))
+    jiff::Timestamp::now().to_string()
 }
 
 /// The live-component probes Go registers at start-up (`sfu`, `egress`, `asr`), each bounded

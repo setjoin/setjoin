@@ -170,8 +170,9 @@ async fn observe(
                 let issued = cl["issuedAt"].as_str().ok_or("issuedAt")?;
                 if issued.len() != 20
                     || !issued.ends_with('Z')
-                    || (chrono::Utc::now() - chrono::DateTime::parse_from_rfc3339(issued)?.to_utc())
-                        .num_seconds()
+                    || jiff::Timestamp::now()
+                        .duration_since(issued.parse::<jiff::Timestamp>()?)
+                        .as_secs()
                         .abs()
                         > 120
                 {

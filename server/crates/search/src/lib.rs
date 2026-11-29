@@ -95,16 +95,16 @@ pub use two_tier::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
 
     /// PostgreSQL `TIMESTAMPTZ` and `DocumentKey::encode_doc_key` store microsecond precision.
-    fn now_micros() -> chrono::DateTime<Utc> {
-        let now = Utc::now();
-        chrono::DateTime::from_timestamp_micros(now.timestamp_micros()).unwrap_or(now)
+    fn now_micros() -> Timestamp {
+        let now = Timestamp::now();
+        Timestamp::from_microsecond(now.as_microsecond()).unwrap_or(now)
     }
 
     fn mail_doc(
@@ -364,7 +364,7 @@ mod tests {
                     false,
                 )],
                 1,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("rebuild");
 
@@ -394,7 +394,7 @@ mod tests {
             .rebuild_epoch(
                 &[mail_doc(1, 1, "one", None, vec![], vec![], false)],
                 5,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("epoch 1");
         assert_eq!(m1.epoch, 1);
@@ -405,7 +405,7 @@ mod tests {
             .rebuild_epoch(
                 &[mail_doc(1, 2, "two", None, vec![], vec![], false)],
                 5,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("epoch 2");
         assert_eq!(m2.epoch, 2);
@@ -417,7 +417,7 @@ mod tests {
             .rebuild_epoch(
                 &[mail_doc(1, 3, "three", None, vec![], vec![], false)],
                 6,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("epoch 3");
         assert_eq!(m3.epoch, 3);
@@ -507,7 +507,7 @@ mod tests {
         ];
 
         let manifest = engine
-            .rebuild_epoch(&docs, 1, Some(Utc::now()))
+            .rebuild_epoch(&docs, 1, Some(Timestamp::now()))
             .expect("rebuild");
         assert_eq!(manifest.epoch, 1);
         assert_eq!(manifest.generation, 1);
@@ -613,7 +613,7 @@ mod tests {
             crypto_sealed: true,
         };
         engine
-            .rebuild_epoch(&[sealed_mail, sealed_attachment], 1, Some(Utc::now()))
+            .rebuild_epoch(&[sealed_mail, sealed_attachment], 1, Some(Timestamp::now()))
             .expect("rebuild");
 
         // Cleartext subject & From header MUST remain searchable.
@@ -691,7 +691,7 @@ mod tests {
                     false,
                 )],
                 1,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("epoch 1");
         assert_eq!(m1.epoch, 1);
@@ -726,7 +726,7 @@ mod tests {
                     false,
                 )],
                 3,
-                Some(Utc::now()),
+                Some(Timestamp::now()),
             )
             .expect("epoch 2");
         assert_eq!(m2.epoch, 2);
@@ -792,7 +792,7 @@ mod tests {
                 false,
             )],
             3,
-            Some(Utc::now()),
+            Some(Timestamp::now()),
         )
         .expect("rebuild");
 
@@ -901,7 +901,7 @@ mod tests {
         let docs: Vec<IndexDocument> = (1..=1700)
             .map(|i| mail_doc(4, i, "overfetchtoken item", None, vec![], vec![], false))
             .collect();
-        t2.rebuild_epoch(&docs, 1, Some(Utc::now()))
+        t2.rebuild_epoch(&docs, 1, Some(Timestamp::now()))
             .expect("rebuild");
 
         let q = mail_query(4, "overfetchtoken");
@@ -984,7 +984,7 @@ mod tests {
 
         // Create two segments via rebuild + incremental upsert so both single-segment and multi-segment compaction paths are exercised.
         let m1 = engine
-            .rebuild_epoch(&[purged_doc], 1, Some(Utc::now()))
+            .rebuild_epoch(&[purged_doc], 1, Some(Timestamp::now()))
             .expect("rebuild");
         engine.upsert_batch(&[kept_doc]).await.expect("upsert");
 
@@ -1080,7 +1080,7 @@ mod tests {
         // Dropping aborted concurrent rebuild B MUST NOT disturb rebuild A's private staging dir!
         drop(st_b);
         let m_new = ext
-            .commit_rebuild_online(st_a, Some(Utc::now()))
+            .commit_rebuild_online(st_a, Some(Timestamp::now()))
             .expect("commit_rebuild_online");
         assert!(m_new.epoch > 1);
         assert!(
@@ -1104,7 +1104,7 @@ mod tests {
             .evict_and_compact(&[DocumentKey::Mail {
                 mailbox_id: 7,
                 id: 777,
-                received_at: chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("ts"),
+                received_at: Timestamp::from_second(1_700_000_000).expect("ts"),
             }])
             .await
             .expect("evict_and_compact cleans stale epochs");

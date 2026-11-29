@@ -832,9 +832,9 @@ mod tests {
         cipher::{BlockEncrypt, KeyInit},
         Aes128,
     };
-    use chrono::{DateTime, Utc};
     use hmac::{Hmac, Mac};
     use hyper::header::{HeaderMap, HeaderValue, AUTHORIZATION};
+    use jiff::{tz::TimeZone, SignedDuration, Timestamp};
     use sha1::Sha1;
 
     // -----------------------------------------------------------------------
@@ -1015,8 +1015,11 @@ mod tests {
         der_tlv(0x1b, s.as_bytes())
     }
 
-    fn der_generalized_time(ts: DateTime<Utc>) -> Vec<u8> {
-        let s = ts.format("%Y%m%d%H%M%SZ").to_string();
+    fn der_generalized_time(ts: Timestamp) -> Vec<u8> {
+        let s = ts
+            .to_zoned(TimeZone::UTC)
+            .strftime("%Y%m%d%H%M%SZ")
+            .to_string();
         der_tlv(0x18, s.as_bytes())
     }
 
@@ -1080,8 +1083,8 @@ mod tests {
         service_key: &[u8; 16],
         kvno: u8,
         session_key: &[u8; 16],
-        now: DateTime<Utc>,
-        end: DateTime<Utc>,
+        now: Timestamp,
+        end: Timestamp,
         cusec: i64,
         confounder_seed: u8,
     ) -> Vec<u8> {
@@ -1308,8 +1311,8 @@ mod tests {
         })
         .expect("load verifier with valid keytab");
 
-        let now = Utc::now();
-        let end = now + chrono::Duration::hours(1);
+        let now = Timestamp::now();
+        let end = now + SignedDuration::from_hours(1);
 
         // 1. Valid SPNEGO AP-REQ -> extracts exact principal
         let valid_token = mint_spnego_krb5_token(
@@ -1381,8 +1384,8 @@ mod tests {
             &service_key_v1,
             1,
             &session_key,
-            now - chrono::Duration::hours(2),
-            now - chrono::Duration::hours(1),
+            now - SignedDuration::from_hours(2),
+            now - SignedDuration::from_hours(1),
             1004,
             0x44,
         );
@@ -1397,8 +1400,8 @@ mod tests {
             &service_key_v1,
             1,
             &session_key,
-            now + chrono::Duration::minutes(15),
-            now + chrono::Duration::hours(2),
+            now + SignedDuration::from_secs(15 * 60),
+            now + SignedDuration::from_hours(2),
             1005,
             0x45,
         );

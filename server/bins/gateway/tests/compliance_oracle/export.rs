@@ -46,9 +46,9 @@ pub fn normalize(raw: &[u8], ids: &str, a: i64, b: i64) -> Result<Value, BoxErro
                 .strip_prefix(prefix)
                 .and_then(|s| s.strip_suffix(b"\r\n"))
             {
-                chrono::NaiveDateTime::parse_from_str(
-                    std::str::from_utf8(date)?,
+                jiff::civil::DateTime::strptime(
                     "%a %b %d %H:%M:%S %Y",
+                    std::str::from_utf8(date)?,
                 )?;
                 out.extend_from_slice(prefix);
                 out.extend_from_slice(b"<timestamp>\r\n");
@@ -63,7 +63,7 @@ pub fn normalize(raw: &[u8], ids: &str, a: i64, b: i64) -> Result<Value, BoxErro
             .strip_prefix(b"X-Custody-Requested-At: ")
             .and_then(|s| s.strip_suffix(b"\r\n"))
         {
-            chrono::DateTime::parse_from_rfc3339(std::str::from_utf8(date)?)?;
+            std::str::from_utf8(date)?.parse::<jiff::Timestamp>()?;
             out.extend_from_slice(b"X-Custody-Requested-At: <timestamp>\r\n");
             continue;
         }

@@ -17,8 +17,9 @@ regression tests. Same routes, same FunASR and LiveKit interactions, same output
   `"asrbotd listening"` or `"shutting down"` (#211).
 - `src/registry.rs` — `RoomRegistry` (admission, capacity, cancel, compare-release; a stopping
   identity keeps its slot until the runner returns). `src/session.rs` — the real `RoomRunner`.
-- `src/livekit.rs` — a minimal LiveKit participant over `webrtc` 0.21 (pure Rust, sans-io
-  webrtc-rs) and `livekit-protocol`: signalling protocol 17, dual peer connections, lazy
+- `src/livekit.rs` and `src/lk_proto.rs` — a minimal LiveKit participant over `webrtc` 0.21
+  (pure Rust, sans-io webrtc-rs) and in-tree `prost`/serde protocol types (`lk_proto.rs`,
+  replacing `livekit-protocol` in `#449`): signalling protocol 17, dual peer connections, lazy
   publisher negotiation, data on the `_lossy` channel. `src/worker.rs` — per-track pipeline
   (RTP -> Opus -> energy VAD/F10 arbiter -> FunASR -> `cc` frames), admission gate, heartbeats,
   JWT redaction. `src/funasr.rs` — FunASR 2pass WebSocket client. `src/opus.rs` — decoder over

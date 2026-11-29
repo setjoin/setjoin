@@ -32,7 +32,7 @@ use crate::model::{
 use crate::pipeline::SearchPipelineDb;
 use crate::tantivy_engine::TantivySearchEngine;
 use crate::tier1_pg::escape_like_pattern;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use setjoin_pg::{Param, Row, Type};
 use std::collections::{BTreeMap, HashSet};
@@ -77,7 +77,7 @@ pub enum SearchPurgeEvictPayload {
         #[serde(default)]
         sub_id: i64,
         #[serde(default)]
-        received_at: Option<DateTime<Utc>>,
+        received_at: Option<Timestamp>,
     },
 }
 
@@ -187,8 +187,8 @@ struct ParsedEdiscoveryQuery {
     keywords: String,
     kql: String,
     from_addr: Option<String>,
-    date_from: Option<DateTime<Utc>>,
-    date_to: Option<DateTime<Utc>>,
+    date_from: Option<Timestamp>,
+    date_to: Option<Timestamp>,
     mailbox_ids: Option<Vec<i64>>,
 }
 
@@ -568,7 +568,7 @@ impl EdiscoverySearchExecutor {
             t2_msg_ids.insert(*id);
         }
         let all_candidates: Vec<i64> = t2_msg_ids.into_iter().collect();
-        let mut union_by_id: BTreeMap<i64, DateTime<Utc>> = BTreeMap::new();
+        let mut union_by_id: BTreeMap<i64, Timestamp> = BTreeMap::new();
         if !all_candidates.is_empty() {
             let valid = self
                 .filter_candidate_ids_in_pg(&all_candidates, parsed)
@@ -580,7 +580,7 @@ impl EdiscoverySearchExecutor {
         }
 
         // Deterministic sort: received_at DESC, id DESC.
-        let mut sorted: Vec<(i64, DateTime<Utc>)> = union_by_id.into_iter().collect();
+        let mut sorted: Vec<(i64, Timestamp)> = union_by_id.into_iter().collect();
         sorted.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         let total = i64::try_from(sorted.len()).unwrap_or(i64::MAX);
         let top_ids: Vec<i64> = sorted
@@ -634,7 +634,7 @@ impl EdiscoverySearchExecutor {
         &self,
         ids: &[i64],
         parsed: &ParsedEdiscoveryQuery,
-    ) -> Result<Vec<(i64, DateTime<Utc>)>, SearchError> {
+    ) -> Result<Vec<(i64, Timestamp)>, SearchError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -961,8 +961,7 @@ fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQue
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
+            s.parse::<Timestamp>()
                 .map_err(|e| SearchError::Internal(format!("invalid dateFrom {s:?}: {e}")))
         })
         .transpose()?;
@@ -972,8 +971,7 @@ fn parse_ediscovery_query(val: &serde_json::Value) -> Result<ParsedEdiscoveryQue
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|dt| dt.with_timezone(&Utc))
+            s.parse::<Timestamp>()
                 .map_err(|e| SearchError::Internal(format!("invalid dateTo {s:?}: {e}")))
         })
         .transpose()?;

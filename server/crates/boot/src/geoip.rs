@@ -66,8 +66,8 @@ fn open(path: &Path, cache: bool, pin: &str) -> Result<CountryDb, String> {
 }
 
 async fn download(path: &Path, pin: &str) -> Result<(), String> {
-    use chrono::{Datelike, Days, Utc};
     use futures_util::StreamExt;
+    use jiff::{civil::Date, tz::TimeZone, Span, Timestamp};
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let parent = path.parent().ok_or("GeoIP path has no parent")?;
@@ -93,15 +93,17 @@ async fn download(path: &Path, pin: &str) -> Result<(), String> {
         }))
         .build()
         .map_err(|e| e.to_string())?;
-    let now = Utc::now().date_naive();
+    let now = Timestamp::now().to_zoned(TimeZone::UTC).date();
     // Go AddDate normalizes a day absent in the preceding month.
     let (year, month) = if now.month() == 1 {
         (now.year() - 1, 12)
     } else {
         (now.year(), now.month() - 1)
     };
-    let previous = chrono::NaiveDate::from_ymd_opt(year, month, 1).unwrap()
-        + Days::new(u64::from(now.day() - 1));
+    let previous = Date::new(year, month, 1)
+        .unwrap()
+        .checked_add(Span::new().days(i64::from(now.day() - 1)))
+        .unwrap();
     let mut last = "no download attempted".to_string();
     for date in [now, previous] {
         let attempt = async {

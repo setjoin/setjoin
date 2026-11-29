@@ -271,9 +271,10 @@ pub(crate) async fn process(
         .await;
 }
 fn timestamp(value: Option<i64>) -> String {
-    chrono::DateTime::from_timestamp(value.unwrap_or(-62_135_596_800), 0)
+    jiff::Timestamp::from_second(value.unwrap_or(-62_135_596_800))
         .unwrap()
-        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()
 }
 /// #325: extract the raw `text/calendar` MIME part bytes before lossy UTF-8

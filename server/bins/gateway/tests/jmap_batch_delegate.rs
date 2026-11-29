@@ -917,8 +917,7 @@ wave1_case!(non_family_delegated_matrix_under_force_rls, |e| {
     let id_get_doc: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(id_get_doc["methodResponses"][0][0], "error", "{body}");
     assert_eq!(
-        id_get_doc["methodResponses"][0][1]["type"],
-        "urn:ietf:params:jmap:error:forbidden",
+        id_get_doc["methodResponses"][0][1]["type"], "urn:ietf:params:jmap:error:forbidden",
         "{body}"
     );
 
@@ -1144,8 +1143,10 @@ wave1_case!(wave2a_email_set_multiphase_and_ownership_gate, |e| {
     );
 
     // 3b. Ordinary + all-failed snooze -> updated remains object + notUpdated has failed snooze.
-    let future = (chrono::Utc::now() + chrono::Duration::hours(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future = (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(2))
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let ord_plus_bad_snooze = json!({
         "using": ["urn:ietf:params:jmap:mail"],
         "methodCalls": [[

@@ -426,7 +426,7 @@ struct OpenBody {
     evidence: std::collections::BTreeMap<String, String>,
     minimum: String,
     maximum: String,
-    expires: Option<chrono::DateTime<chrono::Utc>>,
+    expires: Option<jiff::Timestamp>,
     reason: String,
     approval: bool,
     key: String,
@@ -534,7 +534,7 @@ async fn open(
         };
         mailboxes.push(mailbox);
     }
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let Some(expires) = body.expires else {
         return problem(400, "invalid recovery incident evidence or expiry", c, id);
     };
@@ -549,7 +549,7 @@ async fn open(
                             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
                 })
         });
-    if !evidence_ok || expires <= now || expires > now + chrono::Duration::days(7) {
+    if !evidence_ok || expires <= now || expires > now + jiff::SignedDuration::from_hours(7 * 24) {
         return problem(400, "invalid recovery incident evidence or expiry", c, id);
     }
     if crate::platform_upgrades::step_up(auth, &incident).is_none() {
@@ -562,9 +562,11 @@ async fn open(
     }
     let actor = auth.context();
     let user = actor.user_id();
-    let at = chrono::DateTime::from_timestamp(auth.issued_at(), 0)
+    let at = jiff::Timestamp::from_second(auth.issued_at())
         .expect("fresh AAL2 issued time")
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let binding = Sha256::digest(
         format!(
             "setjoin-mail-recovery-step-up-v1\n{user}\n{}\n{at}\n{incident}",
@@ -574,7 +576,7 @@ async fn open(
     )
     .to_vec();
     let evidence = serde_json::to_string(&body.evidence).expect("string evidence map");
-    let expires = expires.timestamp_micros();
+    let expires = i64::try_from(expires.as_microsecond()).unwrap_or(i64::MAX);
     let reason = body.reason.trim();
     let outcome=recovery_write(&service.worker,actor,"mail_recovery_incident_open",
         "SELECT mail_recovery_incident_open($4::bigint,$5::text::uuid,$6::bigint[],$7::text::jsonb,$8::bigint,$9::bigint,'epoch'::timestamptz+$10::bigint*interval '1 microsecond',$11::text,$12::boolean,$13::bytea,$14::text::uuid)::text WHERE $1::bigint>=0 AND $2::bigint>0 AND $3::text<>''",

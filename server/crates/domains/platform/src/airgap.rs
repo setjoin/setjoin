@@ -1,5 +1,5 @@
 //! Offline update store. Only authenticated metadata can advertise bytes.
-use chrono::{DateTime, FixedOffset, Utc};
+use jiff::{tz::Offset, Timestamp};
 use serde::{Deserialize, Serialize};
 use setjoin_release_format::{marshal_go, Purpose, TrustStore};
 use std::{
@@ -65,7 +65,7 @@ pub struct Bundle {
 }
 struct Admitted {
     bundle: Bundle,
-    expiry: DateTime<FixedOffset>,
+    expiry: Timestamp,
 }
 #[derive(Default)]
 struct State {
@@ -107,7 +107,7 @@ fn write_floor(dir: &Path, floor: &BTreeMap<String, u64>) -> std::io::Result<()>
     Ok(())
 }
 impl Target {
-    fn parse(raw: &str) -> Result<(Self, DateTime<FixedOffset>), String> {
+    fn parse(raw: &str) -> Result<(Self, (Timestamp, Offset)), String> {
         let target: Self =
             serde_json::from_str(raw).map_err(|_| "invalid offline target metadata")?;
         if target.schema_version != 1
@@ -119,9 +119,32 @@ impl Target {
         {
             return Err("invalid offline target metadata".into());
         }
-        let expiry = DateTime::parse_from_rfc3339(&target.expires_at)
-            .map_err(|_| "offline target metadata is expired")?;
-        Ok((target, expiry))
+        if !is_strict_rfc3339(&target.expires_at) {
+            return Err("offline target metadata is expired".into());
+        }
+        let pieces = jiff::fmt::temporal::DateTimeParser::new()
+            .parse_pieces(&target.expires_at)
+            .map_err(|_| "offline target metadata is expired".to_owned())?;
+        if pieces.time_zone_annotation().is_some() {
+            return Err("offline target metadata is expired".into());
+        }
+        let offset = match pieces.offset() {
+            Some(jiff::fmt::temporal::PiecesOffset::Zulu) => Offset::UTC,
+            Some(jiff::fmt::temporal::PiecesOffset::Numeric(n))
+                if n.offset().seconds() % 60 == 0 =>
+            {
+                n.offset()
+            }
+            _ => return Err("offline target metadata is expired".into()),
+        };
+        let time = pieces
+            .time()
+            .ok_or_else(|| "offline target metadata is expired".to_owned())?;
+        let dt = jiff::civil::DateTime::from_parts(pieces.date(), time);
+        let expiry = offset
+            .to_timestamp(dt)
+            .map_err(|_| "offline target metadata is expired".to_owned())?;
+        Ok((target, (expiry, offset)))
     }
     fn canonical(&self) -> Result<Vec<u8>, String> {
         let mut target = self.clone();
@@ -129,6 +152,46 @@ impl Target {
         marshal_go(&target).map_err(|e| e.to_string())
     }
 }
+fn is_strict_rfc3339(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if !raw.is_ascii() || b.len() < 20 {
+        return false;
+    }
+    let is_digits = |s: &[u8]| s.iter().all(u8::is_ascii_digit);
+    if b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !is_digits(&b[0..4])
+        || !is_digits(&b[5..7])
+        || !is_digits(&b[8..10])
+        || !is_digits(&b[11..13])
+        || !is_digits(&b[14..16])
+        || !is_digits(&b[17..19])
+    {
+        return false;
+    }
+    let mut at = 19;
+    if b.get(at) == Some(&b'.') {
+        at += 1;
+        let start = at;
+        while at < b.len() && b[at].is_ascii_digit() {
+            at += 1;
+        }
+        if at == start {
+            return false;
+        }
+    }
+    let tail = &b[at..];
+    tail == b"Z"
+        || (tail.len() == 6
+            && matches!(tail[0], b'+' | b'-')
+            && is_digits(&tail[1..3])
+            && tail[3] == b':'
+            && is_digits(&tail[4..6]))
+}
+
 pub fn valid_part(part: &str) -> bool {
     !part.is_empty() && !matches!(part, "." | "..") && !part.contains(['/', '\\'])
 }
@@ -186,19 +249,23 @@ impl Store {
                 .entry(bundle.slug.clone())
                 .and_modify(|floor| *floor = (*floor).max(metadata.metadata_version))
                 .or_insert(metadata.metadata_version);
-            if expiry > Utc::now() {
+            if expiry.0 > Timestamp::now() {
                 let mut bundle = bundle;
                 bundle.expires_at = metadata.expires_at;
                 bundle.key_id = metadata.key_id;
-                state
-                    .bundles
-                    .insert(bundle.slug.clone(), Admitted { bundle, expiry });
+                state.bundles.insert(
+                    bundle.slug.clone(),
+                    Admitted {
+                        bundle,
+                        expiry: expiry.0,
+                    },
+                );
             }
         }
         drop(state);
         Ok(store)
     }
-    fn authenticate(&self, bundle: &Bundle) -> Result<(Target, DateTime<FixedOffset>), String> {
+    fn authenticate(&self, bundle: &Bundle) -> Result<(Target, (Timestamp, Offset)), String> {
         let trust = self
             .trust
             .as_ref()
@@ -227,7 +294,7 @@ impl Store {
     pub fn file(&self, slug: &str, filename: &str) -> Option<PathBuf> {
         let state = self.state.read().expect("airgap store");
         let admitted = state.bundles.get(slug)?;
-        (admitted.expiry > Utc::now() && admitted.bundle.filename == filename)
+        (admitted.expiry > Timestamp::now() && admitted.bundle.filename == filename)
             .then(|| self.dir.join(format!("{slug}_{filename}")))
     }
     pub fn appcast(&self) -> String {
@@ -247,7 +314,7 @@ impl Store {
         let updates = state
             .bundles
             .values()
-            .filter(|entry| entry.expiry > Utc::now())
+            .filter(|entry| entry.expiry > Timestamp::now())
             .map(|entry| {
                 let b = &entry.bundle;
                 Entry {
@@ -278,17 +345,18 @@ fn failed(status: u16, detail: impl Into<String>) -> Failure {
 fn internal(_: impl std::fmt::Display) -> Failure {
     failed(500, "internal server error")
 }
-fn time_text(time: DateTime<FixedOffset>) -> String {
-    let mut text = time.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let nanos = time.timestamp_subsec_nanos();
+fn time_text((ts, offset): (Timestamp, Offset)) -> String {
+    let time = ts.to_zoned(offset.to_time_zone());
+    let mut text = time.strftime("%Y-%m-%dT%H:%M:%S").to_string();
+    let nanos = time.subsec_nanosecond();
     if nanos > 0 {
         text.push('.');
         text.push_str(format!("{nanos:09}").trim_end_matches('0'));
     }
-    if time.offset().local_minus_utc() == 0 {
+    if offset.seconds() == 0 {
         text.push('Z');
     } else {
-        text.push_str(&time.format("%:z").to_string());
+        text.push_str(&time.strftime("%:z").to_string());
     }
     text
 }
@@ -316,7 +384,7 @@ impl Store {
             .ok_or_else(|| failed(503, "offline update trust roots are not installed"))?;
         let (target, expiry) = Target::parse(&raw)
             .map_err(|_| failed(400, "signed offline target metadata is required"))?;
-        if expiry <= Utc::now() {
+        if expiry.0 <= Timestamp::now() {
             return Err(failed(400, "signed offline target metadata is required"));
         }
         let (filename, bytes) = file.ok_or_else(|| failed(400, "file is required"))?;
@@ -366,7 +434,7 @@ impl Store {
             filename: safe.to_owned(),
             sha256: hash,
             size_bytes: written,
-            uploaded_at: time_text(Utc::now().fixed_offset()),
+            uploaded_at: time_text((Timestamp::now(), Offset::UTC)),
             metadata_version: target.metadata_version,
             expires_at: time_text(expiry),
             key_id: target.key_id.clone(),
@@ -375,7 +443,7 @@ impl Store {
         let (_, checked_expiry) = self
             .authenticate(&bundle)
             .map_err(|_| failed(400, "offline target metadata failed re-verification"))?;
-        if checked_expiry <= Utc::now() {
+        if checked_expiry.0 <= Timestamp::now() {
             return Err(failed(
                 400,
                 "offline target metadata failed re-verification",
@@ -473,7 +541,7 @@ impl Store {
             slug.clone(),
             Admitted {
                 bundle: bundle.clone(),
-                expiry: checked_expiry,
+                expiry: checked_expiry.0,
             },
         );
         state
@@ -491,8 +559,10 @@ impl Store {
             .map(|(slug, b)| {
                 (
                     slug.clone(),
-                    DateTime::parse_from_rfc3339(&b.bundle.uploaded_at)
-                        .map(|at| at.timestamp_nanos_opt().unwrap_or(i64::MIN))
+                    b.bundle
+                        .uploaded_at
+                        .parse::<Timestamp>()
+                        .map(|at| i64::try_from(at.as_nanosecond()).unwrap_or(i64::MIN))
                         .unwrap_or(i64::MIN),
                     b.bundle.metadata_version,
                 )
@@ -526,5 +596,38 @@ mod tests {
         assert!(!valid_part("../evil.tar.gz"));
         assert!(!valid_part("a/b.tar.gz"));
         assert!(!valid_part(""));
+    }
+
+    #[test]
+    fn target_parse_requires_strict_rfc3339_expires_at() {
+        let make = |expires_at: &str| {
+            serde_json::json!({
+                "schema_version": 1,
+                "metadata_version": 1,
+                "slug": "desktop",
+                "filename": "desktop-2.5.0.tar.gz",
+                "size_bytes": 123,
+                "sha256": "0".repeat(64),
+                "expires_at": expires_at,
+            })
+            .to_string()
+        };
+        assert!(Target::parse(&make("2100-01-01T00:00:00Z")).is_ok());
+        assert!(Target::parse(&make("2100-01-01T00:00:00.5+02:00")).is_ok());
+        for bad in [
+            "2100-01-01T00:00:00Z[UTC]",
+            "2100-01-01T00:00+00:00",
+            "2100-01-01T00Z",
+            "2100-01-01T00:00:00+05",
+            "2100-01-01T00:00:00+0530",
+            "2100-01-01T00:00:00+05:30:15",
+            "2100-01-01T00:00:00,5Z",
+            "2100-01-01T00:00:00.Z",
+            "2100-01-01T00:00:00z",
+            "2100-01-01t00:00:00Z",
+            "2100-01-01 00:00:00Z",
+        ] {
+            assert!(Target::parse(&make(bad)).is_err(), "must reject {bad}");
+        }
     }
 }

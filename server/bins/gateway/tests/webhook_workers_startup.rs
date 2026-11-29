@@ -2,15 +2,18 @@
 //! copy is switched off, and then works with the worker credential alone (the request DSN
 //! is unreachable). The process's guarded client refuses the loopback receiver, so a
 //! settled row proves wiring, credential and guard together without a network peer.
-use crate::common::boot::CommandBootExt;
 use crate::common;
+use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use std::process::{Command, Stdio};
 
 fn gateway(db: &Db, rust_on: &str, go_off: &str) -> std::io::Result<crate::common::boot::Child> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_setjoin-server"));
-    command.env_clear().stdout(Stdio::null()).stderr(Stdio::piped());
+    command
+        .env_clear()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     for (k, v) in [
         ("GATEWAY_LISTEN", "127.0.0.1:0"),
         ("DB_DSN", db.app_dsn()),
@@ -34,7 +37,9 @@ fn stop(child: &mut crate::common::boot::Child) {
 
 #[tokio::test]
 async fn starts_without_go_off() -> Result<(), BoxError> {
-    let Some(db) = Db::for_case("webhook-workers-startup") else { return Ok(()) };
+    let Some(db) = Db::for_case("webhook-workers-startup") else {
+        return Ok(());
+    };
     for name in ["webhook-retry", "webhook-publications"] {
         let mut child = gateway(&db, name, "")?;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -48,7 +53,9 @@ async fn starts_without_go_off() -> Result<(), BoxError> {
 
 #[tokio::test]
 async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
-    let Some(db) = Db::for_case("webhook-workers-startup") else { return Ok(()) };
+    let Some(db) = Db::for_case("webhook-workers-startup") else {
+        return Ok(());
+    };
     let owner = db.connect().await?;
     owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await?;
     // The publication needs a subject user; a fresh database has none, so own one.
@@ -61,7 +68,9 @@ async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
         .await?
         .get(0);
     // The publication needs a subject user; a freshly loaded database has none.
-    owner.query_one("SELECT mk_account('webhook-startup')", &[]).await?;
+    owner
+        .query_one("SELECT mk_account('webhook-startup')", &[])
+        .await?;
     // One residue row for the retry worker, one committed publication for the other.
     owner
         .execute(
@@ -75,7 +84,11 @@ async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
             &[&subject.user],
         )
         .await?;
-    let mut child = gateway(&db, "webhook-retry,webhook-publications", "webhook-retry,webhook-publications")?;
+    let mut child = gateway(
+        &db,
+        "webhook-retry,webhook-publications",
+        "webhook-retry,webhook-publications",
+    )?;
     let mut settled = false;
     for _ in 0..100 {
         let done: i64 = owner
@@ -100,9 +113,15 @@ async fn both_workers_run_on_the_worker_credential() -> Result<(), BoxError> {
         .collect();
     owner.batch_execute("DELETE FROM webhook_deliveries; DELETE FROM webhook_subscriptions; DELETE FROM webhook_publications").await?;
     setjoin_conformance::fixture::remove(&owner, &subject).await?;
-    assert!(settled, "both workers should have settled their rows: {rows:?}");
+    assert!(
+        settled,
+        "both workers should have settled their rows: {rows:?}"
+    );
     for (_, _, error) in &rows {
-        assert!(error.contains("URL is not allowed"), "the guarded client refused the loopback receiver: {rows:?}");
+        assert!(
+            error.contains("URL is not allowed"),
+            "the guarded client refused the loopback receiver: {rows:?}"
+        );
     }
     Ok(())
 }

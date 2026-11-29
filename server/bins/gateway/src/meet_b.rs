@@ -129,7 +129,9 @@ fn frame(fact: &Fact, kind: &str, payload: Option<String>) -> Option<String> {
     if !valid {
         return None;
     }
-    let sent = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    let sent = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ");
     let payload = payload.map_or(String::new(), |p| format!(",\"payload\":{p}"));
     let text = format!(
         "{{\"t\":\"presentation\",\"v\":1,\"presentationId\":\"{}\",\"checkpointSeq\":{},\"presenterGeneration\":{},\"kind\":{}{payload},\"sentAt\":\"{sent}\"}}",

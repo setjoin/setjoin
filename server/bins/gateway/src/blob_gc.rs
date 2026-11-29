@@ -979,7 +979,7 @@ impl<S: ObjectStore> BlobGcWorker<S> {
                 return 0;
             }
         };
-        let cutoff = chrono::Utc::now().timestamp() - (self.staging_ttl.as_secs() as i64);
+        let cutoff = jiff::Timestamp::now().as_second() - (self.staging_ttl.as_secs() as i64);
         let http_timeout = self.s3_delete_timeout.min(DEFAULT_S3_HTTP_TIMEOUT);
         let mut swept = 0u64;
 

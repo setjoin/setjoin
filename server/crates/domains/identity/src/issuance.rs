@@ -60,11 +60,7 @@ fn semver(raw: &str) -> [i64; 3] {
     }
     out
 }
-pub async fn version(
-    exec: &AuthDb,
-    raw: &str,
-    host: &str,
-) -> Result<String, StatementFailure> {
+pub async fn version(exec: &AuthDb, raw: &str, host: &str) -> Result<String, StatementFailure> {
     let query = query(raw);
     let get = |k| query.get(k).map(String::as_str).unwrap_or("");
     let (client, platform, app) = (get("client"), get("platform"), get("app"));
@@ -90,7 +86,7 @@ pub async fn version(
     ) else {
         return Err(invalid_row("invalid client version row"));
     };
-    let date: chrono::DateTime<chrono::Utc> = date.into();
+    let date = jiff::Timestamp::try_from(date).map_err(|_| invalid_row("invalid release date"))?;
     let c = semver(client);
     let l = semver(&latest);
     let kind = if c >= l {
@@ -121,7 +117,10 @@ pub async fn version(
     }
     fields.push((
         "release_date",
-        json!(date.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        json!(date
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()),
     ));
     Ok(object(&fields) + "\n")
 }
@@ -411,9 +410,9 @@ pub fn now_rfc3339() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system time");
-    chrono::DateTime::from_timestamp(now.as_secs() as i64, now.subsec_nanos())
-        .expect("timestamp")
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    let ts =
+        jiff::Timestamp::new(now.as_secs() as i64, now.subsec_nanos() as i32).expect("timestamp");
+    ts.to_string()
 }
 
 impl SessionProof {

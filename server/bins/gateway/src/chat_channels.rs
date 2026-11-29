@@ -203,7 +203,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 };
                 if fire
                     .as_ref()
-                    .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_err())
+                    .is_some_and(|s| s.parse::<jiff::Timestamp>().is_err())
                 {
                     return problem(400, "invalid JSON", &path, &c, id, &language);
                 }

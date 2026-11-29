@@ -57,8 +57,8 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), BoxError> {
     // not observed: rust-s3 always sends one (Go sends none) and S3 ignores it here.
     let text=String::from_utf8_lossy(&body).into_owned();
     let tag=|name:&str|{let open=format!("<{name}>");let start=text.find(&open)?+open.len();let end=text[start..].find("</")?+start;Some(text[start..end].to_owned())};
-    let until=tag("RetainUntilDate").and_then(|d|chrono::DateTime::parse_from_rfc3339(&d).ok());
-    let days=until.map(|u|(u.with_timezone(&chrono::Utc)-chrono::Utc::now()+chrono::Duration::minutes(5)).num_days());
+    let until=tag("RetainUntilDate").and_then(|d|d.parse::<jiff::Timestamp>().ok());
+    let days=until.map(|u|(u.duration_since(jiff::Timestamp::now())+jiff::SignedDuration::from_secs(5*60)).as_secs()/86_400);
     observed.lock().unwrap().push(json!({"operation":"retention","mode":tag("Mode"),"retain_days":days,"bypass_governance":r.headers().contains_key("x-amz-bypass-governance-retention")}));
     if fail_retention {Response::builder().status(500).header("content-type","application/xml").body(common::full("<Error><Code>InternalError</Code><Message>retention refused</Message></Error>")).unwrap()} else {Response::new(common::full(""))}
    } else if r.method()==hyper::Method::DELETE && key.starts_with("tmp/blob-upload/") {

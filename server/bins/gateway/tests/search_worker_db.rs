@@ -8,7 +8,7 @@
 //! - Exercises `BlobGcWorker::tick()` in live mode proving Mark-and-Sweep GC invokes
 //!   `search_extracted_text_gc_sweep` automatically.
 
-use chrono::Utc;
+use jiff::Timestamp;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
 use setjoin_gateway::blob_gc::{BlobGcWorker, GcMode};
 use setjoin_gateway::recovery_worker::ObjectStore;
@@ -40,7 +40,7 @@ static GW_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn next_tag() -> i64 {
     let seq = SEED_SEQ.fetch_add(1, Ordering::SeqCst);
-    (Utc::now().timestamp_micros() & 0x0FFF_FFFF).saturating_add(seq)
+    ((Timestamp::now().as_microsecond() as i64) & 0x0FFF_FFFF).saturating_add(seq)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -236,7 +236,7 @@ async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e()
         .await
         .expect("msg1");
     let msg_id_1: i64 = msg_row_1.try_get(0).expect("msg_id_1");
-    let received_at_1: chrono::DateTime<Utc> = msg_row_1.try_get(1).expect("ts1");
+    let received_at_1: Timestamp = msg_row_1.try_get(1).expect("ts1");
 
     let msg_row_2 = owner
         .query_one(
@@ -255,7 +255,7 @@ async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e()
         .await
         .expect("msg2");
     let msg_id_2: i64 = msg_row_2.try_get(0).expect("msg_id_2");
-    let received_at_2: chrono::DateTime<Utc> = msg_row_2.try_get(1).expect("ts2");
+    let received_at_2: Timestamp = msg_row_2.try_get(1).expect("ts2");
 
     owner
         .execute(
@@ -487,7 +487,7 @@ async fn workqueue_extract_index_continuation_fence_lease_loss_and_blob_gc_e2e()
         .await
         .expect("msg3");
     let msg_id_3: i64 = msg_row_3.try_get(0).expect("msg_id_3");
-    let received_at_3: chrono::DateTime<Utc> = msg_row_3.try_get(1).expect("ts3");
+    let received_at_3: Timestamp = msg_row_3.try_get(1).expect("ts3");
     owner
         .execute(
             "INSERT INTO public.blobs (sha256, minio_ref, size_bytes, content_type) \
@@ -712,7 +712,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
         .await
         .expect("seed msg");
     let msg_id: i64 = msg_row.try_get(0).expect("id");
-    let msg_ts: chrono::DateTime<Utc> = msg_row.try_get(1).expect("ts");
+    let msg_ts: Timestamp = msg_row.try_get(1).expect("ts");
 
     let keep_token = format!("gwkeepedisc{tag}");
     let keep_row = owner_client
@@ -732,7 +732,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
         .await
         .expect("seed keep");
     let keep_id: i64 = keep_row.try_get(0).expect("keep_id");
-    let keep_ts: chrono::DateTime<Utc> = keep_row.try_get(1).expect("keep_ts");
+    let keep_ts: Timestamp = keep_row.try_get(1).expect("keep_ts");
 
     let m = engine
         .rebuild_epoch(
@@ -748,7 +748,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
                     body: Some(format!("body with {canary}")),
                     headers: vec!["purge@example.test".to_owned()],
                     identifiers: vec![canary.clone()],
-                    sort_i64: msg_ts.timestamp_micros(),
+                    sort_i64: msg_ts.as_microsecond() as i64,
                     sort_name: canary.clone(),
                     crypto_sealed: false,
                 },
@@ -763,13 +763,13 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
                     body: Some(format!("kept body {keep_token}")),
                     headers: vec!["keep@example.test".to_owned()],
                     identifiers: vec![keep_token.clone()],
-                    sort_i64: keep_ts.timestamp_micros(),
+                    sort_i64: keep_ts.as_microsecond() as i64,
                     sort_name: keep_token.clone(),
                     crypto_sealed: false,
                 },
             ],
             1,
-            Some(Utc::now()),
+            Some(Timestamp::now()),
         )
         .expect("rebuild");
     runtime
@@ -1223,7 +1223,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     assert_eq!(unauth.status().as_u16(), 403);
 
     // Replay-expired timestamp -> 403
-    let expired_ts = Utc::now().timestamp() - 120;
+    let expired_ts = Timestamp::now().as_second() - 120;
     let expired_sig = setjoin_search::sign_rpc_request(
         &rpc_secret,
         "GET",
@@ -1246,7 +1246,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
 
     // Fresh SearchRuntime defaults to leader_active=false (HTTP-only stateless nodes
     // and un-elected nodes MUST return 503 on BOTH /_internal/search/health and /candidates)!
-    let init_ts = Utc::now().timestamp();
+    let init_ts = Timestamp::now().as_second();
     let init_sig = setjoin_search::sign_rpc_request(
         &rpc_secret,
         "GET",
@@ -1273,7 +1273,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
 
     // Activate leader lease with a real deadline window -> 200 healthy=true
     runtime.set_leader_active_for(std::time::Duration::from_secs(30));
-    let now_ts = Utc::now().timestamp();
+    let now_ts = Timestamp::now().as_second();
     let ok_sig = setjoin_search::sign_rpc_request(
         &rpc_secret,
         "GET",
@@ -1351,7 +1351,7 @@ async fn wave33_purge_consumer_ediscovery_consumer_and_ha_rpc_gateway_e2e() {
     // once the conservative deadline elapses, causing follower to fall back cleanly to Tier-1 PG!
     runtime.set_leader_active_for(std::time::Duration::from_millis(120));
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let demoted_ts = Utc::now().timestamp();
+    let demoted_ts = Timestamp::now().as_second();
     let demoted_sig = setjoin_search::sign_rpc_request(
         &runtime.config().rpc_secret,
         "GET",

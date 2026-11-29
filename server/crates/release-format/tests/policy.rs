@@ -25,9 +25,7 @@ fn fixture() -> (Vec<u8>, TrustedKey, VerifyOptions) {
             organization_artifact_set: Default::default(),
         },
         VerifyOptions {
-            now: chrono::DateTime::parse_from_rfc3339(c["input"]["now"].as_str().unwrap())
-                .unwrap()
-                .into(),
+            now: c["input"]["now"].as_str().unwrap().parse().unwrap(),
             minimum_threshold: 1,
             ..Default::default()
         },
@@ -59,9 +57,7 @@ fn verification_refuses_wrong_scope_rollback_equivocation_and_signature_purpose(
     o.last_metadata_digest = "wrong".into();
     options.push(o);
     let mut o = valid.clone();
-    o.now = chrono::DateTime::parse_from_rfc3339("2026-07-31T23:59:59Z")
-        .unwrap()
-        .into();
+    o.now = "2026-07-31T23:59:59Z".parse().unwrap();
     options.push(o);
     for o in options {
         assert!(store.verify_manifest(&bytes, &o).is_err(), "{o:?}");
@@ -208,7 +204,10 @@ fn rust_only_core_cohort_is_accepted_and_mixed_cohorts_are_rejected() {
     let err = Manifest::parse(&serde_json::to_vec(&mixed_gateway).unwrap())
         .unwrap_err()
         .to_string();
-    assert!(err.contains("mixes setjoin-gateway and setjoin-server"), "{err}");
+    assert!(
+        err.contains("mixes setjoin-gateway and setjoin-server"),
+        "{err}"
+    );
 
     // Mixed setjoin-server + legacy Go mailserverd / authserverd is rejected.
     let mixed_go = rebuild(

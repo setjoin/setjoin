@@ -291,7 +291,7 @@ impl setjoin_authz::policy_gate::DenylistView for DenylistBridge<'_> {
             user_id,
             jti,
             family,
-            chrono::DateTime::from_timestamp(issued_at, 0).unwrap_or_default(),
+            jiff::Timestamp::from_second(issued_at).unwrap_or(jiff::Timestamp::UNIX_EPOCH),
         )
     }
 }

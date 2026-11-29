@@ -235,10 +235,10 @@ impl Env {
     }
 }
 pub(super) fn parse_time(v: &Value) -> Result<i64, Err> {
-    Ok(
-        chrono::DateTime::parse_from_rfc3339(v.as_str().ok_or("timestamp not a string")?)?
-            .timestamp(),
-    )
+    Ok(v.as_str()
+        .ok_or("timestamp not a string")?
+        .parse::<jiff::Timestamp>()?
+        .as_second())
 }
 pub(super) async fn authorize(kind: &str, mutant: bool) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;

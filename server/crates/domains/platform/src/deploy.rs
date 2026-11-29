@@ -227,7 +227,9 @@ pub fn host_only(host: &str) -> &str {
 /// Sanitize arbitrary SSH output bytes to valid UTF-8 without NULs so PostgreSQL
 /// `convert_from(..., 'UTF8')` persists failed steps reliably (#323).
 fn sanitize_pg_utf8(bytes: &[u8]) -> Vec<u8> {
-    String::from_utf8_lossy(bytes).replace('\0', "").into_bytes()
+    String::from_utf8_lossy(bytes)
+        .replace('\0', "")
+        .into_bytes()
 }
 
 /// Validate `psql` replication/recovery verification output (#323).
@@ -466,7 +468,10 @@ impl Wizard {
         *state = State {
             nodes: nodes.clone(),
             status: "deploying".into(),
-            started_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+            started_at: jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%S%.9fZ")
+                .to_string(),
             run: Some(run.clone()),
             ..State::default()
         };
@@ -806,10 +811,11 @@ mod secfix11_tests {
         assert_eq!(host_only("[::1]:2222"), "::1");
         assert_eq!(host_only("[2001:db8::1]"), "2001:db8::1");
         assert!(verify_output(commands::VerifyKind::PrimaryReplication, b"(0 rows)\n").is_err());
-        assert!(
-            verify_output(commands::VerifyKind::PrimaryReplication, b" replicator | streaming \n")
-                .is_ok()
-        );
+        assert!(verify_output(
+            commands::VerifyKind::PrimaryReplication,
+            b" replicator | streaming \n"
+        )
+        .is_ok());
         assert!(verify_output(commands::VerifyKind::StandbyRecovery, b" f \n(1 row)\n").is_err());
         assert!(verify_output(commands::VerifyKind::StandbyRecovery, b" t \n(1 row)\n").is_ok());
     }

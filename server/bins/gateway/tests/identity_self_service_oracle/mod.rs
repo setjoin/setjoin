@@ -1,11 +1,11 @@
 use crate::common::{self, BoxError};
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
+use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 
 struct PublicFixture;
@@ -33,7 +33,7 @@ impl Intercept for Probe {
         self.inner.admits_member(h, s)
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let mutant = self.mutant && r.uri().path()==self.mutant_path;
+        let mutant = self.mutant && r.uri().path() == self.mutant_path;
         let future = self.inner.handle(r, c);
         Box::pin(async move {
             let mut response = future.await;
@@ -64,11 +64,16 @@ fn normalize(
     b: &fixture::Account,
     ids: &[(i64, &str)],
 ) -> String {
-    let mut text = text.replace(&format!("?userId={}", b.user), "?userId=<user-b>").replace(&format!("?userId={}",a.user),"?userId=<user-a>");
-    text=text.replace(&format!("?userId=%0A{}",a.user),"?userId=%0A<user-a>");
+    let mut text = text
+        .replace(&format!("?userId={}", b.user), "?userId=<user-b>")
+        .replace(&format!("?userId={}", a.user), "?userId=<user-a>");
+    text = text.replace(&format!("?userId=%0A{}", a.user), "?userId=%0A<user-a>");
     for (account, label) in [(a, "a"), (b, "b")] {
-        for key in ["id","managerId"] {
-            text=text.replace(&format!("\"{key}\":\"{}\"",account.user),&format!("\"{key}\":\"<user-{label}>\""));
+        for key in ["id", "managerId"] {
+            text = text.replace(
+                &format!("\"{key}\":\"{}\"", account.user),
+                &format!("\"{key}\":\"<user-{label}>\""),
+            );
         }
         for (key, id) in [
             ("user_id", account.user),
@@ -87,37 +92,63 @@ fn normalize(
     }
     for (id, label) in ids {
         if label.starts_with("message-") {
-            text=text.replace(&format!("\"messageId\":\"{id}\""),&format!("\"messageId\":\"<{label}>\""));
+            text = text.replace(
+                &format!("\"messageId\":\"{id}\""),
+                &format!("\"messageId\":\"<{label}>\""),
+            );
         }
-        for key in ["id","policyId","message_id","job_id"] {
-        for sep in [":", ": "] {
-            for end in [",", "}"] {
-                text = text.replace(
-                    &format!("\"{key}\"{sep}{id}{end}"),
-                    &format!("\"{key}\"{sep}\"<{label}>\"{end}"),
-                );
+        for key in ["id", "policyId", "message_id", "job_id"] {
+            for sep in [":", ": "] {
+                for end in [",", "}"] {
+                    text = text.replace(
+                        &format!("\"{key}\"{sep}{id}{end}"),
+                        &format!("\"{key}\"{sep}\"<{label}>\"{end}"),
+                    );
+                }
             }
         }
-        }
-        text=text.replace(&format!("/migration/upload/{id}/"),&format!("/migration/upload/<{label}>/"));
-        let upload_query=regex::Regex::new(&format!(r#"([?&]job_id=){}($|[&\"\\])"#,id)).unwrap();
-        text=upload_query.replace_all(&text,|caps:&regex::Captures|format!("{}<{label}>{}",&caps[1],&caps[2])).into_owned();
-        let recipient_path=regex::Regex::new(&format!(r#"/smime/recipient-certs/{}($|[/\?\"\\])"#,id)).unwrap();
-        text=recipient_path.replace_all(&text,|caps:&regex::Captures|format!("/smime/recipient-certs/<{label}>{}",&caps[1])).into_owned();
-        let cert_path=regex::Regex::new(&format!(r#"/smime/certs/{}($|[/\?\"\\])"#,id)).unwrap();
-        text=cert_path.replace_all(&text,|caps:&regex::Captures|format!("/smime/certs/<{label}>{}",&caps[1])).into_owned();
-        text=text.replace(&format!("/webhooks/{id}"),&format!("/webhooks/<{label}>"));
+        text = text.replace(
+            &format!("/migration/upload/{id}/"),
+            &format!("/migration/upload/<{label}>/"),
+        );
+        let upload_query =
+            regex::Regex::new(&format!(r#"([?&]job_id=){}($|[&\"\\])"#, id)).unwrap();
+        text = upload_query
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("{}<{label}>{}", &caps[1], &caps[2])
+            })
+            .into_owned();
+        let recipient_path =
+            regex::Regex::new(&format!(r#"/smime/recipient-certs/{}($|[/\?\"\\])"#, id)).unwrap();
+        text = recipient_path
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("/smime/recipient-certs/<{label}>{}", &caps[1])
+            })
+            .into_owned();
+        let cert_path = regex::Regex::new(&format!(r#"/smime/certs/{}($|[/\?\"\\])"#, id)).unwrap();
+        text = cert_path
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("/smime/certs/<{label}>{}", &caps[1])
+            })
+            .into_owned();
+        text = text.replace(&format!("/webhooks/{id}"), &format!("/webhooks/<{label}>"));
         text = text.replace(
             &format!("/app-passwords/{id}"),
             &format!("/app-passwords/<{label}>"),
         );
     }
-    text=regex::Regex::new(r"oracle-[a-f0-9]{32}\.test").unwrap().replace_all(&text,"fixture.test").into_owned();
+    text = regex::Regex::new(r"oracle-[a-f0-9]{32}\.test")
+        .unwrap()
+        .replace_all(&text, "fixture.test")
+        .into_owned();
     // Only wall-clock timestamps vary. Ordering, flags and hash values remain visible.
     regex::Regex::new(r#"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)?"#)
         .unwrap()
         .replace_all(&text, |captures: &regex::Captures| {
-            if ["2026-10-01","2095-10-01","2020-10-01","2021-10-01"].iter().any(|date|captures[0].starts_with(date)) {
+            if ["2026-10-01", "2095-10-01", "2020-10-01", "2021-10-01"]
+                .iter()
+                .any(|date| captures[0].starts_with(date))
+            {
                 captures[0].to_owned()
             } else {
                 "<timestamp>".to_owned()
@@ -133,14 +164,25 @@ async fn snapshot(
     action: &str,
 ) -> Result<Value, BoxError> {
     let rows=c.query("SELECT jsonb_build_object('id',id,'user_id',user_id,'name',name,'label',label,'token_hash',token_hash,'revoked',revoked_at IS NOT NULL,'expires',expires_at IS NOT NULL,'last_used',last_used_at IS NOT NULL)::text FROM app_passwords WHERE user_id=ANY($1) ORDER BY id", &[&vec![a.user,b.user]]).await?;
-    let mut value=json!({"app_passwords":rows.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?});
+    let mut value = json!({"app_passwords":rows.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?});
     if action.starts_with("migration-") {
-        let rows=c.query("SELECT to_jsonb(j)::text FROM migration_jobs j WHERE user_id=ANY($1) ORDER BY id",&[&vec![a.user,b.user]]).await?;
-        value["migration_jobs"]=json!(rows.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?);
+        let rows = c
+            .query(
+                "SELECT to_jsonb(j)::text FROM migration_jobs j WHERE user_id=ANY($1) ORDER BY id",
+                &[&vec![a.user, b.user]],
+            )
+            .await?;
+        value["migration_jobs"] = json!(rows
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+            .collect::<Result<Vec<_>, _>>()?);
     }
-    if action=="migration-delete" {
+    if action == "migration-delete" {
         let rows=c.query("SELECT to_jsonb(s)::text FROM migration_source_instances s JOIN migration_jobs j ON j.id=s.job_id WHERE j.user_id=ANY($1) ORDER BY s.id",&[&vec![a.user,b.user]]).await?;
-        value["migration_source_instances"]=json!(rows.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?);
+        value["migration_source_instances"] = json!(rows
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+            .collect::<Result<Vec<_>, _>>()?);
     }
     if action.starts_with("cert-") || action.starts_with("recipient-") {
         for (key,sql) in [
@@ -152,9 +194,12 @@ async fn snapshot(
     }
     if action.starts_with("hook-") {
         let rows=c.query("SELECT to_jsonb(w)::text FROM webhook_subscriptions w WHERE user_id=ANY($1) ORDER BY id",&[&vec![a.user,b.user]]).await?;
-        value["webhook_subscriptions"]=json!(rows.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?);
+        value["webhook_subscriptions"] = json!(rows
+            .iter()
+            .map(|r| serde_json::from_str::<Value>(&r.get::<_, String>(0)))
+            .collect::<Result<Vec<_>, _>>()?);
     }
-    if action=="tips" {
+    if action == "tips" {
         for (key,sql,owners) in [
             ("preferences","SELECT jsonb_build_object('user_id',id,'external_sender_warning',external_sender_warning)::text FROM users WHERE id=ANY($1) ORDER BY id",vec![a.user,b.user]),
             ("vacation_settings","SELECT to_jsonb(v)::text FROM vacation_settings v WHERE mailbox_id=ANY($1) ORDER BY mailbox_id",vec![a.mailbox,b.mailbox]),
@@ -163,7 +208,7 @@ async fn snapshot(
             value[key]=json!(c.query(sql,&[&owners]).await?.iter().map(|r|serde_json::from_str::<Value>(&r.get::<_,String>(0))).collect::<Result<Vec<_>,_>>()?);
         }
     }
-    if action=="receipt" {
+    if action == "receipt" {
         for (key,sql,owners) in [
             ("messages","SELECT jsonb_build_object('message_id',id,'mailbox_id',mailbox_id,'is_read',is_read,'message_header_id',message_id,'subject',subject,'from_addr',from_addr,'received_at',received_at)::text FROM messages WHERE mailbox_id=ANY($1) AND message_id IN ('<idlogin4-receipt-a@source.test>','<idlogin4-receipt-b@source.test>') ORDER BY mailbox_id,id",vec![a.mailbox,b.mailbox]),
             ("mailbox_states","SELECT jsonb_build_object('mailbox_id',id,'jmap_email_state',jmap_email_state)::text FROM mailboxes WHERE id=ANY($1) ORDER BY id",vec![a.mailbox,b.mailbox]),
@@ -178,135 +223,363 @@ async fn snapshot(
 }
 
 // Normalize only a validated DB-transaction clock, never arbitrary MIME bytes.
-async fn mdn_masks(c:&tokio_postgres::Client,a:&fixture::Account,message:i64,started:std::time::SystemTime,raw:&str)->Result<Vec<(String,String)>,BoxError> {
-    let value:Value=serde_json::from_str(raw)?;
-    if value["status"]!="sent" {return Err(format!("expected consented MDN: {raw}").into());}
-    let mdn=value["mdnMessageId"].as_str().ok_or("missing MDN ID")?;
-    let prefix=format!("<mdn-{message}-");
-    let clock=mdn.strip_prefix(&prefix).and_then(|s|s.strip_suffix("@mailserver>")).ok_or("MDN ID lost its owned message identity")?;
-    let (seconds,fraction)=clock.split_once('.').ok_or("MDN clock is not PostgreSQL epoch text")?;
-    let seconds_value=seconds.parse::<u64>()?;
-    if seconds!=seconds_value.to_string() || fraction.len()!=6 || !fraction.bytes().all(|b|b.is_ascii_digit()) {return Err("noncanonical MDN clock".into());}
-    let nanos=format!("{fraction}000").parse::<u32>()?;
-    let when=std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(seconds_value,nanos)).ok_or("MDN clock out of range")?;
-    let row=c.query_one("SELECT clock_timestamp(),to_char($1::timestamptz,'Dy, DD Mon YYYY HH24:MI:SS +0000')",&[&when]).await?;
-    let finished:std::time::SystemTime=row.get(0);let date:String=row.get(1);
-    if when<started || when>finished {return Err("MDN clock outside the request".into());}
-    let original=c.query_one("SELECT from_addr,message_id FROM messages WHERE id=$1 AND mailbox_id=$2",&[&message,&a.mailbox]).await?;
-    let sender:String=original.get(0);let original_id:String=original.get(1);
+async fn mdn_masks(
+    c: &tokio_postgres::Client,
+    a: &fixture::Account,
+    message: i64,
+    started: std::time::SystemTime,
+    raw: &str,
+) -> Result<Vec<(String, String)>, BoxError> {
+    let value: Value = serde_json::from_str(raw)?;
+    if value["status"] != "sent" {
+        return Err(format!("expected consented MDN: {raw}").into());
+    }
+    let mdn = value["mdnMessageId"].as_str().ok_or("missing MDN ID")?;
+    let prefix = format!("<mdn-{message}-");
+    let clock = mdn
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix("@mailserver>"))
+        .ok_or("MDN ID lost its owned message identity")?;
+    let (seconds, fraction) = clock
+        .split_once('.')
+        .ok_or("MDN clock is not PostgreSQL epoch text")?;
+    let seconds_value = seconds.parse::<u64>()?;
+    if seconds != seconds_value.to_string()
+        || fraction.len() != 6
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("noncanonical MDN clock".into());
+    }
+    let nanos = format!("{fraction}000").parse::<u32>()?;
+    let when = std::time::UNIX_EPOCH
+        .checked_add(std::time::Duration::new(seconds_value, nanos))
+        .ok_or("MDN clock out of range")?;
+    let row = c
+        .query_one(
+            "SELECT clock_timestamp(),to_char($1::timestamptz,'Dy, DD Mon YYYY HH24:MI:SS +0000')",
+            &[&when],
+        )
+        .await?;
+    let finished: std::time::SystemTime = row.get(0);
+    let date: String = row.get(1);
+    if when < started || when > finished {
+        return Err("MDN clock outside the request".into());
+    }
+    let original = c
+        .query_one(
+            "SELECT from_addr,message_id FROM messages WHERE id=$1 AND mailbox_id=$2",
+            &[&message, &a.mailbox],
+        )
+        .await?;
+    let sender: String = original.get(0);
+    let original_id: String = original.get(1);
     let queued=c.query("SELECT from_addr,rcpt_addrs,raw_ref,status,queued_at=$2::timestamptz AND next_attempt_at=$2::timestamptz FROM outbound_queue WHERE message_id=$1",&[&mdn,&when]).await?;
-    if queued.len()!=1 {return Err("MDN did not publish exactly one queue row".into());}
-    let queue=&queued[0];let mime:String=queue.get(2);
-    if queue.get::<_,String>(0)!="x@test" || queue.get::<_,Vec<String>>(1)!=vec![sender.clone()] || queue.get::<_,String>(3)!="pending" || !queue.get::<_,bool>(4) {return Err("MDN queue identity/status/clock mismatch".into());}
-    for field in [format!("From: x@test\r\n"),format!("To: {sender}\r\n"),format!("Message-ID: {mdn}\r\n"),format!("Date: {date}\r\n"),format!("Original-Message-ID: {original_id}\r\n"),format!("Your message was displayed on {date}\r\n")] {
-        if !mime.contains(&field) {return Err(format!("MDN omitted validated MIME field {field:?}").into());}
+    if queued.len() != 1 {
+        return Err("MDN did not publish exactly one queue row".into());
+    }
+    let queue = &queued[0];
+    let mime: String = queue.get(2);
+    if queue.get::<_, String>(0) != "x@test"
+        || queue.get::<_, Vec<String>>(1) != vec![sender.clone()]
+        || queue.get::<_, String>(3) != "pending"
+        || !queue.get::<_, bool>(4)
+    {
+        return Err("MDN queue identity/status/clock mismatch".into());
+    }
+    for field in [
+        format!("From: x@test\r\n"),
+        format!("To: {sender}\r\n"),
+        format!("Message-ID: {mdn}\r\n"),
+        format!("Date: {date}\r\n"),
+        format!("Original-Message-ID: {original_id}\r\n"),
+        format!("Your message was displayed on {date}\r\n"),
+    ] {
+        if !mime.contains(&field) {
+            return Err(format!("MDN omitted validated MIME field {field:?}").into());
+        }
     }
     let receipts=c.query("SELECT r.read_at=$3::timestamptz,r.recipient_email FROM read_receipts r JOIN messages m ON m.id=r.message_id AND m.received_at=r.received_at WHERE r.message_id=$1 AND m.mailbox_id=$2",&[&message,&a.mailbox,&when]).await?;
-    if receipts.len()!=1 || !receipts[0].get::<_,bool>(0) || receipts[0].get::<_,String>(1)!="x@test" {return Err("MDN receipt is absent or not atomic with its queue row".into());}
-    Ok(vec![(mdn.to_owned(),"<mdn-message-a-<clock>@mailserver>".into()),(date,"<mdn-date>".into())])
+    if receipts.len() != 1
+        || !receipts[0].get::<_, bool>(0)
+        || receipts[0].get::<_, String>(1) != "x@test"
+    {
+        return Err("MDN receipt is absent or not atomic with its queue row".into());
+    }
+    Ok(vec![
+        (mdn.to_owned(), "<mdn-message-a-<clock>@mailserver>".into()),
+        (date, "<mdn-date>".into()),
+    ])
 }
 
-fn access_token(action:&str,kind:&str,user:i64)->String {
-    if action=="org" && kind=="live-deny" {
-        common::recovery_token_with(user,json!({"admin":true,"perms":["users.read"]}))
-    } else if action=="org" && kind!="no-permission" {
-        common::recovery_token_with(user,json!({"perms":["users.read"]}))
-    } else { common::recovery_token(user) }
+fn access_token(action: &str, kind: &str, user: i64) -> String {
+    if action == "org" && kind == "live-deny" {
+        common::recovery_token_with(user, json!({"admin":true,"perms":["users.read"]}))
+    } else if action == "org" && kind != "no-permission" {
+        common::recovery_token_with(user, json!({"perms":["users.read"]}))
+    } else {
+        common::recovery_token(user)
+    }
 }
 
-async fn hook_masks(c: &tokio_postgres::Client, a: &fixture::Account, raw: &str, started: std::time::SystemTime) -> Result<(i64, Vec<(String,String)>), BoxError> {
+async fn hook_masks(
+    c: &tokio_postgres::Client,
+    a: &fixture::Account,
+    raw: &str,
+    started: std::time::SystemTime,
+) -> Result<(i64, Vec<(String, String)>), BoxError> {
     let value: Value = serde_json::from_str(raw)?;
-    let secret = value["secret"].as_str().ok_or("missing one-time webhook secret")?;
-    if secret.len()!=64 || !secret.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) { return Err("invalid webhook secret format".into()); }
-    let id=value["id"].as_i64().ok_or("missing webhook id")?;
+    let secret = value["secret"]
+        .as_str()
+        .ok_or("missing one-time webhook secret")?;
+    if secret.len() != 64
+        || !secret
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("invalid webhook secret format".into());
+    }
+    let id = value["id"].as_i64().ok_or("missing webhook id")?;
     let row=c.query_one("SELECT secret,secret_enc,secret_key_id,created_at >= $2::timestamptz AND updated_at >= $2::timestamptz AND created_at <= clock_timestamp() AND updated_at <= clock_timestamp(),secret_enc::text FROM webhook_subscriptions WHERE id=$1 AND user_id=$3",&[&id,&started,&a.user]).await?;
-    let sealed: Vec<u8>=row.try_get(1)?; let key: String=row.try_get(2)?;
-    let codec=setjoin_platform::webhook_secret::SecretCodec::new(b"blobs1-test-jwt-secret-for-recording",setjoin_config_secret::CryptoProfile::parse(""));
-    if row.try_get::<_,Option<String>>(0)?.is_some() || key!="v1" || !row.try_get::<_,bool>(3)? || codec.open(&sealed,&key)?!=secret { return Err("webhook secret is not sealed under the acknowledged owner/clock/key".into()); }
-    let cipher_text:String=row.try_get(4)?;
-    Ok((id,vec![(secret.to_owned(),"<hook-secret>".into()),(json!(cipher_text).to_string(),json!("<validated-hook-envelope>").to_string())]))
+    let sealed: Vec<u8> = row.try_get(1)?;
+    let key: String = row.try_get(2)?;
+    let codec = setjoin_platform::webhook_secret::SecretCodec::new(
+        b"blobs1-test-jwt-secret-for-recording",
+        setjoin_config_secret::CryptoProfile::parse(""),
+    );
+    if row.try_get::<_, Option<String>>(0)?.is_some()
+        || key != "v1"
+        || !row.try_get::<_, bool>(3)?
+        || codec.open(&sealed, &key)? != secret
+    {
+        return Err("webhook secret is not sealed under the acknowledged owner/clock/key".into());
+    }
+    let cipher_text: String = row.try_get(4)?;
+    Ok((
+        id,
+        vec![
+            (secret.to_owned(), "<hook-secret>".into()),
+            (
+                json!(cipher_text).to_string(),
+                json!("<validated-hook-envelope>").to_string(),
+            ),
+        ],
+    ))
 }
 
-fn cert_upload_body(kind:&str, own:bool) -> Result<String, BoxError> {
-    if kind=="invalid-input" {return Ok("{not-multipart".into());}
-    let root=PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let dir=root.join("../../tests/conformance/identity-self-service/fixtures");
-    let mut cert=if kind=="invalid-cert" {"not a certificate".into()}else{std::fs::read_to_string(dir.join(match kind {"expired"=>"expired.pem","no-email"=>"no-email.pem","sign-only"=>"sign-only.pem","ec"=>"ec.pem",_=>"recipient.pem"}))?};
-    if kind=="mislabeled" {cert=cert.replace("CERTIFICATE","OTHER BLOCK");}
-    let key=if kind=="invalid-key" {"not a private key".into()}else{std::fs::read_to_string(if kind=="mismatched-key" {dir.join("ec-key.pem")}else{root.join("../../crates/protocols/smtp/oracle/auth-fixture/rsa.pem")})?};
-    let label=if kind=="oversize" {"X".repeat(((if own {5}else{2})<<20)+1)}else if matches!(kind,"default-label"|"replace-blank") {" \t ".into()}else{" Desk <&> ".into()};
-    let mut body=format!("--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"label\"\r\n\r\n{label}\r\n");
-    for (name,text) in [("cert",cert),("key",key)] {
-        if (!own && name=="key") || (kind=="missing-cert" && name=="cert") || (kind=="missing-key" && name=="key") {continue;}
+fn cert_upload_body(kind: &str, own: bool) -> Result<String, BoxError> {
+    if kind == "invalid-input" {
+        return Ok("{not-multipart".into());
+    }
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let dir = root.join("../../tests/conformance/identity-self-service/fixtures");
+    let mut cert = if kind == "invalid-cert" {
+        "not a certificate".into()
+    } else {
+        std::fs::read_to_string(dir.join(match kind {
+            "expired" => "expired.pem",
+            "no-email" => "no-email.pem",
+            "sign-only" => "sign-only.pem",
+            "ec" => "ec.pem",
+            _ => "recipient.pem",
+        }))?
+    };
+    if kind == "mislabeled" {
+        cert = cert.replace("CERTIFICATE", "OTHER BLOCK");
+    }
+    let key = if kind == "invalid-key" {
+        "not a private key".into()
+    } else {
+        std::fs::read_to_string(if kind == "mismatched-key" {
+            dir.join("ec-key.pem")
+        } else {
+            root.join("../../crates/protocols/smtp/oracle/auth-fixture/rsa.pem")
+        })?
+    };
+    let label = if kind == "oversize" {
+        "X".repeat(((if own { 5 } else { 2 }) << 20) + 1)
+    } else if matches!(kind, "default-label" | "replace-blank") {
+        " \t ".into()
+    } else {
+        " Desk <&> ".into()
+    };
+    let mut body = format!(
+        "--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"label\"\r\n\r\n{label}\r\n"
+    );
+    for (name, text) in [("cert", cert), ("key", key)] {
+        if (!own && name == "key")
+            || (kind == "missing-cert" && name == "cert")
+            || (kind == "missing-key" && name == "key")
+        {
+            continue;
+        }
         body.push_str(&format!("--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{name}.pem\"\r\nContent-Type: application/x-pem-file\r\n\r\n{text}\r\n"));
     }
-    body.push_str("--gofree-idlogin4--\r\n");Ok(body)
+    body.push_str("--gofree-idlogin4--\r\n");
+    Ok(body)
 }
 
-async fn validate_recipient(c:&tokio_postgres::Client,a:&fixture::Account,started:std::time::SystemTime,kind:&str,prior:Option<std::time::SystemTime>)->Result<i64,BoxError> {
-    let mut pem=std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-self-service/fixtures/recipient.pem"))?;
-    if kind=="mislabeled" {pem=pem.replace("CERTIFICATE","OTHER BLOCK");}
-    let der=setjoin_mail_security::smime::first_pem_bytes(pem.as_bytes()).ok_or("recipient fixture DER")?;
-    let fingerprint=format!("{:x}",Sha256::digest(&der));
+async fn validate_recipient(
+    c: &tokio_postgres::Client,
+    a: &fixture::Account,
+    started: std::time::SystemTime,
+    kind: &str,
+    prior: Option<std::time::SystemTime>,
+) -> Result<i64, BoxError> {
+    let mut pem = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/conformance/identity-self-service/fixtures/recipient.pem"),
+    )?;
+    if kind == "mislabeled" {
+        pem = pem.replace("CERTIFICATE", "OTHER BLOCK");
+    }
+    let der = setjoin_mail_security::smime::first_pem_bytes(pem.as_bytes())
+        .ok_or("recipient fixture DER")?;
+    let fingerprint = format!("{:x}", Sha256::digest(&der));
     let rows=c.query("SELECT id,cert_pem,label,source,first_seen,last_seen,clock_timestamp(),not_before='2026-10-01'::timestamptz AND not_after='2095-10-01'::timestamptz FROM recipient_smime_certs WHERE owner_user_id=$1 AND email='person@example.net' AND fingerprint=$2",&[&a.user,&fingerprint]).await?;
-    if rows.len()!=1 {return Err("recipient upsert missing or duplicated owned fingerprint".into());}
-    let row=&rows[0];let first:std::time::SystemTime=row.get(4);let last:std::time::SystemTime=row.get(5);let end:std::time::SystemTime=row.get(6);
-    let label=if kind=="replace-blank" {"recipient-a"}else{"Desk <&>"};
-    if row.get::<_,String>(1)!=pem || row.get::<_,String>(2)!=label || row.get::<_,String>(3)!="imported" || !row.get::<_,bool>(7) || last<started || last>end || prior.map_or(first<started || first>end,|p|first!=p) {return Err("recipient upsert lost PEM/label/source/dates or transaction clocks".into());}
+    if rows.len() != 1 {
+        return Err("recipient upsert missing or duplicated owned fingerprint".into());
+    }
+    let row = &rows[0];
+    let first: std::time::SystemTime = row.get(4);
+    let last: std::time::SystemTime = row.get(5);
+    let end: std::time::SystemTime = row.get(6);
+    let label = if kind == "replace-blank" {
+        "recipient-a"
+    } else {
+        "Desk <&>"
+    };
+    if row.get::<_, String>(1) != pem
+        || row.get::<_, String>(2) != label
+        || row.get::<_, String>(3) != "imported"
+        || !row.get::<_, bool>(7)
+        || last < started
+        || last > end
+        || prior.map_or(first < started || first > end, |p| first != p)
+    {
+        return Err("recipient upsert lost PEM/label/source/dates or transaction clocks".into());
+    }
     Ok(row.get(0))
 }
 
 struct StoredCert {
-    id:i64,
-    created:std::time::SystemTime,
-    envelope:String,
-    masks:Vec<(String,String)>,
+    id: i64,
+    created: std::time::SystemTime,
+    envelope: String,
+    masks: Vec<(String, String)>,
 }
-async fn cert_key_masks(c:&tokio_postgres::Client,a:&fixture::Account,started:std::time::SystemTime,kind:&str,prior:Option<std::time::SystemTime>)->Result<StoredCert,BoxError> {
-    let root=PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let expected=std::fs::read_to_string(root.join(if kind=="mismatched-key" {"../../tests/conformance/identity-self-service/fixtures/ec-key.pem"}else{"../../crates/protocols/smtp/oracle/auth-fixture/rsa.pem"}))?;
-    let label=match kind {"query-label"=>"Query <&>","default-label"=>"default",_=>"Desk <&>"};
-    let root_key="22".repeat(32);
+async fn cert_key_masks(
+    c: &tokio_postgres::Client,
+    a: &fixture::Account,
+    started: std::time::SystemTime,
+    kind: &str,
+    prior: Option<std::time::SystemTime>,
+) -> Result<StoredCert, BoxError> {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let expected = std::fs::read_to_string(root.join(if kind == "mismatched-key" {
+        "../../tests/conformance/identity-self-service/fixtures/ec-key.pem"
+    } else {
+        "../../crates/protocols/smtp/oracle/auth-fixture/rsa.pem"
+    }))?;
+    let label = match kind {
+        "query-label" => "Query <&>",
+        "default-label" => "default",
+        _ => "Desk <&>",
+    };
+    let root_key = "22".repeat(32);
     let row=c.query_one("SELECT id,pgp_sym_decrypt(private_key_enc::bytea,$2),private_key_enc::text,created_at,clock_timestamp(),is_default FROM user_smime_certs WHERE user_id=$1 AND label=$3",&[&a.user,&root_key,&label]).await?;
-    let created:std::time::SystemTime=row.try_get(3)?;let finished:std::time::SystemTime=row.try_get(4)?;
-    let clock=prior.map_or(created>=started && created<=finished,|old|created==old);
-    if row.try_get::<_,String>(1)?!=expected || !clock || row.try_get::<_,bool>(5)?!=(kind!="second-cert") {return Err("S/MIME key/owner/creation clock/default differs from acknowledged upload".into());}
-    let cipher:String=row.try_get(2)?;
-    Ok(StoredCert {id:row.try_get(0)?,created,envelope:cipher.clone(),masks:vec![(json!(cipher).to_string(),json!("<validated-pgp-key>").to_string())]})
+    let created: std::time::SystemTime = row.try_get(3)?;
+    let finished: std::time::SystemTime = row.try_get(4)?;
+    let clock = prior.map_or(created >= started && created <= finished, |old| {
+        created == old
+    });
+    if row.try_get::<_, String>(1)? != expected
+        || !clock
+        || row.try_get::<_, bool>(5)? != (kind != "second-cert")
+    {
+        return Err(
+            "S/MIME key/owner/creation clock/default differs from acknowledged upload".into(),
+        );
+    }
+    let cipher: String = row.try_get(2)?;
+    Ok(StoredCert {
+        id: row.try_get(0)?,
+        created,
+        envelope: cipher.clone(),
+        masks: vec![(
+            json!(cipher).to_string(),
+            json!("<validated-pgp-key>").to_string(),
+        )],
+    })
 }
 
-const UPLOAD_ICS:&str="BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-const UPLOAD_VCF:&str="BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Fixture\r\nEND:VCARD\r\n";
-fn migration_upload_body(kind:&str)->String {
-    if matches!(kind,"bad-form"|"cross-tenant") {return "{not multipart".into();}
-    if kind=="no-file" {return "--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"ics\"\r\n\r\nnot a file\r\n--gofree-idlogin4--\r\n".into();}
-    let mut body=String::new();
-    for (name,data) in [("ics",UPLOAD_ICS),("vcf",UPLOAD_VCF)] {
-        if (kind=="vcf-only" && name=="ics") || (matches!(kind,"empty-file"|"ics-only"|"oversize") && name=="vcf") {continue;}
-        let data=if kind=="empty-file" {String::new()}else if kind=="oversize" {"x".repeat((64<<20)+1)}else{data.to_owned()};
+const UPLOAD_ICS: &str = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+const UPLOAD_VCF: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Fixture\r\nEND:VCARD\r\n";
+fn migration_upload_body(kind: &str) -> String {
+    if matches!(kind, "bad-form" | "cross-tenant") {
+        return "{not multipart".into();
+    }
+    if kind == "no-file" {
+        return "--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"ics\"\r\n\r\nnot a file\r\n--gofree-idlogin4--\r\n".into();
+    }
+    let mut body = String::new();
+    for (name, data) in [("ics", UPLOAD_ICS), ("vcf", UPLOAD_VCF)] {
+        if (kind == "vcf-only" && name == "ics")
+            || (matches!(kind, "empty-file" | "ics-only" | "oversize") && name == "vcf")
+        {
+            continue;
+        }
+        let data = if kind == "empty-file" {
+            String::new()
+        } else if kind == "oversize" {
+            "x".repeat((64 << 20) + 1)
+        } else {
+            data.to_owned()
+        };
         body.push_str(&format!("--gofree-idlogin4\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n{data}\r\n"));
     }
-    body.push_str("--gofree-idlogin4--\r\n");body
+    body.push_str("--gofree-idlogin4--\r\n");
+    body
 }
 #[derive(Default)]
 struct UploadStore {
-    attempts:Vec<Value>,
-    objects:std::collections::BTreeMap<String,Value>,
-    errors:Vec<String>,
+    attempts: Vec<Value>,
+    objects: std::collections::BTreeMap<String, Value>,
+    errors: Vec<String>,
 }
 impl UploadStore {
-    fn snapshot(&self)->Result<Value,BoxError> {
-        if !self.errors.is_empty() {return Err(self.errors.join("; ").into());}
+    fn snapshot(&self) -> Result<Value, BoxError> {
+        if !self.errors.is_empty() {
+            return Err(self.errors.join("; ").into());
+        }
         Ok(json!({"attempts":self.attempts,"objects":self.objects}))
     }
 }
 
-async fn settle_job(c:&tokio_postgres::Client,job:i64,user:i64,runner:Option<&setjoin_gateway::migration::Runner>,accept_paused:bool)->Result<(),BoxError> {
-    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(30);
+async fn settle_job(
+    c: &tokio_postgres::Client,
+    job: i64,
+    user: i64,
+    runner: Option<&setjoin_gateway::migration::Runner>,
+    accept_paused: bool,
+) -> Result<(), BoxError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let phase:String=c.query_one("SELECT status FROM migration_jobs WHERE id=$1 AND user_id=$2",&[&job,&user]).await?.get(0);
-        if (matches!(phase.as_str(),"completed"|"failed"|"cancelled") || (accept_paused && phase=="paused")) && runner.is_none_or(|r|!r.orchestrator.is_running(job)) {return Ok(());}
-        if std::time::Instant::now()>=deadline {return Err(format!("migration {job} failed to settle: {phase}").into());}
+        let phase: String = c
+            .query_one(
+                "SELECT status FROM migration_jobs WHERE id=$1 AND user_id=$2",
+                &[&job, &user],
+            )
+            .await?
+            .get(0);
+        if (matches!(phase.as_str(), "completed" | "failed" | "cancelled")
+            || (accept_paused && phase == "paused"))
+            && runner.is_none_or(|r| !r.orchestrator.is_running(job))
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!("migration {job} failed to settle: {phase}").into());
+        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
@@ -314,15 +587,25 @@ async fn settle_job(c:&tokio_postgres::Client,job:i64,user:i64,runner:Option<&se
 pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     let _serial = SERIAL.lock().await;
     let mutant = kind.ends_with("status-mutant");
-    let native_auth_denial=kind=="revoked-no-mailbox";
-    if native_auth_denial && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {return Err("native admission invariant is not a Go recording case".into());}
-    let commit_cut=match kind {
-        "commit-before"=>Some(common::commit::CommitCut::BeforeCommit),
-        "commit-after"=>Some(common::commit::CommitCut::AfterCommit),
-        _=>None,
+    let native_auth_denial = kind == "revoked-no-mailbox";
+    if native_auth_denial && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
+        return Err("native admission invariant is not a Go recording case".into());
+    }
+    let commit_cut = match kind {
+        "commit-before" => Some(common::commit::CommitCut::BeforeCommit),
+        "commit-after" => Some(common::commit::CommitCut::AfterCommit),
+        _ => None,
     };
-    if commit_cut.is_some() && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {return Err("commit cuts run natively, never record a fault as Go".into());}
-    let label = if mutant { kind.strip_suffix("-status-mutant").filter(|k|!k.is_empty()).unwrap_or("success") } else { kind };
+    if commit_cut.is_some() && std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() {
+        return Err("commit cuts run natively, never record a fault as Go".into());
+    }
+    let label = if mutant {
+        kind.strip_suffix("-status-mutant")
+            .filter(|k| !k.is_empty())
+            .unwrap_or("success")
+    } else {
+        kind
+    };
     // `tls-<case>` (#547): the test-imap case recorded with tls_mode "tls", which the route still
     // accepts. It behaves as <case> everywhere but the sent mode and the golden's name.
     let file_label = label;
@@ -333,19 +616,99 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
     };
     let c = db.connect().await?;
     let prior_receipts=c.query("SELECT operation_id::text FROM rust_operation_receipts WHERE family='F21' AND command LIKE 'self-service.%'",&[]).await?.iter().map(|r|r.get::<_,String>(0)).collect::<Vec<_>>();
-    let privilege_fault=matches!(action,"app-create"|"app-revoke"|"hook-create"|"hook-list"|"hook-delete"|"cert-list"|"cert-upload"|"cert-delete"|"cert-default"|"recipient-list"|"recipient-upload"|"recipient-delete"|"migration-status"|"migration-delete"|"migration-start"|"migration-resume"|"migration-cancel"|"migration-pause"|"migration-upload") && kind=="db-error" || (action=="hook-create" && kind=="count-error") || (action=="cert-delete" && kind=="promote-error") || (action=="cert-default" && kind=="update-error");
-    let fault_privilege=match action {"hook-create" if kind=="count-error"=>"SELECT","app-revoke"=>"UPDATE","hook-list"|"cert-list"|"recipient-list"|"migration-status"|"migration-resume"|"migration-cancel"|"migration-pause"|"migration-upload"=>"SELECT","hook-delete"|"recipient-delete"|"migration-delete"=>"DELETE","cert-default"=>if kind=="update-error" {"UPDATE"}else{"SELECT"},"cert-delete"=>if kind=="promote-error" {"UPDATE"}else{"DELETE"},_=>"INSERT"};
-    let fault_table=if action.starts_with("migration-") {"migration_jobs"}else if action.starts_with("recipient-") {"recipient_smime_certs"}else if action.starts_with("hook-") {"webhook_subscriptions"}else if action.starts_with("cert-") {"user_smime_certs"}else{"app_passwords"};
+    let privilege_fault = matches!(
+        action,
+        "app-create"
+            | "app-revoke"
+            | "hook-create"
+            | "hook-list"
+            | "hook-delete"
+            | "cert-list"
+            | "cert-upload"
+            | "cert-delete"
+            | "cert-default"
+            | "recipient-list"
+            | "recipient-upload"
+            | "recipient-delete"
+            | "migration-status"
+            | "migration-delete"
+            | "migration-start"
+            | "migration-resume"
+            | "migration-cancel"
+            | "migration-pause"
+            | "migration-upload"
+    ) && kind == "db-error"
+        || (action == "hook-create" && kind == "count-error")
+        || (action == "cert-delete" && kind == "promote-error")
+        || (action == "cert-default" && kind == "update-error");
+    let fault_privilege = match action {
+        "hook-create" if kind == "count-error" => "SELECT",
+        "app-revoke" => "UPDATE",
+        "hook-list" | "cert-list" | "recipient-list" | "migration-status" | "migration-resume"
+        | "migration-cancel" | "migration-pause" | "migration-upload" => "SELECT",
+        "hook-delete" | "recipient-delete" | "migration-delete" => "DELETE",
+        "cert-default" => {
+            if kind == "update-error" {
+                "UPDATE"
+            } else {
+                "SELECT"
+            }
+        }
+        "cert-delete" => {
+            if kind == "promote-error" {
+                "UPDATE"
+            } else {
+                "DELETE"
+            }
+        }
+        _ => "INSERT",
+    };
+    let fault_table = if action.starts_with("migration-") {
+        "migration_jobs"
+    } else if action.starts_with("recipient-") {
+        "recipient_smime_certs"
+    } else if action.starts_with("hook-") {
+        "webhook_subscriptions"
+    } else if action.starts_with("cert-") {
+        "user_smime_certs"
+    } else {
+        "app_passwords"
+    };
     if privilege_fault {
-        let granted:bool=c.query_one("SELECT has_table_privilege('setjoin_app',$1,$2)",&[&fault_table,&fault_privilege]).await?.get(0);
-        if !granted || db.app.is_none() { return Err("privilege fault needs the configured app role with its original INSERT grant".into()); }
+        let granted: bool = c
+            .query_one(
+                "SELECT has_table_privilege('setjoin_app',$1,$2)",
+                &[&fault_table, &fault_privilege],
+            )
+            .await?
+            .get(0);
+        if !granted || db.app.is_none() {
+            return Err(
+                "privilege fault needs the configured app role with its original INSERT grant"
+                    .into(),
+            );
+        }
     }
     let a = fixture::account(&c, "idlogin4-a").await?;
     let b = fixture::account(&c, "idlogin4-b").await?;
-    let mut policy_ids=Vec::<i64>::new();
-    let toggle_fault=(action=="dlp" && kind=="toggle-off") || (action=="tips" && kind=="feature-off");
-    let toggle_key=if action=="tips" {"feature.external_sender_warn"}else{"feature.dlp"};
-    let toggle_original=if toggle_fault {c.query_opt("SELECT enabled FROM feature_toggles WHERE key=$1",&[&toggle_key]).await?.map(|r|r.get::<_,bool>(0))}else{None};
+    let mut policy_ids = Vec::<i64>::new();
+    let toggle_fault =
+        (action == "dlp" && kind == "toggle-off") || (action == "tips" && kind == "feature-off");
+    let toggle_key = if action == "tips" {
+        "feature.external_sender_warn"
+    } else {
+        "feature.dlp"
+    };
+    let toggle_original = if toggle_fault {
+        c.query_opt(
+            "SELECT enabled FROM feature_toggles WHERE key=$1",
+            &[&toggle_key],
+        )
+        .await?
+        .map(|r| r.get::<_, bool>(0))
+    } else {
+        None
+    };
     let result=async {
         let mut ids=vec![];
         let mut masks=Vec::<(String,String)>::new();
@@ -1208,13 +1571,27 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         Ok::<_,BoxError>(())
     }.await;
     if toggle_fault {
-        if let Some(enabled)=toggle_original {c.execute("UPDATE feature_toggles SET enabled=$1 WHERE key=$2",&[&enabled,&toggle_key]).await?;}
-        else {c.execute("DELETE FROM feature_toggles WHERE key=$1",&[&toggle_key]).await?;}
+        if let Some(enabled) = toggle_original {
+            c.execute(
+                "UPDATE feature_toggles SET enabled=$1 WHERE key=$2",
+                &[&enabled, &toggle_key],
+            )
+            .await?;
+        } else {
+            c.execute("DELETE FROM feature_toggles WHERE key=$1", &[&toggle_key])
+                .await?;
+        }
     }
-    c.execute("DELETE FROM dlp_policies WHERE id=ANY($1)",&[&policy_ids]).await?;
-    if privilege_fault { c.batch_execute(&format!("GRANT {fault_privilege} ON {fault_table} TO setjoin_app")).await?; }
+    c.execute("DELETE FROM dlp_policies WHERE id=ANY($1)", &[&policy_ids])
+        .await?;
+    if privilege_fault {
+        c.batch_execute(&format!(
+            "GRANT {fault_privilege} ON {fault_table} TO setjoin_app"
+        ))
+        .await?;
+    }
     c.execute("DELETE FROM rust_operation_receipts WHERE family='F21' AND command LIKE 'self-service.%' AND operation_id::text<>ALL($1::text[])",&[&prior_receipts]).await?;
-    if action=="receipt" {
+    if action == "receipt" {
         c.execute("DELETE FROM outbound_queue o WHERE EXISTS(SELECT 1 FROM messages m WHERE m.mailbox_id=ANY($1) AND o.message_id LIKE '<mdn-'||m.id::text||'-%@mailserver>')",&[&vec![a.mailbox,b.mailbox]]).await?;
         c.execute("DELETE FROM read_receipts r USING messages m WHERE m.id=r.message_id AND m.received_at=r.received_at AND m.mailbox_id=ANY($1)",&[&vec![a.mailbox,b.mailbox]]).await?;
     }
@@ -1223,17 +1600,41 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         &[&vec![a.user, b.user]],
     )
     .await?;
-    if action=="org" && matches!(label,"managers"|"reports") {
-        c.execute("UPDATE users SET manager_id=NULL WHERE id=ANY($1)",&[&vec![a.user,b.user]]).await?;
-        c.execute("UPDATE users SET domain_id=$1 WHERE id=$2",&[&b.domain,&b.user]).await?;
-        c.execute("UPDATE mailboxes SET domain_id=$1 WHERE id=$2 AND user_id=$3",&[&b.domain,&b.mailbox,&b.user]).await?;
+    if action == "org" && matches!(label, "managers" | "reports") {
+        c.execute(
+            "UPDATE users SET manager_id=NULL WHERE id=ANY($1)",
+            &[&vec![a.user, b.user]],
+        )
+        .await?;
+        c.execute(
+            "UPDATE users SET domain_id=$1 WHERE id=$2",
+            &[&b.domain, &b.user],
+        )
+        .await?;
+        c.execute(
+            "UPDATE mailboxes SET domain_id=$1 WHERE id=$2 AND user_id=$3",
+            &[&b.domain, &b.mailbox, &b.user],
+        )
+        .await?;
     }
     if action.starts_with("cert-") || action.starts_with("recipient-") {
-        c.execute("DELETE FROM user_smime_certs WHERE user_id=ANY($1)",&[&vec![a.user,b.user]]).await?;
-        c.execute("DELETE FROM recipient_smime_certs WHERE owner_user_id=ANY($1)",&[&vec![a.user,b.user]]).await?;
+        c.execute(
+            "DELETE FROM user_smime_certs WHERE user_id=ANY($1)",
+            &[&vec![a.user, b.user]],
+        )
+        .await?;
+        c.execute(
+            "DELETE FROM recipient_smime_certs WHERE owner_user_id=ANY($1)",
+            &[&vec![a.user, b.user]],
+        )
+        .await?;
     }
     if action.starts_with("hook-") {
-        c.execute("DELETE FROM webhook_subscriptions WHERE user_id=ANY($1)",&[&vec![a.user,b.user]]).await?;
+        c.execute(
+            "DELETE FROM webhook_subscriptions WHERE user_id=ANY($1)",
+            &[&vec![a.user, b.user]],
+        )
+        .await?;
     }
     fixture::remove(&c, &a).await?;
     fixture::remove(&c, &b).await?;

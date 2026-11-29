@@ -51,7 +51,7 @@ async fn test(args: &[String]) -> Result<(), String> {
     let mut db = database(false).await?;
     let (user, devices, unreadable) = db.resolve_push_devices(email, &encryption).await?;
     if unreadable > 0 {
-        eprintln!("{} ERROR push: push_devices rows could not be decrypted; tokens skipped user_id={user} skipped_rows={unreadable} consequence=\"those devices will not receive this dispatch; check app.encryption_key at the connection pooler\"",chrono::Local::now().format("%Y/%m/%d %H:%M:%S"));
+        eprintln!("{} ERROR push: push_devices rows could not be decrypted; tokens skipped user_id={user} skipped_rows={unreadable} consequence=\"those devices will not receive this dispatch; check app.encryption_key at the connection pooler\"",jiff::Zoned::now().strftime("%Y/%m/%d %H:%M:%S"));
     }
     if devices.is_empty() {
         return Err(format!("user {email:?} has no registered push devices"));

@@ -1,8 +1,8 @@
 //! Domain-agnostic search contracts, typed document keys, query normalization,
 //! HMAC-bound opaque cursors, and object-safe `SearchEngine` / `SearchIndexer` traits.
 
-use chrono::{DateTime, TimeZone, Utc};
 use hmac::{Hmac, Mac};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -119,7 +119,7 @@ pub enum DocumentKey {
     Mail {
         mailbox_id: i64,
         id: i64,
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
     },
     Chat {
         channel_id: i64,
@@ -132,7 +132,7 @@ pub enum DocumentKey {
     MailAttachment {
         mailbox_id: i64,
         id: i64,
-        received_at: DateTime<Utc>,
+        received_at: Timestamp,
         sub_id: i64,
     },
     DriveFile {
@@ -176,7 +176,7 @@ impl DocumentKey {
                 mailbox_id,
                 id,
                 received_at,
-            } => format!("mail:{mailbox_id}:{id}:{}", received_at.timestamp_micros()),
+            } => format!("mail:{mailbox_id}:{id}:{}", received_at.as_microsecond()),
             Self::Chat { channel_id, id } => format!("chat:{channel_id}:{id}"),
             Self::Drive { space_id, id } => format!("drive:{space_id}:{id}"),
             Self::MailAttachment {
@@ -186,7 +186,7 @@ impl DocumentKey {
                 sub_id,
             } => format!(
                 "mail_attachment:{mailbox_id}:{id}:{}:{sub_id}",
-                received_at.timestamp_micros()
+                received_at.as_microsecond()
             ),
             Self::DriveFile {
                 space_id,
@@ -209,7 +209,7 @@ impl DocumentKey {
                 if parts.next().is_some() {
                     return None;
                 }
-                let received_at = Utc.timestamp_micros(micros).single()?;
+                let received_at = Timestamp::from_microsecond(micros).ok()?;
                 Some(Self::Mail {
                     mailbox_id,
                     id,
@@ -240,7 +240,7 @@ impl DocumentKey {
                 if parts.next().is_some() {
                     return None;
                 }
-                let received_at = Utc.timestamp_micros(micros).single()?;
+                let received_at = Timestamp::from_microsecond(micros).ok()?;
                 Some(Self::MailAttachment {
                     mailbox_id,
                     id,

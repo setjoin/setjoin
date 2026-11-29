@@ -836,15 +836,20 @@ async fn begin_transport(
         session["allowed_credentials"][0] = json!("<decoy-id>");
         *raw = raw.replace(id, "<decoy-id>");
     }
-    let expires_str = session["expires"].as_str().ok_or("missing session expires")?;
-    let expires_dt = chrono::DateTime::parse_from_rfc3339(expires_str)
+    let expires_str = session["expires"]
+        .as_str()
+        .ok_or("missing session expires")?;
+    let expires_dt = expires_str
+        .parse::<jiff::Timestamp>()
         .map_err(|_| "session expires is not RFC3339")?;
     let now_ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
-    let delta = expires_dt.timestamp() - now_ts;
+    let delta = expires_dt.as_second() - now_ts;
     if !(280..=320).contains(&delta) {
-        return Err(format!("login session expires delta out of range: {delta}s ({expires_str})").into());
+        return Err(
+            format!("login session expires delta out of range: {delta}s ({expires_str})").into(),
+        );
     }
     session["expires"] = json!("<expires+300s>");
     session["challenge"] = json!("<challenge>");

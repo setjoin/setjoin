@@ -1011,7 +1011,7 @@ async fn normalize_audit(
             let time = row["occurredAt"]
                 .as_str()
                 .ok_or("audit timestamp missing")?;
-            chrono::DateTime::parse_from_rfc3339(time)?;
+            time.parse::<jiff::Timestamp>()?;
             row["occurredAt"] = "<time>".into();
             if row["userId"] != user || row["targetId"] != channel {
                 return Err("audit provenance mismatch".into());
@@ -1038,7 +1038,7 @@ fn normalize_csv(body: &mut Value, channel: i64, user: i64) -> Result<(), BoxErr
         .collect::<Vec<_>>();
     let meta = lines.first_mut().ok_or("CSV metadata missing")?;
     if let Some((prefix, time)) = meta.rsplit_once("verifiedAt=") {
-        chrono::DateTime::parse_from_rfc3339(time)?;
+        time.parse::<jiff::Timestamp>()?;
         *meta = format!("{prefix}verifiedAt=<time>");
     }
     for line in lines.iter_mut().skip(2).filter(|l| !l.is_empty()) {
@@ -1046,7 +1046,7 @@ fn normalize_csv(body: &mut Value, channel: i64, user: i64) -> Result<(), BoxErr
         if fields.len() != 8 {
             return Err("invalid CSV row".into());
         }
-        chrono::DateTime::parse_from_rfc3339(&fields[1])?;
+        fields[1].parse::<jiff::Timestamp>()?;
         if fields[2] != user.to_string() || fields[6] != channel.to_string() {
             return Err("CSV provenance mismatch".into());
         }
@@ -1092,11 +1092,10 @@ async fn normalize_verify(
         return Err("verification returned another channel".into());
     }
     body["channelId"] = "<channel>".into();
-    chrono::DateTime::parse_from_rfc3339(
-        body["verifiedAt"]
-            .as_str()
-            .ok_or("verification timestamp missing")?,
-    )?;
+    body["verifiedAt"]
+        .as_str()
+        .ok_or("verification timestamp missing")?
+        .parse::<jiff::Timestamp>()?;
     body["verifiedAt"] = "<time>".into();
     if body.get("liveHead").is_some() {
         let row=owner.query_one("SELECT id,after_state->>'_checksum' FROM chat_audit_log WHERE channel_id=$1 ORDER BY id DESC LIMIT 1",&[&channel]).await?;

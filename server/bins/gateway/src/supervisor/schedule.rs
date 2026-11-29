@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Timelike, Utc};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_pg::Type;
 use setjoin_workqueue::{
     ScheduleCredential, ScheduleOutcome, ScheduleRow, ScheduleSpec, ScheduleStore,
@@ -149,7 +149,7 @@ pub fn wave2_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
 
 /// Parse a schedule spec (`@every <N>s|m|h` or 5-field UTC cron `m h dom mon dow`)
 /// and compute the next strictly-future UTC instant after `now_utc`.
-pub fn next_due_utc(spec: &str, now_utc: DateTime<Utc>) -> Result<DateTime<Utc>, String> {
+pub fn next_due_utc(spec: &str, now_utc: Timestamp) -> Result<Timestamp, String> {
     let trimmed = spec.trim();
     if let Some(rest) = trimmed.strip_prefix("@every ") {
         let rest = rest.trim();
@@ -175,7 +175,7 @@ pub fn next_due_utc(spec: &str, now_utc: DateTime<Utc>) -> Result<DateTime<Utc>,
         if secs <= 0 {
             return Err(format!("@every duration must be positive in {spec:?}"));
         }
-        return Ok(now_utc + ChronoDuration::seconds(secs));
+        return Ok(now_utc + SignedDuration::from_secs(secs));
     }
 
     let parts: Vec<&str> = trimmed.split_whitespace().collect();
@@ -203,19 +203,27 @@ pub fn next_due_utc(spec: &str, now_utc: DateTime<Utc>) -> Result<DateTime<Utc>,
     ];
 
     // Advance to the next whole minute strictly after `now_utc`.
-    let base = now_utc
-        .with_second(0)
-        .and_then(|t| t.with_nanosecond(0))
+    let z = now_utc.to_zoned(jiff::tz::TimeZone::UTC);
+    let base_dt = z
+        .datetime()
+        .with()
+        .second(0)
+        .subsec_nanosecond(0)
+        .build()
+        .unwrap_or_else(|_| z.datetime());
+    let base = jiff::tz::Offset::UTC
+        .to_timestamp(base_dt)
         .unwrap_or(now_utc);
-    let mut candidate = base + ChronoDuration::minutes(1);
+    let mut candidate = base + SignedDuration::from_secs(60);
     // Bounded search (up to 366 days of minutes = 527,040 steps).
     for _ in 0..(366 * 24 * 60) {
+        let dt = candidate.to_zoned(jiff::tz::TimeZone::UTC);
         let values = [
-            candidate.minute(),
-            candidate.hour(),
-            candidate.day(),
-            candidate.month(),
-            candidate.weekday().num_days_from_sunday(),
+            u32::from(dt.minute() as u8),
+            u32::from(dt.hour() as u8),
+            u32::from(dt.day() as u8),
+            u32::from(dt.month() as u8),
+            u32::from(dt.weekday().to_sunday_zero_offset() as u8),
         ];
         if fields
             .iter()
@@ -224,7 +232,7 @@ pub fn next_due_utc(spec: &str, now_utc: DateTime<Utc>) -> Result<DateTime<Utc>,
         {
             return Ok(candidate);
         }
-        candidate += ChronoDuration::minutes(1);
+        candidate += SignedDuration::from_secs(60);
     }
     Err(format!(
         "cron spec {spec:?} has no matching slot within 366 days"
@@ -758,12 +766,12 @@ async fn run_worker_sql_atomic(
         return Err(err.message);
     }
 
-    let now_utc = DateTime::parse_from_rfc3339(&db_now_str)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now());
+    let now_utc = db_now_str
+        .parse::<Timestamp>()
+        .unwrap_or_else(|_| Timestamp::now());
     let next_due = next_due_utc(&row.schedule_spec, now_utc)
-        .unwrap_or_else(|_| now_utc + ChronoDuration::seconds(60))
-        .to_rfc3339();
+        .unwrap_or_else(|_| now_utc + SignedDuration::from_secs(60))
+        .to_string();
     let duration_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
 
     let completed = match ScheduleStore::complete_tx(
@@ -799,37 +807,41 @@ async fn compute_next_due_rfc3339(store: &ScheduleStore, spec: &str) -> String {
         .db_now_utc()
         .await
         .ok()
-        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(Utc::now);
+        .and_then(|s| s.parse::<Timestamp>().ok())
+        .unwrap_or_else(Timestamp::now);
     next_due_utc(spec, now_utc)
-        .unwrap_or_else(|_| now_utc + ChronoDuration::seconds(60))
-        .to_rfc3339()
+        .unwrap_or_else(|_| now_utc + SignedDuration::from_secs(60))
+        .to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+
+    fn utc(y: i16, m: i8, d: i8, h: i8, min: i8, s: i8) -> Timestamp {
+        jiff::tz::Offset::UTC
+            .to_timestamp(jiff::civil::date(y, m, d).at(h, min, s, 0))
+            .unwrap()
+    }
 
     #[test]
     fn parses_every_and_cron_specs_from_catalog() {
-        let now = Utc.with_ymd_and_hms(2026, 10, 25, 2, 0, 0).unwrap();
+        let now = utc(2026, 10, 25, 2, 0, 0);
         assert_eq!(
             next_due_utc("@every 2s", now).unwrap(),
-            Utc.with_ymd_and_hms(2026, 10, 25, 2, 0, 2).unwrap()
+            utc(2026, 10, 25, 2, 0, 2)
         );
         assert_eq!(
             next_due_utc("@every 5m", now).unwrap(),
-            Utc.with_ymd_and_hms(2026, 10, 25, 2, 5, 0).unwrap()
+            utc(2026, 10, 25, 2, 5, 0)
         );
         assert_eq!(
             next_due_utc("5 2 * * *", now).unwrap(),
-            Utc.with_ymd_and_hms(2026, 10, 25, 2, 5, 0).unwrap()
+            utc(2026, 10, 25, 2, 5, 0)
         );
         assert_eq!(
             next_due_utc("0 0 25 * *", now).unwrap(),
-            Utc.with_ymd_and_hms(2026, 11, 25, 0, 0, 0).unwrap()
+            utc(2026, 11, 25, 0, 0, 0)
         );
         let tasks = catalog_tasks("UTC");
         assert_eq!(

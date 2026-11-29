@@ -1,7 +1,7 @@
 //! Database-row iCalendar projection (RFC 5545), including organizer/attendees,
 //! VTODO task fields, timezone local-time conversion, full DST VTIMEZONE blocks,
 //! and VFREEBUSY serialization (#302).
-use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default)]
@@ -42,18 +42,25 @@ fn fold(mut line: &str) -> String {
 }
 
 fn formatted(value: &str, layout: &str) -> String {
-    DateTime::parse_from_rfc3339(value)
-        .map(|t| t.with_timezone(&Utc).format(layout).to_string())
+    value
+        .parse::<Timestamp>()
+        .map(|t| {
+            t.to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime(layout)
+                .to_string()
+        })
         .unwrap_or_else(|_| "00010101T000000Z".into())
 }
 
 fn formatted_in_zone(value: &str, tz: &str, layout: &str) -> String {
-    DateTime::parse_from_rfc3339(value)
+    value
+        .parse::<Timestamp>()
         .ok()
         .and_then(|t| {
-            let offset = zone_offset(tz, t.timestamp())?;
-            FixedOffset::east_opt(offset)
-                .map(|off| t.with_timezone(&off).format(layout).to_string())
+            let offset = zone_offset(tz, t.as_second())?;
+            jiff::tz::Offset::from_seconds(offset)
+                .ok()
+                .map(|off| t.to_zoned(off.to_time_zone()).strftime(layout).to_string())
         })
         .unwrap_or_else(|| formatted(value, layout))
 }
@@ -78,7 +85,7 @@ fn valid_tzid(name: &str) -> bool {
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"/_-+.".contains(&c))
-        && zone_offset(name, Utc::now().timestamp()).is_some()
+        && zone_offset(name, Timestamp::now().as_second()).is_some()
 }
 
 fn format_offset(seconds: i32) -> String {
@@ -101,26 +108,24 @@ fn weekday_ical(wd: u8) -> &'static str {
 
 /// Compute the RFC 5545 `DTSTART` and `RRULE` for a POSIX `MonthWeekDay` rule.
 fn mwd_dtstart_and_rrule(mwd: tz::timezone::MonthWeekDay, secs: i32) -> Option<(String, String)> {
-    let month = u32::from(mwd.month());
+    let month = i8::try_from(mwd.month()).ok()?;
     let week = mwd.week();
     let wd = mwd.week_day(); // 0=Sun..6=Sat
                              // Reference year 1970; find the matching weekday in `month`.
-    let first = NaiveDate::from_ymd_opt(1970, month, 1)?;
-    let first_wd = first.weekday().num_days_from_sunday() as u8;
+    let first = jiff::civil::Date::new(1970, month, 1).ok()?;
+    let first_wd = first.weekday().to_sunday_zero_offset() as u8;
     let delta = (wd + 7 - first_wd) % 7;
     let mut day = 1 + i32::from(delta) + i32::from(week.saturating_sub(1)) * 7;
-    let days_in_month = if month == 12 {
-        31
-    } else {
-        NaiveDate::from_ymd_opt(1970, month + 1, 1)?
-            .pred_opt()?
-            .day() as i32
-    };
+    let days_in_month = i32::from(first.days_in_month());
     while day > days_in_month {
         day -= 7;
     }
-    let base_dt = NaiveDate::from_ymd_opt(1970, month, day as u32)?.and_hms_opt(0, 0, 0)?;
-    let dt = base_dt + chrono::Duration::seconds(i64::from(secs));
+    let base_dt = jiff::civil::Date::new(1970, month, i8::try_from(day).ok()?)
+        .ok()?
+        .at(0, 0, 0, 0);
+    let dt = base_dt
+        .checked_add(jiff::SignedDuration::from_secs(i64::from(secs)))
+        .ok()?;
     let byday_pos = if week >= 5 {
         "-1".to_owned()
     } else {
@@ -130,7 +135,7 @@ fn mwd_dtstart_and_rrule(mwd: tz::timezone::MonthWeekDay, secs: i32) -> Option<(
         "FREQ=YEARLY;BYMONTH={month};BYDAY={byday_pos}{}",
         weekday_ical(wd)
     );
-    Some((dt.format("%Y%m%dT%H%M%S").to_string(), rrule))
+    Some((dt.strftime("%Y%m%dT%H%M%S").to_string(), rrule))
 }
 
 fn push_tz_sub(
@@ -211,7 +216,7 @@ pub(super) fn timezone(name: &str) -> Option<String> {
             // for zones with DST transitions but no POSIX MonthWeekDay rule.
             let transitions = tz_ref.transitions();
             let types = tz_ref.local_time_types();
-            let now = Utc::now().timestamp();
+            let now = Timestamp::now().as_second();
             let window_start = now - 366 * 86400;
             let window_end = now + 366 * 86400;
             let mut latest_std: Option<(i64, i32, i32, &str)> = None;
@@ -244,9 +249,13 @@ pub(super) fn timezone(name: &str) -> Option<String> {
             {
                 let fmt_local = |ts: i64, from_off: i32| -> String {
                     let local = ts + i64::from(from_off);
-                    DateTime::from_timestamp(local, 0)
-                        .map(|t: DateTime<Utc>| t.format("%Y%m%dT%H%M%S").to_string())
-                        .unwrap_or_else(|| "19700101T000000".into())
+                    Timestamp::from_second(local)
+                        .map(|t| {
+                            t.to_zoned(jiff::tz::TimeZone::UTC)
+                                .strftime("%Y%m%dT%H%M%S")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|_| "19700101T000000".into())
                 };
                 let mut out = format!("BEGIN:VTIMEZONE\r\nTZID:{name}\r\n");
                 push_tz_sub(
@@ -406,7 +415,9 @@ fn component(
     let sequence = event["sequence"].as_i64().unwrap_or(0);
     out.push_str(&format!(
         "BEGIN:{kind}\r\nDTSTAMP:{}\r\nSEQUENCE:{sequence}\r\n",
-        Utc::now().format("%Y%m%dT%H%M%SZ")
+        Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ")
     ));
     for (property, key) in [
         ("UID", "uid"),
@@ -491,12 +502,16 @@ fn component(
         }
         if let Some((instant, day, tz)) = recurrence {
             if day {
-                let value = DateTime::parse_from_rfc3339(instant)
+                let value = instant
+                    .parse::<Timestamp>()
                     .ok()
                     .and_then(|t| {
-                        let offset = zone_offset(tz, t.timestamp()).unwrap_or(0);
-                        FixedOffset::east_opt(offset)
-                            .map(|offset| t.with_timezone(&offset).format("%Y%m%d").to_string())
+                        let offset = zone_offset(tz, t.as_second()).unwrap_or(0);
+                        jiff::tz::Offset::from_seconds(offset).ok().map(|off| {
+                            t.to_zoned(off.to_time_zone())
+                                .strftime("%Y%m%d")
+                                .to_string()
+                        })
                     })
                     .unwrap_or_default();
                 out.push_str(&format!("RECURRENCE-ID;VALUE=DATE:{value}\r\n"));
@@ -571,7 +586,9 @@ pub(super) fn vfreebusy(intervals: &[Value]) -> String {
     );
     out.push_str(&format!(
         "DTSTAMP:{}\r\n",
-        Utc::now().format("%Y%m%dT%H%M%SZ")
+        Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ")
     ));
     for iv in intervals {
         let status = iv["status"].as_str().unwrap_or("");
@@ -582,14 +599,13 @@ pub(super) fn vfreebusy(intervals: &[Value]) -> String {
         };
         let start = iv["start"].as_str().unwrap_or("");
         let end = iv["end"].as_str().unwrap_or("");
-        if let (Ok(s), Ok(e)) = (
-            DateTime::parse_from_rfc3339(start),
-            DateTime::parse_from_rfc3339(end),
-        ) {
+        if let (Ok(s), Ok(e)) = (start.parse::<Timestamp>(), end.parse::<Timestamp>()) {
             out.push_str(&format!(
                 "FREEBUSY;FBTYPE={fb_type}:{}/{}\r\n",
-                s.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ"),
-                e.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ")
+                s.to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y%m%dT%H%M%SZ"),
+                e.to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y%m%dT%H%M%SZ")
             ));
         }
     }

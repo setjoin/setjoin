@@ -336,7 +336,10 @@ async fn s3(state: Peers) -> SocketAddr {
                     .unwrap_or_default();
                 let mut items = String::new();
                 for (k, (data, at)) in st.objects.iter().filter(|(k, _)| k.starts_with(&prefix)) {
-                    let when = chrono::DateTime::from_timestamp(*at, 0).unwrap().format("%Y-%m-%dT%H:%M:%S.000Z");
+                    let when = jiff::Timestamp::from_second(*at)
+                        .unwrap()
+                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .strftime("%Y-%m-%dT%H:%M:%S.000Z");
                     items.push_str(&format!("<Contents><Key>{k}</Key><LastModified>{when}</LastModified><ETag>\"e\"</ETag><Size>{}</Size><StorageClass>STANDARD</StorageClass></Contents>", data.len()));
                 }
                 return xml(200, format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>{BUCKET}</Name><Prefix>{prefix}</Prefix><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"));
@@ -354,7 +357,11 @@ async fn s3(state: Peers) -> SocketAddr {
                             slice = data[a..=b].to_vec();
                             status = 206;
                         }
-                        let when = chrono::DateTime::from_timestamp(*at, 0).unwrap().to_rfc2822().replace("+0000", "GMT");
+                        let when = jiff::Timestamp::from_second(*at)
+                            .unwrap()
+                            .to_zoned(jiff::tz::TimeZone::UTC)
+                            .strftime("%a, %d %b %Y %H:%M:%S GMT")
+                            .to_string();
                         let b = Response::builder()
                             .status(status)
                             .header("content-length", slice.len().to_string())

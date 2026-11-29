@@ -372,7 +372,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), Failure> {
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
-    rt.block_on(async{let archive=format!("db-dump-{}.dump",chrono::Utc::now().format("%Y%m%dT%H%M%SZ"));for name in ["db-dump.dump",&archive]{let sidecar=setjoin_backup::seal_dump(&tmp.path,name,&cfg.key)?;cfg.store.put_file(name,&tmp.path).await?;cfg.store.put(&format!("{name}.hmac"),sidecar).await?;}println!("Backup uploaded: s3://{}/db-dump.dump (+db-dump.dump.hmac)\nArchival copy:   s3://{}/{} (+{}.hmac)",cfg.bucket,cfg.bucket,archive,archive);Ok::<_,Failure>(())})
+    rt.block_on(async{let archive=format!("db-dump-{}.dump",jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%Y%m%dT%H%M%SZ"));for name in ["db-dump.dump",&archive]{let sidecar=setjoin_backup::seal_dump(&tmp.path,name,&cfg.key)?;cfg.store.put_file(name,&tmp.path).await?;cfg.store.put(&format!("{name}.hmac"),sidecar).await?;}println!("Backup uploaded: s3://{}/db-dump.dump (+db-dump.dump.hmac)\nArchival copy:   s3://{}/{} (+{}.hmac)",cfg.bucket,cfg.bucket,archive,archive);Ok::<_,Failure>(())})
 }
 
 #[derive(serde::Serialize)]

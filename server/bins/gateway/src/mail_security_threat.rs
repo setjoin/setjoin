@@ -136,7 +136,9 @@ pub(crate) async fn handle(
                     "content-type",
                     hyper::header::HeaderValue::from_static("text/csv"),
                 );
-                let day = chrono::Local::now().format("%Y%m%d");
+                let day = jiff::Timestamp::now()
+                    .to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%Y%m%d");
                 headers.insert(
                     "content-disposition",
                     format!("attachment; filename=threat-{name}-{day}.csv")

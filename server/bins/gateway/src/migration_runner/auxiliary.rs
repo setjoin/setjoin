@@ -317,14 +317,20 @@ impl Inner {
             obj["exdate"] = json!(event
                 .exdates
                 .iter()
-                .filter_map(|n| chrono::DateTime::from_timestamp(*n, 0))
-                .map(|t| t.to_rfc3339())
+                .filter_map(|n| jiff::Timestamp::from_second(*n).ok())
+                .map(|t| t
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+                    .to_string())
                 .collect::<Vec<_>>());
             if let Some(t) = event
                 .recurrence_id
-                .and_then(|n| chrono::DateTime::from_timestamp(n, 0))
+                .and_then(|n| jiff::Timestamp::from_second(n).ok())
             {
-                obj["recurrence_id"] = json!(t.to_rfc3339());
+                obj["recurrence_id"] = json!(t
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%dT%H:%M:%S+00:00")
+                    .to_string());
             }
             if obj["organizer_email"]
                 .as_str()

@@ -14,7 +14,6 @@
 
 use crate::Body;
 use bytes::Bytes;
-use chrono::Utc;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{json, Value};
@@ -120,7 +119,7 @@ pub async fn handle_internal_search_rpc(
         }
     };
 
-    let now_secs = Utc::now().timestamp();
+    let now_secs = jiff::Timestamp::now().as_second();
     if let Err(auth_err) = verify_rpc_request(
         &rt.config().rpc_secret,
         method.as_str(),

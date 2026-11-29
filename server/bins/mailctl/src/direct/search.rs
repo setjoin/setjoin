@@ -11,7 +11,7 @@
 //!   breakdown, and sampled live + hard-deleted key parity (exits 0 on pass, 1 on fail).
 
 use crate::flags::Flags;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use setjoin_pg::operator::OperatorConnection;
 use setjoin_pg::Type;
@@ -231,7 +231,7 @@ async fn execute_rebuild(args: &[String]) -> Result<i32, String> {
     // rename from private staging dir, and CURRENT swap) WITHOUT deleting the previous epoch
     // directory so any live gateway readers finish safely on their open handles.
     let manifest = engine
-        .commit_rebuild_online(staging, Some(Utc::now()))
+        .commit_rebuild_online(staging, Some(Timestamp::now()))
         .map_err(|e| format!("commit online rebuild: {e}"))?;
 
     // 3. Inside ONE settlement transaction AFTER `CURRENT` points to `v{next_epoch}`:
@@ -552,7 +552,7 @@ async fn run_snapshot_rebuild(
 
     // 1. Stream Mail + MailAttachment using keyset pagination on (received_at, id).
     {
-        let mut last_ts: Option<DateTime<Utc>> = None;
+        let mut last_ts: Option<Timestamp> = None;
         let mut last_id: i64 = 0;
         loop {
             let rows = db
@@ -582,7 +582,7 @@ async fn run_snapshot_rebuild(
                     .try_get(0)
                     .map_err(|e| format!("decode mail mailbox_id: {e}"))?;
                 let id: i64 = row.try_get(1).map_err(|e| format!("decode mail id: {e}"))?;
-                let received_at: DateTime<Utc> = row
+                let received_at: Timestamp = row
                     .try_get(2)
                     .map_err(|e| format!("decode mail received_at: {e}"))?;
                 last_ts = Some(received_at);
@@ -707,7 +707,7 @@ async fn run_snapshot_rebuild(
                         } else {
                             vec![filename.clone()]
                         },
-                        sort_i64: received_at.timestamp_micros(),
+                        sort_i64: received_at.as_microsecond(),
                         sort_name: if crypto_sealed {
                             String::new()
                         } else {
@@ -733,7 +733,7 @@ async fn run_snapshot_rebuild(
                     },
                     headers,
                     identifiers,
-                    sort_i64: received_at.timestamp_micros(),
+                    sort_i64: received_at.as_microsecond(),
                     sort_name: subject,
                     crypto_sealed,
                 });
@@ -776,10 +776,10 @@ async fn run_snapshot_rebuild(
                 let mut body: String = row
                     .try_get(2)
                     .map_err(|e| format!("decode chat body: {e}"))?;
-                let deleted_at: Option<DateTime<Utc>> = row
+                let deleted_at: Option<Timestamp> = row
                     .try_get(3)
                     .map_err(|e| format!("decode chat deleted_at: {e}"))?;
-                let created_at: DateTime<Utc> = row
+                let created_at: Timestamp = row
                     .try_get(4)
                     .map_err(|e| format!("decode chat created_at: {e}"))?;
 
@@ -817,7 +817,7 @@ async fn run_snapshot_rebuild(
                         body: Some(rev_parts.join("\n")),
                         headers: Vec::new(),
                         identifiers: vec![format!("chat_rev:{id}")],
-                        sort_i64: created_at.timestamp_micros(),
+                        sort_i64: created_at.as_microsecond(),
                         sort_name: String::new(),
                         crypto_sealed: false,
                     });
@@ -903,7 +903,7 @@ async fn run_snapshot_rebuild(
                     body: if body.is_empty() { None } else { Some(body) },
                     headers,
                     identifiers,
-                    sort_i64: created_at.timestamp_micros(),
+                    sort_i64: created_at.as_microsecond(),
                     sort_name: String::new(),
                     crypto_sealed: false,
                 });
@@ -922,7 +922,7 @@ async fn run_snapshot_rebuild(
     // 3. Stream pending/enqueued/processing/failed scheduled_actions using keyset
     //    pagination on (updated_at, id) as ComplianceOnly.
     {
-        let mut last_updated_at: Option<DateTime<Utc>> = None;
+        let mut last_updated_at: Option<Timestamp> = None;
         let mut last_id: String = String::new();
         loop {
             let srows = db
@@ -952,7 +952,7 @@ async fn run_snapshot_rebuild(
                 let action_kind: String = row
                     .try_get(1)
                     .map_err(|e| format!("decode sched kind: {e}"))?;
-                let fire_at: DateTime<Utc> = row
+                let fire_at: Timestamp = row
                     .try_get(2)
                     .map_err(|e| format!("decode sched fire_at: {e}"))?;
                 let payload_text: String = row
@@ -961,7 +961,7 @@ async fn run_snapshot_rebuild(
                 let mailbox_id: Option<i64> = row
                     .try_get(4)
                     .map_err(|e| format!("decode sched mailbox_id: {e}"))?;
-                let updated_at: DateTime<Utc> = row
+                let updated_at: Timestamp = row
                     .try_get(5)
                     .map_err(|e| format!("decode sched updated_at: {e}"))?;
                 last_updated_at = Some(updated_at);
@@ -1005,7 +1005,7 @@ async fn run_snapshot_rebuild(
                     body: Some(payload_text),
                     headers: vec![action_kind.clone()],
                     identifiers: vec![id_str, action_kind],
-                    sort_i64: fire_at.timestamp_micros(),
+                    sort_i64: fire_at.as_microsecond(),
                     sort_name: subject,
                     crypto_sealed: false,
                 });
@@ -1054,10 +1054,10 @@ async fn run_snapshot_rebuild(
                 let name: String = row
                     .try_get(2)
                     .map_err(|e| format!("decode drive name: {e}"))?;
-                let deleted_at: Option<DateTime<Utc>> = row
+                let deleted_at: Option<Timestamp> = row
                     .try_get(3)
                     .map_err(|e| format!("decode drive deleted_at: {e}"))?;
-                let created_at: DateTime<Utc> = row
+                let created_at: Timestamp = row
                     .try_get(4)
                     .map_err(|e| format!("decode drive created_at: {e}"))?;
                 let head_vid: Option<i64> = row
@@ -1158,7 +1158,7 @@ async fn run_snapshot_rebuild(
                         body: ver_text,
                         headers: Vec::new(),
                         identifiers: idents.clone(),
-                        sort_i64: created_at.timestamp_micros(),
+                        sort_i64: created_at.as_microsecond(),
                         sort_name: name.clone(),
                         crypto_sealed: false,
                     });
@@ -1172,7 +1172,7 @@ async fn run_snapshot_rebuild(
                     body: head_text,
                     headers: Vec::new(),
                     identifiers: idents,
-                    sort_i64: created_at.timestamp_micros(),
+                    sort_i64: created_at.as_microsecond(),
                     sort_name: name,
                     crypto_sealed: false,
                 });
@@ -1453,7 +1453,7 @@ async fn execute_verify(args: &[String]) -> Result<i32, String> {
             let scope_id: i64 = row.try_get(1).map_err(|e| format!("del scope: {e}"))?;
             let entity_id: i64 = row.try_get(2).map_err(|e| format!("del entity: {e}"))?;
             let sub_id: i64 = row.try_get(3).map_err(|e| format!("del sub: {e}"))?;
-            let received_at: Option<DateTime<Utc>> =
+            let received_at: Option<Timestamp> =
                 row.try_get(4).map_err(|e| format!("del ts: {e}"))?;
             let key_opt = match DocCorpus::parse(&corpus_s) {
                 Some(DocCorpus::Mail) => received_at.map(|ts| DocumentKey::Mail {

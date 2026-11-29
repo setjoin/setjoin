@@ -157,12 +157,7 @@ fn parse_non_negative_i64(raw: &str) -> Option<i64> {
 }
 
 fn parse_rfc3339(raw: &str) -> Option<String> {
-    if !raw.is_ascii() || raw.len() < 20 || raw.as_bytes()[10] != b'T' || raw.ends_with('z') {
-        return None;
-    }
-    chrono::DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.to_rfc3339())
+    super::seam::parse_rfc3339(raw)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

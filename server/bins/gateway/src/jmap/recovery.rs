@@ -482,7 +482,10 @@ impl<K: KeySource> JmapCommands<K> {
                 timeline_generation: ctx_result.context.timeline_generation.clone(),
                 state_watermark: ctx_result.context.state_watermark.clone(),
                 boot_epoch: boot.to_owned(),
-                issued_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                issued_at: jiff::Timestamp::now()
+                    .to_zoned(jiff::tz::TimeZone::UTC)
+                    .strftime("%Y-%m-%dT%H:%M:%SZ")
+                    .to_string(),
                 key_id: signer.key_id().to_owned(),
             };
             if !validate_claims(&claims) {

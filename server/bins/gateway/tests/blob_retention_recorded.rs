@@ -110,8 +110,8 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
             if request.method()==Method::PUT&&request.uri().query()==Some("retention="){
                 assert_eq!(key,hash);assert!(peer.objects.contains_key(key));
                 let retention:Retention=quick_xml::de::from_reader(body.as_ref()).unwrap();
-                let until=chrono::DateTime::parse_from_rfc3339(&retention.retain_until_date).unwrap().with_timezone(&chrono::Utc);
-                let seconds=(until-chrono::Utc::now()).num_seconds();
+                let until=retention.retain_until_date.parse::<jiff::Timestamp>().unwrap();
+                let seconds=until.duration_since(jiff::Timestamp::now()).as_secs();
                 assert!((30*86400-300..=30*86400+300).contains(&seconds));
                 peer.retention_calls+=1;
                 let status=if peer.accept_all||peer.retention_calls>2{200}else{403};
@@ -187,7 +187,7 @@ async fn run_case(skip_ticks: bool) -> Result<(), common::BoxError> {
                     if key=="user_id"{assert_eq!(value.as_i64(),Some(account.user));*value=json!("<actor>");}
                     else if matches!(key.as_str(),"sha256"|"blob_sha256"){assert_eq!(value.as_str(),Some(hash.as_str()));*value=json!("<hash>");}
                     else if key=="minio_ref"{assert_eq!(value.as_str(),Some(format!("mailblobs/{hash}").as_str()));*value=json!("mailblobs/<hash>");}
-                    else if key.ends_with("_at")&&!value.is_null(){chrono::DateTime::parse_from_rfc3339(value.as_str().ok_or("timestamp type")?)?;*value=json!("<timestamp>");}
+                    else if key.ends_with("_at")&&!value.is_null(){value.as_str().ok_or("timestamp type")?.parse::<jiff::Timestamp>()?;*value=json!("<timestamp>");}
                 }
                 effects.push(json!({"table":table,"after":value}));
             }

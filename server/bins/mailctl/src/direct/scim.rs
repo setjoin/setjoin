@@ -55,12 +55,15 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
+    let exp = now + jiff::SignedDuration::from_nanos(duration);
     let expiry: Option<String> = if duration > 0 {
-        Some(
-            (now + chrono::Duration::nanoseconds(duration))
-                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-        )
+        Some(format!(
+            "{}.{:09}Z",
+            exp.to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%S"),
+            exp.subsec_nanosecond()
+        ))
     } else {
         None
     };
@@ -78,8 +81,9 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
     .await
     .map_err(|e| format!("token creation failed: {e}"))?;
     let expires = if duration > 0 {
-        (now + chrono::Duration::nanoseconds(duration))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        exp.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
     } else {
         "never".into()
     };

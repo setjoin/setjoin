@@ -41,9 +41,7 @@ fn bad(class: &'static str, detail: &'static str) -> Fail {
 
 pub fn time(value: &str) -> Option<i64> {
     // xs:dateTime in UTC or with an offset; a value without a zone is refused.
-    chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|t| t.timestamp())
+    value.parse::<jiff::Timestamp>().ok().map(|t| t.as_second())
 }
 
 fn one<'a, 'i>(node: Node<'a, 'i>, local: &'a str) -> Result<Node<'a, 'i>, Fail> {

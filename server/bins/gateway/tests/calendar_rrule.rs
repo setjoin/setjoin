@@ -195,10 +195,10 @@ async fn http_free_busy(
         .iter()
         .map(|iv| {
             let raw = iv["start"].as_str().unwrap_or("");
-            chrono::DateTime::parse_from_rfc3339(raw)
+            raw.parse::<jiff::Timestamp>()
                 .map(|dt| {
-                    dt.with_timezone(&chrono::Utc)
-                        .format("%Y-%m-%dT%H:%M:%SZ")
+                    dt.to_zoned(jiff::tz::TimeZone::UTC)
+                        .strftime("%Y-%m-%dT%H:%M:%SZ")
                         .to_string()
                 })
                 .unwrap_or_else(|_| raw.to_owned())
@@ -514,10 +514,10 @@ async fn freebusy_and_http_api_expand_rfc5545_vectors() -> Result<(), BoxError> 
                 .iter()
                 .map(|iv| {
                     let raw = iv["start"].as_str().unwrap_or("");
-                    chrono::DateTime::parse_from_rfc3339(raw)
+                    raw.parse::<jiff::Timestamp>()
                         .map(|dt| {
-                            dt.with_timezone(&chrono::Utc)
-                                .format("%Y-%m-%dT%H:%M:%SZ")
+                            dt.to_zoned(jiff::tz::TimeZone::UTC)
+                                .strftime("%Y-%m-%dT%H:%M:%SZ")
                                 .to_string()
                         })
                         .unwrap_or_else(|_| raw.to_owned())

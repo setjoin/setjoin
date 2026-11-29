@@ -8,7 +8,6 @@
 //! are never replaced, delete one to re-record it. Replay filter:
 //! `GOFREE_CRON_ONLY=task,task`.
 mod common;
-use chrono::TimeZone;
 use common::BoxError;
 use serde_json::{json, Map, Value};
 use setjoin_conformance::harness::{Db, Listener};
@@ -474,9 +473,11 @@ fn db_text(error: &tokio_postgres::Error) -> String {
     )
 }
 
-fn local(at: &str) -> chrono::DateTime<chrono::Local> {
-    let naive = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M").unwrap();
-    chrono::Local.from_local_datetime(&naive).single().unwrap()
+fn local(at: &str) -> jiff::Zoned {
+    jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M", at)
+        .unwrap()
+        .to_zoned(jiff::tz::TimeZone::system())
+        .unwrap()
 }
 
 /// One tick of the real Rust scheduler, with Go's copy listed off.

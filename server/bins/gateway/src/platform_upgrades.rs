@@ -197,7 +197,7 @@ fn string(v: Option<&&Value>) -> Result<String, ()> {
 /// Microseconds since the Unix epoch for a Go `time.Time` JSON string (RFC 3339).
 fn micros(text: &str) -> Result<i64, ()> {
     let b = text.as_bytes();
-    // Go's parser is stricter than chrono's on the separator, the zone letter and leap seconds.
+    // Go's parser is stricter on the separator, the zone letter and leap seconds.
     if b.len() < 20 || b[10] != b'T' || text.contains(' ') {
         return Err(());
     }
@@ -205,8 +205,8 @@ fn micros(text: &str) -> Result<i64, ()> {
     if !zone_ok || text.get(17..19) == Some("60") {
         return Err(());
     }
-    let parsed = chrono::DateTime::parse_from_rfc3339(text).map_err(|_| ())?;
-    Ok(parsed.timestamp_micros())
+    let parsed: jiff::Timestamp = text.parse().map_err(|_| ())?;
+    Ok(parsed.as_microsecond())
 }
 /// `time.Time` zero value (`0001-01-01T00:00:00Z`) in microseconds.
 const ZERO_TIME: i64 = -62_135_596_800_000_000;
@@ -318,8 +318,11 @@ pub(crate) fn step_up(
         return None;
     }
     let amr: Vec<String> = seen.into_iter().collect();
-    let at = chrono::DateTime::from_timestamp(issued, 0)?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let at = jiff::Timestamp::from_second(issued)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let jti = auth.token_id();
     let session =
         Sha256::digest(format!("setjoin-upgrade-session-v1\n{user}\n{jti}\n{at}").as_bytes());

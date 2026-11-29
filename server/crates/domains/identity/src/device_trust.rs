@@ -120,8 +120,12 @@ pub fn go_now() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let nanos = now.subsec_nanos();
-    let at = chrono::DateTime::from_timestamp(now.as_secs() as i64, nanos).unwrap_or_default();
-    let mut text = at.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let at = jiff::Timestamp::new(now.as_secs() as i64, nanos as i32)
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+    let mut text = at
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%S")
+        .to_string();
     if nanos != 0 {
         text.push('.');
         text.push_str(format!("{nanos:09}").trim_end_matches('0'));

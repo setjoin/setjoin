@@ -208,7 +208,10 @@ impl CloudEvent {
             id: format!("evt_{id}"),
             source: source.into(),
             kind: kind.into(),
-            time: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            time: jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string(),
             data,
             raw_data: None,
         }
@@ -962,7 +965,7 @@ impl Dispatcher {
             }
             return;
         }
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let signature = match sign(task.body.as_bytes(), &task.secret, now) {
             Ok(h) => h,
             Err(e) => {

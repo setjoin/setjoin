@@ -149,7 +149,7 @@ fn normalize(value: &mut Value, key: &str) {
         Value::String(s)
             if matches!(key, "createdAt" | "updatedAt" | "expiresAt" | "observedAt") =>
         {
-            chrono::DateTime::parse_from_rfc3339(s).expect("valid timestamp");
+            s.parse::<jiff::Timestamp>().expect("valid timestamp");
             *s = "<timestamp>".into()
         }
         _ => {}

@@ -2085,7 +2085,8 @@ async fn supervisor_empty_cron_blob_cleanup_schedule_and_consumers() -> Result<(
         object_key: sha_worm.clone(),
         mode: "GOVERNANCE".to_owned(),
         retain_days: 30,
-        retain_until: (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339(),
+        retain_until: (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(30 * 24))
+            .to_string(),
         version_id: None,
     };
     wq.enqueue(&setjoin_workqueue::WorkRequest::new(

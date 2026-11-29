@@ -103,8 +103,8 @@ impl<K: KeySource> RecoveryCommands<K> {
         };
         if let Some(denylist) = &self.denylist {
             let identity = authorized.context();
-            let issued = chrono::DateTime::from_timestamp(authorized.issued_at(), 0)
-                .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC);
+            let issued = jiff::Timestamp::from_second(authorized.issued_at())
+                .unwrap_or(jiff::Timestamp::MIN);
             if denylist.is_revoked(
                 identity.user_id(),
                 authorized.token_id(),

@@ -128,12 +128,12 @@ pub async fn execute(action: &str, args: &[String]) -> Result<(), String> {
                     continue;
                 }
             };
-            let issued = chrono::DateTime::from_timestamp(cert.not_before, 0)
-                .ok_or("invalid certificate time")?
-                .to_rfc3339();
-            let expires = chrono::DateTime::from_timestamp(cert.not_after, 0)
-                .ok_or("invalid certificate time")?
-                .to_rfc3339();
+            let issued = jiff::Timestamp::from_second(cert.not_before)
+                .map_err(|_| "invalid certificate time")?
+                .to_string();
+            let expires = jiff::Timestamp::from_second(cert.not_after)
+                .map_err(|_| "invalid certificate time")?
+                .to_string();
             let as_default = fs.boolean("default");
             let result=db.query("INSERT INTO user_smime_certs (user_id,label,cert_pem,private_key_enc,issued_at,expires_at,is_default) VALUES ($1,$2,$3,pgp_sym_encrypt($4,$5),$6::timestamptz,$7::timestamptz,CASE WHEN $8 THEN TRUE ELSE NOT EXISTS (SELECT 1 FROM user_smime_certs WHERE user_id=$1) END) ON CONFLICT (user_id,label) DO UPDATE SET cert_pem=EXCLUDED.cert_pem,private_key_enc=EXCLUDED.private_key_enc,issued_at=EXCLUDED.issued_at,expires_at=EXCLUDED.expires_at",
                 &[(&user,Type::INT8),(&label,Type::TEXT),(&cert_pem,Type::TEXT),(&key_pem,Type::TEXT),(&encryption_key,Type::TEXT),(&issued,Type::TEXT),(&expires,Type::TEXT),(&as_default,Type::BOOL)]).await;

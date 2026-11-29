@@ -275,7 +275,9 @@ pub(crate) async fn response(
     };
     let disposition = format!(
         "attachment; filename=chat-ediscovery-case{case}-{}.zip",
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+        jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%d-%H%M%S")
     );
     crate::compliance_export::stream(
         head,
@@ -422,9 +424,7 @@ async fn archive(
         case_name: &snapshot.case_name,
         query: &query,
         exported_by: actor,
-        executed_at: coverage_time(
-            &chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
-        )?,
+        executed_at: coverage_time(&jiff::Timestamp::now().to_string())?,
         search_id: begin.search_id,
         channels,
         messages_sha256: format!("{:x}", hash.finalize()),
@@ -452,7 +452,7 @@ async fn archive(
 
 fn coverage_time(raw: &str) -> Result<String, String> {
     let time = crate::go_time::parse_rfc3339(raw)?;
-    let mut text = time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let mut text = time.to_rfc3339_opts(crate::go_time::SecondsFormat::Nanos, true);
     if let Some(dot) = text.find('.') {
         let end = dot + 10;
         let fraction = text[dot + 1..end].trim_end_matches('0').to_owned();

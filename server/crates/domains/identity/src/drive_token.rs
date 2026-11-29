@@ -53,9 +53,11 @@ impl Issuer {
             "{signed}.{}",
             URL_SAFE_NO_PAD.encode(hmac::sign(&self.key, signed.as_bytes()).as_ref())
         );
-        let expires = chrono::DateTime::from_timestamp(expiry, 0)
+        let expires = jiff::Timestamp::from_second(expiry)
             .expect("verified JWT timestamp")
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         Ok(format!(
             "{}\n",
             crate::issuance::object(&[("token", json!(token)), ("expiresAt", json!(expires))])
@@ -100,9 +102,11 @@ impl Issuer {
             "{signed}.{}",
             URL_SAFE_NO_PAD.encode(hmac::sign(&self.key, signed.as_bytes()).as_ref())
         );
-        let expires_at = chrono::DateTime::from_timestamp(expiry, 0)
+        let expires_at = jiff::Timestamp::from_second(expiry)
             .expect("verified JWT timestamp")
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         let raw_json = format!(
             "{}\n",
             crate::issuance::object(&[("token", json!(token)), ("expiresAt", json!(expires_at))])
@@ -147,10 +151,12 @@ mod tests {
         assert!(!claims.contains_key("jti"));
         assert!(!claims.contains_key("fam"));
         assert!(!claims.contains_key("acct"));
-        let expires_at =
-            chrono::DateTime::parse_from_rfc3339(parsed["expiresAt"].as_str().unwrap())
-                .unwrap()
-                .timestamp();
+        let expires_at = parsed["expiresAt"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .unwrap()
+            .as_second();
         assert_eq!(expires_at, now + 43200);
     }
 }

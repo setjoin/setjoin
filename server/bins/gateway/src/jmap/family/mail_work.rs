@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, NaiveDate, NaiveTime};
+use jiff::civil::{Date, Time};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -228,16 +228,10 @@ fn parse_positive_decimal(raw: &str) -> Option<i64> {
 }
 
 fn parse_rfc3339(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    if bytes.len() < 20 || bytes[10] != b'T' || raw.contains('z') || raw.contains('t') {
-        return None;
-    }
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.to_rfc3339())
+    super::seam::parse_rfc3339(raw)
 }
 
-fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
+fn parse_hhmm(raw: &str) -> Option<Time> {
     let bytes = raw.as_bytes();
     if bytes.len() != 5
         || bytes[2] != b':'
@@ -248,10 +242,10 @@ fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
     {
         return None;
     }
-    NaiveTime::parse_from_str(raw, "%H:%M").ok()
+    Time::strptime("%H:%M", raw).ok()
 }
 
-fn parse_ymd(raw: &str) -> Option<NaiveDate> {
+fn parse_ymd(raw: &str) -> Option<Date> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10
         || bytes[4] != b'-'
@@ -263,7 +257,7 @@ fn parse_ymd(raw: &str) -> Option<NaiveDate> {
     {
         return None;
     }
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d").ok()
+    Date::strptime("%Y-%m-%d", raw).ok()
 }
 
 fn valid_location(name: &str) -> bool {
@@ -768,7 +762,7 @@ fn run_metrics_get<'a>(cx: &'a Cx<'a>) -> Reply<'a> {
         let from = parse_ymd(args.str("from")).ok_or_else(|| invalid("from must be YYYY-MM-DD"))?;
         let to = parse_ymd(args.str("to"))
             .ok_or_else(|| invalid("to must be YYYY-MM-DD, on or after from, within 366 days"))?;
-        if to < from || (to - from).num_days() > 366 {
+        if to < from || (to - from).get_days() > 366 {
             return Err(invalid(
                 "to must be YYYY-MM-DD, on or after from, within 366 days",
             ));

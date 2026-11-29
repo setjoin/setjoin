@@ -207,8 +207,7 @@ pub fn strings(items: Vec<Option<String>>) -> Vec<String> {
 }
 
 /// Go's `time.Parse(time.RFC3339, raw)`: the instant, or `None` when Go refuses.
-pub fn rfc3339(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    use chrono::{NaiveDate, TimeZone};
+pub fn rfc3339(raw: &str) -> Option<jiff::Timestamp> {
     let b = raw.as_bytes();
     let digits = |from: usize, len: usize| -> Option<i64> {
         let part = b.get(from..from + len)?;
@@ -257,19 +256,19 @@ pub fn rfc3339(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     } else {
         return None;
     };
-    let naive = NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)?.and_hms_nano_opt(
-        hour as u32,
-        minute as u32,
-        second as u32,
-        nanos,
-    )?;
-    let local = chrono::Utc.from_utc_datetime(&naive);
-    Some(local - chrono::Duration::seconds(offset))
+    let date = jiff::civil::Date::new(year as i16, month as i8, day as i8).ok()?;
+    let dt = date.at(hour as i8, minute as i8, second as i8, nanos as i32);
+    let local = jiff::tz::Offset::UTC.to_timestamp(dt).ok()?;
+    local
+        .checked_sub(jiff::SignedDuration::from_secs(offset))
+        .ok()
 }
 
 /// A UTC instant as Postgres `timestamptz` text, truncated to microseconds as pgx does.
-pub fn timestamptz(at: chrono::DateTime<chrono::Utc>) -> String {
-    at.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string()
+pub fn timestamptz(at: jiff::Timestamp) -> String {
+    at.to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%d %H:%M:%S%.6f+00")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -299,5 +298,7 @@ mod tests {
         assert!(utc("2031-01-01T00:00:00").is_none(), "zone required");
         assert!(utc("2031-01-01T00:00:00.Z").is_none());
         assert!(utc("tomorrow").is_none());
+        assert!(utc("9999-12-31T23:59:59-01:00").is_none());
+        assert!(utc("0000-01-01T00:00:00+01:00").is_some());
     }
 }

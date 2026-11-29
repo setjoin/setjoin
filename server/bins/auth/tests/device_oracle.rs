@@ -349,9 +349,11 @@ fn step(route: &str, kind: &str, s: &Seed, etag: Option<&str>, nonce: &str) -> S
         "expired" => (now() - 600).to_string(),
         "future-skew" => (now() + 600).to_string(),
         "skew-inside" => (now() - 240).to_string(),
-        "success" => chrono::DateTime::from_timestamp(now(), 0)
+        "success" => jiff::Timestamp::from_second(now())
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string(),
         _ => now().to_string(),
     };
     let unsigned = matches!(
@@ -558,8 +560,8 @@ impl Seed {
         if let Ok(v) = serde_json::from_str::<Value>(raw) {
             if let Some(t) = v.get("updated_at") {
                 let t = t.as_str().ok_or("updated_at is not a string")?;
-                let parsed = chrono::DateTime::parse_from_rfc3339(t)?;
-                if !t.ends_with('Z') || (now() - parsed.timestamp()).abs() > 60 {
+                let parsed = t.parse::<jiff::Timestamp>()?;
+                if !t.ends_with('Z') || (now() - parsed.as_second()).abs() > 60 {
                     return Err(format!("updated_at is not a fresh UTC time: {t}").into());
                 }
                 out = out.replace(t, "<timestamp>");

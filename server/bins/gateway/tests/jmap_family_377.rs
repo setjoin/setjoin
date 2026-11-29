@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use chrono::{Duration, SecondsFormat, Utc};
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use hyper::Request;
@@ -135,7 +134,10 @@ fn vars_bad_signature(prior: &[String]) -> Result<Vec<(String, String)>, BoxErro
 
 fn vars_expired_token(prior: &[String]) -> Result<Vec<(String, String)>, BoxError> {
     let expired = resign_token_with(prior, |claims| {
-        let old = (Utc::now() - Duration::days(200)).to_rfc3339_opts(SecondsFormat::Secs, true);
+        let old = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(200 * 24))
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
         claims.insert("issuedAt".to_owned(), json!(old));
     })?;
     Ok(vec![("token".to_owned(), expired)])
@@ -893,8 +895,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         tokio::time::timeout(std::time::Duration::from_secs(30), async move {
             let stream = tokio::net::TcpStream::connect(address).await?;
             let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
-                    .await?;
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream)).await?;
             let _conn = AbortOnDrop(tokio::spawn(async move {
                 let _ = conn.await;
             }));
@@ -1054,9 +1055,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
         (Ok(Ok(())), Ok(())) => Ok(()),
         (Ok(Err(err)), Ok(())) => Err(err),
         (Ok(Ok(())), Err(clean_err)) => Err(clean_err),
-        (Ok(Err(err)), Err(clean_err)) => {
-            Err(format!("{err}; cleanup failed: {clean_err}").into())
-        }
+        (Ok(Err(err)), Err(clean_err)) => Err(format!("{err}; cleanup failed: {clean_err}").into()),
         (Err(panic), Ok(())) => std::panic::resume_unwind(panic),
         (Err(panic), Err(clean_err)) => {
             eprintln!("cleanup failed while unwinding: {clean_err}");

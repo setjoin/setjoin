@@ -27,7 +27,10 @@ impl Reporter {
     }
     pub async fn record(&self, domain: &str, host: &str, uri: &str, error: Option<&str>) {
         let result = classify_tls_error(error);
-        let date = chrono::Utc::now().date_naive().to_string();
+        let date = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string();
         let failure = error.unwrap_or("");
         match self.db.connect_session().await {
             Ok(connection) => {
@@ -121,7 +124,9 @@ mod tests {
     fn classify_tls_error_maps_rfc_8460_categories() {
         assert_eq!(classify_tls_error(None), "success");
         assert_eq!(
-            classify_tls_error(Some("DANE: certificate does not match the authenticated TLSA records")),
+            classify_tls_error(Some(
+                "DANE: certificate does not match the authenticated TLSA records"
+            )),
             "tlsa-invalid"
         );
         assert_eq!(
@@ -129,7 +134,9 @@ mod tests {
             "dnssec-invalid"
         );
         assert_eq!(
-            classify_tls_error(Some("DANE: server mx.test unreachable — TLSA lookup failed")),
+            classify_tls_error(Some(
+                "DANE: server mx.test unreachable — TLSA lookup failed"
+            )),
             "dane-required"
         );
         assert_eq!(

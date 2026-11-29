@@ -104,10 +104,10 @@ pub(crate) async fn response(
         original,
         raw,
     } = selection;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
     let disposition = format!(
         "attachment; filename=ediscovery-{}.mbox",
-        now.format("%Y%m%d-%H%M%S")
+        now.strftime("%Y%m%d-%H%M%S")
     );
     let (ready, rx) = oneshot::channel();
     let (tx, chunks) = mpsc::channel(2);
@@ -122,7 +122,7 @@ pub(crate) async fn response(
                 tx,
             };
             let digest = Sha256::digest(&raw);
-            let mut header=format!("From custody-chain@mailserver {}\r\nX-Custody-Case-ID: {case}\r\nX-Custody-Message-Count: {}\r\nX-Custody-Checksum: sha256:{digest:x}\r\nX-Custody-Requested-At: {}\r\nX-Custody-Message-IDs: ",now.format("%a %b %d %H:%M:%S %Y"),original.len(),now.to_rfc3339_opts(chrono::SecondsFormat::Secs,true)).into_bytes();
+            let mut header=format!("From custody-chain@mailserver {}\r\nX-Custody-Case-ID: {case}\r\nX-Custody-Message-Count: {}\r\nX-Custody-Checksum: sha256:{digest:x}\r\nX-Custody-Requested-At: {}\r\nX-Custody-Message-IDs: ",now.strftime("%a %b %d %H:%M:%S %Y"),original.len(),now.strftime("%Y-%m-%dT%H:%M:%SZ")).into_bytes();
             header.extend_from_slice(&raw);
             header.extend_from_slice(b"\r\n\r\n");
             if w.write(Bytes::from(header)).await.is_err() {
@@ -195,9 +195,7 @@ pub(crate) async fn response(
             );
             crate::compliance::problem(500, "failed to export message blob", c, &request_id)
         }
-        Err(_) => {
-            crate::compliance::problem(500, "failed to export message blob", c, &request_id)
-        }
+        Err(_) => crate::compliance::problem(500, "failed to export message blob", c, &request_id),
     }
 }
 

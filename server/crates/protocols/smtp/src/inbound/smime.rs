@@ -530,7 +530,6 @@ pub(super) fn bundled_anchor(anchor: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{bundled, extract};
-    use chrono::{NaiveDateTime, TimeDelta, Utc};
     use openssl::asn1::Asn1Time;
     use std::cmp::Ordering;
     const BUNDLE: &str = include_str!("cacert.pem");
@@ -577,13 +576,15 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix(AS_OF))
             .unwrap_or_else(|| panic!("bundle has no `{AS_OF}` header line; {REFRESH}"));
-        let as_of = NaiveDateTime::parse_from_str(line.trim(), "%a %b %d %H:%M:%S %Y GMT")
+        let as_of = jiff::civil::DateTime::strptime("%a %b %d %H:%M:%S %Y GMT", line.trim())
+            .and_then(|dt| jiff::tz::Offset::UTC.to_timestamp(dt))
             .unwrap_or_else(|err| panic!("cannot parse bundle date {line:?}: {err}"));
-        let age = Utc::now().naive_utc() - as_of;
+        let age = jiff::Timestamp::now().duration_since(as_of);
         assert!(
-            (TimeDelta::zero()..=TimeDelta::days(183)).contains(&age),
+            (jiff::SignedDuration::ZERO..=jiff::SignedDuration::from_hours(183 * 24))
+                .contains(&age),
             "CA bundle as of {line} is {} days old (allowed 0..=183; a future date is invalid); {REFRESH}",
-            age.num_days()
+            age.as_secs() / 86_400
         );
     }
     const HEAD: &str = "Content-Type: multipart/signed; protocol=\"application/pkcs7-signature\"; boundary=\"b\"\r\n\r\n";

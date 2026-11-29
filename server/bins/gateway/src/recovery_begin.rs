@@ -66,14 +66,17 @@ impl ReceiptKeys {
         let Ok(signature) = URL_SAFE_NO_PAD.decode(&receipt.signature) else {
             return false;
         };
-        let Ok(issued) = chrono::DateTime::parse_from_rfc3339(&c.issued_at) else {
+        let Ok(issued) = c.issued_at.parse::<jiff::Timestamp>() else {
             return false;
         };
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         c.key_id == self.key_id
             && c.account_id == account
-            && issued <= now + chrono::Duration::minutes(5)
-            && issued >= now - chrono::Duration::days(180) - chrono::Duration::minutes(5)
+            && issued <= now + jiff::SignedDuration::from_secs(5 * 60)
+            && issued
+                >= now
+                    - jiff::SignedDuration::from_hours(180 * 24)
+                    - jiff::SignedDuration::from_secs(5 * 60)
             && ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &self.public)
                 .verify(&canonical, &signature)
                 .is_ok()
@@ -156,7 +159,7 @@ impl Claims {
             setjoin_blobs::recovery_uuid(s).is_some() || s == "00000000-0000-0000-0000-000000000000"
         };
         let positive = |s: &str| decimal(s).is_some_and(|n| n > 0);
-        let time = chrono::DateTime::parse_from_rfc3339(&self.issued_at).map_err(|_| ())?;
+        let time = self.issued_at.parse::<jiff::Timestamp>().map_err(|_| ())?;
         if self.version != 1
             || !uuid(&self.installation_id)
             || !uuid(&self.boot_epoch)
@@ -169,8 +172,8 @@ impl Claims {
             || decimal(&self.state_watermark).is_none()
             || !identifier(&self.key_id, 64)
             || time
-                .with_timezone(&chrono::Utc)
-                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
                 != self.issued_at
         {
@@ -324,7 +327,7 @@ impl<K: KeySource + 'static> Intercept for BeginRoute<K> {
             if let Err(detail) = inventory(claims, &offer.inventory) {
                 return fail(400, detail);
             }
-            let Ok(consented) = chrono::DateTime::parse_from_rfc3339(&offer.consented_at) else {
+            let Ok(consented) = offer.consented_at.parse::<jiff::Timestamp>() else {
                 return fail(400, "invalid recovery request");
             };
             let receipt = serde_json::to_string(&offer.receipt).expect("receipt JSON");
@@ -350,7 +353,7 @@ impl<K: KeySource + 'static> Intercept for BeginRoute<K> {
                     eligibility: &offer.eligibility,
                     receipt: &receipt,
                     inventory: &items,
-                    consented: consented.with_timezone(&chrono::Utc).to_rfc3339(),
+                    consented: consented.to_string(),
                     idempotency: idem.as_deref().unwrap(),
                 },
                 operation,

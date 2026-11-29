@@ -385,10 +385,10 @@ impl Delivery {
             None
         };
         let data = sealed.as_deref().unwrap_or(data);
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
         let trace = format!(
             "Received: from {helo} ({ip} [{ip}]) by mailserver\r\n\tvia SMTP; {}\r\n",
-            now.format("%a, %d %b %Y %H:%M:%S %z")
+            now.strftime("%a, %d %b %Y %H:%M:%S %z")
         );
         let mut message = trace.into_bytes();
         if !from.is_empty() && from != b"<>" {
@@ -649,7 +649,7 @@ impl Delivery {
          "p_bcc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Bcc"))).unwrap(),
          "p_subject":h("Subject"),"p_in_reply_to":h("In-Reply-To"),"p_references_hdr":h("References"),
          "p_body_text":mime::go_lossy(&mime::extract_body_text(&body_message)),"p_body_html":mime::go_lossy(&mime::extract_body_html(&body_message)),
-         "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.to_rfc3339(),
+         "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.timestamp().to_string(),
          "p_spf_result":self.spf,"p_dkim_result":dkim.result,"p_dmarc_result":dmarc.result,"p_spam_score":spam_score,"p_spam_headers":if spam_symbols.is_empty(){Value::Null}else{json!(spam_symbols)},
          "p_vote_response":h("X-Mailserver-Vote-Response"),"p_crypto_type":crypto_type(&h("Content-Type")),
          "p_is_external":external,"p_sender_display_name":sender_name,"p_is_name_spoof":spoof,"p_depth":0,

@@ -79,7 +79,7 @@ impl Rewrite<'_> {
         let expires = self
             .config
             .clock_unix
-            .unwrap_or_else(|| chrono::Utc::now().timestamp())
+            .unwrap_or_else(|| jiff::Timestamp::now().as_second())
             + 30 * 24 * 60 * 60;
         let payload = format!(
             "{{\"u\":{},\"m\":{},\"b\":{},\"e\":{expires}}}",

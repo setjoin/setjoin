@@ -6,6 +6,7 @@ pub mod control;
 pub mod funasr;
 pub mod gojson;
 pub mod livekit;
+pub mod lk_proto;
 pub mod log;
 pub mod opus;
 pub mod registry;

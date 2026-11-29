@@ -18,7 +18,7 @@ use crate::model::{
     SearchVisibility,
 };
 use crate::pipeline::SearchPipelineDb;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ring::hmac::{Key, HMAC_SHA256};
 use serde::{Deserialize, Serialize};
 use setjoin_pg::{Param, Row, Type};
@@ -240,7 +240,7 @@ pub struct LeaderLeaseState {
     pub epoch: u64,
     pub generation: u64,
     pub fencing_token: i64,
-    pub leased_until: DateTime<Utc>,
+    pub leased_until: Timestamp,
 }
 
 /// Result of `search_leader_try_acquire(...)`.
@@ -250,7 +250,7 @@ pub struct LeaderAcquireResult {
     pub holder_node_id: String,
     pub rpc_url: String,
     pub fencing_token: i64,
-    pub leased_until: DateTime<Utc>,
+    pub leased_until: Timestamp,
 }
 
 /// Attempt to acquire or renew the `SKIP LOCKED` `'search_writer'` leader lease.
@@ -462,7 +462,7 @@ impl RemoteSearchEngine {
                 "search rpc request exceeds 64 KiB cap".to_owned(),
             ));
         }
-        let ts = Utc::now().timestamp();
+        let ts = Timestamp::now().as_second();
         let sig = sign_rpc_request(
             &self.rpc_secret,
             "POST",

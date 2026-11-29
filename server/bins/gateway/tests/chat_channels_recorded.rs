@@ -1942,7 +1942,7 @@ fn normalize(value: &mut Value, ids: &[(i64, String)]) {
                     {
                         assert!(
                             v.as_str()
-                                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()),
+                                .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok()),
                             "invalid generated timestamp: {v}"
                         );
                         *v = "<timestamp>".into();
@@ -2168,7 +2168,7 @@ fn normalize_spaces(value: &mut Value) {
                         if !v.is_null() {
                             assert!(v
                                 .as_str()
-                                .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()));
+                                .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok()));
                             *v = "<timestamp>".into();
                         }
                     } else {
@@ -2211,7 +2211,7 @@ fn normalize_space_clock(v: &mut Value) {
                 if k == "updated_at" && !v.is_null() {
                     let raw = v.as_str().expect("timestamp");
                     if raw != "<timestamp>" {
-                        assert!(chrono::DateTime::parse_from_rfc3339(raw).is_ok());
+                        assert!(raw.parse::<jiff::Timestamp>().is_ok());
                         *v = "<timestamp>".into();
                     }
                 } else {
@@ -2431,7 +2431,7 @@ fn normalize_federation(v: &mut Value) {
                 {
                     assert!(v
                         .as_str()
-                        .is_some_and(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok()));
+                        .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok()));
                     *v = "<timestamp>".into();
                 } else {
                     normalize_federation(v)

@@ -7,11 +7,12 @@ never preserves its previous configuration or disables unrelated healthy rows.
 Secrets open through the existing EK01 codec under the raw JWT master, never an
 already-derived key. No request supplies a master key or provider configuration.
 
-`openidconnect` 4.1.0 is unmodified, with default features disabled. Its client
-owns authorization-code and S256 PKCE requests; its verifier owns ID-token
-cryptography. The RP never invokes the crate's private-key signing or decryption
-APIs. Its transitive RSA0.9 is public verification only, covered by the existing
-Marvin applicability rationale; first-party signing remains in shared key custody.
+The RP client and ID-token verifier live directly in `rp.rs` (`http`, `url`,
+`form_urlencoded`, `ring`, `p521`, `sha2`, `base64`, `subtle`), removing
+`openidconnect` and its transitive `rsa0.9` / `chrono` graph (#449). `rp.rs`
+owns authorization-code/S256 PKCE URLs and public-key JWS verification only
+(never private-key signing or decryption); first-party signing remains in shared
+key custody.
 
 `rp::Http` is an embedding boundary for external discovery/JWKS/token HTTPS I/O,
 with no database or identity authority. Production `SafeHttp` has a ten-second
@@ -26,7 +27,7 @@ cookie Path. Redirect query ordering and HTML bytes remain significant. No login
 session or key is created at this stage. Detailed immutable observations and
 recording inputs: [RP corpus](../../../tests/conformance/identity-rp/README.md).
 
-Callback verification uses the unmodified openidconnect public-key verifier,
+Callback verification uses `rp.rs`'s asymmetric public-key JWS verifier,
 with Go issuer/audience/azp, exp/iat, lazy JWKS and at_hash semantics. The
 provider caches the OAuth Basic/form authentication style after the first
 accepted token response. State/verifier rejection precedes all IdP I/O; nonce

@@ -16,7 +16,7 @@ pub(super) fn hex(s: &str, n: usize) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 fn time(s: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(s).is_ok() && s.get(17..19).is_some_and(|s| s < "60")
+    s.parse::<jiff::Timestamp>().is_ok() && s.get(17..19).is_some_and(|s| s < "60")
 }
 fn opt_time(v: &Value) -> bool {
     v.is_null() || v.as_str().is_some_and(time)

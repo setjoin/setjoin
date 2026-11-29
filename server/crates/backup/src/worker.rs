@@ -470,7 +470,10 @@ impl Engine {
             }
         };
         let config = json(&config).into_bytes();
-        let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+        let stamp = jiff::Timestamp::now()
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y%m%dT%H%M%SZ")
+            .to_string();
         let manifest = Manifest {
             timestamp: stamp.clone(),
             kind: "incr",
@@ -598,19 +601,18 @@ impl Engine {
         }
         let rows=db.query("SELECT id,manifest_timestamp FROM backup_runs WHERE status='completed' AND manifest_timestamp IS NOT NULL ORDER BY created_at DESC,id DESC",&[]).await?;
         let mut seen: [BTreeSet<String>; 3] = Default::default();
-        use chrono::Datelike;
         for row in rows {
             let id: i64 = row.get(0);
             let stamp: String = row.get(1);
-            let time = match chrono::NaiveDateTime::parse_from_str(&stamp, "%Y%m%dT%H%M%SZ") {
-                Ok(t) if t.format("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
+            let time = match jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", &stamp) {
+                Ok(t) if t.strftime("%Y%m%dT%H%M%SZ").to_string() == stamp => t,
                 _ => continue,
             };
-            let week = time.iso_week();
+            let week = time.date().iso_week_date();
             let keys = [
-                time.format("%Y-%m-%d").to_string(),
+                time.strftime("%Y-%m-%d").to_string(),
                 format!("{}-W{}", week.year(), week.week()),
-                time.format("%Y-%m").to_string(),
+                time.strftime("%Y-%m").to_string(),
             ];
             let mut keep = false;
             for n in 0..3 {

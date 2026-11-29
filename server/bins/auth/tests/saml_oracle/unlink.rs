@@ -72,17 +72,15 @@ pub fn normalize_dynamic(value: &mut Value, env: &links::Env) -> Result<(), Err>
         }
         Value::Object(map) => {
             if map.contains_key("not_before") && map.contains_key("expires_at") {
-                let a = chrono::DateTime::parse_from_rfc3339(
-                    map["not_before"]
-                        .as_str()
-                        .ok_or("revocation time missing")?,
-                )?;
-                let b = chrono::DateTime::parse_from_rfc3339(
-                    map["expires_at"]
-                        .as_str()
-                        .ok_or("revocation expiry missing")?,
-                )?;
-                if (b - a).num_seconds() != 31 * 86400 {
+                let a = map["not_before"]
+                    .as_str()
+                    .ok_or("revocation time missing")?
+                    .parse::<jiff::Timestamp>()?;
+                let b = map["expires_at"]
+                    .as_str()
+                    .ok_or("revocation expiry missing")?
+                    .parse::<jiff::Timestamp>()?;
+                if (b.as_second() - a.as_second()) != 31 * 86400 {
                     return Err("revocation retention differs".into());
                 }
             }
@@ -100,9 +98,9 @@ pub fn normalize_dynamic(value: &mut Value, env: &links::Env) -> Result<(), Err>
             }
             for key in ["occurred_at", "created_at", "not_before", "expires_at"] {
                 if let Some(v) = map.get_mut(key).filter(|v| !v.is_null()) {
-                    chrono::DateTime::parse_from_rfc3339(
-                        v.as_str().ok_or("invalid recorded timestamp")?,
-                    )?;
+                    v.as_str()
+                        .ok_or("invalid recorded timestamp")?
+                        .parse::<jiff::Timestamp>()?;
                     *v = json!("_timestamp");
                 }
             }

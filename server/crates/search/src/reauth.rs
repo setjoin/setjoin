@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::pipeline::{chat_revision_doc_id, scheduled_action_doc_id};
 use crate::tier1_pg::escape_like_pattern;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use setjoin_pg::{AdminReadTx, MailboxTx, Param, ReadOnly, Standard, Type, UserTx};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -49,11 +49,11 @@ pub struct MailReauthFilter {
 pub struct AuthorizedMailHit {
     pub mailbox_id: i64,
     pub id: i64,
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     pub subject: String,
     pub from_addr: String,
     pub crypto_sealed: bool,
-    pub pinned_at: Option<DateTime<Utc>>,
+    pub pinned_at: Option<Timestamp>,
 }
 
 /// Authorized chat hit hydrated from PostgreSQL under `UserTx<ReadOnly>`.
@@ -76,7 +76,7 @@ pub struct AuthorizedDriveHit {
     pub name: String,
     pub size_bytes: Option<i64>,
     pub content_type: Option<String>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 /// Re-authorize and hydrate Tier-2 mail candidates inside a single `MailboxTx<ReadOnly>`
@@ -98,7 +98,7 @@ pub async fn reauthorize_mail_candidates(
 ) -> Result<Vec<AuthorizedMailHit>, SearchError> {
     let mailbox_id = tx.mailbox().get();
     let mut ids: Vec<i64> = Vec::with_capacity(candidates.len());
-    let mut received_ats: Vec<DateTime<Utc>> = Vec::with_capacity(candidates.len());
+    let mut received_ats: Vec<Timestamp> = Vec::with_capacity(candidates.len());
     let mut sub_ids: Vec<i64> = Vec::with_capacity(candidates.len());
     for key in candidates {
         match key {
@@ -182,13 +182,13 @@ pub async fn reauthorize_mail_candidates(
         .map_err(|e| SearchError::Database(format!("reauthorize_mail_candidates: {e:?}")))?;
 
     // Deduplicate overlapping Mail + MailAttachment candidates preserving first-seen order.
-    let mut seen: HashSet<(i64, DateTime<Utc>)> = HashSet::with_capacity(rows.len());
+    let mut seen: HashSet<(i64, Timestamp)> = HashSet::with_capacity(rows.len());
     let mut hits = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i64 = row
             .try_get(1)
             .map_err(|e| SearchError::Database(format!("decode mail id: {e}")))?;
-        let received_at: DateTime<Utc> = row
+        let received_at: Timestamp = row
             .try_get(2)
             .map_err(|e| SearchError::Database(format!("decode mail received_at: {e}")))?;
         if !seen.insert((id, received_at)) {
@@ -530,8 +530,8 @@ where
 pub struct AdminMailReauthFilter {
     pub mailbox_ids: Option<Vec<i64>>,
     pub from_addr: Option<String>,
-    pub date_from: Option<DateTime<Utc>>,
-    pub date_to: Option<DateTime<Utc>>,
+    pub date_from: Option<Timestamp>,
+    pub date_to: Option<Timestamp>,
     /// Include soft-deleted & legally-held messages (`ComplianceOnly` visibility).
     pub include_deleted: bool,
 }
@@ -540,8 +540,8 @@ pub struct AdminMailReauthFilter {
 #[derive(Clone, Debug, Default)]
 pub struct AdminChatReauthFilter {
     pub channel_ids: Option<Vec<i64>>,
-    pub date_from: Option<DateTime<Utc>>,
-    pub date_to: Option<DateTime<Utc>>,
+    pub date_from: Option<Timestamp>,
+    pub date_to: Option<Timestamp>,
     /// Include soft-deleted messages, historical `chat_message_revisions`, and scheduled actions.
     pub include_deleted: bool,
 }
@@ -550,8 +550,8 @@ pub struct AdminChatReauthFilter {
 #[derive(Clone, Debug, Default)]
 pub struct AdminDriveReauthFilter {
     pub space_ids: Option<Vec<i64>>,
-    pub date_from: Option<DateTime<Utc>>,
-    pub date_to: Option<DateTime<Utc>>,
+    pub date_from: Option<Timestamp>,
+    pub date_to: Option<Timestamp>,
     /// Include soft-trashed (`deleted_at IS NOT NULL`) nodes (never hard-purged `purged_at IS NOT NULL`).
     pub include_trashed: bool,
 }
@@ -561,7 +561,7 @@ pub struct AdminDriveReauthFilter {
 pub struct AuthorizedAdminMailHit {
     pub mailbox_id: i64,
     pub id: i64,
-    pub received_at: DateTime<Utc>,
+    pub received_at: Timestamp,
     pub subject: String,
     pub from_addr: String,
     pub is_deleted: bool,
@@ -603,7 +603,7 @@ pub async fn reauthorize_admin_mail_candidates(
     filter: &AdminMailReauthFilter,
 ) -> Result<Vec<AuthorizedAdminMailHit>, SearchError> {
     let mut msg_ids: Vec<i64> = Vec::new();
-    let mut msg_received_ats: Vec<DateTime<Utc>> = Vec::new();
+    let mut msg_received_ats: Vec<Timestamp> = Vec::new();
     let mut msg_sub_ids: Vec<i64> = Vec::new();
     let mut msg_ords: Vec<i64> = Vec::new();
     let mut neg_candidates: HashMap<i64, usize> = HashMap::new();
@@ -701,7 +701,7 @@ pub async fn reauthorize_admin_mail_candidates(
             if !seen_msgs.insert((mailbox_id, id)) {
                 continue;
             }
-            let received_at: DateTime<Utc> = row.try_get(3).map_err(|e| {
+            let received_at: Timestamp = row.try_get(3).map_err(|e| {
                 SearchError::Database(format!("decode admin mail received_at: {e}"))
             })?;
             let subject: String = row
@@ -774,7 +774,7 @@ pub async fn reauthorize_admin_mail_candidates(
             let action_kind: String = row
                 .try_get(1)
                 .map_err(|e| SearchError::Database(format!("decode scheduled kind: {e}")))?;
-            let fire_at: DateTime<Utc> = row
+            let fire_at: Timestamp = row
                 .try_get(2)
                 .map_err(|e| SearchError::Database(format!("decode scheduled fire_at: {e}")))?;
             let payload_text: String = row
@@ -1013,7 +1013,7 @@ pub async fn reauthorize_admin_chat_candidates(
             let _action_kind: String = row
                 .try_get(1)
                 .map_err(|e| SearchError::Database(format!("decode sched chat kind: {e}")))?;
-            let _fire_at: DateTime<Utc> = row
+            let _fire_at: Timestamp = row
                 .try_get(2)
                 .map_err(|e| SearchError::Database(format!("decode sched chat fire_at: {e}")))?;
             let payload_text: String = row

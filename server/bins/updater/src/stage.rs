@@ -1,6 +1,8 @@
 use crate::files::*;
 use anyhow::{bail, ensure, Context, Result};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+#[cfg(test)]
+use jiff::{tz::TimeZone, SignedDuration};
 use serde_json::json;
 use setjoin_release_format::{
     sha256, validate_manifest_freshness, verify_artifact, Artifact, InstalledRelease, Manifest,
@@ -19,7 +21,7 @@ pub fn verify_tree(store: &Path, id: &str, digest_value: &str) -> Result<Manifes
         store,
         id,
         digest_value,
-        Utc::now(),
+        Timestamp::now(),
         None,
         ReleaseTransition::Upgrade,
     )
@@ -43,7 +45,7 @@ pub fn verify_tree_for_upgrade(
         store,
         id,
         digest_value,
-        Utc::now(),
+        Timestamp::now(),
         installed.as_ref(),
         ReleaseTransition::Upgrade,
     )
@@ -65,7 +67,7 @@ pub(crate) fn verify_tree_at(
     store: &Path,
     id: &str,
     digest_value: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
     installed: Option<&InstalledRelease<'_>>,
     transition: ReleaseTransition,
 ) -> Result<Manifest> {
@@ -610,7 +612,7 @@ pub fn verify_authentic(dir: &Path, id: &str, roots: &Path) -> Result<()> {
     let store = TrustStore::parse_roots(&roots_raw, Purpose::Release, false)?;
     let unsigned = Manifest::parse(&raw)?;
     let options = VerifyOptions {
-        now: DateTime::parse_from_rfc3339(&unsigned.published_at)?.into(),
+        now: unsigned.published_at.parse()?,
         minimum_threshold: MIN_VERIFICATION_THRESHOLD,
         ..Default::default()
     };
@@ -1049,69 +1051,72 @@ mod tests {
         .unwrap();
         let base_mv = &doc["samples"][0]["manifest"];
 
-        let now = Utc::now();
-        let fmt_ts = |t: DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now = Timestamp::now();
+        let fmt_ts = |t: Timestamp| {
+            t.to_zoned(TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        };
 
         // Install a managed current release v2.2.0 and an older previous release v2.1.0.
-        let write_managed =
-            |id: &str, ver: &str, pub_at: DateTime<Utc>, not_after: DateTime<Utc>| {
-                let dir = root.join("releases").join(id);
-                write_file(&dir.join("mailserverd"), b"mailserverd", 0o500);
-                write_file(&dir.join("authserverd"), b"authserverd", 0o500);
-                write_file(&dir.join("mailctl"), b"mailctl", 0o500);
-                write_file(&dir.join("webmail/index.html"), b"webmail", 0o400);
-                write_file(&dir.join("share/docs/UPGRADE_RECOVERY.md"), b"guide", 0o400);
-                let mut mv = base_mv.clone();
-                mv["release_id"] = id.into();
-                mv["version"] = ver.into();
-                mv["published_at"] = fmt_ts(pub_at).into();
-                mv["expires_at"] = fmt_ts(now + chrono::Duration::days(30)).into();
-                mv["not_after"] = fmt_ts(not_after).into();
-                let raw = serde_json::to_vec(&mv).unwrap();
-                let parsed = Manifest::parse(&raw).unwrap();
-                let dig = sha256(&parsed.canonical().unwrap());
-                write_file(&dir.join("manifest.json"), &raw, 0o444);
-                write_file(
-                    &dir.join("manifest.digest"),
-                    format!("{dig}\n").as_bytes(),
-                    0o400,
-                );
-                let evidence = json!({
-                    "schema_version": 1,
-                    "release_id": id,
-                    "manifest_sha256": dig,
-                    "content_sha256": tree_digest(&dir, "installed.evidence.json").unwrap(),
-                });
-                write_file(
-                    &dir.join("installed.evidence.json"),
-                    &serde_json::to_vec(&evidence).unwrap(),
-                    0o400,
-                );
-                (raw, dig)
-            };
+        let write_managed = |id: &str, ver: &str, pub_at: Timestamp, not_after: Timestamp| {
+            let dir = root.join("releases").join(id);
+            write_file(&dir.join("mailserverd"), b"mailserverd", 0o500);
+            write_file(&dir.join("authserverd"), b"authserverd", 0o500);
+            write_file(&dir.join("mailctl"), b"mailctl", 0o500);
+            write_file(&dir.join("webmail/index.html"), b"webmail", 0o400);
+            write_file(&dir.join("share/docs/UPGRADE_RECOVERY.md"), b"guide", 0o400);
+            let mut mv = base_mv.clone();
+            mv["release_id"] = id.into();
+            mv["version"] = ver.into();
+            mv["published_at"] = fmt_ts(pub_at).into();
+            mv["expires_at"] = fmt_ts(now + SignedDuration::from_hours(30 * 24)).into();
+            mv["not_after"] = fmt_ts(not_after).into();
+            let raw = serde_json::to_vec(&mv).unwrap();
+            let parsed = Manifest::parse(&raw).unwrap();
+            let dig = sha256(&parsed.canonical().unwrap());
+            write_file(&dir.join("manifest.json"), &raw, 0o444);
+            write_file(
+                &dir.join("manifest.digest"),
+                format!("{dig}\n").as_bytes(),
+                0o400,
+            );
+            let evidence = json!({
+                "schema_version": 1,
+                "release_id": id,
+                "manifest_sha256": dig,
+                "content_sha256": tree_digest(&dir, "installed.evidence.json").unwrap(),
+            });
+            write_file(
+                &dir.join("installed.evidence.json"),
+                &serde_json::to_vec(&evidence).unwrap(),
+                0o400,
+            );
+            (raw, dig)
+        };
 
         write_managed(
             "rel-2.1.0",
             "2.1.0",
-            now - chrono::Duration::days(5),
-            now - chrono::Duration::days(1), // even expired previous cohort stays rollback-able!
+            now - SignedDuration::from_hours(5 * 24),
+            now - SignedDuration::from_hours(24), // even expired previous cohort stays rollback-able!
         );
         write_managed(
             "rel-2.2.0",
             "2.2.0",
-            now - chrono::Duration::days(2),
-            now + chrono::Duration::days(10),
+            now - SignedDuration::from_hours(2 * 24),
+            now + SignedDuration::from_hours(10 * 24),
         );
         std::os::unix::fs::symlink("releases/rel-2.2.0", root.join("current")).unwrap();
         std::os::unix::fs::symlink("releases/rel-2.1.0", root.join("previous")).unwrap();
 
         let stage_store_manifest =
-            |id: &str, ver: &str, pub_at: DateTime<Utc>, not_after: DateTime<Utc>| {
+            |id: &str, ver: &str, pub_at: Timestamp, not_after: Timestamp| {
                 let mut mv = base_mv.clone();
                 mv["release_id"] = id.into();
                 mv["version"] = ver.into();
                 mv["published_at"] = fmt_ts(pub_at).into();
-                mv["expires_at"] = fmt_ts(now + chrono::Duration::days(30)).into();
+                mv["expires_at"] = fmt_ts(now + SignedDuration::from_hours(30 * 24)).into();
                 mv["not_after"] = fmt_ts(not_after).into();
                 let raw = serde_json::to_vec(&mv).unwrap();
                 let parsed = Manifest::parse(&raw).unwrap();
@@ -1127,8 +1132,8 @@ mod tests {
         let exp_dig = stage_store_manifest(
             "rel-expired",
             "2.3.0",
-            now - chrono::Duration::days(3),
-            now - chrono::Duration::seconds(10),
+            now - SignedDuration::from_hours(3 * 24),
+            now - SignedDuration::from_secs(10),
         );
         let err = verify_tree_for_upgrade(&store, &root, "rel-expired", &exp_dig)
             .unwrap_err()
@@ -1139,8 +1144,8 @@ mod tests {
         let old_ver_dig = stage_store_manifest(
             "rel-old-ver",
             "2.1.5",
-            now - chrono::Duration::hours(1),
-            now + chrono::Duration::days(5),
+            now - SignedDuration::from_hours(1),
+            now + SignedDuration::from_hours(5 * 24),
         );
         let err = verify_tree_for_upgrade(&store, &root, "rel-old-ver", &old_ver_dig)
             .unwrap_err()
@@ -1151,8 +1156,8 @@ mod tests {
         let old_pub_dig = stage_store_manifest(
             "rel-old-pub",
             "2.2.0",
-            now - chrono::Duration::days(4),
-            now + chrono::Duration::days(5),
+            now - SignedDuration::from_hours(4 * 24),
+            now + SignedDuration::from_hours(5 * 24),
         );
         let err = verify_tree_for_upgrade(&store, &root, "rel-old-pub", &old_pub_dig)
             .unwrap_err()
@@ -1163,8 +1168,8 @@ mod tests {
         let new_dig = stage_store_manifest(
             "rel-2.3.0",
             "2.3.0",
-            now - chrono::Duration::hours(1),
-            now + chrono::Duration::days(7),
+            now - SignedDuration::from_hours(1),
+            now + SignedDuration::from_hours(7 * 24),
         );
         verify_tree_for_upgrade(&store, &root, "rel-2.3.0", &new_dig)
             .expect("newer fresh manifest must succeed");

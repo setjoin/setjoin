@@ -936,7 +936,10 @@ async fn publish(
         Ok(None) => {}
         Err(_) => return problem(500, "database error"),
     }
-    let issued_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let issued_at = jiff::Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let subject = crypto::ReceiptSubject {
         kind: "publication",
         sha256: digest,

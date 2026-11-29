@@ -27,7 +27,11 @@ fn json(text: &str) -> String {
 }
 
 fn emit(level: &str, msg: &str, fields: &[(&str, Value)]) {
-    let time = chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
+    let time = jiff::Zoned::now()
+        .datetime()
+        .strftime("%Y-%m-%dT%H:%M:%S%.9f")
+        .to_string()
+        + &jiff::Zoned::now().offset().to_string();
     let mut line = render(&time, level, msg, fields).into_bytes();
     line.push(b'\n');
     let _ = std::io::stdout().lock().write_all(&line);

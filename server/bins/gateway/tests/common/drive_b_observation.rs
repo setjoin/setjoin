@@ -300,10 +300,10 @@ impl Observation {
                     || key == "worm_applied_until" =>
             {
                 if key == "sending_quota_reset_at" {
-                    chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")?;
+                    jiff::civil::Date::strptime("%Y-%m-%d", t)?;
                     return Ok(());
                 }
-                chrono::DateTime::parse_from_rfc3339(t)
+                t.parse::<jiff::Timestamp>()
                     .map_err(|e| format!("invalid {key} timestamp {t}: {e}"))?;
                 *t = "<timestamp>".into();
             }
@@ -370,7 +370,7 @@ impl Observation {
         }
         let mut replacements = Vec::new();
         for row in rows.into_iter().skip(1) {
-            chrono::DateTime::parse_from_rfc3339(&row[1].2)?;
+            row[1].2.parse::<jiff::Timestamp>()?;
             replacements.push((row[1].0, row[1].1, "<timestamp>".to_owned()));
             if row[2].2 == self.email {
                 replacements.push((row[2].0, row[2].1, "<actor-email>".into()));
@@ -512,7 +512,7 @@ pub fn normalize_generated_names(v: &mut Value) {
                     let parts: Vec<_> = name.split_whitespace().collect();
                     if let Some(date) = parts
                         .iter()
-                        .find(|part| chrono::NaiveDate::parse_from_str(part, "%Y-%m-%d").is_ok())
+                        .find(|part| jiff::civil::Date::strptime("%Y-%m-%d", part).is_ok())
                     {
                         *name = name.replace(*date, "<date>");
                     }

@@ -10,9 +10,11 @@ use setjoin_pg::CommandOutcome;
 use std::collections::{HashMap, HashSet};
 
 fn timestamp(unix: Option<i64>) -> String {
-    chrono::DateTime::from_timestamp(unix.unwrap_or(-62_135_596_800), 0)
+    jiff::Timestamp::from_second(unix.unwrap_or(-62_135_596_800))
         .expect("parsed calendar time")
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
 }
 fn unknown(
     operation: setjoin_contracts::ids::OperationId,
@@ -204,8 +206,8 @@ pub(super) async fn put(
                 if let Ok(ov) = serde_json::from_str::<Value>(&raw) {
                     if let Some(instant) = ov["recurrence_override"]
                         .as_str()
-                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                        .map(|t| t.timestamp())
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                        .map(|t| t.as_second())
                     {
                         if !exceptions.contains_key(&instant) && !exclusions.contains(&instant) {
                             patches.push((instant, json!({"excluded":true})));
@@ -365,8 +367,8 @@ pub(super) async fn mkcalendar(
         ids::{Digest, Generation, MailboxId, OperationId},
     };
     use setjoin_pg::ReceiptCommand;
-    use sha2::{Digest as _, Sha256};
     use setjoin_pg::Type;
+    use sha2::{Digest as _, Sha256};
 
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
@@ -465,7 +467,10 @@ pub(super) async fn mkcalendar(
         );
     };
     let client_ip = c.identity.client_ip.to_string();
-    let Ok(mb_principal) = tx.mint_mailbox_from_authorized(auth, mb_id, &client_ip).await else {
+    let Ok(mb_principal) = tx
+        .mint_mailbox_from_authorized(auth, mb_id, &client_ip)
+        .await
+    else {
         return dav_xml_error(
             500,
             "valid-calendar-object-resource",

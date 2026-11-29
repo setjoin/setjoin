@@ -1580,8 +1580,10 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
                             | (Container::DeleteMarker, b"DeleteMarker")
                     )
                 {
-                    let last_modified_unix = chrono::DateTime::parse_from_rfc3339(cur_mod.trim())
-                        .map(|t| t.timestamp())
+                    let last_modified_unix = cur_mod
+                        .trim()
+                        .parse::<jiff::Timestamp>()
+                        .map(|t| t.as_second())
                         .unwrap_or(0);
                     out.entries.push(ObjectVersionEntry {
                         key: std::mem::take(&mut cur_key),
@@ -1614,10 +1616,8 @@ fn parse_list_versions_xml(xml: &str) -> Result<ParsedListVersions, String> {
 /// record is NOT active Object Lock protection.
 fn parse_unexpired_retain_until(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    let parsed = chrono::DateTime::parse_from_rfc3339(trimmed)
-        .ok()?
-        .with_timezone(&chrono::Utc);
-    if parsed > chrono::Utc::now() {
+    let parsed: jiff::Timestamp = trimmed.parse().ok()?;
+    if parsed > jiff::Timestamp::now() {
         Some(trimmed.to_owned())
     } else {
         None
@@ -2286,8 +2286,10 @@ impl S3Store {
             .into_iter()
             .flat_map(|p| p.contents)
             .map(|o| {
-                let at = chrono::DateTime::parse_from_rfc3339(&o.last_modified)
-                    .map(|t| t.timestamp())
+                let at = o
+                    .last_modified
+                    .parse::<jiff::Timestamp>()
+                    .map(|t| t.as_second())
                     .unwrap_or(0);
                 (o.key, at)
             })
@@ -2351,7 +2353,7 @@ pub(crate) fn valid_s3_object_date(value: &str) -> bool {
 /// store sent none or one that does not parse, which Go reads as a zero time).
 pub(crate) struct ListedObject {
     pub key: String,
-    pub modified: Option<chrono::DateTime<chrono::Utc>>,
+    pub modified: Option<jiff::Timestamp>,
 }
 
 impl S3Store {
@@ -2384,9 +2386,7 @@ impl S3Store {
             .contents
             .into_iter()
             .map(|o| ListedObject {
-                modified: chrono::DateTime::parse_from_rfc3339(&o.last_modified)
-                    .ok()
-                    .map(|t| t.with_timezone(&chrono::Utc)),
+                modified: o.last_modified.parse::<jiff::Timestamp>().ok(),
                 key: o.key,
             })
             .collect();
@@ -2418,7 +2418,7 @@ impl S3Store {
             .get("last-modified")
             .and_then(|h| h.to_str().ok())
             .ok_or("missing Last-Modified")?;
-        chrono::DateTime::parse_from_rfc2822(modified).map_err(|e| e.to_string())?;
+        jiff::fmt::rfc2822::parse(modified).map_err(|e| e.to_string())?;
         Ok(response)
     }
     /// A signed GetObject whose body the caller streams in bounded chunks (#469).
@@ -3472,7 +3472,8 @@ mod tests {
         use super::{BlobDeleteOutcome, DeleteVersionOutcome};
         let seen_if_match = Arc::new(Mutex::new(Vec::<String>::new()));
         let seen_if_match_s = seen_if_match.clone();
-        let future_until = (chrono::Utc::now() + chrono::Duration::days(10)).to_rfc3339();
+        let future_until =
+            (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(10 * 24)).to_string();
         let future_until_s = future_until.clone();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

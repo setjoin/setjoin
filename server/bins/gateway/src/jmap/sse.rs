@@ -266,9 +266,11 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 close.clone(),
             );
             let session = commands.denylist.as_ref().and_then(|d| {
-                chrono::DateTime::from_timestamp(auth.issued_at(), 0).map(|iat| {
-                    d.register_session(user, iat, auth.token_id(), auth.token_family(), close)
-                })
+                jiff::Timestamp::from_second(auth.issued_at())
+                    .ok()
+                    .map(|iat| {
+                        d.register_session(user, iat, auth.token_id(), auth.token_family(), close)
+                    })
             });
             if *closed.borrow()
                 || super::push::cache_denies(&commands, &auth)
@@ -430,7 +432,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                         }
                         _=tokio::time::sleep_until(revalidate_at)=>{
                             revalidate_at = tokio::time::Instant::now() + super::push::jittered_revalidate_interval();
-                            if auth.expires_at().is_none_or(|exp|chrono::Utc::now().timestamp()>=exp){break}
+                            if auth.expires_at().is_none_or(|exp|jiff::Timestamp::now().as_second()>=exp){break}
                             let mut allowed=true;
                             if let Some(mb) = mailbox {
                                 allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(&commands.exec, mb).await.unwrap_or(false);

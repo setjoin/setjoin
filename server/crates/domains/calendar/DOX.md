@@ -96,8 +96,9 @@ and mail. Replay and Go verification normalize the historical request-metadata a
 
 ## CalDAV HTTP slice (#426)
 
-The native adapter is `bins/gateway/src/caldav.rs`, using dav-server's method
-model and frozen-Go wire semantics. The whole `/caldav/` dav inventory entry is
+The native adapter is `bins/gateway/src/caldav.rs`, using direct `hyper::Method`
+dispatch (`OPTIONS`, `PROPFIND`, `REPORT`, `MKCALENDAR`, etc., replacing
+`dav-server` in `#449`) and frozen-Go wire semantics. The whole `/caldav/` dav inventory entry is
 ON; all methods have native dispatch. Qualification lives in `--test caldav`;
 [recording contract](../../../tests/conformance/caldav/README.md). DAV roots stay pinned
 outside `/api` even for ON entries; the original generic LocalRust fallback

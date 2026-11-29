@@ -1,5 +1,5 @@
 use crate::*;
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::{tz::TimeZone, Timestamp};
 use regex::Regex;
 use std::{cmp::Ordering, collections::HashSet, sync::LazyLock};
 
@@ -50,7 +50,7 @@ pub enum ReleaseTransition {
 /// and anti-replay monotonicity against the currently installed release.
 pub fn validate_manifest_freshness(
     manifest: &Manifest,
-    now: DateTime<Utc>,
+    now: Timestamp,
     installed: Option<&InstalledRelease<'_>>,
     transition: ReleaseTransition,
 ) -> Result<()> {
@@ -259,12 +259,14 @@ fn sorted(name: &str, values: &[String]) -> Result<()> {
     );
     Ok(())
 }
-pub(crate) fn timestamp(value: &str) -> Result<DateTime<Utc>> {
-    let t = DateTime::parse_from_rfc3339(value)?.with_timezone(&Utc);
+pub(crate) fn timestamp(value: &str) -> Result<Timestamp> {
+    let t: Timestamp = value.parse()?;
+    let canonical = t
+        .to_zoned(TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     ensure!(
-        value.len() == 20
-            && t.timestamp_subsec_nanos() == 0
-            && t.to_rfc3339_opts(SecondsFormat::Secs, true) == value,
+        value.len() == 20 && t.subsec_nanosecond() == 0 && canonical == value,
         "must be canonical UTC RFC3339 seconds"
     );
     Ok(t)
@@ -869,12 +871,8 @@ mod tests {
         assert_eq!(valid.not_after, "2026-11-15T00:00:00Z");
 
         // Freshness passes at or before not_after, fails strictly after not_after.
-        let before_expiry = DateTime::parse_from_rfc3339("2026-11-15T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let after_expiry = DateTime::parse_from_rfc3339("2026-11-15T00:00:01Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let before_expiry: Timestamp = "2026-11-15T00:00:00Z".parse().unwrap();
+        let after_expiry: Timestamp = "2026-11-15T00:00:01Z".parse().unwrap();
         validate_manifest_freshness(&valid, before_expiry, None, ReleaseTransition::Upgrade)
             .expect("at exact not_after is still valid");
         let err =

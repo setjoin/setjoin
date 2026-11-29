@@ -21,15 +21,32 @@ const SOURCE_CLEANUP: &str = "WITH s AS (SELECT x.id FROM identity_sources x WHE
 struct Container(String);
 impl Drop for Container {
     fn drop(&mut self) {
-        let _ = std::process::Command::new("docker").args(["rm", "-f", &self.0]).output();
+        let _ = std::process::Command::new("docker")
+            .args(["rm", "-f", &self.0])
+            .output();
     }
 }
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
 }
 fn segment(entity: &str) -> String {
     use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
-    const SET: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b'#').add(b'<').add(b'>').add(b'?').add(b'`').add(b'{').add(b'}').add(b'/').add(b'%');
+    const SET: &AsciiSet = &CONTROLS
+        .add(b' ')
+        .add(b'"')
+        .add(b'#')
+        .add(b'<')
+        .add(b'>')
+        .add(b'?')
+        .add(b'`')
+        .add(b'{')
+        .add(b'}')
+        .add(b'/')
+        .add(b'%');
     utf8_percent_encode(entity, SET).to_string()
 }
 fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
@@ -45,13 +62,23 @@ struct Browser {
 impl Browser {
     fn new() -> Self {
         Self {
-            http: reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap(),
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
             jar: Vec::new(),
         }
     }
     async fn send(&mut self, mut req: reqwest::RequestBuilder) -> (u16, Option<String>, String) {
         if !self.jar.is_empty() {
-            req = req.header("cookie", self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; "));
+            req = req.header(
+                "cookie",
+                self.jar
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            );
         }
         let resp = req.send().await.expect("IdP request");
         for c in resp.headers().get_all("set-cookie") {
@@ -61,47 +88,97 @@ impl Browser {
             self.jar.push((k.to_owned(), v.to_owned()));
         }
         let status = resp.status().as_u16();
-        let location = resp.headers().get("location").map(|v| v.to_str().unwrap().to_owned());
+        let location = resp
+            .headers()
+            .get("location")
+            .map(|v| v.to_str().unwrap().to_owned());
         (status, location, resp.text().await.unwrap())
     }
     /// Follow the SP's redirect through the IdP login and return (ACS URL, SAMLResponse, RelayState).
-    async fn sign_in(&mut self, start: &str, user: &str, password: &str) -> (String, String, String) {
+    async fn sign_in(
+        &mut self,
+        start: &str,
+        user: &str,
+        password: &str,
+    ) -> (String, String, String) {
         let (mut status, mut location, mut body) = self.send(self.http.get(start)).await;
         let mut at = start.to_owned();
         for _ in 0..8 {
             if !matches!(status, 301 | 302 | 303) {
                 break;
             }
-            at = reqwest::Url::parse(&at).unwrap().join(&location.unwrap()).unwrap().to_string();
+            at = reqwest::Url::parse(&at)
+                .unwrap()
+                .join(&location.unwrap())
+                .unwrap()
+                .to_string();
             (status, location, body) = self.send(self.http.get(&at)).await;
         }
         assert_eq!(status, 200, "IdP login page: {body}");
-        let action = html_escape::decode_html_entities(between(&body, "<form action=\"", "\"").or_else(|| between(&body, "action=\"", "\"")).expect("login form")).to_string();
-        let state = html_escape::decode_html_entities(between(&body, "name=\"AuthState\" value=\"", "\"").expect("AuthState")).to_string();
+        let action = html_escape::decode_html_entities(
+            between(&body, "<form action=\"", "\"")
+                .or_else(|| between(&body, "action=\"", "\""))
+                .expect("login form"),
+        )
+        .to_string();
+        let state = html_escape::decode_html_entities(
+            between(&body, "name=\"AuthState\" value=\"", "\"").expect("AuthState"),
+        )
+        .to_string();
         let action = reqwest::Url::parse(&at).unwrap().join(&action).unwrap();
-        let form = [("username", user), ("password", password), ("AuthState", state.as_str())];
-        let (mut status, mut location, mut body) = self.send(self.http.post(action.clone()).form(&form)).await;
+        let form = [
+            ("username", user),
+            ("password", password),
+            ("AuthState", state.as_str()),
+        ];
+        let (mut status, mut location, mut body) =
+            self.send(self.http.post(action.clone()).form(&form)).await;
         let mut at = action.to_string();
         for _ in 0..8 {
             if !matches!(status, 301 | 302 | 303) {
                 break;
             }
-            at = reqwest::Url::parse(&at).unwrap().join(&location.unwrap()).unwrap().to_string();
+            at = reqwest::Url::parse(&at)
+                .unwrap()
+                .join(&location.unwrap())
+                .unwrap()
+                .to_string();
             (status, location, body) = self.send(self.http.get(&at)).await;
         }
         assert_eq!(status, 200, "IdP response page: {body}");
-        let acs = html_escape::decode_html_entities(between(&body, "<form method=\"post\" action=\"", "\"").or_else(|| between(&body, "action=\"", "\"")).expect("ACS form")).to_string();
-        let response = html_escape::decode_html_entities(between(&body, "name=\"SAMLResponse\" value=\"", "\"").expect("SAMLResponse")).to_string();
-        let relay = html_escape::decode_html_entities(between(&body, "name=\"RelayState\" value=\"", "\"").unwrap_or("")).to_string();
+        let acs = html_escape::decode_html_entities(
+            between(&body, "<form method=\"post\" action=\"", "\"")
+                .or_else(|| between(&body, "action=\"", "\""))
+                .expect("ACS form"),
+        )
+        .to_string();
+        let response = html_escape::decode_html_entities(
+            between(&body, "name=\"SAMLResponse\" value=\"", "\"").expect("SAMLResponse"),
+        )
+        .to_string();
+        let relay = html_escape::decode_html_entities(
+            between(&body, "name=\"RelayState\" value=\"", "\"").unwrap_or(""),
+        )
+        .to_string();
         (acs, response, relay)
     }
 }
 fn form(response: &str, relay: &str) -> String {
-    let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+    let enc = |s: &str| {
+        percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
+    };
     format!("SAMLResponse={}&RelayState={}", enc(response), enc(relay))
 }
 fn cookies_of(r: &(u16, Value, String)) -> Vec<String> {
-    r.1["set-cookie"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
+    r.1["set-cookie"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[tokio::test]
@@ -111,15 +188,43 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     let sp_port = sp_listener.local_addr().unwrap().port();
     let idp_port = free_port();
     let entity = format!("http://127.0.0.1:{idp_port}/simplesaml/saml2/idp/metadata.php");
-    let acs = format!("http://127.0.0.1:{sp_port}/auth/saml/{}/acs", segment(&entity));
+    let acs = format!(
+        "http://127.0.0.1:{sp_port}/auth/saml/{}/acs",
+        segment(&entity)
+    );
     let name = format!("gofree-samlacs-idp-{}-{idp_port}", std::process::id());
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/identity-saml/interop/saml20-sp-remote.php");
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/conformance/identity-saml/interop/saml20-sp-remote.php");
     let started = std::process::Command::new("docker")
-        .args(["run", "-d", "--pull", "never", "--name", &name, "-p", &format!("127.0.0.1:{idp_port}:8080")])
-        .args(["-e", &format!("SIMPLESAMLPHP_SP_ENTITY_ID=http://127.0.0.1:{sp_port}/saml/metadata")])
-        .args(["-e", &format!("SIMPLESAMLPHP_SP_ASSERTION_CONSUMER_SERVICE={acs}")])
-        .args(["-e", &format!("SIMPLESAMLPHP_SP_SINGLE_LOGOUT_SERVICE=http://127.0.0.1:{sp_port}/slo")])
-        .args(["-v", &format!("{}:/var/www/simplesamlphp/metadata/saml20-sp-remote.php:ro", fixture.canonicalize().unwrap().display())])
+        .args([
+            "run",
+            "-d",
+            "--pull",
+            "never",
+            "--name",
+            &name,
+            "-p",
+            &format!("127.0.0.1:{idp_port}:8080"),
+        ])
+        .args([
+            "-e",
+            &format!("SIMPLESAMLPHP_SP_ENTITY_ID=http://127.0.0.1:{sp_port}/saml/metadata"),
+        ])
+        .args([
+            "-e",
+            &format!("SIMPLESAMLPHP_SP_ASSERTION_CONSUMER_SERVICE={acs}"),
+        ])
+        .args([
+            "-e",
+            &format!("SIMPLESAMLPHP_SP_SINGLE_LOGOUT_SERVICE=http://127.0.0.1:{sp_port}/slo"),
+        ])
+        .args([
+            "-v",
+            &format!(
+                "{}:/var/www/simplesamlphp/metadata/saml20-sp-remote.php:ro",
+                fixture.canonicalize().unwrap().display()
+            ),
+        ])
         .arg(IMAGE)
         .output()
         .expect("docker is required for the SAML interop test");
@@ -142,26 +247,45 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
     assert!(!metadata.is_empty(), "the IdP container never answered");
-    assert_eq!(between(&metadata, "entityID=\"", "\""), Some(entity.as_str()));
+    assert_eq!(
+        between(&metadata, "entityID=\"", "\""),
+        Some(entity.as_str())
+    );
     let cert = between(&metadata, "<ds:X509Certificate>", "</ds:X509Certificate>").unwrap();
     let pem = format!("-----BEGIN CERTIFICATE-----\n{cert}\n-----END CERTIFICATE-----\n");
 
     // The SP under test.
     let db = Db::for_case("SAMLACS-interop").expect("assigned disposable DB required");
     let c = db.connect().await.unwrap();
-    c.query_one("SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))", &[]).await.unwrap();
+    c.query_one(
+        "SELECT pg_advisory_lock(hashtextextended('gofree-idlogin1-oracle',0))",
+        &[],
+    )
+    .await
+    .unwrap();
     common::signing_key(&c).await;
-    for (key, value) in [("feature.rate_limit", false), ("feature.identity_model_v2", true), ("feature.conditional_access", false), ("feature.device_trust_enforcement", false)] {
+    for (key, value) in [
+        ("feature.rate_limit", false),
+        ("feature.identity_model_v2", true),
+        ("feature.conditional_access", false),
+        ("feature.device_trust_enforcement", false),
+    ] {
         c.execute("INSERT INTO feature_toggles(key,enabled) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET enabled=excluded.enabled", &[&key, &value]).await.unwrap();
     }
     // A failed earlier run leaves fixtures behind: clear them.
-    c.execute("DELETE FROM sessions WHERE id LIKE 'gofree-samlacs-%'", &[]).await.unwrap();
+    c.execute("DELETE FROM sessions WHERE id LIKE 'gofree-samlacs-%'", &[])
+        .await
+        .unwrap();
     for row in c.query("SELECT DISTINCT l.user_id FROM user_identity_links l JOIN identity_sources s ON s.id=l.source_id WHERE s.kind='saml' AND s.provider_key=$1", &[&format!("saml:{REG}")]).await.unwrap() {
         links::cleanup_identity(&c, row.get(0)).await.unwrap();
     }
     // The source key hashes this run's IdP entity (random port) but provider_key is unique.
-    c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")]).await.unwrap();
-    c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG]).await.unwrap();
+    c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")])
+        .await
+        .unwrap();
+    c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
+        .await
+        .unwrap();
     c.execute(
         "INSERT INTO saml_sp_registrations(id,idp_entity_id,idp_metadata_url,idp_sso_url,idp_cert_enc,sp_entity_id,sp_acs_url,group_mappings) VALUES($1,$2,$3,'',pgp_sym_encrypt($4,$5),$6,'','[]')",
         &[&REG, &entity, &metadata, &pem, &flows::ENC, &format!("http://127.0.0.1:{sp_port}/saml/metadata")],
@@ -170,7 +294,8 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     .unwrap();
     let mut config = flows::config().unwrap();
     config.issuer = "mailserver".into();
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let exec =
+        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let auth = Arc::new(AuthServer::load(exec, config).await.unwrap());
     let sp_addr = sp_listener.local_addr().unwrap();
     let (stop, rx) = oneshot::channel::<()>();
@@ -199,9 +324,17 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
             connections.abort_all();
         }
     });
-    let audit_base: i64 = c.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[]).await.unwrap().get(0);
-    let account = setjoin_conformance::fixture::account(&c, "samlacs-interop").await.unwrap();
-    let token = flows::access(&c, account.user, "aal2", "gofree-samlacs-interop-session").await.unwrap();
+    let audit_base: i64 = c
+        .query_one("SELECT coalesce(max(id),0) FROM admin_audit_log", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let account = setjoin_conformance::fixture::account(&c, "samlacs-interop")
+        .await
+        .unwrap();
+    let token = flows::access(&c, account.user, "aal2", "gofree-samlacs-interop-session")
+        .await
+        .unwrap();
     c.execute("INSERT INTO sessions(id,user_id,token_hash,expires_at,auth_method) VALUES('gofree-samlacs-interop-session',$1,$2,now()+interval '1 hour','totp')", &[&account.user, &Sha256::digest(token.as_bytes()).to_vec()]).await.unwrap();
 
     let login_path = format!("/auth/saml/{}/login", segment(&entity));
@@ -260,12 +393,20 @@ async fn simplesamlphp_sp_initiated_link_then_login_end_to_end() {
     // Cleanup on every path.
     let _ = stop.send(());
     let _ = serving.await;
-    c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG]).await.unwrap();
-    for sql in ["DELETE FROM sessions WHERE user_id=$1", "DELETE FROM identity_auth_link_elevations WHERE user_id=$1", "DELETE FROM oauth_tokens WHERE user_id=$1"] {
+    c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
+        .await
+        .unwrap();
+    for sql in [
+        "DELETE FROM sessions WHERE user_id=$1",
+        "DELETE FROM identity_auth_link_elevations WHERE user_id=$1",
+        "DELETE FROM oauth_tokens WHERE user_id=$1",
+    ] {
         c.execute(sql, &[&account.user]).await.unwrap();
     }
     links::cleanup_identity(&c, account.user).await.unwrap();
-    c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")]).await.unwrap();
+    c.execute(SOURCE_CLEANUP, &[&format!("saml:{REG}")])
+        .await
+        .unwrap();
     let _ = setjoin_conformance::fixture::remove(&c, &account).await;
     result.unwrap();
 }

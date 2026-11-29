@@ -44,9 +44,12 @@ fn frozen_go_evaluation_vectors() {
             risk_level: t("risk_level"),
             trust_tier: t("trust_tier_override"),
             request_time: Some(
-                chrono::DateTime::parse_from_rfc3339(v["request_time"].as_str().unwrap())
+                v["request_time"]
+                    .as_str()
                     .unwrap()
-                    .timestamp(),
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_second(),
             ),
             ..Default::default()
         };

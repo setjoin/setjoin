@@ -1,4 +1,4 @@
-use chrono::{TimeZone, Timelike};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_gateway::workers::{CronScheduler, SessionDenylist};
 use setjoin_pg::workers::WorkerDatabase;
 use std::sync::Arc;
@@ -44,8 +44,8 @@ async fn cron_runs_go_interval_at_start_and_after_the_next_due_tick() {
         )
         .unwrap();
 
-    let now = chrono::Local::now();
-    scheduler.tick(now).await.unwrap();
+    let now = Timestamp::now().to_zoned(jiff::tz::TimeZone::system());
+    scheduler.tick(now.clone()).await.unwrap();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(3), receive.recv())
             .await
@@ -54,12 +54,12 @@ async fn cron_runs_go_interval_at_start_and_after_the_next_due_tick() {
     );
     scheduler.wait_idle().await;
     scheduler
-        .tick(now + chrono::Duration::seconds(1))
+        .tick(now.checked_add(SignedDuration::from_secs(1)).unwrap())
         .await
         .unwrap();
     assert!(receive.try_recv().is_err());
     scheduler
-        .tick(now + chrono::Duration::seconds(2))
+        .tick(now.checked_add(SignedDuration::from_secs(2)).unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -94,17 +94,18 @@ async fn cron_runs_go_hourly_schedule_and_catches_up_after_a_missed_minute() {
             }),
         )
         .unwrap();
-    let now = chrono::Local::now()
-        .with_minute(58)
-        .unwrap()
-        .with_second(0)
-        .unwrap()
-        .with_nanosecond(0)
+    let now = Timestamp::now()
+        .to_zoned(jiff::tz::TimeZone::system())
+        .with()
+        .minute(58)
+        .second(0)
+        .subsec_nanosecond(0)
+        .build()
         .unwrap();
-    scheduler.tick(now).await.unwrap();
+    scheduler.tick(now.clone()).await.unwrap();
     assert!(receive.try_recv().is_err());
     scheduler
-        .tick(now + chrono::Duration::minutes(2))
+        .tick(now.checked_add(SignedDuration::from_secs(2 * 60)).unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -116,7 +117,7 @@ async fn cron_runs_go_hourly_schedule_and_catches_up_after_a_missed_minute() {
     scheduler.wait_idle().await;
     // Skip the next hour's matching minute, then check catch-up on minute 1.
     scheduler
-        .tick(now + chrono::Duration::minutes(63))
+        .tick(now.checked_add(SignedDuration::from_secs(63 * 60)).unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -187,9 +188,9 @@ async fn cron_registers_the_frozen_go_tasks_and_runs_only_those_due() {
     }
     // Sunday at 04:00: Go starts interval jobs immediately, plus these
     // matching hourly, daily, and weekly jobs. No other job is due.
-    let now = chrono::Local
-        .with_ymd_and_hms(2026, 10, 25, 4, 0, 0)
-        .single()
+    let now = jiff::civil::date(2026, 10, 25)
+        .at(4, 0, 0, 0)
+        .to_zoned(jiff::tz::TimeZone::system())
         .expect("valid local time");
     scheduler.tick(now).await.unwrap();
     scheduler.wait_idle().await;
@@ -444,7 +445,10 @@ async fn a_tick_cannot_start_work_after_the_singleton_connection_dies() {
         .unwrap()
         .get::<_, bool>(0));
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(scheduler.tick(chrono::Local::now()).await.is_err());
+    assert!(scheduler
+        .tick(Timestamp::now().to_zoned(jiff::tz::TimeZone::system()))
+        .await
+        .is_err());
     let admitted = tokio::time::timeout(Duration::from_millis(300), receive.recv()).await;
     drop(scheduler);
     drop(owner);
@@ -494,13 +498,13 @@ async fn session_refresh_replays_the_frozen_go_worker_oracle() {
     let denylist =
         SessionDenylist::new(WorkerDatabase::from_dsns(bad_request, Some(&dsn)).unwrap());
     let closed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
-    let now = chrono::Utc::now();
+    let now = Timestamp::now();
     let mut handles = Vec::new();
     for (name, user, issued, jti, family) in [
         ("jti", user_a, now, "revoked-jti", ""),
         ("family", user_a, now, "", "revoked-family"),
         ("expired", user_a, now, "expired-jti", ""),
-        ("old", user_b, now - chrono::Duration::hours(1), "", ""),
+        ("old", user_b, now - SignedDuration::from_hours(1), "", ""),
         ("new", user_b, now, "", ""),
     ] {
         let closed = closed.clone();
@@ -523,7 +527,7 @@ async fn session_refresh_replays_the_frozen_go_worker_oracle() {
             "jti": denylist.is_revoked(user_a, "revoked-jti", "", now),
             "family": denylist.is_revoked(user_a, "", "revoked-family", now),
             "expired": denylist.is_revoked(user_a, "expired-jti", "", now),
-            "old": denylist.is_revoked(user_b, "", "", now - chrono::Duration::hours(1)),
+            "old": denylist.is_revoked(user_b, "", "", now - SignedDuration::from_hours(1)),
             "new": denylist.is_revoked(user_b, "", "", now),
             "other_user": denylist.is_revoked(user_b, "revoked-jti", "revoked-family", now),
         }
@@ -571,11 +575,11 @@ async fn protocol_registry_remembers_revocations_after_snapshot_removal() {
         .unwrap();
     denylist.refresh_once().await.unwrap();
     let no_longer_in_denylist =
-        !denylist.is_revoked(user, "previously-revoked", "", chrono::Utc::now());
+        !denylist.is_revoked(user, "previously-revoked", "", Timestamp::now());
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
     let _session = denylist.register_session(
         user,
-        chrono::Utc::now(),
+        Timestamp::now(),
         "previously-revoked",
         "",
         Arc::new(move || {
@@ -614,7 +618,7 @@ async fn session_worker_applies_direct_notifications_to_open_sessions() {
     .await
     .expect("worker did not load");
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let issued = chrono::Utc::now() - chrono::Duration::hours(1);
+    let issued = Timestamp::now() - SignedDuration::from_hours(1);
     let _session = denylist.register_session(
         9_000_000_001,
         issued,
@@ -624,8 +628,8 @@ async fn session_worker_applies_direct_notifications_to_open_sessions() {
             closed.send("closed").unwrap();
         }),
     );
-    let now = chrono::Utc::now();
-    let payload = serde_json::json!({"user_id": 9_000_000_001_i64, "scope":"jti", "jti":"live-jti", "not_before":now.to_rfc3339(), "expires_at":(now + chrono::Duration::hours(1)).to_rfc3339()}).to_string();
+    let now = Timestamp::now();
+    let payload = serde_json::json!({"user_id": 9_000_000_001_i64, "scope":"jti", "jti":"live-jti", "not_before":now.to_string(), "expires_at":(now + SignedDuration::from_hours(1)).to_string()}).to_string();
     let (sender, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -669,7 +673,7 @@ async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
     .await
     .expect("worker refresh must continue even while direct LISTEN is down");
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let issued = chrono::Utc::now() - chrono::Duration::hours(1);
+    let issued = Timestamp::now() - SignedDuration::from_hours(1);
     let _session = denylist.register_session(
         9_000_000_002,
         issued,
@@ -679,8 +683,8 @@ async fn unavailable_direct_listener_never_falls_back_to_worker_connection() {
             let _ = closed.send(());
         }),
     );
-    let now = chrono::Utc::now();
-    let payload = serde_json::json!({"user_id": 9_000_000_002_i64, "scope":"jti", "jti":"direct-only", "not_before":now.to_rfc3339(), "expires_at":(now + chrono::Duration::hours(1)).to_rfc3339()}).to_string();
+    let now = Timestamp::now();
+    let payload = serde_json::json!({"user_id": 9_000_000_002_i64, "scope":"jti", "jti":"direct-only", "not_before":now.to_string(), "expires_at":(now + SignedDuration::from_hours(1)).to_string()}).to_string();
     let (sender, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -740,7 +744,7 @@ async fn listener_reconnect_repairs_revocations_missed_during_disconnect() {
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
     let _session = denylist.register_session(
         user,
-        chrono::Utc::now(),
+        Timestamp::now(),
         "missed",
         "",
         Arc::new(move || {
@@ -798,9 +802,9 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
     .await
     .unwrap();
     let (closed, mut events) = tokio::sync::mpsc::unbounded_channel();
-    let base = chrono::Utc::now().with_nanosecond(0).unwrap();
-    let issued = base + chrono::Duration::nanoseconds(123_456_900);
-    let watermark = base + chrono::Duration::nanoseconds(123_456_700);
+    let base = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+    let issued = base + SignedDuration::from_nanos(123_456_900);
+    let watermark = base + SignedDuration::from_nanos(123_456_700);
     let user = 9_000_000_003_i64;
     let _session = denylist.register_session(
         user,
@@ -811,8 +815,8 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
             let _ = closed.send(());
         }),
     );
-    let payload = |scope: &str, jti: &str, before: chrono::DateTime<chrono::Utc>| {
-        serde_json::json!({"user_id":user,"scope":scope,"jti":jti,"not_before":before.to_rfc3339(),"expires_at":(base + chrono::Duration::hours(1)).to_rfc3339()}).to_string()
+    let payload = |scope: &str, jti: &str, before: Timestamp| {
+        serde_json::json!({"user_id":user,"scope":scope,"jti":jti,"not_before":before.to_string(),"expires_at":(base + SignedDuration::from_hours(1)).to_string()}).to_string()
     };
     let (sender, connection) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
         .await
@@ -847,7 +851,7 @@ async fn notification_watermarks_keep_go_nanosecond_precision() {
             &[&payload(
                 "all",
                 "",
-                base + chrono::Duration::nanoseconds(123_457_000),
+                base + SignedDuration::from_nanos(123_457_000),
             )],
         )
         .await
@@ -889,7 +893,7 @@ async fn failed_refresh_keeps_the_last_successful_revocation_snapshot() {
         WorkerDatabase::new(&worker_dsn).unwrap(),
     ));
     denylist.refresh_once().await.unwrap();
-    assert!(denylist.is_revoked(user, "retained", "", chrono::Utc::now()));
+    assert!(denylist.is_revoked(user, "retained", "", Timestamp::now()));
 
     owner
         .batch_execute("BEGIN; LOCK TABLE session_revocations IN ACCESS EXCLUSIVE MODE")
@@ -915,8 +919,7 @@ async fn failed_refresh_keeps_the_last_successful_revocation_snapshot() {
     assert!(terminated);
     owner.batch_execute("ROLLBACK").await.unwrap();
     assert!(refresh.await.unwrap().is_err());
-    let retained =
-        denylist.loaded() && denylist.is_revoked(user, "retained", "", chrono::Utc::now());
+    let retained = denylist.loaded() && denylist.is_revoked(user, "retained", "", Timestamp::now());
     owner.batch_execute(&format!("BEGIN; DELETE FROM session_revocations WHERE user_id={user}; DELETE FROM mailboxes WHERE id={mailbox}; DELETE FROM users WHERE id={user}; COMMIT;")).await.unwrap();
     drop(owner);
     connection.await.unwrap().unwrap();

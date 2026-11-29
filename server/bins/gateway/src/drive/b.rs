@@ -737,7 +737,7 @@ async fn simple(
             let value = query(&r, key).filter(|v| !v.is_empty());
             if value
                 .as_deref()
-                .is_some_and(|v| chrono::DateTime::parse_from_rfc3339(v).is_err())
+                .is_some_and(|v| v.parse::<jiff::Timestamp>().is_err())
             {
                 return problem(400, &format!("invalid {key}"), Some(path), c, id);
             }
@@ -1105,7 +1105,7 @@ fn history_cursor(raw: &str) -> Option<Value> {
     )
     .ok()?;
     let at = fields["occurredAt"].as_str()?;
-    chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    at.parse::<jiff::Timestamp>().ok()?;
     let rank = fields["sourceRank"].as_i64().unwrap_or(0);
     let id = fields["sourceId"].as_i64()?;
     if rank < 0 || id < 1 {
@@ -1151,7 +1151,9 @@ fn audit_csv(
         "content-disposition",
         format!(
             "attachment; filename=drive-audit-{space}-{}.csv",
-            chrono::Utc::now().format("%Y%m%d")
+            jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y%m%d")
         )
         .parse()
         .unwrap(),
@@ -1226,8 +1228,13 @@ async fn apply_worm(
     let config = setjoin_drive::part_b::worm_config(factory, user, node).await?;
     let scope = config["scope"].as_str()?;
     let mode = config["mode"].as_str()?;
-    let until = (chrono::Utc::now() + chrono::Duration::days(config["days"].as_i64().unwrap_or(0)))
-        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
+    let secs = config["days"].as_i64().unwrap_or(0).checked_mul(86_400)?;
+    let until = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_secs(secs))
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%S%.9fZ")
+        .to_string();
     let actor = user.user().get();
     let mut pending = false;
     for chunk in chunks {

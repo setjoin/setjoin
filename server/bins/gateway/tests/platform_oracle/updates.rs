@@ -108,9 +108,11 @@ fn open_bindings(value: &mut Value, table: &str, bearer: &str, body: &str) -> Re
     let claims: Value = serde_json::from_slice(
         &URL_SAFE_NO_PAD.decode(bearer.split('.').nth(1).ok_or("missing JWT payload")?)?,
     )?;
-    let at = chrono::DateTime::from_timestamp(claims["iat"].as_i64().ok_or("invalid iat")?, 0)
-        .ok_or("invalid JWT time")?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let at = jiff::Timestamp::from_second(claims["iat"].as_i64().ok_or("invalid iat")?)
+        .map_err(|_| "invalid JWT time")?
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let message = format!(
         "setjoin-mail-recovery-step-up-v1\n{}\n{}\n{at}\n455abcde-abcd-4abc-8abc-000000000041",
         claims["uid"].as_i64().ok_or("missing uid")?,
@@ -130,13 +132,15 @@ fn open_bindings(value: &mut Value, table: &str, bearer: &str, body: &str) -> Re
                     .into(),
             );
         }
-        let actual = chrono::DateTime::parse_from_rfc3339(
-            row["expires_at"].as_str().ok_or("missing expiry")?,
-        )?;
-        let expected = chrono::DateTime::parse_from_rfc3339(
-            sent["expiresAt"].as_str().ok_or("missing sent expiry")?,
-        )?;
-        if actual.timestamp_micros() != expected.timestamp_micros() {
+        let actual: jiff::Timestamp = row["expires_at"]
+            .as_str()
+            .ok_or("missing expiry")?
+            .parse()?;
+        let expected: jiff::Timestamp = sent["expiresAt"]
+            .as_str()
+            .ok_or("missing sent expiry")?
+            .parse()?;
+        if actual.as_microsecond() != expected.as_microsecond() {
             return Err("stored incident expiry differs from request".into());
         }
         row["step_up_binding"] = json!("<verified-step-up-binding>");

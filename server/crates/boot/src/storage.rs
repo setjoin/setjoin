@@ -243,7 +243,7 @@ impl Store {
         Ok(())
     }
     pub async fn abort_stale(&self) -> Result<(), String> {
-        let cutoff = chrono::Utc::now() - chrono::Duration::hours(1);
+        let cutoff = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
         let bucket = self.located().await?;
         let pages = bucket
             .list_multiparts_uploads(None, None)
@@ -252,8 +252,10 @@ impl Store {
         let mut aborted = 0;
         for page in pages {
             for upload in page.uploads {
-                let initiated = chrono::DateTime::parse_from_rfc3339(&upload.initiated)
-                    .map_err(|e| e.to_string())?;
+                let initiated: jiff::Timestamp = upload
+                    .initiated
+                    .parse()
+                    .map_err(|e: jiff::Error| e.to_string())?;
                 if initiated >= cutoff {
                     continue;
                 }

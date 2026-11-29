@@ -1,5 +1,5 @@
 use crate::*;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +29,7 @@ pub struct TrustStore {
 }
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
     pub channel: String,
     pub current_version: String,
     pub platform: String,
@@ -42,7 +42,7 @@ pub struct VerifyOptions {
 impl Default for VerifyOptions {
     fn default() -> Self {
         Self {
-            now: Utc::now(),
+            now: Timestamp::now(),
             channel: String::new(),
             current_version: String::new(),
             platform: String::new(),

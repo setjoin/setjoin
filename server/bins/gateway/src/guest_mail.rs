@@ -78,7 +78,7 @@ pub async fn send(
             .replace('\n', "\r\n")
             + "\r\n"),
     );
-    let mime=format!("From: {name} <{}>\r\nTo: <{}>\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",invite.from,invite.email,chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000"));
+    let mime=format!("From: {name} <{}>\r\nTo: <{}>\r\nSubject: {subject}\r\nMessage-ID: {message}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{body}",invite.from,invite.email,jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC).strftime("%a, %d %b %Y %H:%M:%S +0000"));
     use sha2::{Digest, Sha256};
     let key = format!(
         "invite/{}.eml",
@@ -214,10 +214,11 @@ pub(crate) fn quoted_printable(text: &str) -> String {
     out
 }
 pub fn expiry(value: &str) -> Option<String> {
-    let t = chrono::DateTime::parse_from_rfc3339(value)
-        .ok()?
-        .with_timezone(&chrono::Utc);
-    let mut out = t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let t = value.parse::<jiff::Timestamp>().ok()?;
+    let mut out = t
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string();
     out.pop();
     while out.ends_with('0') {
         out.pop();

@@ -216,7 +216,7 @@ fn observe(
                 return Err("derived token outlived source or has wrong issue time".into());
             }
             let expires = v["expiresAt"].as_str().ok_or("missing expiresAt")?;
-            if chrono::DateTime::parse_from_rfc3339(expires)?.timestamp() != expiry {
+            if expires.parse::<jiff::Timestamp>()?.as_second() != expiry {
                 return Err("wire expiry disagrees with token".into());
             }
             *raw = raw

@@ -152,12 +152,13 @@ impl<K: KeySource> BlobCommands<K> {
             response.headers_mut().insert("content-type", value);
         }
         if let Some(modified) = modified
-            .and_then(|v| chrono::DateTime::parse_from_rfc2822(&v).ok())
-            .filter(|v| v.timestamp() != 0)
+            .and_then(|v| jiff::fmt::rfc2822::parse(&v).ok())
+            .map(|v| v.timestamp())
+            .filter(|v| v.as_second() != 0)
         {
             let stamp = modified
-                .with_timezone(&chrono::Utc)
-                .format("%a, %d %b %Y %H:%M:%S GMT")
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%a, %d %b %Y %H:%M:%S GMT")
                 .to_string();
             if let Ok(value) = hyper::header::HeaderValue::from_str(&stamp) {
                 response.headers_mut().insert("last-modified", value);
@@ -297,7 +298,8 @@ impl<K: KeySource> BlobCommands<K> {
         // publish canonical bytes without an armed WORM job. If enqueue fails, abort before
         // accounting/promote (HTTP 500).
         let worm_armed = if let Some(worm) = &worm {
-            let retain_until = crate::blob_retention::retain_until(chrono::Utc::now(), worm.days);
+            let retain_until =
+                crate::blob_retention::retain_until(jiff::Timestamp::now(), worm.days);
             let payload = crate::blob_retention::WormArmPayload {
                 sha256: hash.clone(),
                 object_key: hash.clone(),

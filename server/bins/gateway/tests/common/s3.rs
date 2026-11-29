@@ -37,8 +37,7 @@ fn observe_query<B>(
     };
     let credential: Vec<_> = field("Credential")?.split('/').collect();
     let date = header("x-amz-date")?;
-    chrono::NaiveDateTime::parse_from_str(date, "%Y%m%dT%H%M%SZ")
-        .map_err(|_| "invalid signing date")?;
+    jiff::civil::DateTime::strptime("%Y%m%dT%H%M%SZ", date).map_err(|_| "invalid signing date")?;
     if credential.len() != 5
         || credential[0] != "test-access"
         || credential[1] != &date[..8]

@@ -129,9 +129,9 @@ pub(super) fn bounded(path: &str, max: u64) -> Result<Vec<u8>, Failure> {
         .map_err(|e| format!("open {path}: {}", crate::flags::go_io_error(&e)).into())
 }
 pub(super) fn utc_second(s: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(s).is_ok_and(|t| {
-        t.with_timezone(&chrono::Utc)
-            .format("%Y-%m-%dT%H:%M:%SZ")
+    s.parse::<jiff::Timestamp>().is_ok_and(|t| {
+        t.to_zoned(jiff::tz::TimeZone::UTC)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
             .to_string()
             == s
     })

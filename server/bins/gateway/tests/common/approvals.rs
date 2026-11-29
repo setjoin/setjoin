@@ -178,8 +178,7 @@ pub async fn request_fault(
         db.app.as_deref().unwrap_or(&db.dsn).to_owned()
     };
     if let Some(schema) = &schema {
-        let source =
-            include_str!("../../../../../sql/reducers/approval_request_cancel.sql");
+        let source = include_str!("../../../../../sql/reducers/approval_request_cancel.sql");
         let mut source = source.replace(
             "FUNCTION approval_request_cancel(",
             &format!("FUNCTION {schema}.approval_request_cancel("),
@@ -243,7 +242,7 @@ pub async fn request_fault(
  let status=response.status().as_u16();let mut headers=serde_json::Map::new();for name in response.headers().keys(){headers.insert(name.to_string(),json!(response.headers().get_all(name).iter().map(|v|v.to_str().map(str::to_string)).collect::<Result<Vec<_>,_>>()?));}
  let raw=String::from_utf8(body_bytes(response).await.to_vec())?;
  let body=raw.replace(&format!("/me/approvals/{request}/{action}"),&pattern).replace(&email_token,"<signed-token>");
- if let Some(date)=headers.get_mut("date"){if date[0].as_str().is_none_or(|s|chrono::DateTime::parse_from_rfc2822(s).is_err()){return Err("invalid HTTP date".into());}*date=json!(["<timestamp>"]);}
+ if let Some(date)=headers.get_mut("date"){if date[0].as_str().is_none_or(|s|jiff::fmt::rfc2822::parse(s).is_err()){return Err("invalid HTTP date".into());}*date=json!(["<timestamp>"]);}
  if let Some(length)=headers.get_mut("content-length"){if length[0]!=raw.len().to_string(){return Err("incorrect HTTP content length".into());}*length=json!([body.len().to_string()]);}
  let after=rows(&owner,request,&mailboxes).await?;
  let mut effects=vec![];

@@ -45,7 +45,10 @@ pub fn run(action: &str, args: &[String]) -> Result<(), Failure> {
             return Err(format!("unsupported locale {locale:?}").into());
         }
         let when = if f.get("generated-at").is_empty() {
-            chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()
+            jiff::Timestamp::now()
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
         } else {
             f.get("generated-at").into()
         };

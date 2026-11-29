@@ -13,8 +13,8 @@
 //!    and zero Tantivy index files/paths).
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use chrono::{Duration, Utc};
 use hmac::{Hmac, Mac};
+use jiff::{SignedDuration, Timestamp};
 use setjoin_authz::legacy_jwt::LegacyKeys;
 use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, ProtocolSurface};
 use setjoin_authz::principals::TxFactory;
@@ -41,7 +41,7 @@ static SEED_SEQ: AtomicI64 = AtomicI64::new(910_000);
 
 fn next_tag() -> i64 {
     let seq = SEED_SEQ.fetch_add(1, Ordering::SeqCst);
-    (Utc::now().timestamp_micros() & 0x0FFF_FFFF).saturating_add(seq)
+    (Timestamp::now().as_microsecond() & 0x0FFF_FFFF).saturating_add(seq)
 }
 
 fn swap_dsn_user(dsn: &str, new_user: &str) -> String {
@@ -114,9 +114,9 @@ async fn seed_message(
     is_deleted: bool,
     held: bool,
     crypto_type: Option<&str>,
-) -> (i64, chrono::DateTime<Utc>) {
+) -> (i64, Timestamp) {
     let msg_id = format!("<msg-{}@example.test>", next_tag());
-    let received_at = Utc::now() - Duration::seconds(5);
+    let received_at = Timestamp::now() - SignedDuration::from_secs(5);
     let row = owner
         .query_one(
             "INSERT INTO public.messages ( \
@@ -194,7 +194,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     //    and writable under setjoin_worker (BYPASSRLS), snapshotting & restoring any pre-existing watermark.
     let worker_client = connect_as(&worker_dsn).await;
     let tag = next_tag();
-    let prior_watermark: Option<(i64, i64, String, chrono::DateTime<Utc>)> = worker_client
+    let prior_watermark: Option<(i64, i64, String, Timestamp)> = worker_client
         .query_opt(
             "SELECT epoch, generation, schema_hash, watermark_ts \
                FROM public.search_index_watermarks WHERE corpus = 'mail_attachment'",
@@ -426,7 +426,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         .await
         .expect("chat members");
     // User A joined ch_floor with history_floor_seq = 5 at joined_at = now() - 60s.
-    let floor_joined_at = Utc::now() - Duration::seconds(60);
+    let floor_joined_at = Timestamp::now() - SignedDuration::from_secs(60);
     owner
         .execute(
             "INSERT INTO public.chat_channel_members (channel_id, user_id, role, joined_at, history_floor_seq) \
@@ -473,7 +473,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
                 &ch_floor,
                 &user_b,
                 &format!("prefloor parent {token}"),
-                &(floor_joined_at - Duration::seconds(120)),
+                &(floor_joined_at - SignedDuration::from_secs(120)),
             ],
         )
         .await
@@ -490,7 +490,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
                 &user_b,
                 &floor_pre_parent,
                 &format!("reply to prefloor parent {token}"),
-                &(floor_joined_at + Duration::seconds(10)),
+                &(floor_joined_at + SignedDuration::from_secs(10)),
             ],
         )
         .await
@@ -506,7 +506,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
                 &ch_floor,
                 &user_b,
                 &format!("postfloor visible {token}"),
-                &(floor_joined_at + Duration::seconds(20)),
+                &(floor_joined_at + SignedDuration::from_secs(20)),
             ],
         )
         .await
@@ -609,7 +609,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         LegacyKeys::new(JWT_SECRET, &["hs256-test"], None).expect("legacy keys"),
     ));
     let gate = PolicyGate::new(app_exec, keys, ISSUER).with_tx_factory(factory.clone());
-    let now_s = Utc::now().timestamp();
+    let now_s = Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"hs256-test"}"#);
     let payload = URL_SAFE_NO_PAD.encode(
         serde_json::json!({
@@ -1017,7 +1017,7 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
         },
     ];
     tantivy
-        .rebuild_epoch(&docs, 1, Some(Utc::now()))
+        .rebuild_epoch(&docs, 1, Some(Timestamp::now()))
         .expect("rebuild epoch");
 
     let q_e2e = CandidateQuery {

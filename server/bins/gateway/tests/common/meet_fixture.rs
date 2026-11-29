@@ -446,7 +446,7 @@ impl Ids {
                         && matches!(v, Value::String(_))
                     {
                         assert!(
-                            chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap()).is_ok(),
+                            v.as_str().unwrap().parse::<jiff::Timestamp>().is_ok(),
                             "invalid generated timestamp {k}: {v}"
                         );
                         *v = "<timestamp>".into();

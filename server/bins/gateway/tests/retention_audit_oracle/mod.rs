@@ -249,7 +249,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
         if action.starts_with("audit_"){text=text.replace(&email,"actor@test");for end in [",","}"]{text=text.replace(&format!("\"userId\":{}{end}",a.user),&format!("\"userId\":\"<actor>\"{end}"));}}
         if action=="audit_csv"{
          for row in owner.query("SELECT to_char(occurred_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM admin_audit_log WHERE user_id=$1",&[&a.user]).await?{text=text.replace(&row.get::<_,String>(0),"<timestamp>");}
-         if let Some(h)=headers.get_mut("content-disposition"){let date=h[0].as_str().and_then(|s|s.strip_prefix("attachment; filename=audit-log-")).and_then(|s|s.strip_suffix(".csv")).ok_or("invalid audit CSV disposition")?;chrono::NaiveDate::parse_from_str(date,"%Y%m%d")?;*h=json!(["attachment; filename=audit-log-<date>.csv"]);}
+         if let Some(h)=headers.get_mut("content-disposition"){let date=h[0].as_str().and_then(|s|s.strip_prefix("attachment; filename=audit-log-")).and_then(|s|s.strip_suffix(".csv")).ok_or("invalid audit CSV disposition")?;jiff::civil::Date::strptime("%Y%m%d",date)?;*h=json!(["attachment; filename=audit-log-<date>.csv"]);}
         }
         if let Ok(mut v)=serde_json::from_str::<Value>(&raw){
             fn replacements(v:&Value,values:&mut Vec<String>){match v{Value::Object(m)=>for x in m.values(){replacements(x,values)},Value::Array(xs)=>for x in xs{replacements(x,values)},Value::String(s)=>{if s.len()>=19&&s.as_bytes().get(4)==Some(&b'-')&&s.as_bytes().get(7)==Some(&b'-')&&s.as_bytes().get(13)==Some(&b':'){values.push(s.clone())}},_=>{}}}
@@ -632,7 +632,12 @@ fn normalize_wave4b_retention_expected(action: &str, label: &str, obs: &mut Valu
             );
         }
         ("search", "kql-negated") => {
-            set_resp(obs, 200, "application/json", "{\"results\":[],\"total\":0}\n");
+            set_resp(
+                obs,
+                200,
+                "application/json",
+                "{\"results\":[],\"total\":0}\n",
+            );
         }
         ("search", "kql-unclosed") => {
             set_resp(

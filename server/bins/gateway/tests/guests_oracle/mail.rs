@@ -126,9 +126,7 @@ pub async fn observe(
                 .to_owned(),
             message.clone(),
         );
-        chrono::DateTime::parse_from_rfc2822(
-            &parsed.headers.get_first_value("Date").ok_or("date")?,
-        )?;
+        jiff::fmt::rfc2822::parse(&parsed.headers.get_first_value("Date").ok_or("date")?)?;
         if wire {
             wire_mimes.push(wire_mime(
                 &bytes,
@@ -168,7 +166,7 @@ pub async fn observe(
         row["message_id"] = json!("<invite/id@host.test>");
         for key in ["created_at", "next_attempt_at", "queued_at"] {
             if let Some(s) = row[key].as_str() {
-                chrono::DateTime::parse_from_rfc3339(s)?;
+                s.parse::<jiff::Timestamp>()?;
                 row[key] = json!("<timestamp>");
             }
         }

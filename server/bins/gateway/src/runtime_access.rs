@@ -276,10 +276,9 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         }
         let claims = proof.claims();
         if let Some(sessions) = &self.sessions {
-            let issued = chrono::DateTime::from_timestamp(
-                claims["iat"].as_i64().unwrap_or(-62_135_596_800),
-                0,
-            )?;
+            let issued =
+                jiff::Timestamp::from_second(claims["iat"].as_i64().unwrap_or(-62_135_596_800))
+                    .ok()?;
             if sessions.is_revoked(
                 proof.user_id(),
                 text(claims, "jti"),
@@ -602,7 +601,9 @@ const DEVICE_PROOF_HEADERS: [&str; 5] = [
 ];
 
 fn has_all_device_proof_headers(headers: &hyper::HeaderMap) -> bool {
-    DEVICE_PROOF_HEADERS.iter().all(|h| headers.contains_key(*h))
+    DEVICE_PROOF_HEADERS
+        .iter()
+        .all(|h| headers.contains_key(*h))
 }
 
 /// Restores already-buffered frames ahead of an unconsumed remainder stream so
