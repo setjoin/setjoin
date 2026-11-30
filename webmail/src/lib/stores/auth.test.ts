@@ -42,7 +42,7 @@ import {
 	registerAuthSessionTeardown,
 	reset,
 } from './auth';
-import { Base64UrlDecodeError } from '$lib/util/base64url';
+import { Base64UrlDecodeError } from '$lib/utils/base64url';
 import { jmapSession } from './session';
 import type { JmapSession } from '$lib/types/jmap';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs } from '$lib/auth/dpop';
