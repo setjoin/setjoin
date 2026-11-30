@@ -14,9 +14,9 @@ use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
 /// A CPU-starved shared host can exceed the adapter's default 1 s pool wait / 2 s
 /// statement deadline, which forwards the request to Go and masquerades as a parity
 /// failure (#421, as #368). Only the deadlines are widened; every assertion is unchanged.
-fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn patient_exec(dsn: &str, size: usize) -> Result<setjoin_pg::AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         size,
         setjoin_pg::Timeouts {
@@ -1277,14 +1277,20 @@ async fn execute(
     ledger("Plan gofree-drive4 Go oracle container for one recorded case")?;
     let oracle = common::go_oracle::start_named(db, endpoint, None, "gofree-drive4").await?;
     let recording = oracle.is_some();
-    let adapter = { let __tx_app = patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?
-            .with_audit_keys("22".repeat(32), String::new()); let __tx_worker = patient_exec(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new()); setjoin_gateway::drive::DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-        exec: __tx_app,
-        worker: __tx_worker,
-        store: None,
-        keys: std::sync::Arc::new(common::recovery_keys()),
-        issuer: "mailserver".into(),
-    } };
+    let adapter = {
+        let __tx_app = patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?
+            .with_audit_keys("22".repeat(32), String::new());
+        let __tx_worker =
+            common::patient_worker(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new());
+        setjoin_gateway::drive::DriveRoute {
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
+            store: None,
+            keys: std::sync::Arc::new(common::recovery_keys()),
+            issuer: "mailserver".into(),
+        }
+    };
     let routes = if recording {
         RouteTable::proxy_all()
     } else if mutant {

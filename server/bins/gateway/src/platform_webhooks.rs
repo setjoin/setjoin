@@ -9,7 +9,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::{
     sql as platform_sql,
     webhook_secret::SecretCodec,
@@ -18,8 +18,8 @@ use setjoin_platform::{
 use std::sync::Arc;
 
 pub struct PlatformWebhooksRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub codec: SecretCodec,
@@ -173,7 +173,6 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);
@@ -283,6 +282,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                         Ok(p) => p,
                         Err(other) => return failed(other),
                     };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return bare(500, "database error", &c, &id);
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin,
@@ -321,6 +323,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     let Some(sub_id) = target() else {
                         return bare(400, "invalid webhook id", &c, &id);
                     };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return bare(500, "database error", &c, &id);
+                    };
                     match crate::mailboxes::worker_write_contract_family(
                         worker_exec,
                         &admin,
@@ -352,6 +357,9 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
                     let (secret, sealed_new) = match db::prepare_rotate_new(&codec) {
                         Ok(pair) => pair,
                         Err(failure) => return failed(failure),
+                    };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return bare(500, "database error", &c, &id);
                     };
                     let key_id = codec.active_key_id().to_owned();
                     for attempt in 0u16..5 {

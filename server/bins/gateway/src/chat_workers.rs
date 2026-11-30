@@ -1,5 +1,5 @@
 //! Chat maintenance lifetimes. Shared-effect jobs transfer explicitly by name.
-use setjoin_pg::{workers::WorkerDatabase, WorkerPool};
+use setjoin_pg::WorkerPool;
 use std::{future::Future, time::Duration};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -77,21 +77,5 @@ impl UnfurlReaper {
                 if result.is_err(){eprintln!("chat unfurl worker: TTL eviction failed");}
             }}
         }
-    }
-}
-
-/// Legacy `CronScheduler` parity shim for `cron_catalog::cron_action` (retired in #677).
-pub fn cron_action(name: &str, db: &WorkerDatabase) -> Option<crate::workers::Action> {
-    let db = db.clone();
-    match name {
-        "chat-chain-anchor" => Some(std::sync::Arc::new(move || {
-            let db = db.clone();
-            Box::pin(async move { db.run_cron_statement("SELECT chat_chain_anchor()").await })
-        })),
-        "chat-purge-expired" => Some(std::sync::Arc::new(move || {
-            let db = db.clone();
-            Box::pin(async move { db.run_cron_statement("SELECT chat_purge_run()").await })
-        })),
-        _ => None,
     }
 }

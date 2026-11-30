@@ -10,7 +10,7 @@ use setjoin_conformance::{fixture, harness::Db};
 use tokio_postgres::Client;
 
 async fn actor(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     user: i64,
 ) -> Result<setjoin_authz::Authorized, BoxError> {
     let mut headers = hyper::HeaderMap::new();
@@ -343,7 +343,8 @@ async fn update_devices_are_confined_to_the_callers_reach() -> Result<(), BoxErr
             .get(0);
         owner.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)", &[&scoped.user, &role]).await?;
         let exec = common::patient_exec(&db.dsn, 4)?;
-        let factory = common::tx_factory(&exec, Some(&exec));
+        let worker = common::patient_worker(&db.dsn, 4)?;
+        let factory = common::tx_factory(&exec, Some(&worker));
         let token = common::recovery_token_with(scoped.user, json!({"admin": true}));
         let mut headers = hyper::HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse()?);

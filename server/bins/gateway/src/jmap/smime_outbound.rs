@@ -19,7 +19,7 @@ use serde::de::{MapAccess, Visitor};
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
 use setjoin_jmap::submission::ProcessedSize;
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor, Type};
+use setjoin_pg::{MailboxAuthContext, Type, WorkerPool};
 use setjoin_smtp::smime::{
     self, cert_fingerprint_hex, cert_matches_email, cert_validity_unix, encrypt_message, hex_lower,
     is_encryption_capable, is_validly_signed_by, parse_cert_pem, random_boundary, resolve_and_sign,
@@ -449,7 +449,7 @@ struct DraftRow {
 }
 
 async fn load_draft(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     email_id: i64,
 ) -> Result<Option<DraftRow>, String> {
@@ -472,7 +472,7 @@ async fn load_draft(
 }
 
 async fn load_attachment_parts(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -521,7 +521,7 @@ async fn load_attachment_parts(
 }
 
 async fn load_sign_candidates(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
 ) -> Result<Vec<SignCandidate>, String> {
     let actor_user_id = auth.actor().get();
@@ -564,7 +564,7 @@ fn canonicalize_addr(raw: &str) -> String {
 }
 
 async fn canon_recipient_email(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     raw: &str,
 ) -> String {
@@ -596,7 +596,7 @@ async fn canon_recipient_email(
 }
 
 async fn is_cert_revoked(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     fingerprint: &str,
 ) -> bool {
@@ -616,7 +616,7 @@ async fn is_cert_revoked(
 }
 
 async fn resolve_encrypt_cert(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     raw_email: &str,
 ) -> Option<X509> {
@@ -714,7 +714,7 @@ struct SenderInfo {
 }
 
 async fn load_sender_info(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     email_id: i64,
 ) -> Result<Option<SenderInfo>, String> {
@@ -753,7 +753,7 @@ async fn load_sender_info(
 }
 
 async fn load_domain_journal_cert(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     auth: &MailboxAuthContext,
     domain_id: i64,
 ) -> Result<Option<X509>, &'static str> {
@@ -815,7 +815,7 @@ fn build_encrypt_cert_set(recipients: Vec<X509>, sender: X509, journal: Option<X
 }
 
 async fn assemble_draft_wire(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: &S3Store,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -837,7 +837,7 @@ async fn assemble_draft_wire(
 }
 
 async fn sign_one(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -876,26 +876,20 @@ async fn sign_one(
 }
 
 async fn reactivate_blob(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     key: &str,
 ) -> Result<(), setjoin_pg::StatementFailure> {
-    let wp = worker
-        .try_worker_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            hint: None,
-            message: "WorkerPool unavailable".into(),
-        })?;
-    wp.run_autocommit_statement(
-        "SELECT public.blob_gc_reactivate($1)",
-        &[(&key, setjoin_pg::Type::TEXT)],
-    )
-    .await
+    worker
+        .run_autocommit_statement(
+            "SELECT public.blob_gc_reactivate($1)",
+            &[(&key, setjoin_pg::Type::TEXT)],
+        )
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn encrypt_one(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     algorithm: EncryptAlgorithm,
     auth: &MailboxAuthContext,
@@ -978,7 +972,7 @@ async fn encrypt_one(
 }
 
 async fn assemble_plain_attachment(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     auth: &MailboxAuthContext,
     email_id: i64,
@@ -1013,7 +1007,7 @@ async fn assemble_plain_attachment(
 /// performs fail-closed S/MIME signing & encryption prior to calling
 /// `jmap_email_submission_set`.
 pub async fn process_submissions(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&S3Store>,
     algorithm: EncryptAlgorithm,
     auth: &MailboxAuthContext,

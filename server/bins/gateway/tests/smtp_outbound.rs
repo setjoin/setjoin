@@ -1,7 +1,7 @@
 //! Named worker handover checked through the actual gateway process.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use std::os::unix::process::CommandExt;
 use std::{
     process::{Command, Stdio},
@@ -147,13 +147,16 @@ async fn all_transport_security_features_start_the_real_worker_on_its_worker_cre
         request_dsn.set_username(&request_role).unwrap();
         request_dsn.set_password(Some("gofree-boot-test")).unwrap();
         let request_dsn = request_dsn.to_string();
-        let request = setjoin_pg::workers::WorkerDatabase::new(&request_dsn)
-            .unwrap().connect().await.unwrap();
-        let denied = request.query_detailed(
+        let (request, request_conn) =
+            tokio_postgres::connect(&request_dsn, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        let _request_driver = tokio::spawn(request_conn);
+        let denied = request.query_one(
             "UPDATE outbound_queue SET status='sending' WHERE id=9350011 AND mailbox_id=9348021 RETURNING id",
             &[],
         ).await.expect_err("request connection must not mutate the worker's queue item");
-        assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
+        assert_eq!(denied.code().map(|c| c.code()), Some("42501"));
         let addr = setjoin_conformance::ports::address();
         let mut process = Process(
             Command::new(env!("CARGO_BIN_EXE_setjoin-server"))

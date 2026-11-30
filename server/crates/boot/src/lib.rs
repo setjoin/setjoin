@@ -1,9 +1,9 @@
 //! Pre-listener server initialization, preserving frozen Go's refusal classes
 //! while enforcing Wave 1.9 (#547) Release N+1 unconditional fail-closed
 //! least-privilege `FORCE RLS` posture.
-use setjoin_pg::rls_preflight::{inspect_rls_posture_worker, DsnRoleSummary, PostureContext};
+use setjoin_pg::operator::OperatorConnection;
+use setjoin_pg::rls_preflight::{inspect_rls_posture_operator, DsnRoleSummary, PostureContext};
 pub use setjoin_pg::rls_preflight::{BootPosture, EnforcementMode};
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
 pub mod geoip;
 mod secrets;
 mod storage;
@@ -284,7 +284,7 @@ fn verify_schema_version(actual: i32, expected: i32, strict_schema: bool) -> Res
     Ok(())
 }
 
-async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
+async fn report(db: &OperatorConnection, result: &str) {
     use setjoin_pg::Type;
     #[derive(serde::Deserialize, Default)]
     #[serde(default)]
@@ -346,11 +346,11 @@ async fn report(db: &setjoin_pg::workers::WorkerConnection, result: &str) {
 }
 
 async fn assert_rls(
-    db: &WorkerConnection,
+    db: &OperatorConnection,
     dsn_roles: DsnRoleSummary,
 ) -> Result<BootPosture, String> {
     let report =
-        inspect_rls_posture_worker(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
+        inspect_rls_posture_operator(db, PostureContext::RuntimeApp, Some(dsn_roles)).await?;
     let errors = report.fail_closed_errors(false);
     if !errors.is_empty() {
         for err in &errors {
@@ -365,16 +365,13 @@ async fn assert_rls(
     ))
 }
 
-async fn connect(dsn: &str) -> Result<WorkerConnection, String> {
-    WorkerDatabase::new(dsn)
-        .map_err(|e| e.to_string())?
-        .with_audit_keys(
-            std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-        )
-        .connect_session()
-        .await
-        .map_err(|e| e.to_string())
+async fn connect(dsn: &str) -> Result<OperatorConnection, String> {
+    OperatorConnection::connect_with_audit_keys(
+        dsn,
+        &std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
+        &std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
+    )
+    .await
 }
 
 fn env_last_ci(target: &str) -> Option<String> {

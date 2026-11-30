@@ -3,7 +3,7 @@ use crate::caldav::{read_body, reply};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 mod gal;
 mod report;
@@ -11,19 +11,16 @@ mod write;
 mod xml;
 
 pub struct CardDavRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     basic: crate::dav_auth::DavBasicAuth,
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> CardDavRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec
-            .try_app_pool()
-            .expect("CardDavRoute requires AppPool");
-        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         Self {
             exec,
             worker: None,
@@ -33,14 +30,11 @@ impl<K: KeySource + 'static> CardDavRoute<K> {
             tx_factory,
         }
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
         self
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
         self.worker = Some(worker);
         self
     }
@@ -193,7 +187,7 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
             if matches!(*r.method(), hyper::Method::PUT | hyper::Method::DELETE) {
                 return write::handle(&tx, &user_principal, r, &c, id).await;
             }
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
+            let worker_exec = worker.as_ref();
             if r.method().as_str() == "REPORT" {
                 if path(&r).1.first().is_some_and(|p| p == "principals") {
                     return reply(405, String::new(), None, c.identity.proto, id);

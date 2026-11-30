@@ -1,34 +1,15 @@
-//! #365: per-task cron locks let tasks leave Go one at a time.
+//! #365: per-task cron schedule takeover & startup refusal tests.
 use crate::common;
 use crate::common::boot::CommandBootExt;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
-use setjoin_gateway::workers::{go_cron_task_is_off, Action, CronScheduler};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_gateway::workers::go_cron_task_is_off;
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TASK: &str = "chat-purge-expired";
-
-fn counting(send: tokio::sync::mpsc::UnboundedSender<&'static str>) -> Action {
-    Arc::new(move || {
-        let send = send.clone();
-        Box::pin(async move {
-            send.send("ran").unwrap();
-            Ok(())
-        })
-    })
-}
-
-fn at_0250() -> jiff::Zoned {
-    jiff::civil::date(2026, 10, 25)
-        .at(2, 50, 0, 0)
-        .to_zoned(jiff::tz::TimeZone::system())
-        .unwrap()
-}
 
 #[test]
 fn go_off_matching_is_exact_per_task_or_whole_scheduler() {
@@ -42,131 +23,6 @@ fn go_off_matching_is_exact_per_task_or_whole_scheduler() {
     assert!(!go_cron_task_is_off("chat-purge-expired", TASK));
     assert!(!go_cron_task_is_off("cron:chat-purge", TASK));
     assert!(!go_cron_task_is_off("", TASK));
-}
-
-#[tokio::test]
-async fn rust_runs_a_task_under_its_own_lock_while_go_holds_the_scheduler_lock(
-) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cron-handover-no-double-run") else {
-        return Ok(());
-    };
-    let worker = WorkerDatabase::new(&db.dsn)?;
-    // Stand-in for live Go: it holds its lifetime lock for as long as it runs.
-    let go = worker
-        .try_cron_singleton()
-        .await?
-        .expect("Go scheduler lock");
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let mut rust = CronScheduler::per_task(worker.clone());
-    rust.register_transferred(TASK, counting(send), "cron:chat-purge-expired")
-        .await?;
-    rust.tick(at_0250()).await?;
-    rust.wait_idle().await;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv()).await?,
-        Some("ran")
-    );
-    assert!(receive.try_recv().is_err(), "exactly one run");
-    // Go's lock is untouched by Rust: Go still owns it, and Rust never took it.
-    assert!(worker.try_cron_singleton().await?.is_none());
-    rust.shutdown().await?;
-    go.release().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn rust_registers_task_without_go_workers_off() -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cron-handover-guard") else {
-        return Ok(());
-    };
-    let worker = WorkerDatabase::new(&db.dsn)?;
-    let (send, _receive) = tokio::sync::mpsc::unbounded_channel();
-    let mut rust = CronScheduler::per_task(worker.clone());
-    rust.register_transferred(TASK, counting(send), "").await?;
-    rust.shutdown().await?;
-    let lease = worker.try_cron_task_lock(TASK).await?.expect("lock free");
-    lease.release().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_second_rust_scheduler_cannot_run_the_same_task() -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cron-handover-two-rust") else {
-        return Ok(());
-    };
-    let worker = WorkerDatabase::new(&db.dsn)?;
-    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-    let mut first = CronScheduler::per_task(worker.clone());
-    first
-        .register_transferred(TASK, counting(send.clone()), "cron")
-        .await?;
-    let mut second = CronScheduler::per_task(worker.clone());
-    let error = second
-        .register_transferred(TASK, counting(send.clone()), "cron")
-        .await
-        .expect_err("task lock held");
-    assert!(error.to_string().contains("already held"), "{error}");
-    // Other tasks have their own lock and are unaffected.
-    second
-        .register_transferred("chat-chain-anchor", counting(send), "cron")
-        .await?;
-    second.shutdown().await?;
-    first.tick(at_0250()).await?;
-    first.wait_idle().await;
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), receive.recv()).await?,
-        Some("ran")
-    );
-    assert!(receive.try_recv().is_err());
-    first.shutdown().await?;
-    // Released on shutdown, so the next scheduler may take the task.
-    let mut third = CronScheduler::per_task(worker);
-    third
-        .register_transferred(
-            TASK,
-            counting(tokio::sync::mpsc::unbounded_channel().0),
-            "cron",
-        )
-        .await?;
-    third.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn losing_a_task_lock_connection_stops_the_scheduler() -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cron-handover-lock-loss") else {
-        return Ok(());
-    };
-    let sep = if db.dsn.contains('?') { '&' } else { '?' };
-    let worker = WorkerDatabase::new(&format!(
-        "{}{sep}application_name=gofree-fix2-cron-task-lock",
-        db.dsn
-    ))?;
-    let (send, _receive) = tokio::sync::mpsc::unbounded_channel();
-    let mut rust = CronScheduler::per_task(worker);
-    rust.register_transferred(TASK, counting(send), "cron:chat-purge-expired")
-        .await?;
-    let admin = db.connect().await?;
-    let pid: i32 = admin
-        .query_one(
-            "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name='gofree-fix2-cron-task-lock'",
-            &[],
-        )
-        .await?
-        .get(0);
-    admin
-        .query_one("SELECT pg_terminate_backend($1)", &[&pid])
-        .await?;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(
-        rust.tick(at_0250()).await.is_err(),
-        "no work after lock loss"
-    );
-    Ok(())
 }
 
 fn gateway(

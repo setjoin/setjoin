@@ -3,7 +3,6 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{guests::GuestsRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub async fn run(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError> {
@@ -57,7 +56,7 @@ pub async fn run(action: &str, kind: &str, mutant: bool) -> Result<(), BoxError>
  let s3=common::fake_upstream(|_|async{Response::new(common::full(""))}).await;
  let go=common::go_oracle::start_named(&db,s3,None,"gofree-guests1-http").await?;
  let recording=go.is_some();
- let adapter={ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; GuestsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),lifecycle:None,delivery:None} };
+ let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; GuestsRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),lifecycle:None,delivery:None} };
  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
  for route in inventory["routes"].as_array_mut().ok_or("routes")? {if route["family"]=="F11"{route["state"]=json!(if recording{"OFF"}else{"ON"});route["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});route["oracle_commands"]=json!([""]);}}
  let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(probe::Probe{inner:adapter,changed_status:mutant,unfiltered}))?.with_inventory(&inventory.to_string())?;

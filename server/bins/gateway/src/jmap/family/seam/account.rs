@@ -9,25 +9,27 @@ use crate::jmap::family::MethodError;
 /// admits, then the lifecycle gate. Every other case is `accountNotFound`
 /// without an existence oracle.
 pub(crate) async fn resolve(cx: &Cx<'_>, raw: &str) -> Result<Scope, MethodError> {
-    let pool = cx.app_pool().map_err(|_| MethodError::server_fail())?;
-    let resolved = crate::jmap::account::resolve_account(&pool, cx.user, raw, cx.method.gate)
+    let tx_factory = cx.tx_factory().map_err(|_| MethodError::server_fail())?;
+    let resolved = crate::jmap::account::resolve_account(tx_factory, cx.user, raw, cx.method.gate)
         .await
         .map_err(|e| MethodError::new(e.kind, e.detail))?;
     Ok(Scope {
         mailbox: resolved.mailbox,
         auth: resolved.auth,
         delegated: resolved.delegated,
+        principal: Some(resolved.principal),
     })
 }
 
 /// Go `PoolEntitlementChecker.Allowed`: fail closed; a denial writes Go's
 /// best-effort `app_blocked` audit (no IP).
 pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
-    let Ok(pool) = cx.app_pool() else {
+    let Ok(tx_factory) = cx.tx_factory() else {
         return false;
     };
     let app = cx.method.app;
-    let allowed = pool
+    let allowed = tx_factory
+        .app_pool()
         .run_autocommit_query(
             "SELECT check_user_app_entitlement($1,$2)",
             &[(&cx.user, Type::INT8), (&app, Type::TEXT)],
@@ -37,16 +39,19 @@ pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
         .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
         == Some(true);
     if !allowed {
-        let user_principal =
-            setjoin_pg::mint::user(cx.primary.actor(), setjoin_contracts::ids::Generation(1));
-        if let Err(error) = pool
-            .audit_app_blocked_without_ip(&user_principal, app)
+        if let Ok(user_principal) = tx_factory
+            .mint_capability_user(cx.primary.actor(), "", "")
             .await
         {
-            eprintln!(
-                "setjoin-gateway: jmap app_blocked audit failed: sqlstate={}",
-                error.sqlstate.as_deref().unwrap_or("none")
-            );
+            if let Err(error) = tx_factory
+                .audit_app_blocked_without_ip(&user_principal, app)
+                .await
+            {
+                eprintln!(
+                    "setjoin-gateway: jmap app_blocked audit failed: sqlstate={}",
+                    error.sqlstate.as_deref().unwrap_or("none")
+                );
+            }
         }
     }
     allowed
@@ -60,7 +65,7 @@ mod db {
     use setjoin_conformance::fixture::{self, Account};
     use setjoin_conformance::harness::Db;
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-    use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+    use setjoin_pg::{AppPool, MailboxAuthContext};
     use tokio_postgres::Client;
 
     use super::*;
@@ -133,15 +138,17 @@ mod db {
     }
 
     async fn cases(db: &Db, owner: &Client, a: &Account, f: &Account, second: i64) {
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let dsn = db.app.as_deref().unwrap_or(&db.dsn);
+        let pool = AppPool::from_dsn(dsn, 2).expect("app pool");
+        let tx_factory = setjoin_authz::principals::TxFactory::new(pool.clone());
         let primary = MailboxAuthContext::from_authenticated_session(
             ActorId::new(a.user).expect("actor"),
             MailboxId::new(a.mailbox).expect("mailbox"),
             Generation(1),
         );
         let cx = |method: &'static Method| {
-            Cx::new(&exec, None, &primary, a.user, a.mailbox, method, "{}")
+            Cx::new(&pool, None, &primary, a.user, a.mailbox, method, "{}")
+                .with_tx_factory(&tx_factory)
         };
         let read = &GATES[1];
         let error = MethodError::new;
@@ -334,7 +341,7 @@ mod db {
 #[cfg(test)]
 mod offline {
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-    use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+    use setjoin_pg::{AppPool, MailboxAuthContext};
 
     use super::*;
     use crate::jmap::family::{always, Gate, Method, Reply};
@@ -358,14 +365,15 @@ mod offline {
     /// The authorized mailbox alone is not ownership: an unreadable primary fails closed.
     #[tokio::test]
     async fn a_failed_primary_lookup_fails_closed() {
-        let exec = ScopedExecutor::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1)
-            .expect("lazy pool");
+        let dsn = "host=127.0.0.1 port=1 user=x dbname=x";
+        let pool = AppPool::from_dsn(dsn, 1).expect("lazy app pool");
+        let tx_factory = setjoin_authz::principals::TxFactory::new(pool.clone());
         let primary = MailboxAuthContext::from_authenticated_session(
             ActorId::new(1).expect("actor"),
             MailboxId::new(2).expect("mailbox"),
             Generation(1),
         );
-        let cx = Cx::new(&exec, None, &primary, 1, 2, &READ, "{}");
+        let cx = Cx::new(&pool, None, &primary, 1, 2, &READ, "{}").with_tx_factory(&tx_factory);
         assert_eq!(
             resolve(&cx, "2").await.err(),
             Some(MethodError::new(

@@ -39,8 +39,7 @@ async fn refresh(cut: wire::Cut) {
         "../../../tests/conformance/identity-login/keys.json"
     ))
     .unwrap();
-    let clean =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let clean = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = AuthServer::load(
         clean,
         Config::for_secret(f["secret"].as_str().unwrap().into()),
@@ -100,7 +99,7 @@ async fn refresh(cut: wire::Cut) {
             .unwrap()
             .map(|b| b.map_err(std::io::Error::other).boxed())
     } else {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(app_base, 4).unwrap();
+        let exec = setjoin_pg::AppPool::from_dsn(app_base, 4).unwrap();
         let mut cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
         cfg.worker_dsn = Some(dsn);
         let server = AuthServer::load(exec, cfg)
@@ -160,10 +159,9 @@ async fn refresh(cut: wire::Cut) {
             "mailserver",
         )
         .unwrap();
-        let clean =
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
-        let clean_worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).unwrap();
-        let clean = setjoin_pg::AuthDb::from_executors(clean, clean_worker);
+        let clean = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+        let clean_worker = setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).unwrap();
+        let clean = setjoin_pg::AuthDb::from_pools(clean, clean_worker);
         assert_eq!(
             proof
                 .lookup_refresh(&clean, setjoin_contracts::ids::OperationId(*id.as_bytes()))
@@ -344,7 +342,7 @@ async fn session_tokens_interchange_across_the_process_swap() {
         c.batch_execute("INSERT INTO feature_toggles(key,enabled) VALUES('feature.rate_limit',false) ON CONFLICT(key) DO UPDATE SET enabled=false").await.unwrap();
         let receipts = common::receipt_ids(&c).await;
         let native = AuthServer::load(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
             Config::for_secret(f["secret"].as_str().unwrap().into()),
         )
         .await
@@ -525,7 +523,7 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
     c.execute("DELETE FROM auth_lockouts WHERE lockout_key='ip:127.0.0.1' OR lockout_key LIKE 'ip_user:127.0.0.1:%'", &[]).await.unwrap();
     let cfg = || Config::for_secret(f["secret"].as_str().unwrap().into());
     let server = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
         cfg(),
     )
     .await
@@ -595,15 +593,12 @@ async fn credential_commit(cut: wire::Cut, reset: bool) {
             .unwrap()
             .map(|b| b.map_err(std::io::Error::other).boxed())
     } else {
-        let server = AuthServer::load(
-            setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
-            cfg(),
-        )
-        .await
-        .unwrap()
-        .with_threat_gate(&db.dsn)
-        .await
-        .unwrap();
+        let server = AuthServer::load(setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(), cfg())
+            .await
+            .unwrap()
+            .with_threat_gate(&db.dsn)
+            .await
+            .unwrap();
         active.store(true, std::sync::atomic::Ordering::SeqCst);
         let r = server
             .handle(

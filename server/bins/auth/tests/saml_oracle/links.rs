@@ -148,7 +148,7 @@ pub async fn list(kind: &str, mutant: bool) -> Result<(), Err> {
         if kind=="infinity" {env.base.c.execute("UPDATE user_identity_links SET last_seen_at='infinity' WHERE id=$1 AND user_id=$2",&[&env.link,&env.a.user]).await?;}
         let before=env.effects().await?;
         let native=if mutant {
-            let native=Arc::new(AuthServer::load(setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap(),flows::config()?).await?);
+            let native=Arc::new(AuthServer::load(setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap(),flows::config()?).await?);
             Some(auth_server(native,true).await)
         }else{None};
         let mutant_gw=if let Some(auth)=&native{Some(gateway(auth.addr,None).await)}else{None};

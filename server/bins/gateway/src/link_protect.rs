@@ -10,7 +10,7 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hmac::{Hmac, Mac};
 use hyper::{Method, Request, Response};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::WorkerPool;
 use sha2::Sha256;
 use std::sync::Arc;
 
@@ -436,7 +436,7 @@ async fn scan(scanners: &Scanners, url: &str) -> (Verdict, Vec<(&'static str, Ve
 // ---- the route ----
 
 pub struct LinkProtectRoute {
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: TokenKeys,
     pub scanners: Scanners,
 }
@@ -450,7 +450,7 @@ impl LinkProtectRoute {
     /// `jwt.secret`, `jwt.link_protect_token_*` and `safebrowsing.api_key` from the file arrive
     /// here as `JWT_SECRET`, `JWT_LINK_PROTECT_TOKEN_*` and `SAFEBROWSING_API_KEY` (#357).
     /// A YAML parse failure refuses boot there, as Go does. Secrets are never logged.
-    pub fn from_env(worker: ScopedExecutor) -> Self {
+    pub fn from_env(worker: WorkerPool) -> Self {
         let env = |name: &str| std::env::var(name).unwrap_or_default();
         Self {
             worker,
@@ -612,14 +612,13 @@ fn warn_page(url: &str, token: &str) -> String {
 }
 
 /// Read `feature.link_protect_strict_mode` on `WorkerPool` via `DLP_STRICT_MODE`.
-async fn worker_strict_mode(worker: &ScopedExecutor) -> Result<bool, setjoin_pg::StatementFailure> {
+async fn worker_strict_mode(worker: &WorkerPool) -> Result<bool, setjoin_pg::StatementFailure> {
     let invalid = || setjoin_pg::StatementFailure {
         sqlstate: None,
         hint: None,
         message: "invalid link protect toggle result".into(),
     };
-    let pool = worker.try_worker_pool().ok_or_else(invalid)?;
-    let mut tx = pool.begin_repeatable_read_only().await?;
+    let mut tx = worker.begin_repeatable_read_only().await?;
     let rows = tx
         .query_contract(&setjoin_mail_security::sql::DLP_STRICT_MODE, &[])
         .await?;
@@ -634,7 +633,7 @@ async fn worker_strict_mode(worker: &ScopedExecutor) -> Result<bool, setjoin_pg:
 /// rejection when the signed token's `mailbox <= 0`.
 #[allow(clippy::too_many_arguments)]
 async fn worker_click_audit(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     mailbox: i64,
     url: &str,
     rfc_message_id: &str,
@@ -649,10 +648,7 @@ async fn worker_click_audit(
     if mailbox <= 0 {
         return Click::Unscoped;
     }
-    let Some(pool) = worker.try_worker_pool() else {
-        return Click::Failed;
-    };
-    let Ok(mut tx) = pool.begin_read_write().await else {
+    let Ok(mut tx) = worker.begin_read_write().await else {
         return Click::Failed;
     };
     let op_hex = setjoin_pg::operation_hex(setjoin_contracts::ids::OperationId(operation));
@@ -807,7 +803,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_strict_mode_toggle_answers_the_warn_page_without_go() {
         use http_body_util::{BodyExt, Full};
-        let worker = ScopedExecutor::from_dsn(
+        let worker = WorkerPool::from_dsn(
             "host=127.0.0.1 port=1 user=none dbname=none connect_timeout=1",
             1,
         )

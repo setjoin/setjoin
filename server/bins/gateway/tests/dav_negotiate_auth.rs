@@ -28,7 +28,7 @@ use setjoin_gateway::{
     runtime_access::{RuntimeAccess, RuntimeGate},
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use setjoin_threat::{
     Config as ThreatConfig, ConnectionMeta, Gate as ThreatGateImpl, ThreatAction, ThreatGate,
     WorkerPools,
@@ -487,7 +487,7 @@ async fn send_req(
 #[allow(clippy::too_many_arguments)]
 async fn spawn_dav_gateway(
     db: &Db,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     keys: Arc<setjoin_authz::jwks::Jwks>,
     chain: Option<Arc<Chain>>,
     threat: Arc<dyn ThreatGate>,
@@ -495,12 +495,12 @@ async fn spawn_dav_gateway(
     drive_secret: &str,
     go_upstream: Option<SocketAddr>,
 ) -> Result<RunningServer, BoxError> {
-    let worker_exec = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+    let worker_exec = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
     let runtime = Arc::new(
         RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
-            .with_workers(worker_exec, worker_db)
+            .with_workers(worker_db)
             .with_direct(db.direct.clone())
             .with_device_secret(drive_secret.as_bytes().to_vec(), CryptoProfile::Standard),
     );
@@ -585,7 +585,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
     };
     let owner = db.connect().await?;
     let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
 
     // Save state we mutate
     let toggle_keys: Vec<String> = RUNTIME_FLAGS.iter().map(|s| (*s).to_owned()).collect();
@@ -740,11 +740,11 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         owner
             .execute("UPDATE auth_methods SET enabled=TRUE WHERE slug='kerberos'", &[])
             .await?;
-        listen_chain.reload(&exec.try_app_pool().unwrap()).await?;
+        listen_chain.reload(&exec).await?;
         assert!(listen_chain.kerberos_allowed());
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
         let listen_task = tokio::spawn(listen_chain.clone().listen(
-            exec.try_app_pool().unwrap(),
+            exec.clone(),
             "postgres://127.0.0.1:1/nope".into(),
             stop_rx,
         ));
@@ -761,7 +761,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
             .execute("UPDATE auth_methods SET enabled=FALSE WHERE slug='kerberos'", &[])
             .await?;
         let chain = Arc::new(Chain::default());
-        chain.reload(&exec.try_app_pool().unwrap()).await?;
+        chain.reload(&exec).await?;
         assert!(!chain.kerberos_allowed());
 
         let threat = Arc::new(RecordingThreat::new());
@@ -787,7 +787,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         owner
             .execute("UPDATE auth_methods SET enabled=TRUE WHERE slug='kerberos'", &[])
             .await?;
-        chain.reload(&exec.try_app_pool().unwrap()).await?;
+        chain.reload(&exec).await?;
         assert!(chain.kerberos_allowed());
 
         // Valid SPNEGO succeeds on CalDAV, CardDAV, and Drive native-token
@@ -1162,7 +1162,7 @@ async fn dav_and_drive_negotiate_native_auth_threat_and_runtime_gates() -> Resul
         overrides.insert("feature.tarpit".into(), false);
         overrides.insert("feature.conditional_access".into(), false);
         let real_gate = ThreatGateImpl::load(
-            exec.try_app_pool().unwrap(),
+            exec.clone(),
             WorkerPools::from_dsn(&db.dsn)?,
             ThreatConfig {
                 overrides,

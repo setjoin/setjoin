@@ -1,15 +1,20 @@
 //! #407: the Rust cron catalog equals frozen Go's `AllTasks()`, every task is
-//! guarded by `GO_WORKERS_OFF`, and credentials split per task.
+//! supervised by `ScheduleRunner`, and credentials split per task.
 use crate::common;
 use common::BoxError;
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::cron_catalog::{
-    credential, cron_action, drain_rust_operation_receipts, register_cron_tasks, Credential,
-    CronDatabases, CATALOG, PRUNE_RECEIPTS_TASK,
+    credential, drain_rust_operation_receipts_pool, Credential, CATALOG, PRUNE_RECEIPTS_BATCH_SIZE,
+    PRUNE_RECEIPTS_BUDGET, PRUNE_RECEIPTS_MAX_BATCHES, PRUNE_RECEIPTS_TASK,
 };
-use setjoin_gateway::workers::{go_task_spec, CronScheduler};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_gateway::supervisor::schedule::{
+    catalog_tasks, scheduled_task_for_cron, ScheduleRunner, ScheduleRunnerConfig,
+};
+use setjoin_gateway::workers::go_task_spec;
+use setjoin_pg::WorkerPool;
+use setjoin_workqueue::ScheduleStore;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -76,21 +81,17 @@ async fn every_task_registers_without_go_workers_off() -> Result<(), BoxError> {
     let Some(db) = Db::for_case("cron-catalog-guard") else {
         return Ok(());
     };
-    let worker = WorkerDatabase::new(&db.dsn)?;
-    let dbs = CronDatabases {
-        worker: worker.clone(),
-        owner: worker.clone(),
-    };
+    let worker = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
     for (name, ..) in CATALOG {
-        let action = || cron_action(name, &dbs).expect("action for every Go task");
-        let mut admitted = CronScheduler::per_task(worker.clone());
-        admitted
-            .register_transferred(name, action(), "")
-            .await
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        admitted.shutdown().await?;
+        scheduled_task_for_cron(name, "UTC").unwrap_or_else(|e| panic!("{name}: {e}"));
     }
-    assert!(cron_action("not-a-task", &dbs).is_none());
+    assert!(scheduled_task_for_cron("not-a-task", "UTC").is_err());
+    let store = ScheduleStore::new(worker);
+    let runner = ScheduleRunner::new(catalog_tasks("UTC"), ScheduleRunnerConfig::default());
+    runner
+        .register_all(&store)
+        .await
+        .unwrap_or_else(|e| panic!("register_all: {e}"));
     Ok(())
 }
 
@@ -101,26 +102,42 @@ async fn owner_statements_run_on_the_owner_dsn_and_the_rest_on_the_worker_dsn(
     let Some(db) = Db::for_case("cron-catalog-credentials") else {
         return Ok(());
     };
-    let good = WorkerDatabase::new(&db.dsn)?;
+    let good = WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
     // Nothing listens on port 1: any statement sent there fails to connect.
-    let dead = WorkerDatabase::new("postgres://nobody@127.0.0.1:1/none?connect_timeout=1")?;
-    let split = CronDatabases {
+    let dead = WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none?connect_timeout=1", 1)
+        .map_err(|e| e.0)?;
+    struct CredPools {
+        worker: WorkerPool,
+        owner: WorkerPool,
+    }
+    let split = CredPools {
         worker: dead.clone(),
         owner: good.clone(),
     };
-    let swapped = CronDatabases {
+    let swapped = CredPools {
         worker: good,
         owner: dead,
     };
-    for (name, _, credential) in CATALOG.iter().filter(|(n, ..)| !n.starts_with("chat-")) {
-        let (on_owner, on_worker) = match credential {
+    for (name, sql, cred) in CATALOG.iter().filter(|(n, ..)| !n.starts_with("chat-")) {
+        let (on_owner, on_worker) = match cred {
             Credential::Owner => (&split, &swapped),
             Credential::Worker => (&swapped, &split),
         };
+        async fn run_on(pool: &WorkerPool, sql: &str) -> Result<u64, setjoin_pg::StatementFailure> {
+            let mut tx = pool.begin_read_write().await?;
+            let res = tx.execute(sql, &[]).await;
+            let _ = tx.rollback().await;
+            res
+        }
+        fn pick(pools: &CredPools, cred: Credential) -> &WorkerPool {
+            match cred {
+                Credential::Owner => &pools.owner,
+                Credential::Worker => &pools.worker,
+            }
+        }
         // Reached only by the credential the task is meant to use.
-        let ran = cron_action(name, on_owner).unwrap()().await;
-        let refused = cron_action(name, on_worker).unwrap()().await;
-        let _ = &ran;
+        let ran = run_on(pick(on_owner, *cred), sql).await;
+        let refused = run_on(pick(on_worker, *cred), sql).await;
         assert!(
             refused.is_err(),
             "{name} must not run on the other credential"
@@ -128,8 +145,9 @@ async fn owner_statements_run_on_the_owner_dsn_and_the_rest_on_the_worker_dsn(
         if let Err(error) = ran {
             // The reducer itself may reject an unseeded database; a connect error never.
             assert!(
-                !error.to_string().contains("error connecting"),
-                "{name} did not reach the database on its credential: {error}"
+                !error.message.contains("error connecting"),
+                "{name} did not reach the database on its credential: {}",
+                error.message
             );
         }
     }
@@ -145,11 +163,7 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
     };
     let owner = db.connect().await?;
     let worker_env = std::env::var("DB_WORKER_DSN").ok();
-    let worker = WorkerDatabase::from_dsns(&db.dsn, worker_env.as_deref())?;
-    let dbs = CronDatabases {
-        worker: worker.clone(),
-        owner: worker.clone(),
-    };
+    let worker = WorkerPool::from_dsns(&db.dsn, worker_env.as_deref(), 4).map_err(|e| e.0)?;
     let saved_cfg: Option<String> = owner
         .query_opt(
             "SELECT value::text FROM public.system_config WHERE key = 'rust_operation_receipts_retain_days'",
@@ -196,8 +210,13 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
             )
             .await?;
 
-        cron_action(PRUNE_RECEIPTS_TASK, &dbs)
-            .expect("prune-rust-operation-receipts action")()
+        drain_rust_operation_receipts_pool(
+            &worker,
+            PRUNE_RECEIPTS_BATCH_SIZE,
+            PRUNE_RECEIPTS_MAX_BATCHES,
+            PRUNE_RECEIPTS_BUDGET,
+            &CancellationToken::new(),
+        )
         .await?;
 
         let stale_left: i64 = owner
@@ -229,7 +248,14 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
                 &[],
             )
             .await?;
-        let deleted = drain_rust_operation_receipts(&worker, 2, 1, Duration::from_secs(20)).await?;
+        let deleted = drain_rust_operation_receipts_pool(
+            &worker,
+            2,
+            1,
+            Duration::from_secs(20),
+            &CancellationToken::new(),
+        )
+        .await?;
         assert_eq!(deleted, 2, "max_batches=1 with batch_size=2 must stop at 2 rows");
         let capped_left: i64 = owner
             .query_one(
@@ -249,12 +275,17 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
                 &[],
             )
             .await?;
-        let err = cron_action(PRUNE_RECEIPTS_TASK, &dbs)
-            .unwrap()()
-            .await
-            .expect_err("invalid retention config must propagate BZ040");
+        let err = drain_rust_operation_receipts_pool(
+            &worker,
+            PRUNE_RECEIPTS_BATCH_SIZE,
+            PRUNE_RECEIPTS_MAX_BATCHES,
+            PRUNE_RECEIPTS_BUDGET,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("invalid retention config must propagate BZ040");
         assert!(
-            err.to_string().contains("BZ040"),
+            err.contains("BZ040"),
             "expected BZ040 error, got: {err}"
         );
         Ok(())
@@ -288,58 +319,4 @@ async fn prune_rust_operation_receipts_drains_multiple_batches_and_propagates_er
         }
     }
     test_result
-}
-
-#[tokio::test]
-async fn auto_registration_skips_prune_receipts_on_lock_contention_while_explicit_fails_fast(
-) -> Result<(), BoxError> {
-    let _serial = SERIAL.lock().await;
-    let Some(db) = Db::for_case("cron-prune-receipts-autoreg") else {
-        return Ok(());
-    };
-    let worker = WorkerDatabase::new(&db.dsn)?;
-    let dbs = CronDatabases {
-        worker: worker.clone(),
-        owner: worker.clone(),
-    };
-
-    // Another Rust scheduler already holds cron-task:prune-rust-operation-receipts.
-    let held_lease = worker
-        .try_cron_task_lock(PRUNE_RECEIPTS_TASK)
-        .await?
-        .expect("acquire prune-rust-operation-receipts lock");
-
-    // 1. Implicit auto-registration skips non-fatally when lock is contended.
-    let mut auto_sched = CronScheduler::per_task(worker.clone());
-    let auto_res = register_cron_tasks(&mut auto_sched, &["prune-greylist"], &dbs, "").await;
-    assert!(
-        auto_res.is_ok(),
-        "auto-registration must skip non-fatally on lock contention: {auto_res:?}"
-    );
-    auto_sched.shutdown().await?;
-
-    // 2. Explicit listing in RUST_WORKERS_ON still fails fast on lock contention.
-    let mut explicit_sched = CronScheduler::per_task(worker.clone());
-    let explicit_err = register_cron_tasks(&mut explicit_sched, &[PRUNE_RECEIPTS_TASK], &dbs, "")
-        .await
-        .expect_err("explicit prune-rust-operation-receipts must fail fast on lock contention");
-    assert!(
-        explicit_err.contains("already held"),
-        "expected already-held error, got: {explicit_err}"
-    );
-    explicit_sched.shutdown().await?;
-
-    // Release the competing lock, then verify auto-registration acquires it.
-    held_lease.release().await?;
-    let mut fresh_sched = CronScheduler::per_task(worker.clone());
-    register_cron_tasks(&mut fresh_sched, &["prune-greylist"], &dbs, "").await?;
-    assert!(
-        worker
-            .try_cron_task_lock(PRUNE_RECEIPTS_TASK)
-            .await?
-            .is_none(),
-        "auto-registration must hold cron-task:prune-rust-operation-receipts when uncontended"
-    );
-    fresh_sched.shutdown().await?;
-    Ok(())
 }

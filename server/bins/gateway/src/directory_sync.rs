@@ -8,12 +8,12 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_directory_sync::Source;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::sync::Arc;
 
 pub struct DirectorySyncRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     /// LDAP runtime (#380): present when Rust owns the LDAP routes and worker;
@@ -156,7 +156,6 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 return fail(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let worker_exec = worker.as_ref().unwrap_or(&exec);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return fail(500, "database error", &c, &id);
@@ -461,6 +460,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                             return fail(500, "failed to save LDAP config", &c, &id);
                         }
                     };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return fail(500, "database error", &c, &id);
+                    };
                     match save_prepared_config(worker_exec, &admin, &prepared, operation).await {
                         CommandOutcome::Committed(()) => {}
                         CommandOutcome::Unknown { operation } => return unknown(operation),
@@ -573,6 +575,9 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                             eprintln!("setjoin-gateway: ad config save failed: {error}");
                             return fail(500, "failed to save AD config", &c, &id);
                         }
+                    };
+                    let Some(worker_exec) = worker.as_ref() else {
+                        return fail(500, "database error", &c, &id);
                     };
                     match save_prepared_config(worker_exec, &admin, &prepared, operation).await {
                         CommandOutcome::Committed(()) => {}
@@ -705,7 +710,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
 }
 
 async fn save_prepared_config(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     _admin: &setjoin_authz::principals::AdminPermissionProof,
     prepared: &setjoin_directory_sync::ldap::admin::PreparedConfig,
     operation: [u8; 16],
@@ -714,10 +719,7 @@ async fn save_prepared_config(
     if prepared.keys.is_empty() {
         return CommandOutcome::Committed(());
     }
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(Rejection::Statement(e)),
     };

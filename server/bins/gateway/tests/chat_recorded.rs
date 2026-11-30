@@ -18,9 +18,23 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// 1 s pool wait / 2 s statement default, which happens on a CPU-starved shared
 /// host and masquerades as a parity failure (#368). Only the deadlines are
 /// widened; every assertion is unchanged.
-fn loaded_host_exec(dsn: &str) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+fn loaded_host_worker(dsn: &str) -> Result<setjoin_pg::WorkerPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    Ok(setjoin_pg::ScopedExecutor::from_dsn_with(
+    Ok(setjoin_pg::WorkerPool::from_dsn_with(
+        dsn,
+        1,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map_err(|e| e.0)?)
+}
+
+fn loaded_host_exec(dsn: &str) -> Result<setjoin_pg::AppPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    Ok(setjoin_pg::AppPool::from_dsn_with(
         dsn,
         1,
         setjoin_pg::Timeouts {
@@ -742,7 +756,7 @@ async fn run_inner(
         let mut listener=db.listen(&format!("chat:{}",foreign.user)).await?;
         let before:i64=owner.query_one("SELECT coalesce(max(id),0) FROM admin_audit_log",&[]).await?.get(0);
         let gateway=Gateway::new(Config{upstream:if rollback{Some(format!("http://{endpoint}").parse()?)}else{oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?},trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording {RouteTable::proxy_all()}else{
-            let adapter={ let __tx_app = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = loaded_host_exec(&worker_dsn)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::chat::ChatRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
+            let adapter={ let __tx_app = loaded_host_exec(&app_dsn)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = loaded_host_worker(&worker_dsn)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::chat::ChatRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
             if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)}
         })?.with_enabled(case!="kill-switch");
         if case=="inventory-kill-switch" {
@@ -804,9 +818,11 @@ async fn run_inner(
             let mut id=[0;16];for(i,byte)in id.iter_mut().enumerate(){*byte=u8::from_str_radix(&operation[i*2..i*2+2],16)?;}
             let cut=tokio::time::timeout(std::time::Duration::from_secs(10),cut_task.take().ok_or("wire proxy missing")?).await???;
             let committed=cut==common::commit::CommitCut::AfterCommit;
-            let auth=setjoin_pg::MailboxAuthContext::from_authenticated_session(setjoin_contracts::ids::ActorId::new(account.user).unwrap(),setjoin_contracts::ids::MailboxId::new(account.mailbox).unwrap(),setjoin_contracts::ids::Generation(1));
-            let exec=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?;
-            let found=setjoin_pg::lookup_command(&exec,&auth,setjoin_contracts::ids::OperationId(id),setjoin_pg::ReceiptCommand{family:"F12",command:if route=="classification"{if knobs{"classification.knobs"}else{"chat_channel_set_classification"}}else{"chat_channel_set_hold"}}).await.map_err(|e|format!("receipt lookup: {:?}",e.sqlstate))?;
+            let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?;
+            let factory = setjoin_authz::principals::TxFactory::new(exec);
+            let mb = factory.mint_capability_primary_mailbox(setjoin_contracts::ids::ActorId::new(account.user).unwrap(), "", "127.0.0.1").await.map_err(|e| format!("mint mailbox: {e:?}"))?;
+            let cap = mb.require_read().map_err(|e| format!("read cap: {e:?}"))?;
+            let found=factory.lookup_mailbox_command(&cap,setjoin_contracts::ids::OperationId(id),setjoin_pg::ReceiptCommand{family:"F12",command:if route=="classification"{if knobs{"classification.knobs"}else{"chat_channel_set_classification"}}else{"chat_channel_set_hold"}}).await.map_err(|e|format!("receipt lookup: {:?}",e.sqlstate))?;
             if (found==setjoin_pg::OperationLookup::Committed)!=committed{return Err("lookup disagrees with the actual COMMIT cut".into());}
             if route=="hold"{
                 let row=owner.query_one("SELECT legal_hold,(SELECT count(*) FROM chat_audit_log WHERE channel_id=$1) FROM chat_channels WHERE id=$1 AND created_by=$2",&[&channel,&channel_owner]).await?;

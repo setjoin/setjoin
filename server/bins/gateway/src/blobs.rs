@@ -4,13 +4,13 @@ use std::sync::Arc;
 use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 
 use crate::{recovery_worker::S3Store, Body, BoxFuture, Intercept, RequestContext};
 
 pub struct BlobCommands<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker_exec: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker_exec: WorkerPool,
     pub keys: K,
     pub issuer: String,
     pub store: Arc<S3Store>,
@@ -76,24 +76,17 @@ impl<K: KeySource> BlobCommands<K> {
             return text(&req, &ctx, 500, "internal error\n");
         };
         let user_id = authorized.context().user_id();
-        let owned = match self.worker_exec.try_worker_pool() {
-            Some(wp) => match wp.begin_repeatable_read_only().await {
-                Ok(mut tx) => {
-                    let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user_id];
-                    let res = tx
-                        .query_contract(&setjoin_blobs::sql::BLOB_OWNED, params)
-                        .await
-                        .and_then(|rows| setjoin_blobs::decode_blob_owned(&rows));
-                    let _ = tx.rollback().await;
-                    res
-                }
-                Err(e) => Err(e),
-            },
-            None => Err(setjoin_pg::StatementFailure {
-                hint: None,
-                sqlstate: None,
-                message: "worker pool unavailable".into(),
-            }),
+        let owned = match self.worker_exec.begin_repeatable_read_only().await {
+            Ok(mut tx) => {
+                let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user_id];
+                let res = tx
+                    .query_contract(&setjoin_blobs::sql::BLOB_OWNED, params)
+                    .await
+                    .and_then(|rows| setjoin_blobs::decode_blob_owned(&rows));
+                let _ = tx.rollback().await;
+                res
+            }
+            Err(e) => Err(e),
         };
         match owned {
             Ok(true) => {}
@@ -321,14 +314,8 @@ impl<K: KeySource> BlobCommands<K> {
             let priority = 0_i16;
             let max_attempts = crate::blob_retention::WORM_MAX_ATTEMPTS;
             let kind = crate::blob_retention::WORK_KIND_WORM_ARM;
-            let Some(worker_pool) = self.worker_exec.try_worker_pool() else {
-                let _ = self
-                    .store
-                    .delete_blob_checked(&temp_key, crate::blob_gc::DEFAULT_S3_HTTP_TIMEOUT)
-                    .await;
-                return reply(500, "upload failed\n");
-            };
-            let Ok(rows) = worker_pool
+            let Ok(rows) = self
+                .worker_exec
                 .run_autocommit_query(
                     "SELECT work_item_id, coalesced \
                      FROM public.work_enqueue($1, $2::text::jsonb, $3, now() + make_interval(secs => $4), $5, $6)",
@@ -366,14 +353,13 @@ impl<K: KeySource> BlobCommands<K> {
             .await
         else {
             if let Some((work_item_id, _, _)) = worm_armed {
-                if let Some(worker_pool) = self.worker_exec.try_worker_pool() {
-                    let _ = worker_pool
-                        .run_autocommit_statement(
-                            "SELECT public.work_cancel_pending($1)",
-                            &[(&work_item_id, setjoin_pg::Type::INT8)],
-                        )
-                        .await;
-                }
+                let _ = self
+                    .worker_exec
+                    .run_autocommit_statement(
+                        "SELECT public.work_cancel_pending($1)",
+                        &[(&work_item_id, setjoin_pg::Type::INT8)],
+                    )
+                    .await;
             }
             let _ = self
                 .store
@@ -407,14 +393,13 @@ impl<K: KeySource> BlobCommands<K> {
             }
             setjoin_pg::CommandOutcome::RolledBack(error) => {
                 if let Some((work_item_id, _, _)) = worm_armed {
-                    if let Some(worker_pool) = self.worker_exec.try_worker_pool() {
-                        let _ = worker_pool
-                            .run_autocommit_statement(
-                                "SELECT public.work_cancel_pending($1)",
-                                &[(&work_item_id, setjoin_pg::Type::INT8)],
-                            )
-                            .await;
-                    }
+                    let _ = self
+                        .worker_exec
+                        .run_autocommit_statement(
+                            "SELECT public.work_cancel_pending($1)",
+                            &[(&work_item_id, setjoin_pg::Type::INT8)],
+                        )
+                        .await;
                 }
                 let _ = self
                     .store
@@ -456,14 +441,13 @@ impl<K: KeySource> BlobCommands<K> {
                 .await;
             if verify_work_item_id.is_none() && cancelled_recover {
                 if let Some((work_item_id, _, _)) = worm_armed {
-                    if let Some(worker_pool) = self.worker_exec.try_worker_pool() {
-                        let _ = worker_pool
-                            .run_autocommit_statement(
-                                "SELECT public.work_cancel_pending($1)",
-                                &[(&work_item_id, setjoin_pg::Type::INT8)],
-                            )
-                            .await;
-                    }
+                    let _ = self
+                        .worker_exec
+                        .run_autocommit_statement(
+                            "SELECT public.work_cancel_pending($1)",
+                            &[(&work_item_id, setjoin_pg::Type::INT8)],
+                        )
+                        .await;
                 }
             }
             return reply(500, "upload failed\n");
@@ -487,46 +471,46 @@ impl<K: KeySource> BlobCommands<K> {
                 .await
             {
                 Ok(()) => {
-                    if let Some(worker_pool) = self.worker_exec.try_worker_pool() {
-                        let recorded = worker_pool
+                    let recorded = self
+                        .worker_exec
+                        .run_autocommit_statement(
+                            "SELECT public.blob_gc_record_worm_lock($1, $2::text::timestamptz, 'worm_put_apply')",
+                            &[
+                                (&hash, setjoin_pg::Type::TEXT),
+                                (&retain_until, setjoin_pg::Type::TEXT),
+                            ],
+                        )
+                        .await;
+                    if recorded.is_ok() {
+                        let _ = self
+                            .worker_exec
                             .run_autocommit_statement(
-                                "SELECT public.blob_gc_record_worm_lock($1, $2::text::timestamptz, 'worm_put_apply')",
-                                &[
-                                    (&hash, setjoin_pg::Type::TEXT),
-                                    (&retain_until, setjoin_pg::Type::TEXT),
-                                ],
+                                "SELECT public.work_cancel_pending($1)",
+                                &[(&work_item_id, setjoin_pg::Type::INT8)],
                             )
                             .await;
-                        if recorded.is_ok() {
-                            let _ = worker_pool
-                                .run_autocommit_statement(
-                                    "SELECT public.work_cancel_pending($1)",
-                                    &[(&work_item_id, setjoin_pg::Type::INT8)],
-                                )
-                                .await;
-                        } else {
-                            eprintln!(
-                                "worm lock record failed key={hash}; expediting blob.worm_arm for durable retry"
-                            );
-                            let _ = worker_pool
-                                .run_autocommit_statement(
-                                    "SELECT public.work_expedite($1)",
-                                    &[(&work_item_id, setjoin_pg::Type::INT8)],
-                                )
-                                .await;
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("retention policy apply failed key={hash}: {e}");
-                    if let Some(worker_pool) = self.worker_exec.try_worker_pool() {
-                        let _ = worker_pool
+                    } else {
+                        eprintln!(
+                            "worm lock record failed key={hash}; expediting blob.worm_arm for durable retry"
+                        );
+                        let _ = self
+                            .worker_exec
                             .run_autocommit_statement(
                                 "SELECT public.work_expedite($1)",
                                 &[(&work_item_id, setjoin_pg::Type::INT8)],
                             )
                             .await;
                     }
+                }
+                Err(e) => {
+                    eprintln!("retention policy apply failed key={hash}: {e}");
+                    let _ = self
+                        .worker_exec
+                        .run_autocommit_statement(
+                            "SELECT public.work_expedite($1)",
+                            &[(&work_item_id, setjoin_pg::Type::INT8)],
+                        )
+                        .await;
                 }
             }
         }

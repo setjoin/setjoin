@@ -25,10 +25,7 @@ fn service(db: &Db) -> Result<WebSocketRoute<setjoin_gateway::jmap::jwks::Jwks>,
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(
-                &__tx_app,
-                &None::<setjoin_pg::ScopedExecutor>,
-            ),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             exec: __tx_app,
             worker: None,

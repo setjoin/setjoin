@@ -2,11 +2,11 @@
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 pub struct ChannelRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub federation_local_domain: String,
@@ -411,7 +411,12 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     setjoin_chat::channels::typing(&factory, &user, channel, operation).await;
                 if matches!(&outcome, setjoin_pg::CommandOutcome::Committed(())) && !debounced {
                     if let Some(typing) = federation_typing {
-                        typing.send(exec.clone(), auth.context().clone(), channel);
+                        typing.send(
+                            factory.clone(),
+                            user.clone(),
+                            auth.context().clone(),
+                            channel,
+                        );
                     }
                 }
                 return void_response(outcome, &path, &c, id, &language);

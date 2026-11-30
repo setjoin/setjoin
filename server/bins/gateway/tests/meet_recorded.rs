@@ -136,7 +136,7 @@ async fn oversize_body_returns_413() -> Result<(), BoxError> {
         )?;
         let meeting_id = created["meetingId"].as_i64().unwrap();
         let adapter = setjoin_gateway::meet::MeetRoute::new(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
                 .map_err(|e| e.0)?
                 .with_audit_keys("22".repeat(32), String::new()),
             std::sync::Arc::new(common::recovery_keys()),
@@ -493,7 +493,7 @@ async fn run_inner(
         }
         let baseline = snapshot(&c, &a, &b).await?;
         let adapter = setjoin_gateway::meet::MeetRoute::new(
-            setjoin_pg::ScopedExecutor::from_dsn(worker_app.as_deref().unwrap_or(&db.dsn), 1)
+            setjoin_pg::AppPool::from_dsn(worker_app.as_deref().unwrap_or(&db.dsn), 1)
                 .map_err(|e| e.0)?
                 .with_audit_keys("22".repeat(32), String::new()),
             std::sync::Arc::new(common::recovery_keys()),

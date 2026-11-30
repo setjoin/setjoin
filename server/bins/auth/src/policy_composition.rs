@@ -4,12 +4,12 @@
 //! `setjoin_worker` -> encapsulated `AdminWorkerPool` for private pre-auth
 //! credential proofs and cross-tenant admin paths), shared `GroupResolver`
 //! subscribed via `#543a`'s `ListenHub` to `group_membership_changed`,
-//! `TxFactory`, and `PolicyGate<K>` alongside the expand-phase `ScopedExecutor`.
+//! `TxFactory`, and `PolicyGate<K>`.
 
 use setjoin_authz::{
     groups::GroupResolver, policy_gate::PolicyGate, principals::TxFactory, token::KeySource,
 };
-use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
+use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -75,7 +75,6 @@ pub struct PolicyRuntime<K: KeySource + 'static> {
     groups: Arc<GroupResolver>,
     tx_factory: TxFactory,
     policy_gate: Arc<PolicyGate<K>>,
-    legacy_executor: ScopedExecutor,
     listen_hub: Option<ListenHub>,
     group_listener: Option<JoinHandle<()>>,
 }
@@ -83,7 +82,7 @@ pub struct PolicyRuntime<K: KeySource + 'static> {
 impl<K: KeySource + 'static> PolicyRuntime<K> {
     /// Build and wire `AppPool`, `WorkerPool` (`AdminWorkerPool`), shared
     /// `GroupResolver` subscribed to `group_membership_changed` via `ListenHub`,
-    /// `TxFactory`, `PolicyGate<K>`, and expand-phase `ScopedExecutor`.
+    /// `TxFactory`, and `PolicyGate<K>`.
     pub async fn build(
         config: PolicyRuntimeConfig,
         keys: Arc<K>,
@@ -95,14 +94,10 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         let mut worker_pool =
             WorkerPool::from_dsn(&config.worker_dsn, config.worker_pool_size.max(1))
                 .map_err(|e| format!("open auth WorkerPool: {e}"))?;
-        let mut legacy_executor =
-            ScopedExecutor::from_dsn(&config.app_dsn, config.app_pool_size.max(1))
-                .map_err(|e| format!("open auth ScopedExecutor: {e}"))?;
 
         if let (Some(enc), Some(hmac)) = (&config.encryption_key, &config.audit_hmac_key) {
             app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
             worker_pool = worker_pool.with_audit_keys(enc.clone(), hmac.clone());
-            legacy_executor = legacy_executor.with_audit_keys(enc.clone(), hmac.clone());
         }
 
         let admin_pool = worker_pool.admin_pool();
@@ -144,7 +139,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             groups,
             tx_factory,
             policy_gate,
-            legacy_executor,
             listen_hub,
             group_listener,
         })
@@ -170,10 +164,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         &self.policy_gate
     }
 
-    pub fn legacy_executor(&self) -> &ScopedExecutor {
-        &self.legacy_executor
-    }
-
     pub fn listen_hub(&self) -> Option<&ListenHub> {
         self.listen_hub.as_ref()
     }
@@ -185,20 +175,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             let _ = handle.await;
         }
     }
-}
-
-/// Run a 1-RTT `BEGIN READ ONLY` user-scoped query on `AppPool` (`setjoin_app`,
-/// `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedUser`].
-pub(crate) async fn user_read(
-    app_pool: &AppPool,
-    actor: setjoin_contracts::ids::ActorId,
-    sql: &'static str,
-    params: &[setjoin_pg::Param<'_>],
-) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let principal = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
-    app_pool
-        .run_user_read_pipelined(&principal, sql, params)
-        .await
 }
 
 /// Run a 1-RTT `BEGIN READ ONLY` pre-authentication / org-policy query via

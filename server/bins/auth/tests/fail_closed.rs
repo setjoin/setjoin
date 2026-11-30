@@ -20,7 +20,7 @@ struct Env {
     db: Db,
     c: Client,
     secret: String,
-    exec: setjoin_pg::ScopedExecutor,
+    exec: setjoin_pg::AppPool,
 }
 struct Reply {
     status: u16,
@@ -79,7 +79,7 @@ async fn env(case: &str) -> Option<Env> {
         .app
         .clone()
         .expect("fail-closed faults revoke privileges from the distinct app role: set DB_APP_DSN");
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&app, 4).unwrap();
+    let exec = setjoin_pg::AppPool::from_dsn(&app, 4).unwrap();
     Some(Env {
         db,
         c,
@@ -281,7 +281,7 @@ async fn three(
     session: &setjoin_identity::session::Session,
     user: &setjoin_identity::totp::CompletionUser,
 ) -> Vec<Risk> {
-    let auth_db = setjoin_pg::AuthDb::from_executors(e.exec.clone(), e.exec.clone());
+    let auth_db = setjoin_pg::AuthDb::app_only(e.exec.clone());
     vec![
         setjoin_identity::login::risk(&auth_db, proof).await,
         session.risk(&auth_db).await,
@@ -316,8 +316,8 @@ async fn risk_lookup_errors_fail_closed_in_every_issuer() {
         let t = token(&e.secret, json!({"uid":a.user,"email":email,"jti":"failclosed-risk-domain-jti"}));
         let session = setjoin_identity::session::Session::verify(&t, None, &legacy, "mailserver").ok_or("HS256 session did not verify")?;
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.db.dsn.clone());
-        let worker_exec = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 2).unwrap();
-        let auth_db = setjoin_pg::AuthDb::from_executors(e.exec.clone(), worker_exec);
+        let worker_exec = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
+        let auth_db = setjoin_pg::AuthDb::from_pools(e.exec.clone(), worker_exec);
         let proof = setjoin_identity::login::verify(&auth_db, &email, "Password1!", setjoin_config_secret::CryptoProfile::Standard).await.map_err(sf)?.ok_or("no password proof")?;
         let user = setjoin_identity::totp::CompletionUser::load(&auth_db, &session).await.map_err(sf)?.ok_or("no completion user")?;
         e.c.execute("INSERT INTO user_risk(user_id,score,level,signals) VALUES($1,55,'medium','[\"geo\"]'::jsonb)", &[&a.user]).await?;
@@ -395,8 +395,8 @@ async fn unreadable_login_hash_matches_absent() {
             anonymous_from(&ip, "/auth/login", json!({"email":who,"password":password}))
         };
         let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| e.db.dsn.clone());
-        let worker_exec = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 2).unwrap();
-        let exec = setjoin_pg::AuthDb::from_executors(e.exec.clone(), worker_exec);
+        let worker_exec = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
+        let exec = setjoin_pg::AuthDb::from_pools(e.exec.clone(), worker_exec);
         let exec = &exec;
         let address = email.as_str();
         let time_verify = |unreadable: bool| async move {

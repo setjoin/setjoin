@@ -6,8 +6,7 @@
 use crate::recovery_worker::ObjectStore;
 use serde_json::{json, Value};
 use setjoin_mailboxes::migration as codec;
-use setjoin_pg::workers::SingletonLease;
-use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool};
+use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerSessionLock};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -814,13 +813,13 @@ impl Inner {
         ints(&v).unwrap_or_default()
     }
 
-    async fn acquire_job_lease(&self, id: i64) -> Result<Option<SingletonLease>, String> {
+    async fn acquire_job_lease(&self, id: i64) -> Result<Option<WorkerSessionLock>, String> {
         self.db
             .try_session_lock(&format!("migration-job:{id}"))
             .await
     }
 
-    async fn release_job_lease(lease: &mut Option<SingletonLease>) {
+    async fn release_job_lease(lease: &mut Option<WorkerSessionLock>) {
         if let Some(lease) = lease.take() {
             let _ = lease.release().await;
         }
@@ -853,7 +852,7 @@ impl Inner {
         &self,
         id: i64,
         js: &Arc<JobState>,
-        lease: &mut Option<SingletonLease>,
+        lease: &mut Option<WorkerSessionLock>,
     ) {
         let db = self.db();
         loop {
@@ -1038,7 +1037,7 @@ impl Inner {
         db: &Db,
         id: i64,
         js: &Arc<JobState>,
-        lease: &mut Option<SingletonLease>,
+        lease: &mut Option<WorkerSessionLock>,
     ) -> bool {
         if js.cancelled() {
             self.finalize_cancel(db, id).await;

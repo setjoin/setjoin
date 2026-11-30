@@ -604,9 +604,8 @@ async fn disconnect_cancels_a_blocked_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test")
-        .with_auth_db(setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap())
-        .with_tls(tls_server());
+    let server =
+        fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test").with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -737,7 +736,6 @@ async fn global_operation_budget_sheds_before_authentication() {
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test")
-        .with_auth_db(setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap())
         .with_tls(tls_server())
         .with_max_inflight(1);
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
@@ -859,9 +857,8 @@ async fn cancel_stops_an_active_directory_query() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
-    let server = fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test")
-        .with_auth_db(setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap())
-        .with_tls(tls_server());
+    let server =
+        fixture_server(tx_factory(&dsn, db.worker_dsn()), "ldap1.test").with_tls(tls_server());
     let task = tokio::spawn(Arc::new(server).serve(l, rx));
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../oracle/go-sessions.json")).unwrap();
@@ -1299,7 +1296,6 @@ fn fixture_server_for_db(
         tx_factory(db.app.as_deref().unwrap_or(&db.dsn), db.worker_dsn()),
         domain,
     )
-    .with_auth_db(setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).unwrap())
 }
 
 #[tokio::test]

@@ -23,8 +23,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
     adapter over injected trusted stores; see its [DOX.md](crates/domains/recording/DOX.md).
-  - `crates/pg` (`setjoin-pg`) — scoped executor, workers and standalone
-    operator connections; [contract](crates/pg/DOX.md).
+  - `crates/pg` (`setjoin-pg`) — capability pools (`AppPool`/`WorkerPool`), `AuthDb`, `DirectListener`, and standalone operator connections; [contract](crates/pg/DOX.md).
   - `crates/sql-catalog` (`setjoin-sql-catalog`, #541) — zero-proc-macro typed
     SQL contract catalog (`SqlContract`, `SqlScope`, `pg_rfc3339!`);
     [contract](crates/sql-catalog/DOX.md).

@@ -210,7 +210,6 @@ async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common
         admin_identity_v2::SourceSecrets, mail_security::MailSecurityRoute, Config, Gateway,
         RouteTable, TrustedProxies,
     };
-    use setjoin_pg::ScopedExecutor;
     use std::sync::Arc;
 
     let Some(db) = Db::for_case("mailsec-tls-no-codec") else {
@@ -233,10 +232,10 @@ async fn config_put_secret_without_codec_fails_closed_500() -> Result<(), common
         )
         .await?;
 
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let route = MailSecurityRoute::new(
@@ -311,7 +310,6 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
     use setjoin_gateway::{
         mail_security::MailSecurityRoute, Config, Gateway, RouteTable, TrustedProxies,
     };
-    use setjoin_pg::ScopedExecutor;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Arc;
 
@@ -350,10 +348,10 @@ async fn import_cert_audit_rollback_returns_500_and_enforces_0600_mode(
         ))
         .await?;
 
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+    let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let route = MailSecurityRoute::new(

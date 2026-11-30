@@ -429,11 +429,11 @@ and exact parameter arity locally before executing via unnamed
 
 ### Cargo feature gating & static isolation
 
-`setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` and
-composition-root binaries (`bins/gateway`, `bins/auth`); `WorkerPool` and
-`WorkerTx` (`worker-pool` feature) are enabled only on composition-root
-binaries. `scripts/guards/check-rust-family-isolation.py` enforces both `cargo
-metadata` feature rules (including renamed `setjoin-pg` dependency forwarding)
+`setjoin_pg::mint` (`mint` feature) is enabled only on `setjoin-authz` (plus
+`setjoin-pg` `[dev-dependencies]`, `#677`); `WorkerPool` and `WorkerTx`
+(`worker-pool` feature) are enabled only on composition-root binaries
+(`bins/gateway`, `bins/auth`, `bins/setjoind`). `scripts/guards/check-rust-family-isolation.py`
+enforces both `cargo metadata` feature rules (including renamed `setjoin-pg` dependency forwarding)
 and hard bans across all `crates/domains/*/{src,tests}` on `setjoin_pg::mint`,
 `capability::mint`, `::mint`, `AppPool`, `AdminWorkerPool`, `PreAuthReadTx`,
 `WorkerPool`, `WorkerTx`, `WorkerDatabase`, `ScopedExecutor`,
@@ -452,9 +452,9 @@ and hard bans across all `crates/domains/*/{src,tests}` on `setjoin_pg::mint`,
   every step to `ReadyForQuery` (preventing `mpsc::channel(1)` multi-chunk
   deadlocks). Post-commit projections never report `RolledBack`.
 - **2-RTT interactive writes (`run_mailbox_write`, `run_user_write`,
-  `begin_admin_write`, legacy `ScopedExecutor::run`):** required whenever a
-  command performs semantic Rust pre-commit decoding (`decode(&rows) -> Err`)
-  or multi-step interactive queries before receipt/`COMMIT`.
+  `begin_admin_write`):** required whenever a command performs semantic Rust
+  pre-commit decoding (`decode(&rows) -> Err`) or multi-step interactive
+  queries before receipt/`COMMIT`.
 - **Tightened pipeline truth table:** Step 1 (`BEGIN`) transport failure ->
   `Unknown` + quarantine + `CancelRequest`; Step 1 server `ErrorResponse` ->
   always quarantine, `RolledBack(Unavailable)` only if every mutating step
@@ -531,22 +531,18 @@ and root `CancellationToken` cancellation tears down cleanly without `Drop::abor
   `NOBYPASSRLS`) with `SET LOCAL app.current_user_id`, `SqlScope::AuthPreScope` reads inside
   `BEGIN READ ONLY` on the private worker read seam (`setjoin_worker`, `BYPASSRLS`), and
   `SqlScope::WorkerBypass` statements onto `AdminWorkerPool` (`setjoin_worker`), with
-  `from_pools` / `from_executors` constructors gated behind `mint | worker-pool` so domain crates
+  `from_pools` / `app_only` constructors gated behind `mint | worker-pool` so domain crates
   cannot mint credentials or obtain `WorkerTx`.
-- **Wave 1.8 Phase `546e` contract lock-in & 187-table live `FORCE RLS` matrix:**
-  - `ScopedExecutor` and `WorkerDatabase` are hard-banned across `crates/domains/*/{src,tests}` (`WAVE_1_8_LEGACY_ALLOWLIST == {}`).
-  - Narrow `ScopedExecutor` infrastructure seams retained strictly outside domain crates:
-    internal pool-carrier inside `AuthDb`, `setjoin-authz` (`PolicyGate`, `basic`, `kerberos`,
-    `signing_keys`, `policy::Engine`, `DeviceResolver` with private `with_worker` for unauthenticated
-    device proofs), `setjoin-threat` (`Gate`), protocol listener auth plumbing
-    (`crates/protocols/{imap,smtp,ldap}`), composition-root `/ready` & startup probes,
-    JMAP v1 receipted-command dispatch (`bins/gateway/src/jmap/family/seam` writes), and
-    integration test harnesses. All user-facing scoped reads/writes in `bins/auth` (`ca`, `saml`,
-    `totp` using `AppPool` for user reads and `AdminWorkerPool` backed by `DB_WORKER_DSN` for
-    pre-auth reads) and `bins/gateway` (`federation_typing`, `jmap/{imip,presence,sse,account,http,push,smime_*,family/seam}`
-    using `AppPool` for tenant reads and `WorkerPool::run_read_only_pipelined` / `run_user_write`
-    (pre-commit decode) for cross-user worker reads/writes) route strictly through role-accurate
-    capability pools.
+- **Deepening A1.4 (`#677`):** `setjoin-pg/mint` is restricted strictly to `setjoin-authz` (plus
+  `setjoin-pg` `[dev-dependencies]`); binaries (`bins/gateway`, `bins/auth`, `bins/setjoind`)
+  enable only `worker-pool`. Deleted `ScopedExecutor`, `ScopedTx`, `ScopedReadTx`, legacy
+  `command.rs` helpers (`run_command`, `run_locked_tx`, `run_receipted_command*`,
+  `run_receipted_effect`, `lookup_command`, `lookup_operation`), `WorkerDatabase`,
+  `WorkerConnection`, `WorkerRows`, `SingletonLease`, `RecoveryChunk`,
+  `WorkerPool::worker_database`, `AuthDb::from_executors`, and gateway `CronScheduler`.
+  Retained `DirectListener` (`LISTEN/NOTIFY`) and `OperatorConnection` (`mailctl` DDL,
+  `rls_preflight`, `workqueue::operator`). All runtime callers run on `AppPool`, `WorkerPool`,
+  `AuthDb`, and `ScheduleRunner`.
   - `V289__wave18e_close_legacy_open_rls_policies.sql` drops all 4 legacy open `TO PUBLIC`
     (`USING (true)` / `WITH CHECK (true)`) policies on `devices`, `user_devices`, and
     `session_revocations` and enforces strict `app.current_user_id` `TO setjoin_app` scoping.

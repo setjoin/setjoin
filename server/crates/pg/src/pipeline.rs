@@ -3,10 +3,9 @@
 
 use crate::{
     auth::AuditKeys,
-    executor::Param,
     outcome::{commit_failure_observation, CommandOutcome, Rejection, StatementFailure},
     pool::{ManagedClient, ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool},
-    statement::{admit, admit_select},
+    statement::{admit, admit_select, Param},
 };
 use setjoin_contracts::{
     authority::AuthorityKey,

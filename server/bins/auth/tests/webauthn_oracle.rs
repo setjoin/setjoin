@@ -282,10 +282,10 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
         }
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec.try_app_pool().unwrap(),
+        &exec,
         keys["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -1457,7 +1457,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
 
         let mut cfg = Config::for_secret(secret.into());
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(

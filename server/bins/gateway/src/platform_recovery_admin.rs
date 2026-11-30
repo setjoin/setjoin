@@ -2,7 +2,7 @@
 //! the global recovery permission and incident data. Configuration is shared with F16.
 use crate::{Body, RequestContext};
 use hyper::Response;
-use setjoin_pg::{CommandOutcome, Param, ScopedExecutor, StatementFailure, Type, WorkerPool};
+use setjoin_pg::{CommandOutcome, Param, StatementFailure, Type, WorkerPool};
 
 fn recovery_invalid() -> StatementFailure {
     StatementFailure {
@@ -26,7 +26,11 @@ async fn recovery_read(
     sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<Option<String>, StatementFailure> {
-    recovery_text(&worker.run_read_only_pipelined(None, None, sql, params).await?)
+    recovery_text(
+        &worker
+            .run_read_only_pipelined(None, None, sql, params)
+            .await?,
+    )
 }
 
 async fn recovery_write(
@@ -639,14 +643,33 @@ async fn accept(
     let actor = auth.context();
     let user = actor.user_id();
     let reason = body.reason.trim();
-    match recovery_write(&service.worker,actor,"mail_recovery_artifact_ingest",
+    match recovery_write(
+        &service.worker,
+        actor,
+        "mail_recovery_artifact_ingest",
         "SELECT mail_recovery_artifact_ingest($1::bigint,$2::text::uuid,$3::text,$4::text)::text",
-        &[(&user,Type::INT8),(&artifact,Type::TEXT),(&body.resolution,Type::TEXT),(&reason,Type::TEXT)],operation,
-    ).await {
-        setjoin_pg::CommandOutcome::Committed(body)=>crate::jmap::reply::response(body.unwrap_or_default(),c.identity.proto,id.to_owned()),
-        setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(error)|setjoin_pg::Rejection::Body(error))=>refused(&error,r,c,id),
-        setjoin_pg::CommandOutcome::RolledBack(_)=>problem(500,"recovery control operation failed",c,id),
-        setjoin_pg::CommandOutcome::Unknown{operation}=>crate::mailboxes::unknown_outcome(operation,c,id),
+        &[
+            (&user, Type::INT8),
+            (&artifact, Type::TEXT),
+            (&body.resolution, Type::TEXT),
+            (&reason, Type::TEXT),
+        ],
+        operation,
+    )
+    .await
+    {
+        setjoin_pg::CommandOutcome::Committed(body) => {
+            crate::jmap::reply::response(body.unwrap_or_default(), c.identity.proto, id.to_owned())
+        }
+        setjoin_pg::CommandOutcome::RolledBack(
+            setjoin_pg::Rejection::Statement(error) | setjoin_pg::Rejection::Body(error),
+        ) => refused(&error, r, c, id),
+        setjoin_pg::CommandOutcome::RolledBack(_) => {
+            problem(500, "recovery control operation failed", c, id)
+        }
+        setjoin_pg::CommandOutcome::Unknown { operation } => {
+            crate::mailboxes::unknown_outcome(operation, c, id)
+        }
     }
 }
 
@@ -753,10 +776,7 @@ impl FeatureCache {
     }
 }
 impl RecoveryAdmin {
-    pub(crate) async fn new(worker: ScopedExecutor, ready: bool, direct: Option<String>) -> Self {
-        let worker = worker
-            .try_worker_pool()
-            .expect("recovery admin requires fast WorkerPool");
+    pub(crate) async fn new(worker: WorkerPool, ready: bool, direct: Option<String>) -> Self {
         let feature = FeatureCache::new(worker.clone(), direct).await;
         Self {
             worker,
@@ -765,13 +785,10 @@ impl RecoveryAdmin {
         }
     }
     pub(crate) async fn new_with_hub(
-        worker: ScopedExecutor,
+        worker: WorkerPool,
         ready: bool,
         hub: setjoin_pg::ListenHub,
     ) -> Self {
-        let worker = worker
-            .try_worker_pool()
-            .expect("recovery admin requires fast WorkerPool");
         let feature = FeatureCache::new_with_hub(worker.clone(), hub).await;
         Self {
             worker,

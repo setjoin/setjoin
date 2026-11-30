@@ -11,7 +11,7 @@ use crate::{
 };
 use hyper::{HeaderMap, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 /// Harmonized scoped attachment-transfer token secret resolution:
@@ -31,8 +31,8 @@ pub fn attachment_secrets_from_env() -> (Vec<u8>, Option<Vec<u8>>) {
 }
 
 pub struct F16Config<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker_exec: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker_exec: WorkerPool,
     pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
@@ -45,8 +45,8 @@ pub struct F16Config<K: KeySource> {
 }
 impl<K: KeySource> F16Config<K> {
     pub fn from_env(
-        exec: ScopedExecutor,
-        worker_exec: ScopedExecutor,
+        exec: AppPool,
+        worker_exec: WorkerPool,
         tx_factory: setjoin_authz::principals::TxFactory,
         keys: Arc<K>,
         issuer: String,

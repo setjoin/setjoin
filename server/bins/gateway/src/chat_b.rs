@@ -4,11 +4,11 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
 use setjoin_contracts::han;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 pub struct ChatBRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,

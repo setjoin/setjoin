@@ -538,8 +538,11 @@ impl Server {
    _=>return LdapResultCode::NoSuchObject,
   };
         let rows = if matches!(kind, "groups" | "resources") {
-            if let Some(auth_db) = &self.auth_db {
-                let Ok(rows) = auth_db.read(query, &[(&cn, Type::TEXT)]).await else {
+            if tx_factory.has_admin_worker_pool() {
+                let Ok(rows) = tx_factory
+                    .run_gal_worker_read(query, &[(&cn, Type::TEXT)])
+                    .await
+                else {
                     return LdapResultCode::NoSuchAttribute;
                 };
                 rows
@@ -637,8 +640,11 @@ impl Server {
             params.push((&offset, Type::INT8));
         }
         let rows = if matches!(kind, "groups" | "resources") {
-            if let Some(auth_db) = &self.auth_db {
-                auth_db.read(&query, &params).await.map_err(|_| ())?
+            if tx_factory.has_admin_worker_pool() {
+                tx_factory
+                    .run_gal_worker_read(&query, &params)
+                    .await
+                    .map_err(|_| ())?
             } else {
                 let mut tx = tx_factory
                     .begin_user_read(&principal.user)

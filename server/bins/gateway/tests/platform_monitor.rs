@@ -129,7 +129,7 @@ async fn threats_live_reports_nonzero_auth_failures_and_rbl_blocks() -> Result<(
             .await?;
 
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(db.worker_dsn(), 4)?;
+        let worker = common::patient_worker(db.worker_dsn(), 4)?;
         let route =
             PlatformTermsRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
                 .with_worker(worker);

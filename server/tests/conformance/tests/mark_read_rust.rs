@@ -17,7 +17,7 @@ use setjoin_contracts::command::{CommandEnvelope, OperationResult, SetMessageSee
 use setjoin_contracts::ids::{ActorId, Digest, Generation, OperationId};
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_jmap::{set_message_seen, SeenEffect, TxFactory};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
@@ -28,9 +28,9 @@ pub struct RustCommand {
 impl RustCommand {
     pub fn new(db: &Db) -> Self {
         let dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = ScopedExecutor::from_dsn(dsn, 2).expect("command pool");
+        let pool = AppPool::from_dsn(dsn, 2).expect("command pool");
         Self {
-            tx: TxFactory::new(exec.try_app_pool().expect("app pool")),
+            tx: TxFactory::new(pool),
         }
     }
 }

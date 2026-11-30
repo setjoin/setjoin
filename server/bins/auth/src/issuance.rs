@@ -763,9 +763,9 @@ mod tests {
     use super::*;
 
     fn server_with_internal_key(key: &str) -> AuthServer {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
+        let pool = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
             .expect("lazy pool");
-        let server = AuthServer::new(exec);
+        let server = AuthServer::new(pool);
         *server.internal_key.write().unwrap() = key.to_owned();
         server
     }
@@ -799,15 +799,9 @@ mod tests {
             .err()
             .expect("oversized JSON body must be rejected");
         assert_eq!(err.status().as_u16(), 413);
-        let err_body = String::from_utf8(
-            err.into_body()
-                .collect()
-                .await
-                .unwrap()
-                .to_bytes()
-                .to_vec(),
-        )
-        .unwrap();
+        let err_body =
+            String::from_utf8(err.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
         assert!(err_body.contains("request body too large"), "{err_body}");
 
         // Unauthorized caller is still rejected with 401 before body read.

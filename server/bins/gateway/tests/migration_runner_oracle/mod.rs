@@ -13,7 +13,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 #[path = "../common/fake_imap.rs"]
@@ -390,10 +389,11 @@ async fn exercise(
         create: patient,
         statement: patient,
     };
-    let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
-        .map_err(|e| e.0)?
-        .with_audit_keys("22".repeat(32), String::new());
-    let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts)
+    let exec =
+        setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new());
+    let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let store = S3Store::new(

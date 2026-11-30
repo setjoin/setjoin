@@ -98,10 +98,10 @@ async fn serve(
     let adapter =
         PlatformUpdatesRoute::new(exec, Arc::new(common::recovery_keys()), "mailserver".into())
             .with_worker(
-                common::patient_exec(&world.db.dsn, 4)?
+                common::patient_worker(&world.db.dsn, 4)?
                     .with_audit_keys("22".repeat(32), String::new()),
             )
-            .with_deploy(common::patient_exec(&world.db.dsn, 4)?, deploy)
+            .with_deploy(common::patient_worker(&world.db.dsn, 4)?, deploy)
             .await
             .with_airgap(
                 airgap

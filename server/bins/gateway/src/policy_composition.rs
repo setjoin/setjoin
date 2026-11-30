@@ -7,13 +7,12 @@
 //! - shared `GroupResolver` subscribed to `group_membership_changed` via
 //!   `#543a`'s single-backend `ListenHub`
 //! - capability-gated `TxFactory`
-//! - unified `PolicyGate<K>` alongside legacy `ScopedExecutor` during the
-//!   expand–contract cutover.
+//! - unified `PolicyGate<K>`.
 
 use setjoin_authz::{
     groups::GroupResolver, policy_gate::PolicyGate, principals::TxFactory, token::KeySource,
 };
-use setjoin_pg::{AppPool, ListenHub, ScopedExecutor, WorkerPool};
+use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 use std::sync::Arc;
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -79,15 +78,13 @@ impl PolicyRuntimeConfig {
 }
 
 /// Composed Wave 1.8 policy and capability-transaction runtime for
-/// `setjoin-gateway` (keeping `ScopedExecutor` alongside during the expand
-/// phase).
+/// `setjoin-gateway`.
 pub struct PolicyRuntime<K: KeySource + 'static> {
     app_pool: AppPool,
     worker_pool: WorkerPool,
     groups: Arc<GroupResolver>,
     tx_factory: TxFactory,
     policy_gate: Arc<PolicyGate<K>>,
-    legacy_executor: ScopedExecutor,
     listen_hub: Option<ListenHub>,
     group_listener: Option<JoinHandle<()>>,
 }
@@ -95,7 +92,7 @@ pub struct PolicyRuntime<K: KeySource + 'static> {
 impl<K: KeySource + 'static> PolicyRuntime<K> {
     /// Build and wire `AppPool`, `WorkerPool` (`AdminWorkerPool`), shared
     /// `GroupResolver` (subscribed via `ListenHub` when available), `TxFactory`,
-    /// `PolicyGate<K>`, and expand-phase `ScopedExecutor`.
+    /// and `PolicyGate<K>`.
     pub async fn build(
         config: PolicyRuntimeConfig,
         keys: Arc<K>,
@@ -107,14 +104,10 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         let mut worker_pool =
             WorkerPool::from_dsn(&config.worker_dsn, config.worker_pool_size.max(1))
                 .map_err(|e| format!("open gateway WorkerPool: {e}"))?;
-        let mut legacy_executor =
-            ScopedExecutor::from_dsn(&config.app_dsn, config.app_pool_size.max(1))
-                .map_err(|e| format!("open gateway ScopedExecutor: {e}"))?;
 
         if let (Some(enc), Some(hmac)) = (&config.encryption_key, &config.audit_hmac_key) {
             app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
             worker_pool = worker_pool.with_audit_keys(enc.clone(), hmac.clone());
-            legacy_executor = legacy_executor.with_audit_keys(enc.clone(), hmac.clone());
         }
         if let Some(limit) = config.effect_concurrency {
             app_pool = app_pool.with_effect_concurrency(limit);
@@ -159,7 +152,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             groups,
             tx_factory,
             policy_gate,
-            legacy_executor,
             listen_hub,
             group_listener,
         })
@@ -185,10 +177,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         &self.policy_gate
     }
 
-    pub fn legacy_executor(&self) -> &ScopedExecutor {
-        &self.legacy_executor
-    }
-
     pub fn listen_hub(&self) -> Option<&ListenHub> {
         self.listen_hub.as_ref()
     }
@@ -202,44 +190,16 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
     }
 }
 
-/// Run a 1-RTT `BEGIN READ ONLY` user-scoped query on `AppPool` (`setjoin_app`,
-/// `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedUser`].
-pub(crate) async fn user_read(
-    exec: &ScopedExecutor,
-    actor: setjoin_contracts::ids::ActorId,
-    sql: &'static str,
-    params: &[setjoin_pg::Param<'_>],
-) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let app_pool = exec
-        .try_app_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "AppPool unavailable".into(),
-            hint: None,
-        })?;
-    let principal = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
-    app_pool
-        .run_user_read_pipelined(&principal, sql, params)
-        .await
-}
-
 /// Run a 1-RTT `BEGIN READ ONLY` query on `WorkerPool` (`DB_WORKER_DSN` /
 /// `setjoin_worker`, `BYPASSRLS`) carrying the authenticated mailbox/actor
 /// GUCs and deployment encryption/audit keys (for cross-user S/MIME directory
 /// and key lookups).
 pub(crate) async fn worker_mailbox_read(
-    worker: &ScopedExecutor,
+    worker_pool: &WorkerPool,
     auth: &setjoin_pg::MailboxAuthContext,
     sql: &'static str,
     params: &[setjoin_pg::Param<'_>],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let worker_pool = worker
-        .try_worker_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "WorkerPool unavailable".into(),
-            hint: None,
-        })?;
     worker_pool
         .run_read_only_pipelined(Some(auth.actor()), Some(auth.mailbox()), sql, params)
         .await
@@ -249,18 +209,11 @@ pub(crate) async fn worker_mailbox_read(
 /// (`DB_WORKER_DSN` / `setjoin_worker`, `BYPASSRLS`) for cross-user worker
 /// reducers (`TaskList/*`, `TaskAssigned/*`, `Calendar/delegateList`).
 pub(crate) async fn worker_user_read(
-    worker: &ScopedExecutor,
+    worker_pool: &WorkerPool,
     actor: setjoin_contracts::ids::ActorId,
     sql: &'static str,
     params: &[setjoin_pg::Param<'_>],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let worker_pool = worker
-        .try_worker_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "WorkerPool unavailable".into(),
-            hint: None,
-        })?;
     worker_pool
         .run_read_only_pipelined(Some(actor), None, sql, params)
         .await
@@ -270,7 +223,7 @@ pub(crate) async fn worker_user_read(
 /// (`DB_WORKER_DSN` / `setjoin_worker`, `BYPASSRLS`), decoding `decode(&rows)`
 /// before `COMMIT` so decode failures roll back cleanly.
 pub(crate) async fn worker_user_write<T, D>(
-    worker: &ScopedExecutor,
+    worker_pool: &WorkerPool,
     actor: setjoin_contracts::ids::ActorId,
     operation: setjoin_contracts::ids::OperationId,
     sql: &'static str,
@@ -280,9 +233,6 @@ pub(crate) async fn worker_user_write<T, D>(
 where
     D: FnOnce(&[setjoin_pg::Row]) -> Result<T, setjoin_pg::StatementFailure>,
 {
-    let Some(worker_pool) = worker.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     worker_pool
         .run_user_write(actor, operation, deadline, sql, params, decode)

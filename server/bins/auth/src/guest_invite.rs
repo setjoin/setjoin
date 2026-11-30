@@ -50,10 +50,7 @@ impl AuthServer {
         if let Some(op_id) = operation {
             reply.headers_mut().insert(
                 "x-operation-id",
-                uuid::Uuid::from_bytes(op_id.0)
-                    .to_string()
-                    .parse()
-                    .unwrap(),
+                uuid::Uuid::from_bytes(op_id.0).to_string().parse().unwrap(),
             );
         }
         reply

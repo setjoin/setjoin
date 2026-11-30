@@ -11,7 +11,7 @@ use setjoin_gateway::{
     platform_jobs::PlatformJobsRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext,
     RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::sync::Arc;
 
 struct Probe {
@@ -786,14 +786,14 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let go = common::go_oracle::start_named_with_env(&db,s3,"gofree-plat3-http",&extra_env).await?;
         let recording = go.is_some();
         let patient = std::time::Duration::from_secs(30);
-        let exec = ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },
         )
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn_with(
+        let worker = setjoin_pg::WorkerPool::from_dsn_with(
             &db.dsn,
             4,
             setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient },

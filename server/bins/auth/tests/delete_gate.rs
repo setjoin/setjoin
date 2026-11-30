@@ -282,8 +282,8 @@ async fn start(db: &Db, threat: [bool; 5], _go: std::net::SocketAddr) -> Result<
     ] {
         cfg.threat.overrides.insert(key.into(), on);
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     Ok(serve(Arc::new(
         AuthServer::load(exec, cfg)
             .await?

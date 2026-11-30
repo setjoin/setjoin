@@ -4,7 +4,7 @@ use crate::{inventory::Inventory, Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response, StatusCode};
 
 use setjoin_authz::{token::KeySource, Authorized};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 use std::sync::Arc;
 
 trait CatchallAuth: Send + Sync {
@@ -19,7 +19,7 @@ trait CatchallAuth: Send + Sync {
 }
 
 struct Verifier<K> {
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<K>,
     issuer: String,
 }
@@ -68,7 +68,7 @@ impl<K: KeySource + 'static> CatchallAuth for Verifier<K> {
 #[derive(Clone)]
 pub struct CatchallRoute {
     inventory: Arc<Inventory>,
-    exec: Option<ScopedExecutor>,
+    exec: Option<AppPool>,
     tx_factory: Option<setjoin_authz::principals::TxFactory>,
     admission: Option<Arc<dyn CatchallAuth>>,
     pub meet_configured: bool,
@@ -92,16 +92,13 @@ impl CatchallRoute {
             website: None,
         }
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = Some(tx_factory);
         self
     }
     pub fn with_auth<K: KeySource + 'static>(
         self,
-        exec: ScopedExecutor,
+        exec: AppPool,
         keys: Arc<K>,
         issuer: String,
     ) -> Self {
@@ -111,7 +108,7 @@ impl CatchallRoute {
     /// has already answered its errors before mux/alias dispatch.
     pub fn with_terminal_auth<K: KeySource + 'static>(
         self,
-        exec: ScopedExecutor,
+        exec: AppPool,
         keys: Arc<K>,
         issuer: String,
     ) -> Self {
@@ -119,14 +116,12 @@ impl CatchallRoute {
     }
     fn with_auth_mode<K: KeySource + 'static>(
         mut self,
-        exec: ScopedExecutor,
+        exec: AppPool,
         keys: Arc<K>,
         issuer: String,
     ) -> Self {
         if self.tx_factory.is_none() {
-            self.tx_factory = exec
-                .try_app_pool()
-                .map(setjoin_authz::principals::TxFactory::new);
+            self.tx_factory = Some(setjoin_authz::principals::TxFactory::new(exec.clone()));
         }
         self.exec = Some(exec.clone());
         self.admission = Some(Arc::new(Verifier { exec, keys, issuer }));
@@ -260,7 +255,7 @@ impl Intercept for CatchallRoute {
                             _ => "meet",
                         };
                         let key = format!("feature.{app}");
-                        let on=exec.read("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",&[(&key,Type::TEXT)]).await;
+                        let on=exec.run_public_read_pipelined("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",&[(&key,Type::TEXT)]).await;
                         match on {
                             Ok(rows) if !rows[0].get::<_, bool>(0) => {
                                 return problem(&r, &c, 404, "not found")
@@ -272,14 +267,22 @@ impl Intercept for CatchallRoute {
                         }
                         let user = auth.context().user_id();
                         let entitled = exec
-                            .read(
+                            .run_public_read_pipelined(
                                 "SELECT check_user_app_entitlement($1,$2)",
                                 &[(&user, Type::INT8), (&app, Type::TEXT)],
                             )
                             .await;
                         // Go's RequireApp: false and a reducer error are both a 403 (fail closed).
                         if !entitled.is_ok_and(|rows| rows[0].get::<_, bool>(0)) {
-                            return not_entitled(&r, &c, &exec, user, app, &stripped).await;
+                            return not_entitled(
+                                &r,
+                                &c,
+                                tx_factory.as_ref(),
+                                &auth,
+                                app,
+                                &stripped,
+                            )
+                            .await;
                         }
                         if app == "meet" && !configured {
                             let id = crate::jmap::reply::request_id(
@@ -369,18 +372,20 @@ fn problem(r: &Request<Body>, c: &RequestContext, status: u16, detail: &str) -> 
 async fn not_entitled(
     r: &Request<Body>,
     c: &RequestContext,
-    exec: &ScopedExecutor,
-    user: i64,
+    tx_factory: Option<&setjoin_authz::principals::TxFactory>,
+    auth: &Authorized,
     app: &str,
     stripped: &str,
 ) -> Response<Body> {
-    if let Ok(actor) = setjoin_contracts::ids::ActorId::new(user) {
+    if let Some(factory) = tx_factory {
         let ip = c.identity.client_ip.to_string();
-        let _ = tokio::time::timeout(
-            setjoin_authz::precheck_timeout(),
-            exec.audit_app_blocked(actor, app, &ip),
-        )
-        .await;
+        if let Ok(principal) = factory.mint_user_from_authorized(auth, &ip).await {
+            let _ = tokio::time::timeout(
+                setjoin_authz::precheck_timeout(),
+                factory.audit_app_blocked(&principal, app, &ip),
+            )
+            .await;
+        }
     }
     let path = String::from_utf8_lossy(&crate::inventory::unescape(stripped)).into_owned();
     let id = crate::jmap::reply::request_id(

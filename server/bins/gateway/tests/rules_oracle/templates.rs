@@ -11,7 +11,10 @@ pub struct Stash {
 
 pub async fn seed(c: &tokio_postgres::Client, a: &Account) -> Result<Stash, BoxError> {
     let templates: Vec<String> = c
-        .query("SELECT to_jsonb(t)::text FROM rule_templates t ORDER BY id", &[])
+        .query(
+            "SELECT to_jsonb(t)::text FROM rule_templates t ORDER BY id",
+            &[],
+        )
         .await?
         .into_iter()
         .map(|r| r.get(0))

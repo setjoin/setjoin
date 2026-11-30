@@ -15,7 +15,6 @@ use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::smime_trust::SmimeTrustListener;
 use setjoin_mail_security::smime::{parse_chain, trust::TrustCache};
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -124,11 +123,11 @@ async fn insert(owner: &tokio_postgres::Client, r: &Row) -> Result<(), BoxError>
     Ok(())
 }
 
-async fn observe(cache: &TrustCache, worker: &ScopedExecutor) -> Value {
+async fn observe(cache: &TrustCache, exec: &setjoin_pg::AppPool) -> Value {
     let probes: Vec<String> = [A, B, C, D, NOCN].iter().map(|p| fp(p)).collect();
     let mut out = serde_json::Map::new();
     for domain in [X, Y, Z, 0] {
-        let pool = cache.pool_for(worker, domain).await;
+        let pool = cache.pool_for(exec, domain).await;
         let mut row = serde_json::Map::new();
         for (i, f) in probes.iter().enumerate() {
             row.insert(
@@ -240,7 +239,7 @@ async fn run_case(
         for r in &case.seed {
             insert(owner, r).await?;
         }
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+        let worker = setjoin_pg::AppPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
         let cache = Arc::new(TrustCache::new());
         let listener = Arc::new(SmimeTrustListener::new(cache.clone(), db.dsn.clone()));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

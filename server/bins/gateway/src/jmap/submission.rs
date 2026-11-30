@@ -218,7 +218,7 @@ pub(crate) async fn response_call(
     read_cap: &setjoin_authz::principals::ReadCapability,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     auth: &setjoin_pg::MailboxAuthContext,
-    worker: &setjoin_pg::ScopedExecutor,
+    worker: &setjoin_pg::WorkerPool,
     services: Option<&super::JmapServices>,
     request: SubmissionRequest,
     operation: [u8; 16],
@@ -401,7 +401,7 @@ pub(crate) async fn response_call(
 /// executes `SqlScope::WorkerBypass` contracts on `WorkerPool` strictly after the caller
 /// proved [`setjoin_authz::principals::SubmitCapability`].
 async fn worker_submission_create(
-    worker: &setjoin_pg::ScopedExecutor,
+    worker: &setjoin_pg::WorkerPool,
     submit_cap: &setjoin_authz::principals::SubmitCapability,
     operation: setjoin_contracts::ids::OperationId,
     create: Option<&str>,
@@ -409,10 +409,7 @@ async fn worker_submission_create(
     is_encrypted: Option<&str>,
     processed_sizes: &[setjoin_jmap::submission::ProcessedSize],
 ) -> setjoin_pg::CommandOutcome<String, setjoin_pg::StatementFailure> {
-    let Some(pool) = worker.try_worker_pool() else {
-        return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => {
             return setjoin_pg::CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e));

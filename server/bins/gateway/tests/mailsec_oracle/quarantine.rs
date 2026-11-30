@@ -494,8 +494,7 @@ pub fn normalize_wave27_expected(action: &str, label: &str, doc: &mut Value) {
             doc["observation"]["response"]["headers"]["content-length"] =
                 json!([body.len().to_string()]);
             if chunked {
-                doc["observation"]["response"]["headers"]["transfer-encoding"] =
-                    json!(["chunked"]);
+                doc["observation"]["response"]["headers"]["transfer-encoding"] = json!(["chunked"]);
             }
         }
         ("admin-release" | "user-release", "success") => {

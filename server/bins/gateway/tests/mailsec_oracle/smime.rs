@@ -62,7 +62,10 @@ pub fn granted(action: &str) -> Vec<&'static str> {
 pub fn wanted(action: &str, label: &str) -> Option<u16> {
     if action == "import" {
         if let Some(name) = label.strip_prefix("strict-") {
-            let c = super::certificates::cases().into_iter().find(|c| c.name == name).expect("strict case");
+            let c = super::certificates::cases()
+                .into_iter()
+                .find(|c| c.name == name)
+                .expect("strict case");
             return Some(if c.rejected { 400 } else { 200 });
         }
     }
@@ -71,10 +74,24 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
         ("import", "success-no-label" | "success-label-trim") => 200,
         (
             "import",
-            "expired" | "expired-first" | "not-multipart" | "no-boundary" | "missing-cert"
-            | "cert-not-file" | "empty-cert" | "garbage" | "key-block" | "trailing-junk"
-            | "bad-base64" | "trailing-der" | "too-large" | "bad-query" | "semicolon-query"
-            | "empty-body" | "empty-file-name" | "duplicate-extension",
+            "expired"
+            | "expired-first"
+            | "not-multipart"
+            | "no-boundary"
+            | "missing-cert"
+            | "cert-not-file"
+            | "empty-cert"
+            | "garbage"
+            | "key-block"
+            | "trailing-junk"
+            | "bad-base64"
+            | "trailing-der"
+            | "too-large"
+            | "bad-query"
+            | "semicolon-query"
+            | "empty-body"
+            | "empty-file-name"
+            | "duplicate-extension",
         ) => 400,
         ("delete", "bad-id" | "overflow-id") => 400,
         (

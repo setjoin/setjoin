@@ -173,7 +173,7 @@ pub fn guard_activation(
 /// Reads operator-owned `auth_methods` CAs at startup on the request credential,
 /// falling back to system roots when no custom CA bundle is configured.
 pub async fn client_verifier(
-    exec: Option<&setjoin_pg::ScopedExecutor>,
+    exec: Option<&setjoin_pg::AppPool>,
 ) -> Result<Arc<dyn tokio_rustls::rustls::server::danger::ClientCertVerifier>, String> {
     use tokio_rustls::rustls::{
         self,
@@ -187,7 +187,7 @@ pub async fn client_verifier(
     let mut roots = rustls::RootCertStore::empty();
     if let Some(exec) = exec {
         if let Ok(rows) = exec
-            .read(
+            .run_public_read_pipelined(
                 "SELECT config_json::text FROM auth_methods WHERE enabled AND slug='certificate' ORDER BY priority",
                 &[],
             )

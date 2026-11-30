@@ -51,7 +51,7 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let actor = authorized.context();
         if actor.is_guest() && req.uri().path() == "/.well-known/jmap" {
-            return guest_session(&self.exec, actor.user_id(), ctx, id).await;
+            return guest_session(&self.tx_factory, actor.user_id(), ctx, id).await;
         }
         if ActorId::new(actor.user_id()).is_err() {
             return problem(500, "serverFail", "internal error", ctx, &id);
@@ -389,7 +389,7 @@ pub(super) fn uuid() -> Option<String> {
 }
 
 async fn guest_session(
-    exec: &setjoin_pg::ScopedExecutor,
+    tx_factory: &setjoin_authz::principals::TxFactory,
     user: i64,
     ctx: &RequestContext,
     id: String,
@@ -398,7 +398,7 @@ async fn guest_session(
     let mut chat = false;
     let mut meet = false;
     let mut drive = false;
-    if let Ok(rows)=exec.read("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.chat'),false) AND check_user_app_entitlement($1,'chat'), coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'meet'),coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.drive'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'drive')",&[(&user,Type::INT8)]).await {
+    if let Ok(rows)=tx_factory.app_pool().run_public_read_pipelined("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.chat'),false) AND check_user_app_entitlement($1,'chat'), coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'meet'),coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.drive'),false) AND coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) AND check_user_app_entitlement($1,'drive')",&[(&user,Type::INT8)]).await {
         if let Some(r) = rows.first() {
             chat = r.try_get(0).unwrap_or(false);
             meet = r.try_get(1).unwrap_or(false);
@@ -410,21 +410,23 @@ async fn guest_session(
     let mut download = false;
     if meet || drive {
         if let Ok(actor) = ActorId::new(user) {
-            if let Ok(rows) = crate::policy_composition::user_read(
-                exec,
-                actor,
-                "SELECT guest_profile_flag($1,'allow_meet_create'),guest_profile_flag($1,'allow_meet_host'),guest_profile_flag($1,'allow_download')",
-                &[(&user, Type::INT8)],
-            )
-            .await
-            {
-                if let Some(r) = rows.first() {
-                    if meet {
-                        create = r.try_get(0).unwrap_or(false);
-                        host = r.try_get(1).unwrap_or(false);
-                    }
-                    if drive {
-                        download = r.try_get(2).unwrap_or(false);
+            if let Ok(user_principal) = tx_factory.mint_capability_user(actor, "", "").await {
+                if let Ok(rows) = tx_factory
+                    .run_user_read_pipelined(
+                        &user_principal,
+                        "SELECT guest_profile_flag($1,'allow_meet_create'),guest_profile_flag($1,'allow_meet_host'),guest_profile_flag($1,'allow_download')",
+                        &[(&user, Type::INT8)],
+                    )
+                    .await
+                {
+                    if let Some(r) = rows.first() {
+                        if meet {
+                            create = r.try_get(0).unwrap_or(false);
+                            host = r.try_get(1).unwrap_or(false);
+                        }
+                        if drive {
+                            download = r.try_get(2).unwrap_or(false);
+                        }
                     }
                 }
             }

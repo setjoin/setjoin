@@ -30,7 +30,7 @@ use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +115,7 @@ const HOP_BY_HOP: [&str; 8] = [
 ];
 
 pub struct RtcRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     configured: bool,
@@ -129,7 +129,7 @@ impl<K: KeySource + 'static> RtcRoute<K> {
     /// `configured` is Go's `meetCfg.Configured()`; `upstream` defaults to
     /// [`SFU_SIGNAL`] unless overridden with [`Self::with_signal_upstream`].
     pub fn new(
-        exec: ScopedExecutor,
+        exec: AppPool,
         keys: Arc<K>,
         issuer: String,
         configured: bool,
@@ -879,10 +879,7 @@ mod tests {
             signal_upstream_from_url("https://user:pass@livekit.example:7882"),
             "livekit.example:7882"
         );
-        assert_eq!(
-            signal_upstream_from_url("127.0.0.1:9999"),
-            "127.0.0.1:9999"
-        );
+        assert_eq!(signal_upstream_from_url("127.0.0.1:9999"), "127.0.0.1:9999");
         assert_eq!(signal_upstream_from_url("ws://127.0.0.1:0"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("127.0.0.1:0"), SFU_SIGNAL);
         assert_eq!(signal_upstream_from_url("ws://127.0.0.1:"), SFU_SIGNAL);

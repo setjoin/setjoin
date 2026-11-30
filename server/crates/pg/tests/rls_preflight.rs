@@ -269,7 +269,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         );
 
         // 4. Wave 1.9 (#547): verify BOTH inspect_rls_posture_client AND
-        //    inspect_rls_posture_executor detect:
+        //    inspect_rls_posture_app_pool detect:
         //    (a) ENABLE ROW LEVEL SECURITY without FORCE ROW LEVEL SECURITY, and
         //    (b) indirect FORCE-RLS table ownership via role membership (including
         //        WITH INHERIT FALSE) using pg_has_role(..., 'MEMBER').
@@ -297,8 +297,8 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         let indirect_app_dsn =
             rewrite_dsn_credentials(&e2e_dsn, &indirect_app, indirect_app_pw).unwrap();
         let indirect_client = connect(&indirect_app_dsn).await;
-        let indirect_exec =
-            setjoin_pg::ScopedExecutor::from_dsn(&indirect_app_dsn, 2).expect("indirect exec");
+        let indirect_pool =
+            setjoin_pg::AppPool::from_dsn(&indirect_app_dsn, 2).expect("indirect pool");
 
         let rep_client = setjoin_pg::rls_preflight::inspect_rls_posture_client(
             &indirect_client,
@@ -307,15 +307,15 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
         )
         .await
         .expect("inspect_rls_posture_client");
-        let rep_exec = setjoin_pg::rls_preflight::inspect_rls_posture_executor(
-            &indirect_exec,
+        let rep_pool = setjoin_pg::rls_preflight::inspect_rls_posture_app_pool(
+            &indirect_pool,
             PostureContext::RuntimeApp,
             None,
         )
         .await
-        .expect("inspect_rls_posture_executor");
+        .expect("inspect_rls_posture_app_pool");
 
-        for (label, rep) in [("client", &rep_client), ("executor", &rep_exec)] {
+        for (label, rep) in [("client", &rep_client), ("app_pool", &rep_pool)] {
             assert!(
                 rep.policy_tables_rls_disabled.contains(&unforced_tbl),
                 "{label}: expected {unforced_tbl} in policy_tables_rls_disabled: {:?}",
@@ -338,7 +338,7 @@ async fn live_db_rls_preflight_repair_carveouts_and_owner_safe_pass() {
             );
         }
 
-        drop(indirect_exec);
+        drop(indirect_pool);
         drop(indirect_client);
         super_client
             .batch_execute(&format!(

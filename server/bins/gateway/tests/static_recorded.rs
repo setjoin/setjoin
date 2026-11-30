@@ -763,7 +763,7 @@ async fn observe_and_compare(
     let upstream = oracle.as_ref().map(|o| o.address).unwrap_or(fake_go);
     let exec = || {
         Ok::<_, BoxError>(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
                 .map_err(|e| e.0)?
                 .with_audit_keys("22".repeat(32), String::new()),
         )
@@ -771,30 +771,48 @@ async fn observe_and_compare(
     let table = if record {
         RouteTable::proxy_all()
     } else {
-        let surface = || { let __tx_app = exec().unwrap(); let __tx_worker = Some(
-                setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)
-                    .expect("worker executor for /metrics"),
-            ); setjoin_gateway::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            discovery: None,
-            fallback: None,
-            exec: __tx_app,
-            worker: __tx_worker,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            config: Arc::new(surface_config(case.cfg)),
-            health: Arc::new(setjoin_static::health::HealthGate::new(false)),
-        } };
-        let assist = || { let __tx_app = exec().unwrap(); setjoin_gateway::assist::AssistRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-            exec: __tx_app,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-        } };
-        let chat_route = || { let __tx_app = exec().unwrap(); setjoin_gateway::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-            exec: __tx_app,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            store: None,
-        } };
+        let surface = || {
+            let __tx_app = exec().unwrap();
+            let __tx_worker = Some(
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).expect("worker executor for /metrics"),
+            );
+            setjoin_gateway::surface::SurfaceRoute {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                discovery: None,
+                fallback: None,
+                exec: __tx_app,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                config: Arc::new(surface_config(case.cfg)),
+                health: Arc::new(setjoin_static::health::HealthGate::new(false)),
+            }
+        };
+        let assist = || {
+            let __tx_app = exec().unwrap();
+            setjoin_gateway::assist::AssistRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                exec: __tx_app,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+            }
+        };
+        let chat_route = || {
+            let __tx_app = exec().unwrap();
+            setjoin_gateway::chat_b::ChatBRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                exec: __tx_app,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                store: None,
+            }
+        };
         match mutant {
             Mutant::None => RouteTable::proxy_all()
                 .with(surface())
@@ -810,10 +828,10 @@ async fn observe_and_compare(
             }
             Mutant::DoubleReport => RouteTable::proxy_all().with(DoubleReport {
                 inner: Arc::new(surface()),
-                db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             }),
             Mutant::NoDeviceProof => RouteTable::proxy_all().with(NoDeviceProof {
-                db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             }),
             Mutant::NoFilter => RouteTable::proxy_all().with(NoFilter {
                 autoconfig: route_path.contains("autoconfig"),
@@ -822,7 +840,7 @@ async fn observe_and_compare(
     };
     let table = if !record && case.route.contains("/api/openapi.full.") {
         table.with_admission(
-            setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+            setjoin_pg::AppPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             Arc::new(common::recovery_keys()),
             "mailserver".into(),
             None,
@@ -1120,7 +1138,7 @@ async fn telemetry_state(
 /// Planted security mutant: attribute an INSERT directly to the body claim.
 /// The immutable foreign-device oracle must reject both the reply and row effect.
 struct NoDeviceProof {
-    db: setjoin_pg::workers::WorkerDatabase,
+    db: setjoin_pg::WorkerPool,
 }
 impl setjoin_gateway::Intercept for NoDeviceProof {
     fn matches(&self, r: &Request<setjoin_gateway::Body>) -> bool {
@@ -1138,15 +1156,14 @@ impl setjoin_gateway::Intercept for NoDeviceProof {
             let claimed = serde_json::from_slice::<Value>(&bytes).unwrap()["device_id"]
                 .as_i64()
                 .unwrap();
-            db.connect()
-                .await
-                .unwrap()
-                .query(
-                    "INSERT INTO device_telemetry(device_id,app_version) VALUES($1,'mutant')",
-                    &[(&claimed, setjoin_pg::Type::INT8)],
-                )
-                .await
-                .unwrap();
+            let mut tx = db.begin_read_write().await.unwrap();
+            tx.execute(
+                "INSERT INTO device_telemetry(device_id,app_version) VALUES($1,'mutant')",
+                &[(&claimed, setjoin_pg::Type::INT8)],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
             let mut response =
                 setjoin_gateway::jmap::reply::response(String::new(), c.identity.proto, id);
             *response.status_mut() = hyper::StatusCode::NO_CONTENT;
@@ -1169,7 +1186,7 @@ async fn static_oracle_rejects_missing_tenant_authority() -> Result<(), BoxError
 /// Planted state mutant: duplicate the report after the real, proved request.
 struct DoubleReport {
     inner: Arc<dyn setjoin_gateway::Intercept>,
-    db: setjoin_pg::workers::WorkerDatabase,
+    db: setjoin_pg::WorkerPool,
 }
 impl setjoin_gateway::Intercept for DoubleReport {
     fn matches(&self, r: &Request<setjoin_gateway::Body>) -> bool {
@@ -1189,7 +1206,9 @@ impl setjoin_gateway::Intercept for DoubleReport {
             *r.body_mut() = common::full(bytes);
             let response = inner.handle(r, c).await;
             if response.status() == 204 {
-                db.connect().await.unwrap().query("INSERT INTO device_telemetry(device_id,app_version,os_version,crash_count,uptime_hours,feature_usage) SELECT device_id,app_version,os_version,crash_count,uptime_hours,feature_usage FROM device_telemetry WHERE device_id=$1",&[(&claimed,setjoin_pg::Type::INT8)]).await.unwrap();
+                let mut tx = db.begin_read_write().await.unwrap();
+                tx.execute("INSERT INTO device_telemetry(device_id,app_version,os_version,crash_count,uptime_hours,feature_usage) SELECT device_id,app_version,os_version,crash_count,uptime_hours,feature_usage FROM device_telemetry WHERE device_id=$1",&[(&claimed,setjoin_pg::Type::INT8)]).await.unwrap();
+                tx.commit().await.unwrap();
             }
             response
         })

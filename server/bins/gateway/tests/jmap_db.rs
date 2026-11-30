@@ -24,7 +24,7 @@ use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::jmap::limit::{EdgeLimit, Limiter};
 use setjoin_gateway::jmap::{JmapCommands, JmapRoute};
 use setjoin_gateway::RouteTable;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio::sync::Mutex;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
@@ -56,7 +56,7 @@ const TOGGLES: [&str; 7] = [
 struct Env {
     owner: Client,
     gateway: std::net::SocketAddr,
-    exec: ScopedExecutor,
+    exec: AppPool,
     upstream_hits: Arc<AtomicUsize>,
     key: SigningKey,
     a: Account,
@@ -127,15 +127,13 @@ async fn env_with_denylist(
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     })));
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
     let component_only = denylist.is_some();
     let route = JmapRoute(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(
-                &__tx_app,
-                &None::<setjoin_pg::ScopedExecutor>,
-            ),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
             denylist: denylist.clone(),
@@ -147,7 +145,7 @@ async fn env_with_denylist(
     let mut routes = RouteTable::proxy_all().with(route);
     if component_only {
         routes = routes.with_admission(
-            ScopedExecutor::from_dsn(&db.dsn, 2).expect("worker pool"),
+            setjoin_pg::AppPool::from_dsn(&db.dsn, 2).expect("worker pool"),
             jwks.clone(),
             "mailserver".into(),
             denylist,
@@ -164,7 +162,7 @@ async fn env_with_denylist(
             jwks,
             "mailserver".into(),
         )
-        .with_workers(ScopedExecutor::from_dsn(&db.dsn, 2).unwrap(), worker_db)
+        .with_workers(worker_db)
         .with_direct(db.direct.clone());
         let sessions = runtime.session_cache();
         routes = routes.with_runtime(runtime);
@@ -402,7 +400,7 @@ impl<F: std::future::Future> std::future::Future for CatchUnwind<F> {
 // A second, test-only family exercises the shared authorization boundary
 // through the real front door without using the JMAP adapter's internals.
 struct AuthContextProbe {
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<Jwks>,
 }
 
@@ -871,10 +869,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
     let route = JmapRoute(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(
-                &__tx_app,
-                &None::<setjoin_pg::ScopedExecutor>,
-            ),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
             denylist: None,
@@ -976,10 +971,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
     let route = JmapRoute(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(
-                &__tx_app,
-                &None::<setjoin_pg::ScopedExecutor>,
-            ),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
             services: None,
             worker: None,
             denylist: None,

@@ -250,7 +250,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                 }
             }
             if super::push::app_allowed(&commands.exec, &auth, "drive").await
-                && drive_admin(&commands.exec, actor).await
+                && drive_admin(&commands.tx_factory, actor).await
             {
                 channels.push("drive-alarm".into());
             }
@@ -441,7 +441,7 @@ impl<K: KeySource + 'static> Intercept for EventSourceRoute<K> {
                                 let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
                                 if let Some(app)=app {allowed &=super::push::app_allowed(&commands.exec,&auth,app).await;}
                             }
-                            if channels.iter().any(|c|c=="drive-alarm"){allowed &=drive_admin(&commands.exec,actor).await;}
+                            if channels.iter().any(|c|c=="drive-alarm"){allowed &=drive_admin(&commands.tx_factory,actor).await;}
                             if !allowed{break}
                             if auth.is_guest() {
                                 if let Some(hc) = hub_guard.as_ref() {
@@ -638,15 +638,18 @@ async fn write(
      result=output.send.send(Ok(hyper::body::Frame::data(bytes::Bytes::from(data))))=>result.is_ok(),
     }
 }
-async fn drive_admin(exec: &setjoin_pg::ScopedExecutor, actor: ActorId) -> bool {
-    crate::policy_composition::user_read(
-        exec,
-        actor,
-        "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
-        &[(&actor.get(), Type::INT8)],
-    )
-    .await
-    .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
+async fn drive_admin(tx_factory: &setjoin_authz::principals::TxFactory, actor: ActorId) -> bool {
+    let Ok(principal) = tx_factory.mint_capability_user(actor, "", "").await else {
+        return false;
+    };
+    tx_factory
+        .run_user_read_pipelined(
+            &principal,
+            "SELECT drive_has_admin_perm($1,'drive.view') OR drive_has_admin_perm($1,'drive.manage')",
+            &[(&actor.get(), Type::INT8)],
+        )
+        .await
+        .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
 }
 
 /// Maximum SSE ping interval (24 hours). Bounds `?ping=` so duration arithmetic

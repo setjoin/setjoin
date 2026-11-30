@@ -7,13 +7,13 @@ use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_admin_identity::scope_sets as db;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct AdminScopeSetsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub tx_factory: setjoin_authz::principals::TxFactory,
@@ -148,7 +148,7 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer, factory) = (
+        let (exec, _worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
@@ -170,7 +170,6 @@ impl<K: KeySource + 'static> Intercept for AdminScopeSetsRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let actor = auth.context();
-            let _worker_exec = worker.as_ref().unwrap_or(&exec);
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

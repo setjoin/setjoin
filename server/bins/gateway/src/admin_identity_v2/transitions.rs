@@ -18,7 +18,7 @@ use setjoin_authz::{
     principals::{AdminPermissionProof, TxFactory},
     AuthContext, Authorized,
 };
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{CommandOutcome, WorkerPool};
 
 pub(super) use tr::Op;
 
@@ -33,7 +33,7 @@ pub(super) enum Kind {
 
 pub(super) struct Call<'a> {
     pub factory: &'a TxFactory,
-    pub worker: &'a ScopedExecutor,
+    pub worker: &'a WorkerPool,
     pub admin: &'a AdminPermissionProof,
     pub auth: &'a Authorized,
     pub actor: &'a AuthContext,

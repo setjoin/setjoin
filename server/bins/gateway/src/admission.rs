@@ -16,7 +16,7 @@ pub(crate) trait Admission: Send + Sync {
 }
 
 pub(crate) struct SessionAdmission<K> {
-    pub guest: setjoin_pg::ScopedExecutor,
+    pub guest: setjoin_pg::AppPool,
     pub keys: Arc<K>,
     pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
     pub issuer: String,
@@ -58,11 +58,8 @@ impl<K: KeySource + 'static> Admission for SessionAdmission<K> {
                     let view = bridge
                         .as_ref()
                         .map(|b| b as &dyn setjoin_authz::policy_gate::DenylistView);
-                    let Some(pool) = guest.try_app_pool() else {
-                        return Some(problem(&headers, &identity, 503, "service unavailable"));
-                    };
                     if let Err(denial) = setjoin_authz::policy_gate::check_session_revocation(
-                        &pool, view, user, jti, family, iat,
+                        &guest, view, user, jti, family, iat,
                     )
                     .await
                     {
@@ -125,7 +122,7 @@ async fn valid_claims(
 
 /// Checks guest status, `feature.guest_accounts`, and `guest_allowed` for validated claims.
 async fn check_claims_guest(
-    guest: &setjoin_pg::ScopedExecutor,
+    guest: &setjoin_pg::AppPool,
     claims: &serde_json::Map<String, serde_json::Value>,
     headers: &HeaderMap,
     method: &Method,
@@ -135,7 +132,7 @@ async fn check_claims_guest(
     let user = claims.get("uid").and_then(|v| v.as_i64()).unwrap_or(0);
     let rows = tokio::time::timeout(
         setjoin_authz::precheck_timeout(),
-        guest.read(
+        guest.run_public_read_pipelined(
             "SELECT status, expires_at IS NOT NULL AND expires_at < now() FROM guest_account_status($1)",
             &[(&user, setjoin_pg::Type::INT8)],
         ),
@@ -155,7 +152,7 @@ async fn check_claims_guest(
     if !rows.is_empty() {
         let flags = tokio::time::timeout(
             setjoin_authz::precheck_timeout(),
-            guest.read(
+            guest.run_public_read_pipelined(
                 "SELECT s.mode::text,coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.guest_accounts'),false) FROM feature_toggle_registry_state s WHERE s.singleton",
                 &[],
             ),
@@ -180,7 +177,7 @@ async fn check_claims_guest(
 
 /// Optional-auth guest-belt gate matching `SessionAdmission::check(..., required = false)`.
 pub(crate) async fn check_guest_belt(
-    guest: &setjoin_pg::ScopedExecutor,
+    guest: &setjoin_pg::AppPool,
     keys: &impl KeySource,
     issuer: &str,
     headers: &HeaderMap,

@@ -395,8 +395,10 @@ async fn wave7c_184_match_count_validation_and_deep_tree_order() -> Result<(), c
 
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
         .with_audit_keys("22".repeat(32), String::new());
-    let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-    let routes = RouteTable::proxy_all().with(AdminOrgPoliciesRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+    let worker =
+        common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+    let routes = RouteTable::proxy_all().with(AdminOrgPoliciesRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         exec,
         worker: Some(worker),
         keys: Arc::new(common::recovery_keys()),

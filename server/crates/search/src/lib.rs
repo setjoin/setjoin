@@ -78,7 +78,7 @@ pub use tantivy_engine::{
     schema_hash, EpochInspectStats, EpochManifest, StagingEpoch, TantivySearchEngine,
 };
 pub use tier1_pg::{
-    escape_like_pattern, probe_pg_capabilities_client, probe_pg_capabilities_exec,
+    escape_like_pattern, probe_pg_capabilities_client, probe_pg_capabilities_pool,
     tier1_chat_candidates, tier1_drive_candidates, tier1_mail_candidates, PgSearchCapabilities,
     Tier1PgSearchEngine, Tier1Resolver,
 };

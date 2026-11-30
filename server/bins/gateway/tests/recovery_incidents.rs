@@ -12,7 +12,6 @@ use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::jmap::jwks::{jwk, Jwks};
 use setjoin_gateway::recovery::{RecoveryCommands, RecoveryRoute};
 use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use tokio_postgres::types::Type;
 
 /// The gateway's verifying key for a RustCrypto test signer (production
@@ -150,7 +149,7 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             let doc = doc.clone();
             Box::pin(async move { Ok(doc) })
         }));
-        let route = RecoveryRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let route = RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker_exec: __tx_worker,
             keys: jwks,

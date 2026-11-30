@@ -68,7 +68,7 @@ use setjoin_jmap::{
     ChangesError, EmailBatch, EmailGet, EmailSet, EmptySeen, GetOutcome, Paged, SeenEffect,
     SetBatch, SetBatchOutcome, SetOutcome, SnoozeOutcome,
 };
-use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+use setjoin_pg::{AppPool, MailboxAuthContext, WorkerPool};
 use sha2::{Digest as _, Sha256};
 
 use crate::routes::{BoxFuture, Intercept, RequestContext};
@@ -99,7 +99,7 @@ pub const PRECHECK_TIMEOUT: Duration = setjoin_authz::PRECHECK_TIMEOUT;
 const REQUEST_AUTHORITY_GENERATION: Generation = Generation(1);
 
 pub struct JmapServices {
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub continuity_boot: Option<String>,
     /// Continuity/get|present signer, loaded together with `continuity_boot` (#377).
@@ -114,7 +114,7 @@ pub struct JmapServices {
     pub search_facade: Option<Arc<crate::search_facade::GatewaySearchFacade>>,
 }
 impl JmapServices {
-    pub fn new(worker: ScopedExecutor, hostname: String, max_upload: i64) -> Self {
+    pub fn new(worker: WorkerPool, hostname: String, max_upload: i64) -> Self {
         Self {
             worker,
             hostname,
@@ -137,7 +137,7 @@ impl JmapServices {
         self.search_facade = Some(facade);
         self
     }
-    pub fn from_env(worker: ScopedExecutor) -> Self {
+    pub fn from_env(worker: WorkerPool) -> Self {
         let mut services = Self::new(
             worker,
             std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into()),
@@ -178,9 +178,9 @@ impl JmapServices {
 
 pub struct JmapCommands<K: KeySource = jwks::Jwks> {
     pub services: Option<Arc<JmapServices>>,
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Cross-mailbox submission fan-out uses DB_WORKER_DSN (fallback DB_DSN).
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub keys: K,
     /// Go's `JWT_ISSUER` (default `mailserver`).
     pub issuer: String,
@@ -434,7 +434,7 @@ impl<K: KeySource> JmapCommands<K> {
             if !denylist.loaded() {
                 let cae = tokio::time::timeout(
                     PRECHECK_TIMEOUT,
-                    self.exec.read(
+                    self.exec.run_public_read_pipelined(
                         "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
                         &[],
                     ),
@@ -735,7 +735,7 @@ impl<K: KeySource> JmapCommands<K> {
             }
             Claimed::Family(request) => {
                 let cx = family::Cx::new(
-                    &self.exec,
+                    self.tx_factory.app_pool(),
                     self.services.as_deref(),
                     &primary_auth,
                     user_id,
@@ -938,12 +938,15 @@ impl<K: KeySource> JmapCommands<K> {
                 ) else {
                     return ("error".into(), ws_request::server_fail());
                 };
+                let Some(worker) = self.worker.as_ref() else {
+                    return ("error".into(), ws_request::server_fail());
+                };
                 let (m, json) = submission::response_call(
                     &tx,
                     &read_cap,
                     &submit_cap,
                     &resolved.auth,
-                    self.worker.as_ref().unwrap_or(&self.exec),
+                    worker,
                     self.services.as_deref(),
                     request,
                     operation,
@@ -1475,10 +1478,10 @@ impl<K: KeySource> JmapCommands<K> {
                     .services
                     .as_ref()
                     .map(|s| &s.worker)
-                    .or(self.worker.as_ref())
-                    .unwrap_or(&self.exec);
+                    .or(self.worker.as_ref());
                 let raw = smime_decrypt::decrypt_email_result(
-                    &self.exec,
+                    &tx,
+                    &read_cap,
                     key_worker,
                     self.services.as_ref().and_then(|s| s.store.as_deref()),
                     self.services
@@ -1707,18 +1710,11 @@ pub(crate) fn random() -> Option<[u8; 16]> {
 /// Execute a `SqlScope::WorkerBypass` read contract on `worker`'s `WorkerPool`
 /// in a read-only transaction (matching `bins/gateway/src/recovery.rs`).
 pub(super) async fn worker_read_contract(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     values: &[&(dyn setjoin_pg::ToSql + Sync)],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let wp = worker
-        .try_worker_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            hint: None,
-            sqlstate: None,
-            message: "worker pool unavailable".into(),
-        })?;
-    let mut tx = wp.begin_repeatable_read_only().await?;
+    let mut tx = worker.begin_repeatable_read_only().await?;
     let rows = tx.query_contract(contract, values).await;
     let _ = tx.rollback().await;
     rows
@@ -1727,7 +1723,7 @@ pub(super) async fn worker_read_contract(
 /// Cross-mailbox blob download ownership check: verifies delegated account
 /// read grant via `TxFactory`, then runs `HTTP_BLOB_DOWNLOAD_ALLOWED` on `WorkerPool`.
 pub(super) async fn download_allowed(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     tx_factory: &setjoin_authz::principals::TxFactory,
     user: &setjoin_authz::principals::UserPrincipal,
     primary_mailbox: Option<i64>,

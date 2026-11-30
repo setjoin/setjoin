@@ -13,12 +13,12 @@ use setjoin_mail_security::dmarc as dmarc_db;
 use setjoin_mail_security::quarantine as quarantine_db;
 use setjoin_mail_security::queue as queue_db;
 use setjoin_mail_security::sql as mailsec_sql;
-use setjoin_pg::{CommandOutcome, ScopedExecutor, StatementFailure};
+use setjoin_pg::{AppPool, CommandOutcome, StatementFailure, WorkerPool};
 use std::sync::Arc;
 
 pub struct MailSecurityRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Where `POST /admin/tls/import-cert` writes (`<tls.autocert_cache_dir>/imported`).
@@ -31,19 +31,13 @@ pub struct MailSecurityRoute<K: KeySource + 'static> {
 }
 
 impl<K: KeySource + 'static> MailSecurityRoute<K> {
-    pub fn new(exec: ScopedExecutor, worker: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec
-            .try_app_pool()
-            .expect("MailSecurityRoute requires AppPool");
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match worker.try_worker_pool().or_else(|| exec.try_worker_pool()) {
-            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        };
+    pub fn new(exec: AppPool, worker: WorkerPool, keys: Arc<K>, issuer: String) -> Self {
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+            exec.clone(),
+            worker.admin_pool(),
+            groups,
+        );
         Self {
             exec,
             worker,
@@ -55,10 +49,7 @@ impl<K: KeySource + 'static> MailSecurityRoute<K> {
             tx_factory,
         }
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
         self
     }
@@ -392,17 +383,14 @@ fn parse_id(text: &str) -> Option<i64> {
 /// for FORCE-RLS admin mutations whose frozen-Go parity contract emits no
 /// `admin_audit_log` row.
 pub(crate) async fn worker_bool_command(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     contract: &'static setjoin_pg::SqlContract,
     args: &[i64],
     cmd: &'static str,
     operation: [u8; 16],
 ) -> CommandOutcome<bool, StatementFailure> {
     let op = setjoin_contracts::ids::OperationId(operation);
-    let Some(pool) = worker.try_worker_pool() else {
-        return CommandOutcome::RolledBack(setjoin_pg::Rejection::Unavailable);
-    };
-    let mut tx = match pool.begin_read_write().await {
+    let mut tx = match worker.begin_read_write().await {
         Ok(tx) => tx,
         Err(e) => return CommandOutcome::RolledBack(setjoin_pg::Rejection::Statement(e)),
     };

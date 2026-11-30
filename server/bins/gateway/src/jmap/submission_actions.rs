@@ -149,7 +149,9 @@ impl<K: KeySource> JmapCommands<K> {
         ctx: &RequestContext,
         request_id: &str,
     ) -> Response<Body> {
-        let worker = self.worker.as_ref().unwrap_or(&self.exec);
+        let Some(worker) = self.worker.as_ref() else {
+            return crate::mailboxes::bare(500, "database error", ctx, request_id);
+        };
         let actor_id = primary.actor().get();
         let source = match super::worker_read_contract(
             worker,
@@ -207,12 +209,12 @@ impl<K: KeySource> JmapCommands<K> {
         let op = envelope.operation;
         let _ = &mut envelope;
         let outcome: CommandOutcome<String, setjoin_pg::StatementFailure> = match worker
-            .try_worker_pool()
+            .begin_read_write()
+            .await
         {
-            Some(pool) => match pool.begin_read_write().await {
-                Ok(mut wtx) => {
-                    let op_hex = setjoin_pg::operation_hex(op);
-                    let body: Result<String, setjoin_pg::StatementFailure> = async {
+            Ok(mut wtx) => {
+                let op_hex = setjoin_pg::operation_hex(op);
+                let body: Result<String, setjoin_pg::StatementFailure> = async {
                             let rows = wtx
                                 .query_contract(
                                     &setjoin_jmap::sql::SUBMISSION_RECALL,
@@ -240,20 +242,18 @@ impl<K: KeySource> JmapCommands<K> {
                             Ok(raw)
                         }
                         .await;
-                    match body {
-                        Ok(raw) => match wtx.commit().await {
-                            Ok(()) => CommandOutcome::Committed(raw),
-                            Err(_) => CommandOutcome::Unknown { operation: op },
-                        },
-                        Err(e) => {
-                            let _ = wtx.rollback().await;
-                            CommandOutcome::RolledBack(Rejection::Statement(e))
-                        }
+                match body {
+                    Ok(raw) => match wtx.commit().await {
+                        Ok(()) => CommandOutcome::Committed(raw),
+                        Err(_) => CommandOutcome::Unknown { operation: op },
+                    },
+                    Err(e) => {
+                        let _ = wtx.rollback().await;
+                        CommandOutcome::RolledBack(Rejection::Statement(e))
                     }
                 }
-                Err(e) => CommandOutcome::RolledBack(Rejection::Statement(e)),
-            },
-            None => CommandOutcome::RolledBack(Rejection::Unavailable),
+            }
+            Err(e) => CommandOutcome::RolledBack(Rejection::Statement(e)),
         };
         match outcome {
             CommandOutcome::Committed(raw) => {

@@ -6,11 +6,11 @@ use crate::{
 };
 use hyper::{Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 pub struct F15Config<K: KeySource> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<S3Store>>,
@@ -18,8 +18,8 @@ pub struct F15Config<K: KeySource> {
 }
 impl<K: KeySource> F15Config<K> {
     pub fn from_env(
-        exec: ScopedExecutor,
-        worker: ScopedExecutor,
+        exec: AppPool,
+        worker: WorkerPool,
         keys: Arc<K>,
         issuer: String,
     ) -> Result<Self, String> {
@@ -31,18 +31,12 @@ impl<K: KeySource> F15Config<K> {
         } else {
             None
         };
-        let app_pool = exec
-            .try_app_pool()
-            .ok_or_else(|| "F15Config requires AppPool".to_owned())?;
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match worker.try_worker_pool().or_else(|| exec.try_worker_pool()) {
-            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        };
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+            exec.clone(),
+            worker.admin_pool(),
+            groups,
+        );
         Ok(Self {
             exec,
             worker,
@@ -52,10 +46,7 @@ impl<K: KeySource> F15Config<K> {
             tx_factory,
         })
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
         self
     }

@@ -9,7 +9,7 @@ use setjoin_authz::token::KeySource;
 pub(crate) use setjoin_authz::{Refusal, Scope};
 
 pub(crate) async fn admit(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     keys: &impl KeySource,
     issuer: &str,
     r: &Request<Body>,
@@ -28,7 +28,7 @@ pub(crate) async fn admit(
 }
 
 pub(crate) async fn admit_console(
-    exec: &setjoin_pg::ScopedExecutor,
+    exec: &setjoin_pg::AppPool,
     keys: &impl KeySource,
     issuer: &str,
     r: &Request<Body>,

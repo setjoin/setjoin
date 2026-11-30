@@ -10,16 +10,15 @@ use setjoin_admin_identity::idv2_ops as ops;
 use setjoin_admin_identity::idv2_source as src;
 use setjoin_admin_identity::idv2_writes as wr;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::CommandOutcome;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use sha2::{Digest as _, Sha256};
 use std::sync::Arc;
 
 mod transitions;
 
 pub struct AdminIdentityV2Route<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub secrets: SourceSecrets,
@@ -64,12 +63,14 @@ impl SourceSecrets {
     }
     pub(crate) async fn codec(
         &self,
-        worker: &ScopedExecutor,
+        worker: &WorkerPool,
     ) -> Option<Arc<setjoin_config_secret::ConfigSecretCodec>> {
         self.codec
             .get_or_try_init(|| async {
                 let rows = worker
-                    .read(
+                    .run_read_only_pipelined(
+                        None,
+                        None,
                         "SELECT value #>> '{}' FROM system_config WHERE key = 'identity.deployment_id'",
                         &[],
                     )

@@ -17,7 +17,7 @@ use setjoin_gateway::{
     runtime_access::{RuntimeAccess, RuntimeGate},
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -174,7 +174,7 @@ async fn set_runtime_flags(
 
 async fn spawn_gateway_with_runtime(
     db: &Db,
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     keys: Arc<setjoin_authz::jwks::Jwks>,
     chain: Arc<setjoin_authz::auth_chain::Chain>,
     threat: Arc<AllowThreat>,
@@ -183,13 +183,10 @@ async fn spawn_gateway_with_runtime(
     upstream: Option<SocketAddr>,
     non_dav_hits: Arc<AtomicUsize>,
 ) -> Result<RunningServer, BoxError> {
-    let worker_exec = common::patient_exec(&db.dsn, 2)?;
+    let worker_exec = common::patient_worker(&db.dsn, 2)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let mut runtime = RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
-        .with_workers(
-            worker_exec,
-            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
-        )
+        .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
         .with_direct(db.direct.clone());
     if let Some(master) = device_master {
         runtime = runtime.with_device_secret(master, CryptoProfile::Standard);
@@ -362,7 +359,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
             )
             .await?;
         let chain = Arc::new(setjoin_authz::auth_chain::Chain::default());
-        chain.reload(&exec.try_app_pool().unwrap()).await.unwrap();
+        chain.reload(&exec).await.unwrap();
         let auth_ok = basic_header(&email, app_secret);
         let auth_bad = basic_header(&email, "wrong-password-123");
 

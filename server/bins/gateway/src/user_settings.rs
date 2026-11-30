@@ -9,33 +9,24 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_user_settings::{prefs, profile, security, settings as db, sync};
 use std::fmt;
 use std::sync::Arc;
 
 pub struct UserSettingsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> UserSettingsRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec
-            .try_app_pool()
-            .expect("UserSettingsRoute requires AppPool");
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match exec.try_worker_pool() {
-            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        };
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory =
+            setjoin_authz::principals::TxFactory::with_group_resolver(exec.clone(), groups);
         Self {
             exec,
             worker: None,
@@ -44,23 +35,18 @@ impl<K: KeySource + 'static> UserSettingsRoute<K> {
             tx_factory,
         }
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
         self
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
-        if let Some(wp) = worker.try_worker_pool() {
-            let app_pool = self.tx_factory.app_pool().clone();
-            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            );
-        }
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        let app_pool = self.tx_factory.app_pool().clone();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+            app_pool,
+            worker.admin_pool(),
+            groups,
+        );
         self.worker = Some(worker);
         self
     }
@@ -776,8 +762,7 @@ impl<K: KeySource + 'static> Intercept for UserSettingsRoute<K> {
                 }
                 Action::DelegationGet => {
                     let uid = user.user().get();
-                    let worker_exec = worker.as_ref().unwrap_or(&exec);
-                    let result = match worker_exec.try_worker_pool() {
+                    let result = match worker.as_ref() {
                         Some(wp) => match wp.begin_repeatable_read_only().await {
                             Ok(mut tx) => {
                                 let rows = tx
