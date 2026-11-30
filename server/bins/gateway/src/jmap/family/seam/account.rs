@@ -9,7 +9,8 @@ use crate::jmap::family::MethodError;
 /// admits, then the lifecycle gate. Every other case is `accountNotFound`
 /// without an existence oracle.
 pub(crate) async fn resolve(cx: &Cx<'_>, raw: &str) -> Result<Scope, MethodError> {
-    let resolved = crate::jmap::account::resolve_account(cx.exec, cx.user, raw, cx.method.gate)
+    let pool = cx.app_pool().map_err(|_| MethodError::server_fail())?;
+    let resolved = crate::jmap::account::resolve_account(&pool, cx.user, raw, cx.method.gate)
         .await
         .map_err(|e| MethodError::new(e.kind, e.detail))?;
     Ok(Scope {
@@ -22,10 +23,12 @@ pub(crate) async fn resolve(cx: &Cx<'_>, raw: &str) -> Result<Scope, MethodError
 /// Go `PoolEntitlementChecker.Allowed`: fail closed; a denial writes Go's
 /// best-effort `app_blocked` audit (no IP).
 pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
+    let Ok(pool) = cx.app_pool() else {
+        return false;
+    };
     let app = cx.method.app;
-    let allowed = cx
-        .exec
-        .read(
+    let allowed = pool
+        .run_autocommit_query(
             "SELECT check_user_app_entitlement($1,$2)",
             &[(&cx.user, Type::INT8), (&app, Type::TEXT)],
         )
@@ -34,9 +37,10 @@ pub(super) async fn app_allowed(cx: &Cx<'_>) -> bool {
         .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
         == Some(true);
     if !allowed {
-        if let Err(error) = cx
-            .exec
-            .audit_app_blocked_without_ip(cx.primary.actor(), app)
+        let user_principal =
+            setjoin_pg::mint::user(cx.primary.actor(), setjoin_contracts::ids::Generation(1));
+        if let Err(error) = pool
+            .audit_app_blocked_without_ip(&user_principal, app)
             .await
         {
             eprintln!(

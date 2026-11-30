@@ -465,7 +465,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             let (_,task)=commit_wire.take().ok_or("missing cut proxy")?;
             let observed=tokio::time::timeout(std::time::Duration::from_secs(30),task).await???;
             if observed!=cut {return Err("wrong COMMIT barrier".into());}
-            let fresh=common::patient_exec(app,1)?;let fresh_tx=setjoin_gateway::policy_composition::tx_factory_from_executors(&fresh,None).ok_or("fresh tx factory unavailable")?;let keys=Arc::new(common::recovery_keys());
+            let fresh=common::patient_exec(app,1)?;let fresh_tx=crate::common::tx_factory(&fresh,None);let keys=Arc::new(common::recovery_keys());
             for (user,expected) in [(a.user,cut==common::commit::CommitCut::AfterCommit),(b.user,false)] {
                 let mut h=hyper::HeaderMap::new();h.insert("authorization",format!("Bearer {}",common::recovery_token(user)).parse()?);
                 let auth=setjoin_authz::authorize_user_request(&fresh,&keys,"mailserver",&h,"http").await.ok_or("fresh lookup authority unavailable")?;

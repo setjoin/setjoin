@@ -2,7 +2,7 @@
 //! credential Go's request pool uses (`DB_DSN`, `setjoin_app`), so their
 //! answers are the ones Go sees.
 
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, ScopedExecutor, Type};
 
 use super::token::Session;
 
@@ -98,68 +98,62 @@ pub(crate) enum Caller {
     Unavailable,
 }
 
-/// One round trip: the guest satellite belt (`guest_account_status`), the
-/// session denylist (`session_revocations`, the predicate of
-/// `threat.SessionDenylist.IsRevoked`: `all` revokes `iat <= not_before`,
-/// `jti`/`family` revoke a match, only rows with `expires_at > now()`), the
-/// primary mailbox (`identity.ResolvePrimaryMailbox`), its lifecycle gate
-/// (`mailbox_lifecycle_access_allowed`) and the pre-dispatch
-/// `sessionState`. The mailbox comes from the verified `uid`, never from the
-/// request.
-pub(crate) async fn caller(exec: &ScopedExecutor, s: &Session) -> Caller {
-    const SQL: &str = "SELECT \
-        (SELECT count(*) FROM guest_account_status($1))::int8, \
-        EXISTS (SELECT 1 FROM session_revocations r \
-                 WHERE r.user_id = $1 AND r.expires_at > now() \
-                   AND ((r.scope = 'all' AND r.not_before >= to_timestamp($2::float8)) \
-                     OR (r.scope = 'jti' AND $3 <> '' AND r.jti = $3) \
-                     OR (r.scope = 'family' AND $4 <> '' AND r.family_id = $4))), \
-        p.id, p.allowed, \
-        st.email, st.mailbox, st.thread, st.tag, st.identity \
-      FROM (SELECT 1) one \
-      LEFT JOIN LATERAL ( \
-        SELECT id, mailbox_lifecycle_access_allowed(id) AS allowed FROM mailboxes \
-         WHERE user_id = $1 AND is_primary = TRUE LIMIT 1) p ON TRUE \
-      LEFT JOIN LATERAL ( \
-        SELECT m.jmap_email_state::int8 AS email, m.jmap_mailbox_state::int8 AS mailbox, \
-               m.jmap_thread_state::int8 AS thread, m.jmap_tag_state::int8 AS tag, \
-               floor(extract(epoch FROM u.updated_at))::int8 AS identity \
-          FROM mailboxes m JOIN users u ON u.id = m.user_id \
-         WHERE m.user_id = $1 AND m.is_primary = TRUE LIMIT 1) st ON TRUE";
-    let iat = s.issued_at as f64;
-    let Ok(actor) = setjoin_contracts::ids::ActorId::new(s.user_id) else {
-        return Caller::Unavailable;
-    };
-    let Ok(rows) = exec
-        .read_user_scoped(
-            actor,
-            SQL,
-            &[
-                (&s.user_id, Type::INT8),
-                (&iat, Type::FLOAT8),
-                (&s.jti, Type::TEXT),
-                (&s.family, Type::TEXT),
-            ],
-        )
-        .await
-    else {
-        return Caller::Unavailable;
-    };
+const CALLER_FIRST_SQL: &str = "SELECT \
+    (SELECT count(*) FROM guest_account_status($1))::int8, \
+    EXISTS (SELECT 1 FROM session_revocations r \
+             WHERE r.user_id = $1 AND r.expires_at > now() \
+               AND ((r.scope = 'all' AND r.not_before >= to_timestamp($2::float8)) \
+                 OR (r.scope = 'jti' AND $3 <> '' AND r.jti = $3) \
+                 OR (r.scope = 'family' AND $4 <> '' AND r.family_id = $4))), \
+    p.id, p.allowed, \
+    st.email, st.mailbox, st.thread, st.tag, st.identity \
+  FROM (SELECT 1) one \
+  LEFT JOIN LATERAL ( \
+    SELECT id, mailbox_lifecycle_access_allowed(id) AS allowed FROM mailboxes \
+     WHERE user_id = $1 AND is_primary = TRUE LIMIT 1) p ON TRUE \
+  LEFT JOIN LATERAL ( \
+    SELECT m.jmap_email_state::int8 AS email, m.jmap_mailbox_state::int8 AS mailbox, \
+           m.jmap_thread_state::int8 AS thread, m.jmap_tag_state::int8 AS tag, \
+           floor(extract(epoch FROM u.updated_at))::int8 AS identity \
+      FROM mailboxes m JOIN users u ON u.id = m.user_id \
+     WHERE m.user_id = $1 AND m.is_primary = TRUE LIMIT 1) st ON TRUE";
+
+const CALLER_MAILBOX_STATES_SQL: &str = "SELECT \
+    COALESCE((SELECT MAX(jmap_state) FROM calendars WHERE mailbox_id = $1), 0)::int8, \
+    COALESCE((SELECT MAX(jmap_state) FROM addressbooks WHERE mailbox_id = $1), 0)::int8, \
+    COALESCE((SELECT MAX(jmap_state) FROM tasks WHERE mailbox_id = $1), 0)::int8";
+
+enum CallerFirstStep {
+    Done(Caller),
+    NeedMailboxStates {
+        actor_id: setjoin_contracts::ids::ActorId,
+        mb_id: setjoin_contracts::ids::MailboxId,
+        mailbox: i64,
+        mailbox_blocked: bool,
+        email: i64,
+        mailbox_state: i64,
+        thread: i64,
+        tag: i64,
+        identity: i64,
+    },
+}
+
+fn parse_caller_first_rows(s: &Session, rows: &[setjoin_pg::Row]) -> CallerFirstStep {
     let Some(r) = rows.first() else {
-        return Caller::Unavailable;
+        return CallerFirstStep::Done(Caller::Unavailable);
     };
     let guest_rows: i64 = r.get(0);
     let revoked: bool = r.get(1);
     let mailbox: Option<i64> = r.get(2);
     let allowed: Option<bool> = r.get(3);
     if guest_rows != 0 {
-        return Caller::Guest;
+        return CallerFirstStep::Done(Caller::Guest);
     }
     if revoked {
-        return Caller::Revoked;
+        return CallerFirstStep::Done(Caller::Revoked);
     }
     let Some(mailbox) = mailbox else {
-        return Caller::Member {
+        return CallerFirstStep::Done(Caller::Member {
             mailbox: 0,
             mailbox_blocked: false,
             state: SessionState {
@@ -172,37 +166,45 @@ pub(crate) async fn caller(exec: &ScopedExecutor, s: &Session) -> Caller {
                 task: 0,
                 identity: 0,
             },
-        };
+        });
     };
     let mailbox_blocked = allowed != Some(true);
     let c = |i: usize| r.get::<_, Option<i64>>(i);
     let (Some(email), Some(mailbox_state), Some(thread), Some(tag), Some(identity)) =
         (c(4), c(5), c(6), c(7), c(8))
     else {
-        return Caller::Unavailable;
+        return CallerFirstStep::Done(Caller::Unavailable);
     };
-    // Wave A FORCE RLS (#546b): calendars and addressbooks require app.current_mailbox_id.
     let (Ok(actor_id), Ok(mb_id)) = (
         setjoin_contracts::ids::ActorId::new(s.user_id),
         setjoin_contracts::ids::MailboxId::new(mailbox),
     ) else {
-        return Caller::Unavailable;
+        return CallerFirstStep::Done(Caller::Unavailable);
     };
-    let mb_scope = setjoin_pg::MailboxAuthContext::from_authenticated_session(
+    CallerFirstStep::NeedMailboxStates {
         actor_id,
         mb_id,
-        setjoin_contracts::ids::Generation(1),
-    );
-    let Ok(st_rows) = exec
-        .read_scoped(
-            &mb_scope,
-            "SELECT \
-                COALESCE((SELECT MAX(jmap_state) FROM calendars WHERE mailbox_id = $1), 0)::int8, \
-                COALESCE((SELECT MAX(jmap_state) FROM addressbooks WHERE mailbox_id = $1), 0)::int8, \
-                COALESCE((SELECT MAX(jmap_state) FROM tasks WHERE mailbox_id = $1), 0)::int8",
-            &[(&mailbox, Type::INT8)],
-        )
-        .await
+        mailbox,
+        mailbox_blocked,
+        email,
+        mailbox_state,
+        thread,
+        tag,
+        identity,
+    }
+}
+
+fn finish_caller(step: CallerFirstStep, st_rows: &[setjoin_pg::Row]) -> Caller {
+    let CallerFirstStep::NeedMailboxStates {
+        mailbox,
+        mailbox_blocked,
+        email,
+        mailbox_state,
+        thread,
+        tag,
+        identity,
+        ..
+    } = step
     else {
         return Caller::Unavailable;
     };
@@ -230,6 +232,112 @@ pub(crate) async fn caller(exec: &ScopedExecutor, s: &Session) -> Caller {
             identity,
         },
     }
+}
+
+/// One round trip: the guest satellite belt (`guest_account_status`), the
+/// session denylist (`session_revocations`, the predicate of
+/// `threat.SessionDenylist.IsRevoked`: `all` revokes `iat <= not_before`,
+/// `jti`/`family` revoke a match, only rows with `expires_at > now()`), the
+/// primary mailbox (`identity.ResolvePrimaryMailbox`), its lifecycle gate
+/// (`mailbox_lifecycle_access_allowed`) and the pre-dispatch
+/// `sessionState`. The mailbox comes from the verified `uid`, never from the
+/// request.
+pub(crate) async fn caller(exec: &ScopedExecutor, s: &Session) -> Caller {
+    let iat = s.issued_at as f64;
+    let Ok(actor) = setjoin_contracts::ids::ActorId::new(s.user_id) else {
+        return Caller::Unavailable;
+    };
+    let Ok(rows) = exec
+        .read_user_scoped(
+            actor,
+            CALLER_FIRST_SQL,
+            &[
+                (&s.user_id, Type::INT8),
+                (&iat, Type::FLOAT8),
+                (&s.jti, Type::TEXT),
+                (&s.family, Type::TEXT),
+            ],
+        )
+        .await
+    else {
+        return Caller::Unavailable;
+    };
+    let step = parse_caller_first_rows(s, &rows);
+    let (mailbox, mb_scope) = match step {
+        CallerFirstStep::Done(c) => return c,
+        CallerFirstStep::NeedMailboxStates {
+            actor_id,
+            mb_id,
+            mailbox,
+            ..
+        } => (
+            mailbox,
+            setjoin_pg::MailboxAuthContext::from_authenticated_session(
+                actor_id,
+                mb_id,
+                setjoin_contracts::ids::Generation(1),
+            ),
+        ),
+    };
+    let Ok(st_rows) = exec
+        .read_scoped(
+            &mb_scope,
+            CALLER_MAILBOX_STATES_SQL,
+            &[(&mailbox, Type::INT8)],
+        )
+        .await
+    else {
+        return Caller::Unavailable;
+    };
+    finish_caller(step, &st_rows)
+}
+
+/// Same as [`caller`], executed on [`AppPool`] without `ScopedExecutor`.
+pub(crate) async fn caller_with_pool(pool: &AppPool, s: &Session) -> Caller {
+    let iat = s.issued_at as f64;
+    let Ok(actor) = setjoin_contracts::ids::ActorId::new(s.user_id) else {
+        return Caller::Unavailable;
+    };
+    let user = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
+    let Ok(rows) = pool
+        .run_user_read_pipelined(
+            &user,
+            CALLER_FIRST_SQL,
+            &[
+                (&s.user_id, Type::INT8),
+                (&iat, Type::FLOAT8),
+                (&s.jti, Type::TEXT),
+                (&s.family, Type::TEXT),
+            ],
+        )
+        .await
+    else {
+        return Caller::Unavailable;
+    };
+    let step = parse_caller_first_rows(s, &rows);
+    let (mailbox, verified_mb) = match step {
+        CallerFirstStep::Done(c) => return c,
+        CallerFirstStep::NeedMailboxStates {
+            actor_id,
+            mb_id,
+            mailbox,
+            ..
+        } => (
+            mailbox,
+            setjoin_pg::mint::mailbox(actor_id, mb_id, setjoin_contracts::ids::Generation(1)),
+        ),
+    };
+    let Ok(st_rows) = pool
+        .run_mailbox_read_pipelined(
+            &verified_mb,
+            CALLER_MAILBOX_STATES_SQL,
+            &[(&mailbox, Type::INT8)],
+        )
+        .await
+    else {
+        return Caller::Unavailable;
+    };
+    finish_caller(step, &st_rows)
 }
 
 /// Active actor roles, using `shared/permissions.ResolveAuthority`'s live

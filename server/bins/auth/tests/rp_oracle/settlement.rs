@@ -130,7 +130,7 @@ pub async fn run_variant(kind: &str, mutant: bool) -> Result<(), Err> {
                 .ok_or("missing access_token cookie on 303 callback")?
                 .to_owned();
             let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
-            let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+            let keys=setjoin_authz::signing_keys::KeySet::load(&exec.try_app_pool().unwrap(),fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
             let legacy=setjoin_authz::legacy_jwt::LegacyKeys::from_pem(fixture()["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).map_err(|e|e.to_owned())?;
             let verified=setjoin_identity::session::Session::verify(&access,Some(&keys),&legacy,"mailserver").ok_or("first-party signature/profile failed")?;
             let header:Value=serde_json::from_slice(&B64.decode(access.split('.').next().unwrap())?)?;
@@ -247,7 +247,7 @@ async fn mapping_effects(
 pub(super) async fn session_token(user: i64, email: &str, acr: &str) -> Result<String, Err> {
     let exec = setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?, 4).unwrap();
     let keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec,
+        &exec.try_app_pool().unwrap(),
         fixture()["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )

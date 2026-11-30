@@ -122,7 +122,10 @@ pub async fn response_call(
     let uid = user.user().get();
     let value = match &r.args {
         Args::Invalid(msg) => {
-            return ("error", reply::jmap_error_json("invalidArguments", 400, msg));
+            return (
+                "error",
+                reply::jmap_error_json("invalidArguments", 400, msg),
+            );
         }
         Args::Changes { since } => {
             let Some(state) = state else {
@@ -252,6 +255,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok_changes.raw_account_id, "12");
-        assert_eq!(ok_changes.args, Args::Changes { since: "100".into() });
+        assert_eq!(
+            ok_changes.args,
+            Args::Changes {
+                since: "100".into()
+            }
+        );
     }
 }

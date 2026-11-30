@@ -336,7 +336,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
     let result = async {
         let exec =
             common::patient_exec(&proxied_dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityRoute {
+        let route = AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
             exec,
             worker: None,
             keys: Arc::new(common::recovery_keys()),
@@ -497,7 +497,7 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
             common::patient_exec(exec_dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityRoute {
+        let route = AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
             exec,
             worker: Some(worker),
             keys: Arc::new(common::recovery_keys()),
@@ -647,7 +647,7 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         let gw_cut = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminIdentityRoute {
+            RouteTable::proxy_all().with(AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec_cut, &None::<setjoin_pg::ScopedExecutor>),
                 exec: exec_cut,
                 worker: None,
                 keys: Arc::new(common::recovery_keys()),

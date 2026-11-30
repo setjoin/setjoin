@@ -228,8 +228,7 @@ async fn lockdown_console_is_confined_to_the_callers_reach() -> Result<(), BoxEr
             device(&w.owner, w.a.user, "own").await?,
             device(&w.owner, w.b.user, "foreign").await?,
         );
-        let factory = setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, None)
-            .expect("tx_factory");
+        let factory = common::tx_factory(&w.exec, None);
         let scoped = actor(&w.exec, w.scoped.user).await?;
         let global = actor(&w.exec, w.global.user).await?;
         let scoped_user = factory
@@ -351,9 +350,7 @@ async fn offline_devices_are_confined_to_the_callers_reach() -> Result<(), BoxEr
                 user_device(&w.owner, w.a.user, "appr", "approved").await?,
                 user_device(&w.owner, w.b.user, "appr", "approved").await?,
             );
-            let factory =
-                setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, None)
-                    .expect("tx_factory");
+            let factory = common::tx_factory(&w.exec, None);
             let scoped = actor(&w.exec, w.scoped.user).await?;
             let global = actor(&w.exec, w.global.user).await?;
             let scoped_user = factory
@@ -548,9 +545,7 @@ async fn quarantine_admin_actions_are_confined_to_the_callers_reach() -> Result<
         let (own, foreign) = (quarantine(&w.owner, &w.a, "own").await?, quarantine(&w.owner, &w.b, "foreign").await?);
         let scoped = actor(&w.exec, w.scoped.user).await?;
         let global = actor(&w.exec, w.global.user).await?;
-        let factory =
-            setjoin_gateway::policy_composition::tx_factory_from_executors(&w.exec, Some(&w.exec))
-                .ok_or_else(|| BoxError::from("tx_factory unavailable"))?;
+        let factory = common::tx_factory(&w.exec, Some(&w.exec));
         let scoped_admin = factory
             .mint_admin_from_authorized(&scoped, "127.0.0.1")
             .await

@@ -2775,3 +2775,94 @@ async fn worker_pool_begin_read_write_bounded_with_enforces_idle_and_lock_timeou
 
     fx.cleanup().await;
 }
+
+#[tokio::test]
+async fn pool_public_read_auth_event_and_autocommit_helpers_enforce_contracts() {
+    let Some(fx) = setup_fixture("public_read_and_autocommit").await else {
+        return;
+    };
+    let app = AppPool::from_dsn(&fx.app_dsn, 2).expect("AppPool");
+    let worker = WorkerPool::from_dsn(&fx.worker_dsn, 2).expect("WorkerPool");
+    let admin_worker = worker.admin_pool();
+
+    // 1. AppPool::run_public_read_pipelined reads public config with empty tenant GUCs
+    //    and rejects non-SELECT statements.
+    let rows = app
+        .run_public_read_pipelined(
+            "SELECT current_setting('app.current_user_id', true), \
+                    current_setting('app.current_mailbox_id', true)",
+            &[],
+        )
+        .await
+        .expect("public read succeeds");
+    assert_eq!(
+        rows[0]
+            .try_get::<_, Option<String>>(0)
+            .unwrap()
+            .as_deref()
+            .unwrap_or(""),
+        ""
+    );
+    assert_eq!(
+        rows[0]
+            .try_get::<_, Option<String>>(1)
+            .unwrap()
+            .as_deref()
+            .unwrap_or(""),
+        ""
+    );
+    let err = app
+        .run_public_read_pipelined("DELETE FROM feature_toggles WHERE key = 'nonexistent'", &[])
+        .await
+        .expect_err("public read must reject DML");
+    assert!(
+        err.message.contains("SELECT") || err.sqlstate.as_deref() == Some("25006"),
+        "expected read-only refusal, got {err:?}"
+    );
+
+    // 2. AppPool::record_auth_event persists auth_event_log row with canonical IP.
+    let marker = format!("cap-tx-{}@test.invalid", fx.user_a);
+    app.record_auth_event(
+        Some(fx.user_a),
+        "login_failed",
+        "webauthn",
+        Some(&marker),
+        Some("198.51.100.42"),
+        None,
+    )
+    .await
+    .expect("record_auth_event");
+    let logged = worker
+        .run_autocommit_query(
+            "SELECT user_id, event, provider, host(ip_address) \
+               FROM auth_event_log WHERE email = $1",
+            &[(&marker, Type::TEXT)],
+        )
+        .await
+        .expect("read auth_event_log");
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0].get::<_, i64>(0), fx.user_a);
+    assert_eq!(logged[0].get::<_, String>(1), "login_failed");
+    assert_eq!(logged[0].get::<_, String>(2), "webauthn");
+    assert_eq!(logged[0].get::<_, String>(3), "198.51.100.42");
+
+    // 3. AppPool::audit_app_blocked_without_ip + run_autocommit_count + AdminWorkerPool::run_autocommit_statement.
+    let verified_a = setjoin_pg::mint::user(ActorId::new(fx.user_a).unwrap(), Generation(1));
+    app.audit_app_blocked_without_ip(&verified_a, "mail")
+        .await
+        .expect("audit_app_blocked_without_ip");
+    let count = app
+        .run_autocommit_count(
+            "DELETE FROM auth_event_log WHERE email = $1",
+            &[(&marker, Type::TEXT)],
+        )
+        .await
+        .expect("run_autocommit_count");
+    assert_eq!(count, 1);
+    admin_worker
+        .run_autocommit_statement("SELECT 1", &[])
+        .await
+        .expect("admin_worker autocommit statement");
+
+    fx.cleanup().await;
+}

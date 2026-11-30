@@ -15,10 +15,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     )?;
     #[cfg(unix)]
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    let mut app_pool =
+        setjoin_pg::AppPool::from_dsn(&config.dsn, 25).map_err(|_| "open auth request pool")?;
+    if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        app_pool = app_pool.with_audit_keys(
+            config.db_encryption_key.clone(),
+            config.audit_hmac_key.clone(),
+        );
+    }
     let exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
         .map_err(|_| "open auth request pool")?;
-    let version: i32 = exec
-        .read(
+    let version: i32 = app_pool
+        .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version),0)::int4 FROM schema_migrations",
             &[],
         )
@@ -33,13 +41,21 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Err("schema version mismatch".into());
     }
     let effective_worker_dsn = config.worker_dsn.as_deref().unwrap_or(&config.dsn);
+    let mut admin_pool = setjoin_pg::AdminWorkerPool::from_dsn(effective_worker_dsn, 8)
+        .map_err(|_| "open auth worker pool")?;
+    if !config.db_encryption_key.is_empty() || !config.audit_hmac_key.is_empty() {
+        admin_pool = admin_pool.with_audit_keys(
+            config.db_encryption_key.clone(),
+            config.audit_hmac_key.clone(),
+        );
+    }
     let dsn_roles = setjoin_pg::rls_preflight::DsnRoleSummary::from_dsns(
         Some(&config.dsn),
         Some(effective_worker_dsn),
         None,
     );
-    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_executor(
-        &exec,
+    let rls_report = setjoin_pg::rls_preflight::inspect_rls_posture_app_pool(
+        &app_pool,
         setjoin_pg::rls_preflight::PostureContext::RuntimeApp,
         Some(dsn_roles),
     )
@@ -56,7 +72,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rls_report,
         setjoin_pg::rls_preflight::EnforcementMode::FailClosedReleaseNPlus1,
     ));
-    if let Err(error)=setjoin_identity::rp::reseal(&config.dsn,config.secret.as_bytes(),config.profile).await{
+    let boot_auth_db = setjoin_pg::AuthDb::from_pools(app_pool.clone(), admin_pool);
+    if let Err(error) = setjoin_identity::rp::reseal_with_auth_db(
+        &boot_auth_db,
+        config.secret.as_bytes(),
+        config.profile,
+    )
+    .await
+    {
         eprintln!("OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}");
     }
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
@@ -81,7 +104,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker, config.threat.clone(), geo).await?;
+    let gate = setjoin_threat::Gate::load(app_pool, worker, config.threat.clone(), geo).await?;
     let _watchers = setjoin_threat::Watchers::start(
         gate.clone(),
         &config.direct_dsn,

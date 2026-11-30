@@ -205,7 +205,7 @@ async fn lost_link(kind: &str, cut: wire::CommitCut) -> Result<(), Err> {
         let clean=setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
         let clean_worker=setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
         let clean_db=setjoin_pg::AuthDb::from_executors(clean.clone(),clean_worker);
-        let keys=setjoin_authz::signing_keys::KeySet::load(&clean,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+        let keys=setjoin_authz::signing_keys::KeySet::load(&clean.try_app_pool().unwrap(),fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
         let legacy=setjoin_authz::legacy_jwt::LegacyKeys::from_pem(fixture()["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).map_err(str::to_owned)?;
         let proof=setjoin_identity::session::Session::verify(&env.token,Some(&keys),&legacy,"mailserver").ok_or("fresh link session verification")?;
         let operation_kind=if kind=="begin"{setjoin_identity::rp::Operation::LinkBegin}else{setjoin_identity::rp::Operation::LinkFinish};

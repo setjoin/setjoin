@@ -54,7 +54,7 @@ use crate::{
 use hyper::HeaderMap;
 use serde_json::{Map, Value};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-use setjoin_pg::{PreAuthReadTx, Row, ScopedExecutor, SqlContract, StatementFailure, ToSql, Type};
+use setjoin_pg::{AppPool, PreAuthReadTx, Row, SqlContract, StatementFailure, ToSql, Type};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -648,7 +648,7 @@ struct RuntimeFlags {
 
 /// Unified multi-protocol admission gate.
 pub struct PolicyGate<K: KeySource + 'static> {
-    exec: ScopedExecutor,
+    pool: AppPool,
     keys: Arc<K>,
     issuer: String,
     groups: Arc<GroupResolver>,
@@ -669,11 +669,11 @@ pub struct PolicyGate<K: KeySource + 'static> {
 }
 
 impl<K: KeySource + 'static> PolicyGate<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: impl Into<String>) -> Self {
-        let groups = Arc::new(GroupResolver::from_executor(exec.clone()));
-        let engine = Arc::new(Engine::with_group_resolver(exec.clone(), groups.clone()));
+    pub fn new(pool: AppPool, keys: Arc<K>, issuer: impl Into<String>) -> Self {
+        let groups = Arc::new(GroupResolver::new(pool.clone()));
+        let engine = Arc::new(Engine::with_group_resolver(pool.clone(), groups.clone()));
         Self {
-            exec,
+            pool,
             keys,
             issuer: issuer.into(),
             groups,
@@ -694,12 +694,19 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
     }
 
+    /// Construct a [`PolicyGate`] directly from a long-lived [`TxFactory`],
+    /// reusing its [`AppPool`], subscribed [`GroupResolver`], and pre-auth
+    /// [`AdminWorkerPool`] seam.
+    pub fn from_tx_factory(factory: TxFactory, keys: Arc<K>, issuer: impl Into<String>) -> Self {
+        Self::new(factory.app_pool().clone(), keys, issuer).with_tx_factory(factory)
+    }
+
     /// Attach a capability-gated [`TxFactory`] (sharing its [`GroupResolver`]
     /// and private pre-auth [`AdminWorkerPool`] seam) (#546a).
     pub fn with_tx_factory(mut self, factory: TxFactory) -> Self {
         let groups = factory.group_resolver().clone();
         self.engine = Arc::new(Engine::with_group_resolver(
-            self.exec.clone(),
+            self.pool.clone(),
             groups.clone(),
         ));
         self.groups = groups;
@@ -709,6 +716,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
     pub fn tx_factory(&self) -> Option<&TxFactory> {
         self.tx_factory.as_ref()
+    }
+
+    /// Borrow the underlying long-lived `AppPool` (`setjoin_app`).
+    pub fn app_pool(&self) -> &AppPool {
+        &self.pool
     }
 
     /// Open a private `BEGIN READ ONLY` pre-authentication credential-proof
@@ -739,7 +751,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
     pub fn with_group_resolver(mut self, groups: Arc<GroupResolver>) -> Self {
         self.engine = Arc::new(Engine::with_group_resolver(
-            self.exec.clone(),
+            self.pool.clone(),
             groups.clone(),
         ));
         self.groups = groups;
@@ -918,7 +930,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .required_app
             .or_else(|| req.surface.default_app_entitlement());
         if let Some(app) = app_to_check {
-            let allowed = check_app_entitlement(&self.exec, verified.user_id, app).await?;
+            let allowed = check_app_entitlement(&self.pool, verified.user_id, app).await?;
             if !allowed {
                 return Err(GateDenial::EntitlementDenied(app.to_owned()));
             }
@@ -928,7 +940,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         let (primary_mailbox, mailbox_blocked) = if is_guest {
             (None, false)
         } else {
-            let mb = lookup_primary_mailbox_lifecycle(&self.exec, verified.user_id).await?;
+            let mb = lookup_primary_mailbox_lifecycle(&self.pool, verified.user_id).await?;
             match mb {
                 Some((id, true)) => (MailboxId::new(id).ok(), false),
                 Some((id, false)) => {
@@ -1006,14 +1018,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
         if !admission.is_guest {
             if let Some(mb) = admission.primary_mailbox {
-                let allowed = check_mailbox_lifecycle(&self.exec, mb.get()).await?;
+                let allowed = check_mailbox_lifecycle(&self.pool, mb.get()).await?;
                 if !allowed {
                     return Err(GateDenial::MailboxBlocked);
                 }
             }
         }
         for app in subscribed_apps {
-            if !check_app_entitlement(&self.exec, admission.user_id(), app).await? {
+            if !check_app_entitlement(&self.pool, admission.user_id(), app).await? {
                 return Err(GateDenial::EntitlementDenied((*app).to_owned()));
             }
         }
@@ -1238,9 +1250,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     .tx_factory
                     .as_ref()
                     .and_then(TxFactory::admin_worker_pool);
-                let verdict = basic::verify_with_pre_auth(
+                let verdict = basic::verify_with_pools(
                     pre_auth,
-                    &self.exec,
+                    &self.pool,
                     &self.passwords,
                     email,
                     secret,
@@ -1325,7 +1337,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     Ok(t) => t,
                     Err(_) => {
                         kerberos::record_kerberos_event(
-                            &self.exec,
+                            &self.pool,
                             None,
                             "login_failed",
                             None,
@@ -1343,7 +1355,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     Ok(p) => p,
                     Err(_) => {
                         kerberos::record_kerberos_event(
-                            &self.exec,
+                            &self.pool,
                             None,
                             "login_failed",
                             None,
@@ -1361,63 +1373,62 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     .tx_factory
                     .as_ref()
                     .and_then(TxFactory::admin_worker_pool);
-                let (user, totp_required) = match kerberos::lookup_principal_with_pre_auth(
-                    pre_auth, &self.exec, &principal,
-                )
-                .await
-                {
-                    PrincipalLookup::Found(u) => (u, false),
-                    PrincipalLookup::TotpRequired(u) => (u, true),
-                    PrincipalLookup::Guest(u) => {
-                        kerberos::record_kerberos_event(
-                            &self.exec,
-                            Some(u.user_id),
-                            "login_failed",
-                            Some(&u.email),
-                            Some(&client_ip),
-                            Some(r#"{"reason":"guest_refused"}"#),
-                        )
-                        .await;
-                        if let Some(threat) = &self.threat {
-                            let guest_meta = GateThreatMeta {
-                                source_ip: client_ip,
-                                username: u.email,
-                                protocol: "http".into(),
-                                user_agent: req.user_agent.to_owned(),
-                                ..Default::default()
-                            };
-                            threat.record_result(&guest_meta, false, 0).await;
+                let (user, totp_required) =
+                    match kerberos::lookup_principal_with_pools(pre_auth, &self.pool, &principal)
+                        .await
+                    {
+                        PrincipalLookup::Found(u) => (u, false),
+                        PrincipalLookup::TotpRequired(u) => (u, true),
+                        PrincipalLookup::Guest(u) => {
+                            kerberos::record_kerberos_event(
+                                &self.pool,
+                                Some(u.user_id),
+                                "login_failed",
+                                Some(&u.email),
+                                Some(&client_ip),
+                                Some(r#"{"reason":"guest_refused"}"#),
+                            )
+                            .await;
+                            if let Some(threat) = &self.threat {
+                                let guest_meta = GateThreatMeta {
+                                    source_ip: client_ip,
+                                    username: u.email,
+                                    protocol: "http".into(),
+                                    user_agent: req.user_agent.to_owned(),
+                                    ..Default::default()
+                                };
+                                threat.record_result(&guest_meta, false, 0).await;
+                            }
+                            return Err(GateDenial::GuestRefused);
                         }
-                        return Err(GateDenial::GuestRefused);
-                    }
-                    PrincipalLookup::NotFound => {
-                        kerberos::record_kerberos_event(
-                            &self.exec,
-                            None,
-                            "login_failed",
-                            None,
-                            Some(&client_ip),
-                            Some(r#"{"reason":"user_not_found"}"#),
-                        )
-                        .await;
-                        if let Some(threat) = &self.threat {
-                            let principal_meta = GateThreatMeta {
-                                source_ip: client_ip,
-                                username: principal,
-                                protocol: "http".into(),
-                                user_agent: req.user_agent.to_owned(),
-                                ..Default::default()
-                            };
-                            threat.record_result(&principal_meta, false, 0).await;
+                        PrincipalLookup::NotFound => {
+                            kerberos::record_kerberos_event(
+                                &self.pool,
+                                None,
+                                "login_failed",
+                                None,
+                                Some(&client_ip),
+                                Some(r#"{"reason":"user_not_found"}"#),
+                            )
+                            .await;
+                            if let Some(threat) = &self.threat {
+                                let principal_meta = GateThreatMeta {
+                                    source_ip: client_ip,
+                                    username: principal,
+                                    protocol: "http".into(),
+                                    user_agent: req.user_agent.to_owned(),
+                                    ..Default::default()
+                                };
+                                threat.record_result(&principal_meta, false, 0).await;
+                            }
+                            return Err(GateDenial::InvalidCredential);
                         }
-                        return Err(GateDenial::InvalidCredential);
-                    }
-                    PrincipalLookup::Unavailable => {
-                        return Err(GateDenial::Unavailable(
-                            "kerberos principal lookup unavailable".into(),
-                        ));
-                    }
-                };
+                        PrincipalLookup::Unavailable => {
+                            return Err(GateDenial::Unavailable(
+                                "kerberos principal lookup unavailable".into(),
+                            ));
+                        }
+                    };
                 // Phase 2: targeted account lockout check without double rate-limit burn.
                 let user_meta = GateThreatMeta {
                     source_ip: client_ip.clone(),
@@ -1433,7 +1444,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     }
                 }
                 kerberos::record_kerberos_event(
-                    &self.exec,
+                    &self.pool,
                     Some(user.user_id),
                     "login",
                     Some(&user.email),
@@ -1481,7 +1492,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         .collect();
         let rows = tokio::time::timeout(
             crate::precheck_timeout(),
-            self.exec.read(
+            self.pool.run_public_read_pipelined(
                 "SELECT s.mode::text, ft.key, ft.enabled \
                    FROM feature_toggle_registry_state s \
                    LEFT JOIN feature_toggles ft ON ft.key = ANY($1::text[]) \
@@ -1525,7 +1536,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
     ) -> Result<bool, GateDenial> {
         let rows = tokio::time::timeout(
             crate::precheck_timeout(),
-            self.exec.read(
+            self.pool.run_public_read_pipelined(
                 "SELECT status, expires_at IS NOT NULL AND expires_at < now() \
                    FROM guest_account_status($1)",
                 &[(&user_id, Type::INT8)],
@@ -1584,11 +1595,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
         let actor = setjoin_contracts::ids::ActorId::new(user_id)
             .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
+        let user = setjoin_pg::mint::user(actor, Generation(1));
         let iat_f64 = issued_at as f64;
         let durable = tokio::time::timeout(
             crate::precheck_timeout(),
-            self.exec.read_user_scoped(
-                actor,
+            self.pool.run_user_read_pipelined(
+                &user,
                 "SELECT EXISTS(SELECT 1 FROM session_revocations \
                   WHERE user_id = $1 AND expires_at > now() \
                     AND ((scope = 'all' AND not_before >= to_timestamp($2::float8)) \
@@ -1704,7 +1716,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
         }
         if flags.conditional_access && flags.device_lockdown {
-            let bg = store::break_glass(&self.exec)
+            let bg = store::break_glass(&self.pool)
                 .await
                 .map_err(|e| GateDenial::Unavailable(e.message))?;
             if !bg.is_empty() && !bg.contains(&verified.user_id) {
@@ -1820,7 +1832,7 @@ struct VerifiedStep<'a> {
 /// `dav_auth.rs` and `PolicyGate::admit`.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_basic_with_threat(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     cache: &PasswordCache,
     chain: Option<&Chain>,
     threat: &dyn ThreatAdapter,
@@ -1854,7 +1866,7 @@ pub async fn verify_basic_with_threat(
         GateThreatAction::RateLimited => return Err(GateDenial::ThreatRateLimited),
         GateThreatAction::Allow => {}
     }
-    let verdict = basic::verify(exec, cache, email, secret, policy).await;
+    let verdict = basic::verify(tx, cache, email, secret, policy).await;
     let (success, user_id, verified) = match verdict {
         Verdict::AppPassword(user) => (true, user.user_id, Some(user)),
         Verdict::AccountPassword(user)
@@ -1876,7 +1888,7 @@ pub async fn verify_basic_with_threat(
 /// -> principal lookup -> targeted `check_account_lockout`, zero double rate-limit burn).
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_negotiate_two_phase(
-    exec: &ScopedExecutor,
+    tx: &TxFactory,
     chain: Option<&Chain>,
     validator: Option<&dyn KerberosValidator>,
     threat: &dyn ThreatAdapter,
@@ -1914,11 +1926,12 @@ pub async fn verify_negotiate_two_phase(
         GateThreatAction::RateLimited => return Err(GateDenial::ThreatRateLimited),
         GateThreatAction::Allow => {}
     }
+    let app = tx.app_pool();
     let token = match kerberos::parse_negotiate_token(headers) {
         Ok(token) => token,
         Err(_) => {
             kerberos::record_kerberos_event(
-                exec,
+                app,
                 None,
                 "login_failed",
                 None,
@@ -1934,7 +1947,7 @@ pub async fn verify_negotiate_two_phase(
         Ok(principal) => principal,
         Err(_) => {
             kerberos::record_kerberos_event(
-                exec,
+                app,
                 None,
                 "login_failed",
                 None,
@@ -1946,12 +1959,12 @@ pub async fn verify_negotiate_two_phase(
             return Err(GateDenial::SpnegoFailed);
         }
     };
-    let (user, totp_required) = match kerberos::lookup_principal(exec, &principal).await {
+    let (user, totp_required) = match kerberos::lookup_principal(tx, &principal).await {
         PrincipalLookup::Found(u) => (u, false),
         PrincipalLookup::TotpRequired(u) => (u, true),
         PrincipalLookup::Guest(u) => {
             kerberos::record_kerberos_event(
-                exec,
+                app,
                 Some(u.user_id),
                 "login_failed",
                 Some(&u.email),
@@ -1971,7 +1984,7 @@ pub async fn verify_negotiate_two_phase(
         }
         PrincipalLookup::NotFound => {
             kerberos::record_kerberos_event(
-                exec,
+                app,
                 None,
                 "login_failed",
                 None,
@@ -2010,7 +2023,7 @@ pub async fn verify_negotiate_two_phase(
         return Err(GateDenial::ThreatRejected { delay: lock_delay });
     }
     kerberos::record_kerberos_event(
-        exec,
+        app,
         Some(user.user_id),
         "login",
         Some(&user.email),
@@ -2034,17 +2047,18 @@ pub async fn verify_negotiate_two_phase(
 /// - `mailbox_lifecycle_access_allowed` (when `require_mailbox` is `true`, or
 ///   when a primary mailbox exists on `Ldap`)
 pub async fn check_protocol_post_auth(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     surface: ProtocolSurface,
     user_id: i64,
 ) -> Result<(), GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
+    let user = setjoin_pg::mint::user(actor, Generation(1));
     let iat = SENTINEL_NON_JWT_IAT as f64;
     let revoked_rows = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read_user_scoped(
-            actor,
+        pool.run_user_read_pipelined(
+            &user,
             "SELECT EXISTS(SELECT 1 FROM session_revocations \
               WHERE user_id = $1 AND expires_at > now() \
                 AND scope = 'all' AND not_before >= to_timestamp($2::float8))",
@@ -2068,7 +2082,7 @@ pub async fn check_protocol_post_auth(
         .collect();
     let flag_rows = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read(
+        pool.run_public_read_pipelined(
             "SELECT key, enabled FROM feature_toggles WHERE key = ANY($1::text[])",
             &[(&keys, Type::TEXT_ARRAY)],
         ),
@@ -2082,7 +2096,7 @@ pub async fn check_protocol_post_auth(
             .any(|r| r.get::<_, String>(0) == k && r.get::<_, bool>(1))
     };
     if on("feature.conditional_access") && on("feature.device_lockdown") {
-        let bg = store::break_glass(exec)
+        let bg = store::break_glass(pool)
             .await
             .map_err(|e| GateDenial::Unavailable(e.message))?;
         if !bg.is_empty() && !bg.contains(&user_id) {
@@ -2091,19 +2105,19 @@ pub async fn check_protocol_post_auth(
     }
 
     if let Some(app) = surface.default_app_entitlement() {
-        if !check_app_entitlement(exec, user_id, app).await? {
+        if !check_app_entitlement(pool, user_id, app).await? {
             return Err(GateDenial::EntitlementDenied(app.to_owned()));
         }
     }
 
     if surface.requires_primary_mailbox() {
-        match lookup_primary_mailbox_lifecycle(exec, user_id).await? {
+        match lookup_primary_mailbox_lifecycle(pool, user_id).await? {
             Some((_, true)) => {}
             Some((_, false)) => return Err(GateDenial::MailboxBlocked),
             None => return Err(GateDenial::NoPrimaryMailbox),
         }
     } else if surface == ProtocolSurface::Ldap {
-        if let Some((_, false)) = lookup_primary_mailbox_lifecycle(exec, user_id).await? {
+        if let Some((_, false)) = lookup_primary_mailbox_lifecycle(pool, user_id).await? {
             return Err(GateDenial::MailboxBlocked);
         }
     }
@@ -2113,13 +2127,13 @@ pub async fn check_protocol_post_auth(
 
 /// Check `check_user_app_entitlement($1, $2)` fail-closed.
 pub async fn check_app_entitlement(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     user_id: i64,
     app: &str,
 ) -> Result<bool, GateDenial> {
     let rows = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read(
+        pool.run_public_read_pipelined(
             "SELECT check_user_app_entitlement($1, $2)",
             &[(&user_id, Type::INT8), (&app, Type::TEXT)],
         ),
@@ -2134,13 +2148,10 @@ pub async fn check_app_entitlement(
 }
 
 /// Check `mailbox_lifecycle_access_allowed($1)` fail-closed.
-pub async fn check_mailbox_lifecycle(
-    exec: &ScopedExecutor,
-    mailbox_id: i64,
-) -> Result<bool, GateDenial> {
+pub async fn check_mailbox_lifecycle(pool: &AppPool, mailbox_id: i64) -> Result<bool, GateDenial> {
     let rows = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read(
+        pool.run_public_read_pipelined(
             "SELECT mailbox_lifecycle_access_allowed($1)",
             &[(&mailbox_id, Type::INT8)],
         ),
@@ -2156,15 +2167,16 @@ pub async fn check_mailbox_lifecycle(
 
 /// Look up a user's primary mailbox ID and `mailbox_lifecycle_access_allowed(id)`.
 pub async fn lookup_primary_mailbox_lifecycle(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     user_id: i64,
 ) -> Result<Option<(i64, bool)>, GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
+    let user = setjoin_pg::mint::user(actor, Generation(1));
     let rows = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read_user_scoped(
-            actor,
+        pool.run_user_read_pipelined(
+            &user,
             "SELECT id, mailbox_lifecycle_access_allowed(id) \
                FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE LIMIT 1",
             &[(&user_id, Type::INT8)],
@@ -2189,7 +2201,7 @@ pub async fn lookup_primary_mailbox_lifecycle(
 /// Shared check for `SessionAdmission`: check durable `session_revocations` +
 /// optional `DenylistView` + `feature.cae_runtime` fail-closed cold-cache rule.
 pub async fn check_session_revocation(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     denylist: Option<&dyn DenylistView>,
     user_id: i64,
     jti: &str,
@@ -2198,11 +2210,12 @@ pub async fn check_session_revocation(
 ) -> Result<(), GateDenial> {
     let actor = setjoin_contracts::ids::ActorId::new(user_id)
         .map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
+    let user = setjoin_pg::mint::user(actor, Generation(1));
     let cached = denylist.is_some_and(|d| d.is_revoked(user_id, jti, family, iat as i64));
     let durable = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read_user_scoped(
-            actor,
+        pool.run_user_read_pipelined(
+            &user,
             "SELECT EXISTS(SELECT 1 FROM session_revocations \
               WHERE user_id = $1 AND expires_at > now() \
                 AND ((scope = 'all' AND not_before >= to_timestamp($2::float8)) \
@@ -2226,7 +2239,7 @@ pub async fn check_session_revocation(
     }
     let cae = tokio::time::timeout(
         crate::precheck_timeout(),
-        exec.read(
+        pool.run_public_read_pipelined(
             "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
             &[],
         ),

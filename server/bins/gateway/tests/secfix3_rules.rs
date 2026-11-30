@@ -59,10 +59,7 @@ async fn concurrent_personal_creates_cannot_exceed_the_rule_cap() -> Result<(), 
         .with_audit_keys("22".repeat(32), String::new());
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
-        let tx = Arc::new(
-            setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, None)
-                .expect("tx factory"),
-        );
+        let tx = Arc::new(common::tx_factory(&exec, None));
         let mb = tx
             .mint_primary_mailbox_from_authorized(&auth, "127.0.0.1")
             .await
@@ -109,7 +106,7 @@ async fn concurrent_sweeps_cannot_exceed_the_active_sweep_cap() -> Result<(), Bo
         .with_audit_keys("22".repeat(32), String::new());
     let result = async {
         let auth = actor(&exec, a.user, serde_json::json!({})).await?;
-        let tx = Arc::new(setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, None).expect("tx factory"));
+        let tx = Arc::new(common::tx_factory(&exec, None));
         let mb = tx.mint_primary_mailbox_from_authorized(&auth, "127.0.0.1").await.map_err(|e| format!("{e:?}"))?;
         let mutate = Arc::new(mb.require_mutate().map_err(|e| format!("{e:?}"))?);
         let mut ids = Vec::new();
@@ -166,8 +163,7 @@ async fn failed_authority_lookup_drops_signed_grants() -> Result<(), BoxError> {
             ["mail.pipeline", "mail.security"],
             "fixture must carry signed grants"
         );
-        let tx = setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, None)
-            .expect("tx factory");
+        let tx = common::tx_factory(&exec, None);
         let user = tx
             .mint_user_from_authorized(&auth, "127.0.0.1")
             .await

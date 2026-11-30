@@ -147,10 +147,11 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         };
 
         let tx_factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
-        let policy_gate = Arc::new(
-            PolicyGate::new(legacy_executor.clone(), keys, config.issuer)
-                .with_tx_factory(tx_factory.clone()),
-        );
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(
+            tx_factory.clone(),
+            keys,
+            config.issuer,
+        ));
 
         Ok(Self {
             app_pool,
@@ -201,39 +202,6 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
     }
 }
 
-/// Derive a capability-gated [`TxFactory`] sharing the underlying `SetjoinPool`
-/// of an expand-phase `ScopedExecutor` pair (zero extra connections).
-///
-/// When `worker` is supplied, its pool backs `AdminWorkerPool` for RBAC-proved
-/// cross-tenant `AdminReadTx` / `AdminWriteTx` transactions; when omitted,
-/// `app`'s pool is used as the admin pool only if the caller constructed a
-/// single-DSN test executor.
-pub fn tx_factory_from_executors(
-    app: &ScopedExecutor,
-    worker: Option<&ScopedExecutor>,
-) -> Option<TxFactory> {
-    let app_pool = app.try_app_pool()?;
-    let groups = Arc::new(GroupResolver::new(app_pool.clone()));
-    match worker.and_then(ScopedExecutor::try_worker_pool) {
-        Some(worker_pool) => Some(TxFactory::with_admin_pool(
-            app_pool,
-            worker_pool.admin_pool(),
-            groups,
-        )),
-        None => {
-            if let Some(wp) = app.try_worker_pool() {
-                Some(TxFactory::with_admin_pool(
-                    app_pool,
-                    wp.admin_pool(),
-                    groups,
-                ))
-            } else {
-                Some(TxFactory::with_group_resolver(app_pool, groups))
-            }
-        }
-    }
-}
-
 /// Run a 1-RTT `BEGIN READ ONLY` user-scoped query on `AppPool` (`setjoin_app`,
 /// `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedUser`].
 pub(crate) async fn user_read(
@@ -252,28 +220,6 @@ pub(crate) async fn user_read(
     let principal = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
     app_pool
         .run_user_read_pipelined(&principal, sql, params)
-        .await
-}
-
-/// Run a 1-RTT `BEGIN READ ONLY` mailbox-scoped query on `AppPool`
-/// (`setjoin_app`, `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedMailbox`].
-pub(crate) async fn mailbox_read(
-    exec: &ScopedExecutor,
-    auth: &setjoin_pg::MailboxAuthContext,
-    sql: &'static str,
-    params: &[setjoin_pg::Param<'_>],
-) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let app_pool = exec
-        .try_app_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "AppPool unavailable".into(),
-            hint: None,
-        })?;
-    let principal =
-        setjoin_pg::mint::mailbox(auth.actor(), auth.mailbox(), auth.authority().generation);
-    app_pool
-        .run_mailbox_read_pipelined(&principal, sql, params)
         .await
 }
 

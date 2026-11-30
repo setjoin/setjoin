@@ -150,11 +150,11 @@ impl<K: KeySource> JmapCommands<K> {
             return fail(500, "serverFail", "upload failed");
         }
         let cancelled_recover = match promote_work_item_id {
-            Some(wid) => setjoin_blobs::complete_promote_recover(
-                &tx, &user, wid, &hash, &temp, operation,
-            )
-            .await
-            .unwrap_or(false),
+            Some(wid) => {
+                setjoin_blobs::complete_promote_recover(&tx, &user, wid, &hash, &temp, operation)
+                    .await
+                    .unwrap_or(false)
+            }
             None => true,
         };
         if verify_work_item_id.is_none() && cancelled_recover {

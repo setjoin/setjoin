@@ -11,6 +11,7 @@ pub struct OfflineRoute<K: KeySource + 'static> {
     pub worker: ScopedExecutor,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 #[derive(Clone, Copy)]
 enum Action {
@@ -181,11 +182,12 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer) = (
+        let (exec, worker, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -194,11 +196,6 @@ impl<K: KeySource + 'static> Intercept for OfflineRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

@@ -348,18 +348,26 @@ pub fn security_expected(
     assert_eq!(entry["reviewed"], true);
     let reason = entry["reason"].as_str().unwrap();
     assert!(
-        ["2026-11-05", "2026-11-06", "2026-11-07", "2026-11-26", "2026-11-28"]
-            .iter()
-            .any(|day| {
-                reason.contains(&format!("owner-approved security fix {day}"))
-                    || reason.contains(&format!("owner-approved functional fix {day}"))
-                    || reason.contains(&format!("owner-approved post-parity fix {day}"))
-            })
-            || reason.contains("post-Go fix 2026-11-28"),
+        [
+            "2026-11-05",
+            "2026-11-06",
+            "2026-11-07",
+            "2026-11-26",
+            "2026-11-28"
+        ]
+        .iter()
+        .any(|day| {
+            reason.contains(&format!("owner-approved security fix {day}"))
+                || reason.contains(&format!("owner-approved functional fix {day}"))
+                || reason.contains(&format!("owner-approved post-parity fix {day}"))
+        }) || reason.contains("post-Go fix 2026-11-28"),
         "unreviewed divergence reason: {reason}"
     );
     let raw_baseline = std::fs::read(baseline).unwrap();
-    assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&raw_baseline)));
+    assert_eq!(
+        entry["sha256"],
+        format!("{:x}", Sha256::digest(&raw_baseline))
+    );
     if let Some(expectation) = entry.get("expectation").and_then(|v| v.as_str()) {
         return serde_json::from_str(&std::fs::read_to_string(family.join(expectation)).unwrap())
             .unwrap();
@@ -410,4 +418,56 @@ pub fn golden_doc(
         return security_expected(family, baseline, &doc);
     }
     serde_json::from_slice(&std::fs::read(baseline).unwrap()).unwrap()
+}
+
+#[allow(dead_code)]
+pub trait AsWorkerExec {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor>;
+}
+
+impl AsWorkerExec for setjoin_pg::ScopedExecutor {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        Some(self)
+    }
+}
+
+impl AsWorkerExec for &setjoin_pg::ScopedExecutor {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        Some(*self)
+    }
+}
+
+impl<T: AsWorkerExec> AsWorkerExec for Option<T> {
+    fn as_worker_exec(&self) -> Option<&setjoin_pg::ScopedExecutor> {
+        self.as_ref().and_then(AsWorkerExec::as_worker_exec)
+    }
+}
+
+/// Derive a test-scoped [`setjoin_authz::principals::TxFactory`] from test
+/// executors so routes constructed directly in tests receive an explicit
+/// `TxFactory` rather than building one per request.
+#[allow(dead_code)]
+pub fn tx_factory(
+    app: &setjoin_pg::ScopedExecutor,
+    worker: Option<&setjoin_pg::ScopedExecutor>,
+) -> setjoin_authz::principals::TxFactory {
+    let app_pool = app.try_app_pool().expect("test executor requires AppPool");
+    let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+    match worker
+        .and_then(setjoin_pg::ScopedExecutor::try_worker_pool)
+        .or_else(|| app.try_worker_pool())
+    {
+        Some(wp) => {
+            setjoin_authz::principals::TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups)
+        }
+        None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+    }
+}
+
+#[allow(dead_code)]
+pub fn tx_factory_with<W: AsWorkerExec>(
+    app: &setjoin_pg::ScopedExecutor,
+    worker: &W,
+) -> setjoin_authz::principals::TxFactory {
+    tx_factory(app, worker.as_worker_exec())
 }

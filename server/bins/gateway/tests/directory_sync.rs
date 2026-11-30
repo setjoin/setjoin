@@ -168,7 +168,7 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
     let worker = ScopedExecutor::from_dsn(db.worker.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
-    let adapter = DirectorySyncRoute {
+    let adapter = DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         exec,
         worker: Some(worker),
         keys: Arc::new(common::recovery_keys()),

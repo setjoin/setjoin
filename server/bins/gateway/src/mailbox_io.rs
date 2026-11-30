@@ -29,6 +29,7 @@ pub struct MailboxIoRoute<K: KeySource + 'static, S: ObjectStore + 'static> {
     pub store: Arc<S>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -264,9 +265,9 @@ impl<S: ObjectStore> Importer<'_, S> {
             .await
             .map_err(|_| Fail::Generic)?;
         let staging_opt = Some(staging_key.as_str());
-        let react_rows = match self
-            .worker
-            .protocol_query(
+        let worker_pool = self.worker.try_worker_pool().ok_or(Fail::Generic)?;
+        let react_rows = match worker_pool
+            .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
                     (&reference, setjoin_pg::Type::TEXT),
@@ -624,12 +625,13 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, store, keys, issuer) = (
+        let (exec, worker, store, keys, issuer, factory) = (
             self.exec.clone(),
             self.worker.clone(),
             self.store.clone(),
             self.keys.clone(),
             self.issuer.clone(),
+            self.tx_factory.clone(),
         );
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -638,11 +640,6 @@ impl<K: KeySource + 'static, S: ObjectStore + 'static> Intercept for MailboxIoRo
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-            else {
-                return bare(503, "service unavailable", &c, "");
             };
             let Some(operation) = crate::jmap::random() else {
                 return bare(503, "service unavailable", &c, "");

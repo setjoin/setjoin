@@ -771,30 +771,30 @@ async fn observe_and_compare(
     let table = if record {
         RouteTable::proxy_all()
     } else {
-        let surface = || setjoin_gateway::surface::SurfaceRoute {
-            discovery: None,
-            fallback: None,
-            exec: exec().unwrap(),
-            worker: Some(
+        let surface = || { let __tx_app = exec().unwrap(); let __tx_worker = Some(
                 setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2)
                     .expect("worker executor for /metrics"),
-            ),
+            ); setjoin_gateway::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            discovery: None,
+            fallback: None,
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             config: Arc::new(surface_config(case.cfg)),
             health: Arc::new(setjoin_static::health::HealthGate::new(false)),
-        };
-        let assist = || setjoin_gateway::assist::AssistRoute {
-            exec: exec().unwrap(),
+        } };
+        let assist = || { let __tx_app = exec().unwrap(); setjoin_gateway::assist::AssistRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
+            exec: __tx_app,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
-        };
-        let chat_route = || setjoin_gateway::chat_b::ChatBRoute {
-            exec: exec().unwrap(),
+        } };
+        let chat_route = || { let __tx_app = exec().unwrap(); setjoin_gateway::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
+            exec: __tx_app,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: None,
-        };
+        } };
         match mutant {
             Mutant::None => RouteTable::proxy_all()
                 .with(surface())

@@ -150,15 +150,15 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             let doc = doc.clone();
             Box::pin(async move { Ok(doc) })
         }));
-        let route = RecoveryRoute(Arc::new(RecoveryCommands {
-            exec: ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?,
-            worker_exec: ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
+        let route = RecoveryRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 4).map_err(|e| e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker_exec: __tx_worker,
             keys: jwks,
             issuer: "mailserver".into(),
             denylist: None,
             control_plane_ready: true,
             store: None,
-        }));
+        } }));
         let mut inventory: serde_json::Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
         let entry = inventory["routes"].as_array_mut().unwrap().iter_mut().find(|row|
             row["listener"] == "gateway" && row["method"] == "GET" && row["path"] == "/recovery/incidents"

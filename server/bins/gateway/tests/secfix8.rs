@@ -132,11 +132,7 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
 }
 impl World {
     fn factory(&self) -> Result<setjoin_authz::principals::TxFactory, BoxError> {
-        setjoin_gateway::policy_composition::tx_factory_from_executors(
-            &self.exec,
-            Some(&self.worker),
-        )
-        .ok_or_else(|| BoxError::from("tx_factory unavailable"))
+        Ok(common::tx_factory(&self.exec, Some(&self.worker)))
     }
     async fn user(
         &self,
@@ -292,15 +288,15 @@ async fn m365_connect_needs_a_real_public_host() -> Result<(), BoxError> {
         grant(&w.owner, w.global.user, &["mail.pipeline"], None).await?;
         let mut statuses = Vec::new();
         for host in ["", "localhost", "LocalHost.", " localhost ", "mail.test"] {
-            let route = MigrationRoute {
-                exec: w.exec.clone(),
-                worker: w.exec.clone(),
+            let route = { let __tx_app = w.exec.clone(); let __tx_worker = w.exec.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                exec: __tx_app,
+                worker: __tx_worker,
                 keys: std::sync::Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
                 encryption_key: String::new(),
                 public_host: host.into(),
                 runner: None,
-            };
+            } };
             let mut inventory: serde_json::Value =
                 serde_json::from_str(include_str!("../route-inventory.json"))?;
             for r in inventory["routes"].as_array_mut().ok_or("routes")? {
@@ -409,9 +405,7 @@ async fn meeting_projection_hides_channel_and_event_ids_from_unrelated_callers(
                 let exec = w.exec.clone();
                 async move {
                     let auth = actor(&exec, user).await?;
-                    let factory =
-                        setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, None)
-                            .ok_or_else(|| BoxError::from("tx_factory unavailable"))?;
+                    let factory = common::tx_factory(&exec, None);
                     let principal = factory
                         .mint_user_from_authorized(&auth, "127.0.0.1")
                         .await

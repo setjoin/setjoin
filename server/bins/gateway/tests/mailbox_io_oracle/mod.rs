@@ -266,7 +266,7 @@ async fn exercise(
         "test-secret",
     )?;
     let adapter = Probe {
-        inner: MailboxIoRoute {
+        inner: MailboxIoRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             store: Arc::new(store),

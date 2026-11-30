@@ -285,7 +285,7 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
         .map_err(|e| e.0)?;
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
-        &exec,
+        &exec.try_app_pool().unwrap(),
         keys["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )

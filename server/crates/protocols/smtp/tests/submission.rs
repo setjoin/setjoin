@@ -62,16 +62,22 @@ async fn gate(
     config
         .overrides
         .insert("feature.conditional_access".into(), name == "policy");
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let app_pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     setjoin_threat::Gate::load(
-        exec,
+        app_pool,
         setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
         config,
         None,
     )
     .await
     .unwrap()
+}
+
+fn tx_factory(db: &setjoin_conformance::harness::Db) -> setjoin_authz::principals::TxFactory {
+    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+    let worker = setjoin_pg::AdminWorkerPool::from_dsn(db.worker_dsn(), 4).unwrap();
+    let groups = std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(pool.clone()));
+    setjoin_authz::principals::TxFactory::with_admin_pool(pool, worker, groups)
 }
 
 fn diverged(name: &str) -> bool {
@@ -129,12 +135,10 @@ async fn replay(corpus: &str) {
             owner.batch_execute(sql).await.unwrap();
         }
         let blobs = Arc::new(auth_blobs::Blobs::default());
-        let app_exec =
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
         let mut server = setjoin_smtp::Submission::new(
             setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
         )
-        .with_app_executor(app_exec);
+        .with_tx_factory(tx_factory(&db));
         if case["cert"] == true {
             server = server
                 .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
@@ -343,11 +347,9 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
         .batch_execute("UPDATE users SET password_hash='' WHERE id=9501015")
         .await
         .unwrap();
-    let app_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
         setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
-            .with_app_executor(app_exec)
+            .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
     );
@@ -425,11 +427,9 @@ async fn reauth_releases_previous_conn_tracker_slot() {
         .batch_execute(include_str!("../oracle/submission-seed.sql"))
         .await
         .unwrap();
-    let app_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
         setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
-            .with_app_executor(app_exec)
+            .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap()
             .with_per_user_max(1),
@@ -551,11 +551,9 @@ async fn auth_plain_parsing_and_mail_from_reset() {
         .batch_execute(include_str!("../oracle/submission-seed.sql"))
         .await
         .unwrap();
-    let app_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
         setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
-            .with_app_executor(app_exec)
+            .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
     );
@@ -692,11 +690,9 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
         )
         .await
         .unwrap();
-    let app_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
         setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
-            .with_app_executor(app_exec)
+            .with_tx_factory(tx_factory(&db))
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
     );

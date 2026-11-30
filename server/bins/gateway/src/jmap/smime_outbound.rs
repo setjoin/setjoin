@@ -865,11 +865,7 @@ async fn sign_one(
     let signed = resolve_and_sign(&candidates, &draft.from_addr, &content)?;
     let size = signed.len() as i64;
     let key = sha256_hex(&signed);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|_| smime::REASON_SIGN_FAILED)?;
     store
@@ -877,6 +873,24 @@ async fn sign_one(
         .await
         .map_err(|_| smime::REASON_SIGN_FAILED)?;
     Ok(Some((key, size)))
+}
+
+async fn reactivate_blob(
+    worker: &ScopedExecutor,
+    key: &str,
+) -> Result<(), setjoin_pg::StatementFailure> {
+    let wp = worker
+        .try_worker_pool()
+        .ok_or_else(|| setjoin_pg::StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "WorkerPool unavailable".into(),
+        })?;
+    wp.run_autocommit_statement(
+        "SELECT public.blob_gc_reactivate($1)",
+        &[(&key, setjoin_pg::Type::TEXT)],
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,11 +966,7 @@ async fn encrypt_one(
         .map_err(|_| (smime::REASON_ENCRYPT_NO_CERT, Vec::new()))?;
     let size = encrypted.len() as i64;
     let key = sha256_hex(&encrypted);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|_| (smime::REASON_ENCRYPT_NO_CERT, Vec::new()))?;
     store
@@ -992,11 +1002,7 @@ async fn assemble_plain_attachment(
     let wire = assemble_mixed_mime(&raw, &parts)?;
     let size = wire.len() as i64;
     let key = sha256_hex(&wire);
-    worker
-        .protocol_statement(
-            "SELECT public.blob_gc_reactivate($1)",
-            &[(&key, setjoin_pg::Type::TEXT)],
-        )
+    reactivate_blob(worker, &key)
         .await
         .map_err(|e| format!("blob gc reactivate failed: {}", e.message))?;
     store.put(&key, &wire, "message/rfc822").await?;

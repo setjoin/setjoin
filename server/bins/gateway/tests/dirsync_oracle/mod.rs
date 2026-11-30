@@ -444,7 +444,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: DirectorySyncRoute {
+            inner: DirectorySyncRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker_exec)),
                 exec,
                 worker: Some(worker_exec),
                 keys: Arc::new(common::recovery_keys()),

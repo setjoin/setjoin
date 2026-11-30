@@ -213,29 +213,56 @@ async fn build_with_keys<K: KeySource + 'static>(
         search_facade,
         search_work_queue,
         http_listen_addr,
-        tx_factory: _,
-        worker_pool: _,
+        tx_factory,
+        worker_pool,
     } = deps;
+    let enc_key = env("DB_ENCRYPTION_KEY").unwrap_or_default();
+    let hmac_key = env("AUDIT_HMAC_KEY").unwrap_or_default();
+    let compliance_worker_dsn = env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone());
+    let worker_exec = ScopedExecutor::from_dsn(&compliance_worker_dsn, pool)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
+        .with_audit_keys(enc_key.clone(), hmac_key.clone());
+    let shared_worker_pool = match worker_pool {
+        Some(wp) => wp,
+        None => {
+            let mut wp = setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, pool)
+                .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+            if !enc_key.is_empty() || !hmac_key.is_empty() {
+                wp = wp.with_audit_keys(enc_key.clone(), hmac_key.clone());
+            }
+            wp
+        }
+    };
+    let tx_factory = match tx_factory {
+        Some(tx) => tx,
+        None => {
+            let app_pool = exec
+                .try_app_pool()
+                .ok_or_else(|| "DB_DSN: AppPool unavailable".to_owned())?;
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                shared_worker_pool.admin_pool(),
+                groups,
+            )
+        }
+    };
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
     eprintln!(
         "setjoin-gateway: mark-read route installed (serves only while feature.rust_mark_read is ON)"
     );
     let family = crate::f16::F16Config::from_env(
         exec.clone(),
+        worker_exec.clone(),
+        tx_factory.clone(),
         keys.clone(),
         issuer.clone(),
         denylist.clone(),
     )?;
-    let compliance_worker_dsn = env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone());
     let worm = crate::compliance::WormConfig::from_settings(settings);
     let compliance = crate::compliance::ComplianceRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(&compliance_worker_dsn, pool)
-            .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-            .with_audit_keys(
-                env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                env("AUDIT_HMAC_KEY").unwrap_or_default(),
-            ),
+        worker: worker_exec.clone(),
         jobs: {
             let jobs = crate::compliance::SearchJobs::new(
                 setjoin_pg::workers::WorkerDatabase::new(&compliance_worker_dsn)
@@ -251,6 +278,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         worm: Some(worm),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let surface_worker = compliance.worker.clone();
     let office = crate::f15::F15Config::from_env(
@@ -258,7 +286,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         compliance.worker.clone(),
         keys.clone(),
         issuer.clone(),
-    )?;
+    )?
+    .with_tx_factory(tx_factory.clone());
     let (attachment_secret, attachment_previous_secret) = crate::f16::attachment_secrets_from_env();
     let runtime =
         crate::runtime_access::RuntimeAccess::new(exec.clone(), keys.clone(), issuer.clone())
@@ -323,6 +352,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         store: compliance.store.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let mut trace_config = crate::mail_security_trace::TraceConfig::from_settings(settings);
     if let Some(listen_addr) = http_listen_addr.as_deref() {
@@ -340,52 +370,42 @@ async fn build_with_keys<K: KeySource + 'static>(
         settings,
     )))
     .with_secrets(crate::admin_identity_v2::SourceSecrets::from_process_env())
-    .with_trace(trace_config);
+    .with_trace(trace_config)
+    .with_tx_factory(tx_factory.clone());
     let rules = crate::rules::RulesRoute {
         exec: exec.clone(),
         worker: compliance.worker.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let link_protect = crate::link_protect::LinkProtectRoute::from_env(compliance.worker.clone());
     let conditional_access = crate::conditional_access::ConditionalAccessRoute {
         exec: exec.clone(),
-        worker: Some(
-            ScopedExecutor::from_dsn(&env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()), pool)
-                .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-                .with_audit_keys(
-                    env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                    env("AUDIT_HMAC_KEY").unwrap_or_default(),
-                ),
-        ),
+        worker: Some(worker_exec.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let retention_audit = crate::retention_audit::RetentionAuditRoute {
         exec: exec.clone(),
-        worker: compliance.worker.clone(),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let approval = crate::approvals::ApprovalsRoute {
         exec: exec.clone(),
-        worker_exec: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker_exec: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         secret: crate::approvals::link_secret_from_env(),
+        tx_factory: tx_factory.clone(),
     };
     let chat_store = Arc::new(crate::recovery_worker::S3Store::from_env()?);
     let channels = crate::chat_channels::ChannelRoute {
         unfurl: Some(Arc::new(crate::chat_unfurl::Unfurl::production(
-            exec.clone(),
+            tx_factory.clone(),
             chat_store.clone(),
         ))),
         federation_typing: federation
@@ -397,54 +417,34 @@ async fn build_with_keys<K: KeySource + 'static>(
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let chat_b = crate::chat_b::ChatBRoute {
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         store: Some(chat_store),
+        tx_factory: tx_factory.clone(),
     };
     let chat = crate::chat::ChatRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let guests = crate::guests::GuestsRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         delivery: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
         lifecycle,
+        tx_factory: tx_factory.clone(),
     };
     let calendar = crate::calendar::CalendarRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         queue: Some(
             WorkerDatabase::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref())
                 .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
@@ -462,17 +462,17 @@ async fn build_with_keys<K: KeySource + 'static>(
             Arc::new(crate::subscription_sync::SyncKick::new(sync))
                 as Arc<dyn crate::calendar::SubscriptionKick>
         }),
+        tx_factory: tx_factory.clone(),
     };
     // Go snapshots feature.caldav while mounting the listener. The process-local
     // timezone cache stays active in both processes until Go is deleted.
-    let cal_tx = crate::policy_composition::tx_factory_from_executors(&exec, None)
-        .ok_or_else(|| "CalDAV boot TxFactory unavailable".to_owned())?;
-    let caldav = if setjoin_calendar::caldav_enabled(&cal_tx)
+    let caldav = if setjoin_calendar::caldav_enabled(&tx_factory)
         .await
         .map_err(|_| "CalDAV boot feature unavailable".to_owned())?
     {
         let route = crate::caldav::CalDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
             .await
+            .with_tx_factory(tx_factory.clone())
             .with_basic_auth(dav_basic.clone());
         if let Some(hub) = listen_hub.clone() {
             route.start_timezone_hub(hub);
@@ -484,12 +484,13 @@ async fn build_with_keys<K: KeySource + 'static>(
         None
     };
     // Like Go, snapshot the bridge registration flag at process startup.
-    let carddav = if setjoin_calendar::flag(&cal_tx, "feature.carddav", true)
+    let carddav = if setjoin_calendar::flag(&tx_factory, "feature.carddav", true)
         .await
         .map_err(|_| "CardDAV boot feature unavailable".to_owned())?
     {
         Some(
             crate::carddav::CardDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
+                .with_tx_factory(tx_factory.clone())
                 .with_worker(compliance.worker.clone())
                 .with_basic_auth(dav_basic.clone()),
         )
@@ -500,36 +501,42 @@ async fn build_with_keys<K: KeySource + 'static>(
         exec: exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let admin_identity = crate::admin_identity::AdminIdentityRoute {
         exec: exec.clone(),
         worker: Some(compliance.worker.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let admin_access_reviews = crate::admin_access_reviews::AdminAccessReviewsRoute {
         exec: exec.clone(),
         worker: Some(compliance.worker.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let admin_scope_sets = crate::admin_scope_sets::AdminScopeSetsRoute {
         exec: exec.clone(),
         worker: Some(compliance.worker.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let admin_org_policies = crate::admin_org_policies::AdminOrgPoliciesRoute {
         exec: exec.clone(),
         worker: Some(compliance.worker.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let admin_sod = crate::admin_sod::AdminSodRoute {
         exec: exec.clone(),
         worker: Some(compliance.worker.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     // One ok-to-error tracker and one verdict cache/bucket for both `/health` and `/admin/health` (#295).
     let health_alerts = webhook
@@ -551,6 +558,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     });
     let mut platform =
         crate::platform::PlatformRoute::new(exec.clone(), keys.clone(), issuer.clone())
+            .with_tx_factory(tx_factory.clone())
             .with_worker(compliance.worker.clone())
             .with_configuration(configuration.clone())
             .with_overrides(setjoin_platform::features::Overrides::from_env(&|name| {
@@ -583,6 +591,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys.clone(),
         issuer.clone(),
     )
+    .with_tx_factory(tx_factory.clone())
     .with_worker(compliance.worker.clone());
     let platform_updates = if let Some(hub) = listen_hub.clone() {
         platform_updates
@@ -624,6 +633,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
         storage: platform_storage,
+        tx_factory: tx_factory.clone(),
     };
     let platform_webhooks = crate::platform_webhooks::PlatformWebhooksRoute {
         exec: exec.clone(),
@@ -631,34 +641,19 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
         codec: super::workers::webhook_codec(),
+        tx_factory: tx_factory.clone(),
     };
     let auth_admin =
-        crate::auth_admin::AuthAdminRoute::new(exec.clone(), keys.clone(), issuer.clone());
+        crate::auth_admin::AuthAdminRoute::new(exec.clone(), keys.clone(), issuer.clone())
+            .with_tx_factory(tx_factory.clone());
     let platform_terms =
         crate::platform_terms::PlatformTermsRoute::new(exec.clone(), keys.clone(), issuer.clone())
-            .with_worker(
-                ScopedExecutor::from_dsn(
-                    &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-                    pool,
-                )
-                .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-                .with_audit_keys(
-                    env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                    env("AUDIT_HMAC_KEY").unwrap_or_default(),
-                ),
-            )
+            .with_tx_factory(tx_factory.clone())
+            .with_worker(worker_exec.clone())
             .with_store(Arc::new(crate::recovery_worker::S3Store::from_env()?));
     let admin_identity_v2 = crate::admin_identity_v2::AdminIdentityV2Route {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         secrets: crate::admin_identity_v2::SourceSecrets::from_process_env().with_probe(Arc::new(
@@ -667,18 +662,11 @@ async fn build_with_keys<K: KeySource + 'static>(
                     .map_err(|e| format!("DB_WORKER_DSN: {e}"))?,
             ),
         )),
+        tx_factory: tx_factory.clone(),
     };
     let admin_identity_v2_upgrade = crate::admin_identity_v2_upgrade::AdminIdentityV2UpgradeRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         secrets: crate::admin_identity_v2::SourceSecrets::from_process_env(),
@@ -692,18 +680,11 @@ async fn build_with_keys<K: KeySource + 'static>(
             authserver: auth_authority.is_some()
                 || std::env::var("AUTHSERVER_URL").map_or(true, |v| !v.is_empty()),
         },
+        tx_factory: tx_factory.clone(),
     };
     let admin_users_lifecycle = crate::admin_users_lifecycle::AdminUsersLifecycleRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         authserver_url: env("SCIM_AUTHSERVER_URL")
@@ -711,47 +692,26 @@ async fn build_with_keys<K: KeySource + 'static>(
         internal_key: env("INTERNAL_API_KEY").unwrap_or_default(),
         authority: auth_authority.clone(),
         dispatcher: webhook.ok_or("DB_DSN is required for the webhook dispatcher")?,
+        tx_factory: tx_factory.clone(),
     };
     let mailboxes = crate::mailboxes::MailboxesRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let mailbox_io = crate::mailbox_io::MailboxIoRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         store: Arc::new(crate::recovery_worker::S3Store::from_env()?),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let exchange = crate::exchange::ExchangeRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         artifacts: crate::exchange::Artifacts {
@@ -762,6 +722,7 @@ async fn build_with_keys<K: KeySource + 'static>(
                 &env("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
             ),
         },
+        tx_factory: tx_factory.clone(),
     };
     let migration = crate::migration::MigrationRoute {
         exec: exec.clone(),
@@ -771,12 +732,14 @@ async fn build_with_keys<K: KeySource + 'static>(
         encryption_key: env("DB_ENCRYPTION_KEY").unwrap_or_default(),
         runner: migration_runner.clone(),
         public_host: env("HOSTNAME").unwrap_or_default(),
+        tx_factory: tx_factory.clone(),
     };
     let devices = crate::devices::DevicesRoute {
         exec: exec.clone(),
         worker: compliance.worker.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let identity_self_service = crate::identity_self_service::IdentitySelfServiceRoute {
         exec: exec.clone(),
@@ -786,46 +749,31 @@ async fn build_with_keys<K: KeySource + 'static>(
         webhook_codec: super::workers::webhook_codec(),
         migration_runner,
         webhook_resolver: std::sync::Arc::new(crate::identity_self_service::SystemResolver),
+        tx_factory: tx_factory.clone(),
     };
     let user_settings =
         crate::user_settings::UserSettingsRoute::new(exec.clone(), keys.clone(), issuer.clone())
+            .with_tx_factory(tx_factory.clone())
             .with_worker(compliance.worker.clone());
     let offline = crate::offline::OfflineRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?,
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let dirsync = crate::directory_sync::DirectorySyncRoute {
         exec: exec.clone(),
-        worker: Some(
-            ScopedExecutor::from_dsn(&env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()), pool)
-                .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-                .with_audit_keys(
-                    env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                    env("AUDIT_HMAC_KEY").unwrap_or_default(),
-                ),
-        ),
+        worker: Some(worker_exec.clone()),
         keys: keys.clone(),
         issuer: issuer.clone(),
         ldap,
         ad,
+        tx_factory: tx_factory.clone(),
     };
     let scim = crate::scim::ScimRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         authserver_url: env("SCIM_AUTHSERVER_URL")
@@ -839,6 +787,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer.clone(),
         crate::drive_native::drive_native_secret_from_env().as_deref(),
     )
+    .with_tx_factory(tx_factory.clone())
     .with_basic_auth(dav_basic)
     .with_chain(chain);
     if let Some(authority) = auth_authority.clone() {
@@ -846,18 +795,11 @@ async fn build_with_keys<K: KeySource + 'static>(
     }
     let drive = crate::drive::DriveRoute {
         exec: exec.clone(),
-        worker: ScopedExecutor::from_dsn(
-            &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-            pool,
-        )
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(
-            env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            env("AUDIT_HMAC_KEY").unwrap_or_default(),
-        ),
+        worker: worker_exec.clone(),
         store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
         keys: keys.clone(),
         issuer: issuer.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let drive_core = crate::drive::core::CoreRoute {
         exec: exec.clone(),
@@ -865,6 +807,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
         store: office.store.clone(),
+        tx_factory: tx_factory.clone(),
     };
     let meet = crate::meet::MeetRoute::new(
         exec.clone(),
@@ -872,14 +815,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer.clone(),
         crate::meet_livekit::LiveKit::from_env(),
     )
-    .with_worker(
-        ScopedExecutor::from_dsn(&env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()), pool)
-            .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-            .with_audit_keys(
-                env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                env("AUDIT_HMAC_KEY").unwrap_or_default(),
-            ),
-    );
+    .with_tx_factory(tx_factory.clone())
+    .with_worker(worker_exec.clone());
     // Register /rtc when LiveKit is configured, deriving its signal upstream from LIVEKIT_URL
     // with fallback to SFU_SIGNAL (127.0.0.1:7880) (#215).
     let rtc = crate::rtc::RtcRoute::new(
@@ -897,17 +834,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let commands = Arc::new(JmapCommands {
         worker: Some(compliance.worker.clone()),
         services: Some(Arc::new({
-            let svcs = crate::jmap::JmapServices::from_env(
-                ScopedExecutor::from_dsn(
-                    &env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone()),
-                    pool,
-                )
-                .map_err(|e| e.0)?
-                .with_audit_keys(
-                    env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                    env("AUDIT_HMAC_KEY").unwrap_or_default(),
-                ),
-            );
+            let svcs = crate::jmap::JmapServices::from_env(worker_exec.clone());
             match search_facade {
                 Some(facade) => svcs.with_search_facade(facade),
                 None => svcs,
@@ -917,6 +844,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         keys: keys.clone(),
         issuer: issuer.clone(),
         denylist: denylist.clone(),
+        tx_factory: tx_factory.clone(),
     });
     let mut push = crate::jmap::push::WebSocketRoute::new(
         commands.clone(),
@@ -999,11 +927,13 @@ async fn build_with_keys<K: KeySource + 'static>(
     if let Some(caldav) = caldav {
         table = table.with(caldav);
     }
-    let mut catchall = crate::catchall::CatchallRoute::new().with_terminal_auth(
-        assist_exec.clone(),
-        assist_keys.clone(),
-        assist_issuer.clone(),
-    );
+    let mut catchall = crate::catchall::CatchallRoute::new()
+        .with_terminal_auth(
+            assist_exec.clone(),
+            assist_keys.clone(),
+            assist_issuer.clone(),
+        )
+        .with_tx_factory(tx_factory.clone());
     catchall.meet_configured = crate::meet_livekit::LiveKit::from_env().configured();
     catchall.website = website;
     table = table.with(rtc.with_fallback(Arc::new(catchall.clone())));
@@ -1025,12 +955,14 @@ async fn build_with_keys<K: KeySource + 'static>(
                 issuer: assist_issuer.clone(),
                 health: health_gate,
                 config: surface_config,
+                tx_factory: tx_factory.clone(),
             },
         })
         .with(crate::assist::AssistRoute {
             exec: assist_exec,
             keys: assist_keys,
             issuer: assist_issuer,
+            tx_factory,
         });
     if let Some(config) = family {
         table = table.with(crate::f16::F16Route::new(config));

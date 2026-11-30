@@ -546,7 +546,7 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
         .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
         .map_err(|e| e.0)?;
         let adapter = Probe {
-            inner: ContactsRoute { exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

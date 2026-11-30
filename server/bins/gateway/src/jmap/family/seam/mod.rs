@@ -185,6 +185,7 @@ impl ContinuitySigner {
 /// Everything a handler may use; built only from the verified request.
 pub(crate) struct Cx<'a> {
     exec: &'a ScopedExecutor,
+    tx_factory: Option<&'a setjoin_authz::principals::TxFactory>,
     services: Option<&'a crate::jmap::JmapServices>,
     primary: &'a MailboxAuthContext,
     user: i64,
@@ -209,6 +210,7 @@ impl<'a> Cx<'a> {
     ) -> Self {
         Self {
             exec,
+            tx_factory: None,
             services,
             primary,
             user,
@@ -218,6 +220,25 @@ impl<'a> Cx<'a> {
             email: "",
             egress: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub(in crate::jmap) fn with_tx_factory(
+        mut self,
+        tx_factory: &'a setjoin_authz::principals::TxFactory,
+    ) -> Self {
+        self.tx_factory = Some(tx_factory);
+        self
+    }
+
+    pub(super) fn app_pool(&self) -> Result<setjoin_pg::AppPool, setjoin_pg::StatementFailure> {
+        self.tx_factory
+            .map(|tf| tf.app_pool().clone())
+            .or_else(|| self.exec.try_app_pool())
+            .ok_or_else(|| setjoin_pg::StatementFailure {
+                sqlstate: None,
+                hint: None,
+                message: "AppPool unavailable".into(),
+            })
     }
 
     /// Attach the verified token email. jmap/mod.rs is the only caller; family
@@ -252,7 +273,10 @@ impl<'a> Cx<'a> {
 
     /// Go `toggles.IsEnabled`; `None` when the registry state is unreadable.
     pub(crate) async fn toggle(&self, key: &str) -> Option<bool> {
-        crate::jmap::gates::toggle_state(self.exec, key).await
+        let Ok(pool) = self.app_pool() else {
+            return None;
+        };
+        crate::jmap::gates::toggle_state(&pool, key).await
     }
 
     pub(in crate::jmap::family) async fn app_allowed(&self) -> bool {

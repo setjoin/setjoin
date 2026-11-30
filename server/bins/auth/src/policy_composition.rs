@@ -132,10 +132,11 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         };
 
         let tx_factory = TxFactory::with_admin_pool(app_pool.clone(), admin_pool, groups.clone());
-        let policy_gate = Arc::new(
-            PolicyGate::new(legacy_executor.clone(), keys, config.issuer)
-                .with_tx_factory(tx_factory.clone()),
-        );
+        let policy_gate = Arc::new(PolicyGate::from_tx_factory(
+            tx_factory.clone(),
+            keys,
+            config.issuer,
+        ));
 
         Ok(Self {
             app_pool,
@@ -189,18 +190,11 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
 /// Run a 1-RTT `BEGIN READ ONLY` user-scoped query on `AppPool` (`setjoin_app`,
 /// `NOBYPASSRLS`) via a minted [`setjoin_pg::VerifiedUser`].
 pub(crate) async fn user_read(
-    exec: &ScopedExecutor,
+    app_pool: &AppPool,
     actor: setjoin_contracts::ids::ActorId,
     sql: &'static str,
     params: &[setjoin_pg::Param<'_>],
 ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-    let app_pool = exec
-        .try_app_pool()
-        .ok_or_else(|| setjoin_pg::StatementFailure {
-            sqlstate: None,
-            message: "AppPool unavailable".into(),
-            hint: None,
-        })?;
     let principal = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
     app_pool
         .run_user_read_pipelined(&principal, sql, params)
