@@ -467,7 +467,9 @@ pub(crate) async fn handle(
     }
     match setjoin_identity::self_service::migration_status(factory, principal).await {
         Ok(Some(value)) => crate::jmap::reply::response(value, c.identity.proto, id),
-        Ok(None) => crate::jmap::reply::response("{\"status\":\"none\"}\n".into(), c.identity.proto, id),
+        Ok(None) => {
+            crate::jmap::reply::response("{\"status\":\"none\"}\n".into(), c.identity.proto, id)
+        }
         Err(_) => crate::mailboxes::bare(500, "database error", c, &id),
     }
 }

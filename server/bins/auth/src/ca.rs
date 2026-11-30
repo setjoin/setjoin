@@ -36,7 +36,7 @@ impl AuthServer {
     pub(super) fn policy_engine(&self) -> &setjoin_authz::policy::eval::Engine {
         self.gate
             .as_ref()
-            .map_or(&self.ca_engine, |gate| gate.engine())
+            .map_or(self.ca_engine.as_ref(), |gate| gate.engine())
     }
 
     pub fn start_ca_listener(self: &Arc<Self>) -> Option<CaListener> {
@@ -302,7 +302,7 @@ impl AuthServer {
         if policy_id == 0 {
             return (None, "always".to_owned());
         }
-        let Ok(rows) = crate::policy_composition::pre_auth_read(
+        let Ok(rows) = setjoin_authz::policy_runtime::pre_auth_read(
             self.pre_auth_pool.as_ref(),
             "SELECT policy_session_view($1)::text",
             &[(&policy_id, setjoin_pg::Type::INT8)],

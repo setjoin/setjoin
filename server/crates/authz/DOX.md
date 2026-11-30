@@ -496,3 +496,21 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
   delays, and enforces full `revalidate_push_session` (`expires_at`, `SessionDenylist`, durable
   revocations, `DeviceCache`, guest status/toggle, `check_mailbox_lifecycle`, and
   `check_app_entitlement` for all users).
+
+## Deepening A2.2: Live `PolicyGate` Cutover (#679)
+
+- **`policy_runtime::PolicyRuntime` (`crates/authz/src/policy_runtime.rs`)** adds `build_with_pools`
+  (sharing `AppPool`, `AdminWorkerPool`, and `ListenHub` in `setjoin-gateway`), `subscribe_group_resolver_to_hub`
+  (attaching `setjoin-auth`'s `GroupResolver` to `setjoind`'s single shared `ListenHub`), and shared
+  `pre_auth_read`.
+- **`policy_gate::PolicyGate` (`crates/authz/src/policy_gate.rs`)** supports:
+  - `check_optional_guest_belt` (member-zero-extra-flag-read guest belt for Step 5 outer HTTP/WS/SSE),
+  - `admit_with_denied_user` (exposing `UserPrincipal` on `EntitlementDenied` for DAV `blocked_audit`),
+  - `ProtocolSurface::WebSocket` allowing active guests only with a primary mailbox (`NoPrimaryMailbox`
+    for mailbox-less guests; `Sse` keeps bypassing primary mailbox for active guests) and deferring
+    `DeviceRevoked` enforcement from WS `101` handshake to `revalidate_push_frame` (`CloseCode::Policy`),
+  - `ProtocolSurface::DriveNativeToken` accepting drive-scoped source JWTs without `iat`,
+  - `revalidate_push_frame` (per-frame/`ScopeAttach` check omitting expiry so `[240s, 360s]` periodic
+    expiry teardown matches `lifetime-expiry`), and `check_push_app_entitlement` (using
+    `check_user_app_entitlement` for guests and user-RLS `user_app_entitlements` with default allow
+    for members).

@@ -233,6 +233,19 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             app_pool = app_pool.with_effect_concurrency(limit);
         }
 
+        Self::build_with_pools(config, app_pool, admin_pool, keys, existing_hub, stop).await
+    }
+
+    /// Build [`PolicyRuntime`] reusing caller-supplied `AppPool` and `AdminWorkerPool`
+    /// instances instead of opening duplicate connection pools.
+    pub async fn build_with_pools(
+        config: PolicyRuntimeConfig,
+        app_pool: AppPool,
+        admin_pool: AdminWorkerPool,
+        keys: Arc<K>,
+        existing_hub: Option<ListenHub>,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Self, String> {
         let groups = Arc::new(GroupResolver::new(app_pool.clone()));
         let listen_hub = match existing_hub {
             Some(hub) => Some(hub),
@@ -435,6 +448,21 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
         &self.policy_gate
     }
 
+    /// Subscribe this runtime's [`GroupResolver`] to an externally owned [`ListenHub`]
+    /// (for callers like `setjoin-auth` whose HTTP server attaches the shared hub
+    /// after [`AuthServer::load_shared`]).
+    pub async fn subscribe_group_resolver_to_hub(
+        &self,
+        hub: &ListenHub,
+        stop: watch::Receiver<bool>,
+    ) -> Result<JoinHandle<()>, String> {
+        self.groups
+            .clone()
+            .subscribe_listen_hub(hub, stop)
+            .await
+            .map_err(|e| format!("subscribe GroupResolver to ListenHub: {e}"))
+    }
+
     pub fn listen_hub(&self) -> Option<&ListenHub> {
         self.listen_hub.as_ref()
     }
@@ -446,6 +474,21 @@ impl<K: KeySource + 'static> PolicyRuntime<K> {
             let _ = handle.await;
         }
     }
+}
+
+/// Run a 1-RTT `BEGIN READ ONLY` pre-authentication / org-policy query via
+/// `AdminWorkerPool::run_pre_auth_read_pipelined` (`DB_WORKER_DSN` / `setjoin_worker`).
+pub async fn pre_auth_read(
+    pool: Option<&AdminWorkerPool>,
+    sql: &'static str,
+    params: &[setjoin_pg::Param<'_>],
+) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
+    let admin_pool = pool.ok_or_else(|| setjoin_pg::StatementFailure {
+        sqlstate: None,
+        message: "AdminWorkerPool unavailable".into(),
+        hint: None,
+    })?;
+    admin_pool.run_pre_auth_read_pipelined(sql, params).await
 }
 
 async fn stopped(mut stop: watch::Receiver<bool>) {

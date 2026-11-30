@@ -7,6 +7,7 @@ use serde_json::{Map, Value};
 use sm2::dsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
 use sm3::{Digest, Sm3};
 
+#[derive(Clone)]
 pub struct LegacyKeys {
     hmac_by_kid: Vec<(String, hmac::Key)>,
     sm2: Option<VerifyingKey>,

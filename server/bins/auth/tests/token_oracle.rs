@@ -1707,8 +1707,12 @@ async fn gateway_front_door(
         setjoin_authz::legacy_jwt::LegacyKeys::new(secret.as_bytes(), &["authserver-hmac-1"], None)
             .unwrap(),
     );
-    let table =
-        RouteTable::proxy_all().with_admission(exec, Arc::new(keys), "mailserver".into(), None);
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::new(exec, Arc::new(keys), "mailserver")
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    let table = RouteTable::proxy_all()
+        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: go_upstream.map(|addr| format!("http://{addr}").parse().unwrap()),

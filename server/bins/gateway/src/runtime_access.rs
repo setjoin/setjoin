@@ -518,7 +518,7 @@ async fn policies(
         tokio::select! {_=stopped(stop.clone())=>return,_=tokio::time::sleep(Duration::from_secs(1))=>{}}
     }
 }
-fn protected(r: &Request<Body>) -> bool {
+pub(crate) fn protected(r: &Request<Body>) -> bool {
     let path = r
         .uri()
         .path()
@@ -596,7 +596,7 @@ const DEVICE_PROOF_HEADERS: [&str; 5] = [
     "x-device-body-sha256",
 ];
 
-fn has_all_device_proof_headers(headers: &hyper::HeaderMap) -> bool {
+pub(crate) fn has_all_device_proof_headers(headers: &hyper::HeaderMap) -> bool {
     DEVICE_PROOF_HEADERS
         .iter()
         .all(|h| headers.contains_key(*h))
@@ -628,7 +628,7 @@ impl hyper::body::Body for ChainedBody {
     }
 }
 
-async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
+pub(crate) async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
     if let Some(len) = r
         .headers()
         .get(hyper::header::CONTENT_LENGTH)

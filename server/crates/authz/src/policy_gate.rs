@@ -144,13 +144,12 @@ impl ProtocolSurface {
     /// Whether active guests may ever be admitted on this surface.
     pub const fn allows_guest(self) -> bool {
         match self {
-            Self::Http | Self::Sse => true,
+            Self::Http | Self::WebSocket | Self::Sse => true,
             Self::Jmap
             | Self::CalDav
             | Self::CardDav
             | Self::DriveNativeToken
             | Self::AttachmentTransfer
-            | Self::WebSocket
             | Self::Imap
             | Self::SmtpSubmission
             | Self::Ldap => false,
@@ -185,7 +184,8 @@ impl ProtocolSurface {
     }
 
     /// Whether a primary mailbox (with `mailbox_lifecycle_access_allowed`) is required for members.
-    /// Guests bypass this check on guest-capable surfaces (`Http`, `Sse`).
+    /// Guests bypass this check on `Http` and `Sse`, whereas `WebSocket` requires a primary
+    /// mailbox for both members and guests.
     pub const fn requires_primary_mailbox(self) -> bool {
         match self {
             Self::Jmap
@@ -525,6 +525,11 @@ pub struct GateAdmission {
     entitlements: BTreeSet<String>,
     audit_meta: AuditMeta,
     generation: Generation,
+    domain_scope: Option<i64>,
+    signed_admin: bool,
+    permissions: Vec<String>,
+    acr: String,
+    amr: Vec<String>,
 }
 
 impl GateAdmission {
@@ -646,6 +651,70 @@ impl GateAdmission {
                 self.audit_meta.clone(),
             )
             .await
+    }
+
+    /// Project an already-admitted [`GateAdmission`] into a downstream [`crate::Authorized`]
+    /// without re-running revocation, CAE, denylist, or feature-toggle checks.
+    pub async fn to_authorized(
+        &self,
+        pool: &AppPool,
+        resolve_roles: bool,
+    ) -> Result<crate::Authorized, GateDenial> {
+        let state = if self.is_guest {
+            crate::gates::SessionState::default()
+        } else {
+            crate::gates::load_session_state(pool, self.actor, self.primary_mailbox)
+                .await
+                .ok_or_else(|| GateDenial::Unavailable("failed to load session state".into()))?
+        };
+        let roles = if !self.is_guest && resolve_roles && self.signed_admin {
+            crate::gates::roles(pool, self.user_id())
+                .await
+                .ok_or_else(|| GateDenial::Unavailable("failed to load admin roles".into()))?
+        } else {
+            Vec::new()
+        };
+        let mailbox_id = if self.is_guest {
+            0
+        } else {
+            self.primary_mailbox.map_or(0, MailboxId::get)
+        };
+        Ok(crate::Authorized::from_gate(
+            crate::AuthContext {
+                guest: self.is_guest,
+                user_id: self.user_id(),
+                email: self.email.clone(),
+                mailbox_id,
+                domain_scope: self.domain_scope,
+                admin: self.signed_admin,
+                permissions: self.permissions.clone(),
+                auth_time: self.audit_meta.auth_time,
+                roles,
+                actor_id: self.impersonator.map(ActorId::get),
+                mailbox_blocked: self.mailbox_blocked,
+            },
+            state,
+            self.issued_at,
+            self.token_id.clone(),
+            self.token_family.clone(),
+            self.acr.clone(),
+            self.amr.clone(),
+            self.device_id.clone(),
+        ))
+    }
+
+    /// Project an already-admitted [`GateAdmission`] into a [`crate::push::PushIdentity`].
+    pub fn to_push_identity(&self) -> crate::push::PushIdentity {
+        crate::push::PushIdentity::from_gate(
+            self.user_id(),
+            &self.email,
+            self.is_guest,
+            self.issued_at,
+            self.expires_at,
+            &self.token_id,
+            &self.token_family,
+            self.impersonator.map(ActorId::get),
+        )
     }
 }
 
@@ -844,15 +913,147 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         &self.engine
     }
 
+    pub fn has_threat(&self) -> bool {
+        self.threat.is_some()
+    }
+
+    pub fn has_kerberos(&self) -> bool {
+        self.kerberos.is_some()
+    }
+
     pub fn password_cache(&self) -> &Arc<PasswordCache> {
         &self.passwords
     }
 
+    /// Return whether at least one of the 5 runtime security gate feature toggles
+    /// is enabled while the feature-toggle registry is ready.
+    pub async fn any_runtime_gate_flag_on(&self) -> Result<bool, GateDenial> {
+        let flags = self.read_runtime_flags().await?;
+        Ok(flags.registry_ready
+            && (flags.cae_runtime
+                || flags.conditional_access
+                || flags.device_trust_enforcement
+                || flags.device_lockdown
+                || flags.token_binding))
+    }
+
+    /// Lightweight outer guest belt before route rate budgets (`Step 5`):
+    /// validates any presented JWT access token (`Authorization: Bearer` or
+    /// `access_token` cookie), ignoring absent/invalid/expired tokens, and enforces
+    /// `feature.guest_accounts`, live guest status, and [`GuestAllowlist`].
+    pub async fn check_optional_guest_belt(
+        &self,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        surface: ProtocolSurface,
+    ) -> Result<(), GateDenial> {
+        let Some(raw) = token::presented(headers) else {
+            return Ok(());
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?
+            .as_secs_f64();
+        let req = GateRequest {
+            surface,
+            credential: GateCredential::Jwt {
+                token: &raw,
+                from_cookie: false,
+            },
+            client_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            user_agent: "",
+            method,
+            path,
+            scheme: "https",
+            allowed_origin_host: "",
+            production: false,
+            headers: Some(headers),
+            body: &[],
+            tls_active: true,
+            require_tls: false,
+            drive_path: false,
+            required_app: None,
+            now_secs: Some(now),
+        };
+        let verified = match self.verify_jwt_claims(&req, &raw, false, now).await {
+            Ok(v) => v,
+            Err(GateDenial::InvalidCredential | GateDenial::DeviceBoundRefused) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        let rows = tokio::time::timeout(
+            crate::precheck_timeout(),
+            self.pool.run_public_read_pipelined(
+                "SELECT status, expires_at IS NOT NULL AND expires_at < now() \
+                   FROM guest_account_status($1)",
+                &[(&verified.user_id, Type::INT8)],
+            ),
+        )
+        .await
+        .map_err(|_| GateDenial::Unavailable("guest status timed out".into()))?
+        .map_err(|e| GateDenial::Unavailable(e.message))?;
+
+        let is_live_guest = match rows.first() {
+            Some(row) => {
+                let status: String = row.get(0);
+                let expired: bool = row.get(1);
+                if status != "active" || expired {
+                    return Err(GateDenial::GuestInactive);
+                }
+                true
+            }
+            None if verified.claimed_guest => {
+                if !surface.allows_guest() {
+                    return Err(GateDenial::GuestRefused);
+                }
+                return Err(GateDenial::GuestInactive);
+            }
+            None => false,
+        };
+        if !is_live_guest {
+            return Ok(());
+        }
+        if !surface.allows_guest() {
+            return Err(GateDenial::GuestRefused);
+        }
+        let flags = self.read_runtime_flags().await?;
+        if !flags.registry_ready || !flags.guest_accounts {
+            return Err(GateDenial::GuestNotFound);
+        }
+        let path_only = path.split('?').next().unwrap_or(path);
+        let allowed = self
+            .guest_allowlist
+            .as_ref()
+            .is_some_and(|a| a.allows(method, path_only));
+        if !allowed {
+            return Err(GateDenial::GuestNotFound);
+        }
+        Ok(())
+    }
+
     /// Execute the full 9-stage zero-DB-first admission pipeline.
     pub async fn admit(&self, req: &GateRequest<'_>) -> Result<GateAdmission, GateDenial> {
+        self.admit_inner(req, None).await.map_err(|(e, _)| e)
+    }
+
+    /// Execute the full 9-stage admission pipeline, also returning a [`UserPrincipal`]
+    /// when `GateDenial::EntitlementDenied` occurs on DAV surfaces needing `blocked_audit`.
+    pub async fn admit_with_denied_user(
+        &self,
+        req: &GateRequest<'_>,
+        fallback_tx: Option<&TxFactory>,
+    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
+        self.admit_inner(req, fallback_tx).await
+    }
+
+    async fn admit_inner(
+        &self,
+        req: &GateRequest<'_>,
+        denied_tx: Option<&TxFactory>,
+    ) -> Result<GateAdmission, (GateDenial, Option<UserPrincipal>)> {
         // ── Stage 0: Zero-DB cheap rejection ─────────────────────────────────
         if req.require_tls && !req.tls_active {
-            return Err(GateDenial::TlsRequired);
+            return Err((GateDenial::TlsRequired, None));
         }
 
         // Atomic auth_chain checks before any DB or ThreatGate I/O.
@@ -865,38 +1066,42 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                         | ProtocolSurface::DriveNativeToken
                 ) && !self.chain.as_ref().is_none_or(|c| c.basic_allowed())
                 {
-                    return Err(GateDenial::AuthMethodDisabled("basic"));
+                    return Err((GateDenial::AuthMethodDisabled("basic"), None));
                 }
             }
             GateCredential::Negotiate { headers } => {
                 if !req.surface.allows_negotiate() {
-                    return Err(GateDenial::InvalidCredential);
+                    return Err((GateDenial::InvalidCredential, None));
                 }
                 let has_negotiate = headers
                     .get(hyper::header::AUTHORIZATION)
                     .is_some_and(|v| v.as_bytes().starts_with(b"Negotiate "));
                 if !has_negotiate {
-                    return Err(GateDenial::MalformedSyntax("missing Negotiate header"));
+                    return Err((
+                        GateDenial::MalformedSyntax("missing Negotiate header"),
+                        None,
+                    ));
                 }
                 if !self.chain.as_ref().is_some_and(|c| c.kerberos_allowed()) {
-                    return Err(GateDenial::AuthMethodDisabled("kerberos"));
+                    return Err((GateDenial::AuthMethodDisabled("kerberos"), None));
                 }
                 if self.kerberos.is_none() {
-                    return Err(GateDenial::AuthMethodDisabled("kerberos"));
+                    return Err((GateDenial::AuthMethodDisabled("kerberos"), None));
                 }
             }
             GateCredential::Jwt { .. } | GateCredential::AttachmentToken(_) => {}
         }
 
         // CSRF / Origin check BEFORE EdgeLimiter and DB (#491 CSRF-before-over-budget).
-        self.check_stage0_csrf_and_origin(req)?;
+        self.check_stage0_csrf_and_origin(req)
+            .map_err(|e| (e, None))?;
 
         // In-memory EdgeLimiter (Stage 0).
         if req.surface.enforces_edge_limit() {
             if let Some(limiter) = &self.edge_limiter {
                 let ip = req.client_ip.to_string();
                 if !limiter.allow(&ip, req.surface) {
-                    return Err(GateDenial::EdgeRateLimited);
+                    return Err((GateDenial::EdgeRateLimited, None));
                 }
             }
         }
@@ -905,20 +1110,24 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             Some(ts) => ts,
             None => SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|e| GateDenial::Unavailable(e.to_string()))?
+                .map_err(|e| (GateDenial::Unavailable(e.to_string()), None))?
                 .as_secs_f64(),
         };
 
         // ── Stage 1 + Stage 2: Crypto / Claim Verification + ThreatGate / Proof ──
-        let verified = self.verify_credential(req, now).await?;
+        let verified = self
+            .verify_credential(req, now)
+            .await
+            .map_err(|e| (e, None))?;
 
         // ── Read runtime feature flags once ──────────────────────────────────
-        let flags = self.read_runtime_flags().await?;
+        let flags = self.read_runtime_flags().await.map_err(|e| (e, None))?;
 
         // ── Stage 3: Live Guest Belt ─────────────────────────────────────────
         let is_guest = self
             .check_guest_belt(req, verified.user_id, verified.claimed_guest, &flags)
-            .await?;
+            .await
+            .map_err(|e| (e, None))?;
 
         // ── Stage 4: Revocation & CAE ────────────────────────────────────────
         self.check_revocation_and_cae(
@@ -928,7 +1137,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             verified.issued_at,
             flags.cae_runtime,
         )
-        .await?;
+        .await
+        .map_err(|e| (e, None))?;
 
         // ── Stage 5: DPoP & `sif` (JWT + attachment proof surfaces) ──────────
         if matches!(
@@ -936,62 +1146,134 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             AuthKind::JwtBearer | AuthKind::AttachmentToken
         ) && flags.cae_runtime
         {
-            self.check_dpop_and_sif(req, &verified.claims, verified.raw_bearer, now, &flags)?;
+            self.check_dpop_and_sif(req, &verified.claims, verified.raw_bearer, now, &flags)
+                .map_err(|e| (e, None))?;
         }
 
         // ── Stage 6: Device Trust & Lockdown ─────────────────────────────────
         let device_binding = self
             .check_device_trust_and_lockdown(req, &verified, &flags)
-            .await?;
+            .await
+            .map_err(|e| (e, None))?;
 
         // ── Stage 7: Conditional Access (shared GroupResolver + live JIT) ────
         let limited_web = if flags.conditional_access && !is_guest {
             self.check_conditional_access(req, &verified, device_binding, now)
-                .await?
+                .await
+                .map_err(|e| (e, None))?
         } else {
             false
         };
 
         // ── Stage 8: App Entitlements & Mailbox Lifecycle ────────────────────
         let mut entitlements = BTreeSet::new();
-        let app_to_check = req
-            .required_app
-            .or_else(|| req.surface.default_app_entitlement());
+        let app_to_check = req.required_app.or_else(|| {
+            if is_guest && req.surface == ProtocolSurface::WebSocket {
+                None
+            } else {
+                req.surface.default_app_entitlement()
+            }
+        });
         if let Some(app) = app_to_check {
-            let allowed = check_app_entitlement(&self.pool, verified.user_id, app).await?;
+            let allowed = check_app_entitlement(&self.pool, verified.user_id, app)
+                .await
+                .map_err(|e| (e, None))?;
             if !allowed {
-                return Err(GateDenial::EntitlementDenied(app.to_owned()));
+                let actor = ActorId::new(verified.user_id).ok();
+                let audit_factory = self.tx_factory.as_ref().or(denied_tx);
+                let denied_user = match (actor, audit_factory) {
+                    (Some(actor), Some(factory)) => {
+                        let mut meta =
+                            AuditMeta::new(verified.email.clone(), req.client_ip.to_string());
+                        meta.user_agent = req.user_agent.to_owned();
+                        meta.auth_method = verified.auth_kind.as_ca_method().to_owned();
+                        meta.auth_time = verified.auth_time;
+                        factory
+                            .mint_user_principal(
+                                actor,
+                                is_guest,
+                                Generation(1),
+                                verified.impersonator,
+                                BTreeSet::new(),
+                                meta,
+                            )
+                            .await
+                            .ok()
+                    }
+                    _ => None,
+                };
+                return Err((GateDenial::EntitlementDenied(app.to_owned()), denied_user));
             }
             entitlements.insert(app.to_owned());
         }
 
-        let (primary_mailbox, mailbox_blocked) = if is_guest {
-            (None, false)
-        } else {
-            let mb = lookup_primary_mailbox_lifecycle(&self.pool, verified.user_id).await?;
-            match mb {
-                Some((id, true)) => (MailboxId::new(id).ok(), false),
-                Some((id, false)) => {
-                    if req.surface.requires_primary_mailbox() {
-                        return Err(GateDenial::MailboxBlocked);
+        let (primary_mailbox, mailbox_blocked) =
+            if is_guest && req.surface != ProtocolSurface::WebSocket {
+                (None, false)
+            } else {
+                let mb = lookup_primary_mailbox_lifecycle(&self.pool, verified.user_id)
+                    .await
+                    .map_err(|e| (e, None))?;
+                match mb {
+                    Some((id, true)) => (MailboxId::new(id).ok(), false),
+                    Some((id, false)) => {
+                        if req.surface.requires_primary_mailbox() {
+                            return Err((GateDenial::MailboxBlocked, None));
+                        }
+                        (MailboxId::new(id).ok(), true)
                     }
-                    (MailboxId::new(id).ok(), true)
-                }
-                None => {
-                    if req.surface.requires_primary_mailbox() {
-                        return Err(GateDenial::NoPrimaryMailbox);
+                    None => {
+                        if req.surface.requires_primary_mailbox() {
+                            return Err((GateDenial::NoPrimaryMailbox, None));
+                        }
+                        (None, false)
                     }
-                    (None, false)
                 }
-            }
-        };
+            };
 
         // ── Stage 9: Construct sealed GateAdmission ──────────────────────────
-        let actor = ActorId::new(verified.user_id).map_err(|_| GateDenial::InvalidCredential)?;
+        let actor =
+            ActorId::new(verified.user_id).map_err(|_| (GateDenial::InvalidCredential, None))?;
         let mut audit_meta = AuditMeta::new(verified.email.clone(), req.client_ip.to_string());
         audit_meta.user_agent = req.user_agent.to_owned();
         audit_meta.auth_method = verified.auth_kind.as_ca_method().to_owned();
         audit_meta.auth_time = verified.auth_time;
+        let domain_scope = verified.claims.get("domain").and_then(Value::as_i64);
+        let signed_admin = verified
+            .claims
+            .get("admin")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let permissions = verified
+            .claims
+            .get("perms")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let acr = verified
+            .claims
+            .get("acr")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let amr = verified
+            .claims
+            .get("amr")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Ok(GateAdmission {
             surface: req.surface,
@@ -1011,24 +1293,50 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             entitlements,
             audit_meta,
             generation: Generation(1),
+            domain_scope,
+            signed_admin,
+            permissions,
+            acr,
+            amr,
         })
     }
 
     /// Revalidate a live long-lived WebSocket / SSE session (per-frame or periodic).
     ///
+    /// Periodic push connection revalidation (`300s ± 20%`).
+    ///
     /// Checks token expiration, in-memory + durable revocations, device revocation,
     /// live guest status + `feature.guest_accounts` (for guests), mailbox lifecycle
-    /// (for non-guests), and any subscribed app entitlements for ALL users.
+    /// (for non-guests and `WebSocket` guests), and subscribed push channel entitlements.
     pub async fn revalidate_push_session(
         &self,
         admission: &GateAdmission,
         subscribed_apps: &[&str],
         now_secs: i64,
     ) -> Result<(), GateDenial> {
-        if matches!(
-            admission.auth_kind,
-            AuthKind::JwtBearer | AuthKind::AttachmentToken
-        ) && admission.expires_at.is_none_or(|exp| now_secs >= exp)
+        self.revalidate_push_inner(admission, subscribed_apps, now_secs, true)
+            .await
+    }
+
+    /// Per-frame / `ScopeAttach` push revalidation (omits token expiry checks so
+    /// `[240s, 360s]` jittered periodic expiry teardown matches `lifetime-expiry`).
+    pub async fn revalidate_push_frame(&self, admission: &GateAdmission) -> Result<(), GateDenial> {
+        self.revalidate_push_inner(admission, &[], 0, false).await
+    }
+
+    async fn revalidate_push_inner(
+        &self,
+        admission: &GateAdmission,
+        subscribed_apps: &[&str],
+        now_secs: i64,
+        check_expiry: bool,
+    ) -> Result<(), GateDenial> {
+        if check_expiry
+            && matches!(
+                admission.auth_kind,
+                AuthKind::JwtBearer | AuthKind::AttachmentToken
+            )
+            && admission.expires_at.is_none_or(|exp| now_secs >= exp)
         {
             return Err(GateDenial::SessionRevoked);
         }
@@ -1073,6 +1381,16 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 }
                 None => return Err(GateDenial::GuestInactive),
             }
+            if admission.surface == ProtocolSurface::WebSocket {
+                if let Some(mb) = admission.primary_mailbox {
+                    let allowed = check_mailbox_lifecycle(&self.pool, mb.get()).await?;
+                    if !allowed {
+                        return Err(GateDenial::MailboxBlocked);
+                    }
+                } else {
+                    return Err(GateDenial::NoPrimaryMailbox);
+                }
+            }
         } else if let Some(mb) = admission.primary_mailbox {
             let allowed = check_mailbox_lifecycle(&self.pool, mb.get()).await?;
             if !allowed {
@@ -1082,7 +1400,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             return Err(GateDenial::NoPrimaryMailbox);
         }
         for app in subscribed_apps {
-            if !check_app_entitlement(&self.pool, admission.user_id(), app).await? {
+            if !check_push_app_entitlement(&self.pool, admission.user_id(), admission.is_guest, app)
+                .await?
+            {
                 return Err(GateDenial::EntitlementDenied((*app).to_owned()));
             }
         }
@@ -1248,10 +1568,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             Ok(None) => None,
             Err(_) => return Err(GateDenial::InvalidCredential),
         };
-        let issued_at = claims
-            .get("iat")
-            .and_then(Value::as_i64)
-            .ok_or(GateDenial::InvalidCredential)?;
+        let issued_at = match claims.get("iat").and_then(Value::as_i64) {
+            Some(iat) => iat,
+            None if req.surface == ProtocolSurface::DriveNativeToken => SENTINEL_NON_JWT_IAT,
+            None => return Err(GateDenial::InvalidCredential),
+        };
         let email = str_claim("email").to_owned();
         let jti = str_claim("jti").to_owned();
         let family = str_claim("fam").to_owned();
@@ -1368,16 +1689,18 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 };
                 if let Some(threat) = &self.threat {
                     threat.record_result(&meta, true, verified.user_id).await;
-                    meta.user_id = verified.user_id;
-                    meta.device_bound = false;
-                    let (post_action, reason) = threat.evaluate_post_auth(&mut meta).await;
-                    if post_action == GateThreatAction::Reject {
-                        return Err(GateDenial::PolicyBlocked {
-                            reason,
-                            remediation: String::new(),
-                            terms_id: 0,
-                            correlation_id: None,
-                        });
+                    if req.headers.is_none() {
+                        meta.user_id = verified.user_id;
+                        meta.device_bound = false;
+                        let (post_action, reason) = threat.evaluate_post_auth(&mut meta).await;
+                        if post_action == GateThreatAction::Reject {
+                            return Err(GateDenial::PolicyBlocked {
+                                reason,
+                                remediation: String::new(),
+                                terms_id: 0,
+                                correlation_id: None,
+                            });
+                        }
                     }
                 }
                 Ok(VerifiedStep {
@@ -1394,7 +1717,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     auth_time: None,
                     claims: Proof::basic(verified.user_id).claims().clone(),
                     raw_bearer: None,
-                    device_bound_possible: false,
+                    device_bound_possible: req.headers.is_some(),
                 })
             }
 
@@ -1569,7 +1892,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     auth_time: None,
                     claims: Proof::kerberos(user.user_id).claims().clone(),
                     raw_bearer: None,
-                    device_bound_possible: false,
+                    device_bound_possible: req.headers.is_some(),
                 })
             }
         }
@@ -1652,7 +1975,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 }
                 true
             }
-            None if claimed_guest => return Err(GateDenial::GuestInactive),
+            None if claimed_guest => {
+                if !req.surface.allows_guest() {
+                    return Err(GateDenial::GuestRefused);
+                }
+                return Err(GateDenial::GuestInactive);
+            }
             None => false,
         };
 
@@ -1834,7 +2162,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     detail: "Device is quarantined. Check compliance status in device settings.",
                 });
             }
-            if !verified.device_id.is_empty() {
+            if req.surface != ProtocolSurface::WebSocket && !verified.device_id.is_empty() {
                 if let Some(view) = &self.device_revocation {
                     if view
                         .is_device_revoked_when_enabled(&verified.device_id)
@@ -2294,6 +2622,41 @@ pub async fn check_app_entitlement(
         .unwrap_or(false))
 }
 
+/// Check push subscription/presence app entitlement for `WebSocket` and `Sse`.
+///
+/// Guests require `check_user_app_entitlement(user, app)`; members allow the
+/// push channel by default (matching `feature.chat` / `feature.meet` off-by-default
+/// fixtures and presence semantics) unless explicitly denied via `user_app_entitlements`.
+pub async fn check_push_app_entitlement(
+    pool: &AppPool,
+    user_id: i64,
+    is_guest: bool,
+    app: &str,
+) -> Result<bool, GateDenial> {
+    if is_guest {
+        return check_app_entitlement(pool, user_id, app).await;
+    }
+    let actor =
+        ActorId::new(user_id).map_err(|_| GateDenial::Unavailable("invalid user id".into()))?;
+    let principal = setjoin_pg::mint::user(actor, Generation(1));
+    let rows = tokio::time::timeout(
+        crate::precheck_timeout(),
+        pool.run_user_read_pipelined(
+            &principal,
+            "SELECT COALESCE((SELECT enabled FROM user_app_entitlements \
+                               WHERE user_id = $1 AND app = $2), TRUE)",
+            &[(&user_id, Type::INT8), (&app, Type::TEXT)],
+        ),
+    )
+    .await
+    .map_err(|_| GateDenial::Unavailable("push app entitlement timed out".into()))?
+    .map_err(|e| GateDenial::Unavailable(e.message))?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.try_get::<_, bool>(0).ok())
+        .unwrap_or(false))
+}
+
 /// Check `mailbox_lifecycle_access_allowed($1)` fail-closed.
 pub async fn check_mailbox_lifecycle(pool: &AppPool, mailbox_id: i64) -> Result<bool, GateDenial> {
     let rows = tokio::time::timeout(
@@ -2462,6 +2825,11 @@ pub(crate) fn mint_admission_for_claims(
         entitlements: BTreeSet::new(),
         audit_meta: AuditMeta::new(email, client_ip),
         generation: Generation(1),
+        domain_scope: None,
+        signed_admin: false,
+        permissions: Vec::new(),
+        acr: String::new(),
+        amr: Vec::new(),
     })
 }
 
@@ -2492,7 +2860,7 @@ fn is_attachment_transfer_path(method: &str, raw_path: &str) -> bool {
     stripped.starts_with("/mail-attachment/")
 }
 
-fn ws_origin_allowed(headers: &HeaderMap, production: bool, allowed_host: &str) -> bool {
+pub fn ws_origin_allowed(headers: &HeaderMap, production: bool, allowed_host: &str) -> bool {
     let host = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
@@ -2557,6 +2925,7 @@ mod tests {
             assert!(!surface.protocol_name().is_empty());
         }
         assert!(ProtocolSurface::Http.allows_guest());
+        assert!(ProtocolSurface::WebSocket.allows_guest());
         assert!(ProtocolSurface::Sse.allows_guest());
         for s in [
             ProtocolSurface::Jmap,
@@ -2564,7 +2933,6 @@ mod tests {
             ProtocolSurface::CardDav,
             ProtocolSurface::DriveNativeToken,
             ProtocolSurface::AttachmentTransfer,
-            ProtocolSurface::WebSocket,
             ProtocolSurface::Imap,
             ProtocolSurface::SmtpSubmission,
             ProtocolSurface::Ldap,

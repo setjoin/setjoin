@@ -727,10 +727,10 @@ mod basic_tests {
 
             let intercepts = threat.intercepts.lock().unwrap().clone();
             assert_eq!(intercepts.len(), 2);
-            assert!(intercepts.iter().all(|m| m.protocol == "http" && m.username == email));
+            assert!(intercepts.iter().all(|m| m.protocol == "caldav" && m.username == email));
             let records = threat.records.lock().unwrap().clone();
             assert_eq!(records.len(), 2);
-            assert!(records.iter().all(|(m, ok, uid)| m.protocol == "http" && *ok && *uid == a.user));
+            assert!(records.iter().all(|(m, ok, uid)| m.protocol == "caldav" && *ok && *uid == a.user));
             let metrics = String::from_utf8(
                 common::body_bytes(
                     common::send(addr, Request::get("/_gateway/metrics").body(common::full(""))?).await,

@@ -5,8 +5,16 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use setjoin_authz::push::{PushAuthError, PushIdentity};
-use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+use setjoin_authz::{
+    policy_gate::{
+        check_push_app_entitlement, ws_origin_allowed, BoxFuture as GateBoxFuture,
+        DeviceRevocationView, GateAdmission, GateCredential, GateDenial, GateRequest, PolicyGate,
+        ProtocolSurface,
+    },
+    push::PushIdentity,
+    token::{KeySource as AuthzKeySource, VerifyingKey},
+};
+use setjoin_contracts::ids::{ActorId, Generation};
 use setjoin_pg::{MailboxAuthContext, Type};
 use std::{
     sync::{
@@ -50,6 +58,87 @@ pub fn jittered_revalidate_interval() -> Duration {
     jitter_duration(REVALIDATE_BASE_INTERVAL, REVALIDATE_JITTER_PERCENT)
 }
 
+pub(super) trait PushPolicyGate: Send + Sync + 'static {
+    fn check_optional_guest_belt<'a>(
+        &'a self,
+        headers: &'a hyper::HeaderMap,
+        method: &'a str,
+        path: &'a str,
+        surface: ProtocolSurface,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>>;
+
+    fn admit<'a>(
+        &'a self,
+        req: &'a GateRequest<'a>,
+    ) -> GateBoxFuture<'a, Result<GateAdmission, GateDenial>>;
+
+    fn revalidate_push_session<'a>(
+        &'a self,
+        admission: &'a GateAdmission,
+        subscribed_apps: &'a [&'a str],
+        now_secs: i64,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>>;
+
+    fn revalidate_push_frame<'a>(
+        &'a self,
+        admission: &'a GateAdmission,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>>;
+}
+
+impl<G: AuthzKeySource + 'static> PushPolicyGate for PolicyGate<G> {
+    fn check_optional_guest_belt<'a>(
+        &'a self,
+        headers: &'a hyper::HeaderMap,
+        method: &'a str,
+        path: &'a str,
+        surface: ProtocolSurface,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>> {
+        Box::pin(PolicyGate::check_optional_guest_belt(
+            self, headers, method, path, surface,
+        ))
+    }
+
+    fn admit<'a>(
+        &'a self,
+        req: &'a GateRequest<'a>,
+    ) -> GateBoxFuture<'a, Result<GateAdmission, GateDenial>> {
+        Box::pin(PolicyGate::admit(self, req))
+    }
+
+    fn revalidate_push_session<'a>(
+        &'a self,
+        admission: &'a GateAdmission,
+        subscribed_apps: &'a [&'a str],
+        now_secs: i64,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>> {
+        Box::pin(PolicyGate::revalidate_push_session(
+            self,
+            admission,
+            subscribed_apps,
+            now_secs,
+        ))
+    }
+
+    fn revalidate_push_frame<'a>(
+        &'a self,
+        admission: &'a GateAdmission,
+    ) -> GateBoxFuture<'a, Result<(), GateDenial>> {
+        Box::pin(PolicyGate::revalidate_push_frame(self, admission))
+    }
+}
+
+struct SharedCommandsKeys<K: KeySource + 'static>(Arc<JmapCommands<K>>);
+
+impl<K: KeySource + 'static> AuthzKeySource for SharedCommandsKeys<K> {
+    fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
+        self.0.keys.legacy_keys()
+    }
+
+    async fn key(&self, kid: &str) -> Option<VerifyingKey> {
+        self.0.keys.key(kid).await
+    }
+}
+
 pub struct WebSocketRoute<K: KeySource + 'static> {
     pub commands: Arc<JmapCommands<K>>,
     pub hub: Arc<super::hub::PushHub>,
@@ -63,12 +152,76 @@ pub struct WebSocketRoute<K: KeySource + 'static> {
     pub worker: Option<setjoin_pg::WorkerPool>,
     pub max_clients: usize,
     pub(super) clients: Arc<AtomicUsize>,
-    devices: Arc<super::device_cache::DeviceCache>,
+    pub(super) devices: Arc<super::device_cache::DeviceCache>,
+    pub(super) policy_gate: Option<Arc<dyn PushPolicyGate>>,
 }
+
+struct JmapDeviceRevocationView {
+    devices: Arc<super::device_cache::DeviceCache>,
+    exec: setjoin_pg::AppPool,
+    worker: Option<setjoin_pg::WorkerPool>,
+}
+
+impl DeviceRevocationView for JmapDeviceRevocationView {
+    fn is_device_revoked<'a>(&'a self, device_id: &'a str) -> GateBoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.devices
+                .revoked(&self.exec, self.worker.as_ref(), device_id)
+                .await
+        })
+    }
+
+    fn is_device_revoked_when_enabled<'a>(&'a self, device_id: &'a str) -> GateBoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.devices
+                .revoked_enabled(self.worker.as_ref(), device_id)
+                .await
+        })
+    }
+}
+
+pub(super) fn build_fallback_policy_gate<K: KeySource + 'static>(
+    commands: &Arc<JmapCommands<K>>,
+    devices: &Arc<super::device_cache::DeviceCache>,
+    worker: Option<&setjoin_pg::WorkerPool>,
+) -> Arc<dyn PushPolicyGate> {
+    let mut gate = PolicyGate::from_tx_factory(
+        commands.tx_factory.clone(),
+        Arc::new(SharedCommandsKeys(commands.clone())),
+        commands.issuer.clone(),
+    )
+    .with_guest_allowlist(Arc::new(crate::http_gate::GatewayGuestAllowlist))
+    .with_device_revocation(Arc::new(JmapDeviceRevocationView {
+        devices: devices.clone(),
+        exec: commands.exec.clone(),
+        worker: worker.cloned(),
+    }));
+    if let Some(denylist) = &commands.denylist {
+        gate = gate.with_denylist(Arc::new(crate::http_gate::WorkersDenylistView(
+            denylist.clone(),
+        )));
+    }
+    Arc::new(gate)
+}
+
 impl<K: KeySource + 'static> WebSocketRoute<K> {
     pub fn with_device_cache(mut self, devices: Arc<super::device_cache::DeviceCache>) -> Self {
         self.devices = devices;
         self
+    }
+
+    pub fn with_policy_gate<G: AuthzKeySource + 'static>(
+        mut self,
+        policy_gate: Arc<PolicyGate<G>>,
+    ) -> Self {
+        self.policy_gate = Some(policy_gate);
+        self
+    }
+
+    pub(super) fn resolve_policy_gate(&self) -> Arc<dyn PushPolicyGate> {
+        self.policy_gate.clone().unwrap_or_else(|| {
+            build_fallback_policy_gate(&self.commands, &self.devices, self.worker.as_ref())
+        })
     }
 
     pub fn with_listen_hub(mut self, hub: setjoin_pg::ListenHub) -> Self {
@@ -119,6 +272,7 @@ impl<K: KeySource + 'static> WebSocketRoute<K> {
             max_clients: 1000,
             clients: Arc::new(AtomicUsize::new(0)),
             devices: Default::default(),
+            policy_gate: None,
         }
     }
 }
@@ -153,6 +307,9 @@ impl Drop for Permit {
 }
 
 impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        true
+    }
     fn matches(&self, r: &Request<Body>) -> bool {
         matches!(*r.method(), Method::GET | Method::HEAD) && r.uri().path() == "/jmap/ws"
     }
@@ -175,14 +332,13 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
         mut request: Request<Body>,
         context: RequestContext,
     ) -> BoxFuture<Response<Body>> {
-        let (commands, hub, sync_hub, registry, clients, devices, worker) = (
+        let (commands, hub, sync_hub, registry, clients, gate) = (
             self.commands.clone(),
             self.hub.clone(),
             self.resolve_sync_hub(),
             self.registry.clone(),
             self.clients.clone(),
-            self.devices.clone(),
-            self.worker.clone(),
+            self.resolve_policy_gate(),
         );
         let (production, allowed_host, max) = (
             self.production,
@@ -194,64 +350,42 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
             },
         );
         Box::pin(async move {
-            // #356a: HS256/SM2 and ES256 push credentials share one verifier
-            // (`setjoin_authz::push` with the configured legacy keys). Header
-            // shape never selects a path and grants no authority.
-            // Go's outer guest belt reads the ordinary credential before the
-            // push handler reads its cookie. It must not lend the cookie identity
-            // any authority from a different Authorization header.
-            let candidate = request
+            let req_method = request.method().as_str().to_owned();
+            let req_path = request
+                .uri()
+                .path_and_query()
+                .map_or("/", |pq| pq.as_str())
+                .to_owned();
+            let user_agent = request
                 .headers()
-                .get("authorization")
+                .get("user-agent")
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
-                .map(str::to_owned)
-                .or_else(|| cookie(request.headers()));
-            if let Some(candidate) = candidate {
-                match setjoin_authz::push::authenticate_detailed(
-                    &commands.exec,
-                    &commands.keys,
-                    &commands.issuer,
-                    &candidate,
+                .unwrap_or("")
+                .to_owned();
+            // Step 5 outer guest belt via PolicyGate before origin/upgrade checks (#679).
+            if let Err(denial) = gate
+                .check_optional_guest_belt(
+                    request.headers(),
+                    &req_method,
+                    &req_path,
+                    ProtocolSurface::WebSocket,
                 )
                 .await
-                {
-                    Ok(identity) if identity.is_guest() => {
-                        if !enabled(&commands.exec, "feature.guest_accounts").await {
-                            return plain(
-                                &request,
-                                &context,
-                                StatusCode::NOT_FOUND,
-                                "404 page not found\n",
-                            );
-                        }
+            {
+                return match denial {
+                    GateDenial::GuestNotFound | GateDenial::GuestRefused => plain(
+                        &request,
+                        &context,
+                        StatusCode::NOT_FOUND,
+                        "404 page not found\n",
+                    ),
+                    GateDenial::GuestInactive => {
+                        problem_response(&request, &context, 401, "Unauthorized", "")
                     }
-                    Err(PushAuthError::GuestInactive) => {
-                        return problem_response(&request, &context, 401, "Unauthorized", "")
-                    }
-                    Err(PushAuthError::GuestUnavailable) => {
-                        return problem_response(&request, &context, 503, "service unavailable", "")
-                    }
-                    _ => {}
-                }
+                    _ => problem_response(&request, &context, 503, "service unavailable", ""),
+                };
             }
-            let host = request
-                .headers()
-                .get("host")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("");
-            let origin = request
-                .headers()
-                .get("origin")
-                .and_then(|v| v.to_str().ok());
-            let origin_host = origin.and_then(origin_host);
-            let allowed = match origin {
-                None => !production,
-                Some(_) => origin_host.is_some_and(|h| {
-                    h == host || (!allowed_host.is_empty() && h.eq_ignore_ascii_case(&allowed_host))
-                }),
-            };
-            if !allowed {
+            if !ws_origin_allowed(request.headers(), production, &allowed_host) {
                 return plain(
                     &request,
                     &context,
@@ -283,31 +417,86 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     "missing access_token\n",
                 );
             };
-            let Some(identity) = setjoin_authz::push::authenticate(
-                &commands.exec,
-                &commands.keys,
-                &commands.issuer,
-                &token,
-            )
-            .await
-            else {
-                return plain(
-                    &request,
-                    &context,
-                    StatusCode::UNAUTHORIZED,
-                    "invalid token\n",
-                );
-            };
-            if cache_denies(&commands, &identity)
-                || setjoin_authz::push::revoked(&commands.exec, &identity).await
+            let admission = match gate
+                .admit(&GateRequest {
+                    surface: ProtocolSurface::WebSocket,
+                    credential: GateCredential::Jwt {
+                        token: &token,
+                        from_cookie: true,
+                    },
+                    client_ip: context.identity.client_ip,
+                    user_agent: &user_agent,
+                    method: &req_method,
+                    path: &req_path,
+                    scheme: context.identity.proto,
+                    allowed_origin_host: &allowed_host,
+                    production,
+                    headers: Some(request.headers()),
+                    body: &[],
+                    tls_active: context.identity.proto == "https",
+                    require_tls: false,
+                    drive_path: false,
+                    required_app: None,
+                    now_secs: None,
+                })
+                .await
             {
-                return plain(
-                    &request,
-                    &context,
-                    StatusCode::UNAUTHORIZED,
-                    "invalid token\n",
-                );
-            }
+                Ok(adm) => adm,
+                Err(denial) => {
+                    return match denial {
+                        GateDenial::GuestNotFound | GateDenial::GuestRefused => plain(
+                            &request,
+                            &context,
+                            StatusCode::NOT_FOUND,
+                            "404 page not found\n",
+                        ),
+                        GateDenial::GuestInactive => {
+                            problem_response(&request, &context, 401, "Unauthorized", "")
+                        }
+                        GateDenial::CsrfOrOriginRejected => plain(
+                            &request,
+                            &context,
+                            StatusCode::FORBIDDEN,
+                            "origin not allowed\n",
+                        ),
+                        GateDenial::MailboxBlocked => plain(
+                            &request,
+                            &context,
+                            StatusCode::FORBIDDEN,
+                            "mailbox access suspended\n",
+                        ),
+                        GateDenial::NoPrimaryMailbox => plain(
+                            &request,
+                            &context,
+                            StatusCode::FORBIDDEN,
+                            "no primary mailbox\n",
+                        ),
+                        GateDenial::DeviceRevoked
+                        | GateDenial::DeviceLockdown
+                        | GateDenial::PolicyBlocked { .. }
+                        | GateDenial::EntitlementDenied(_)
+                        | GateDenial::StepUpRequired { .. }
+                        | GateDenial::AuthMethodDisabled(_)
+                        | GateDenial::TlsRequired
+                        | GateDenial::DeviceBoundRefused => {
+                            plain(&request, &context, StatusCode::FORBIDDEN, "forbidden\n")
+                        }
+                        GateDenial::Unavailable(_) | GateDenial::EdgeRateLimited => plain(
+                            &request,
+                            &context,
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "service unavailable\n",
+                        ),
+                        _ => plain(
+                            &request,
+                            &context,
+                            StatusCode::UNAUTHORIZED,
+                            "invalid token\n",
+                        ),
+                    };
+                }
+            };
+            let identity = admission.to_push_identity();
             let has = |name: &str, want: &str| {
                 request
                     .headers()
@@ -359,40 +548,17 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 }
                 return response;
             }
-            let user = identity.user_id();
-            let mailbox = match setjoin_authz::policy_gate::lookup_primary_mailbox_lifecycle(
-                commands.tx_factory.app_pool(),
-                user,
-            )
-            .await
-            {
-                Ok(Some((mb, true))) => mb,
-                Ok(Some((_, false))) => {
-                    return plain(
-                        &request,
-                        &context,
-                        StatusCode::FORBIDDEN,
-                        "mailbox access suspended\n",
-                    );
-                }
-                Ok(None) => {
-                    return plain(
-                        &request,
-                        &context,
-                        StatusCode::FORBIDDEN,
-                        "no primary mailbox\n",
-                    );
-                }
-                Err(_) => {
-                    return plain(
-                        &request,
-                        &context,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "service unavailable\n",
-                    );
-                }
+            let user = admission.user_id();
+            let Some(mailbox_id) = admission.primary_mailbox() else {
+                return plain(
+                    &request,
+                    &context,
+                    StatusCode::FORBIDDEN,
+                    "no primary mailbox\n",
+                );
             };
-            let (Ok(actor), Ok(mailbox_id)) = (ActorId::new(user), MailboxId::new(mailbox)) else {
+            let mailbox = mailbox_id.get();
+            let Ok(actor) = ActorId::new(user) else {
                 return plain(
                     &request,
                     &context,
@@ -436,19 +602,38 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                     .map(|name| format!("{name}:{mailbox}"))
                     .to_vec();
                 channels.push("session_revoke".into());
+                let pool = commands.tx_factory.app_pool();
                 for (app, prefix) in [("drive", "drive-watch"), ("chat", "chat"), ("meet", "meet")]
                 {
-                    if app_allowed(&commands.exec, &identity, app).await {
+                    if check_push_app_entitlement(pool, user, admission.is_guest(), app)
+                        .await
+                        .unwrap_or(false)
+                    {
                         channels.push(format!("{prefix}:{user}"));
                     }
                 }
-                let drive_alarm = app_allowed(&commands.exec, &identity, "drive").await
-                    && drive_admin(&commands.tx_factory, scope.actor()).await;
+                let drive_alarm =
+                    check_push_app_entitlement(pool, user, admission.is_guest(), "drive")
+                        .await
+                        .unwrap_or(false)
+                        && drive_admin(&commands.tx_factory, scope.actor()).await;
                 if drive_alarm {
                     channels.push("drive-alarm".into());
                 }
                 let chat = channels.contains(&format!("chat:{user}"));
-                let admitted = channels.clone();
+                let mut subscribed_apps: Vec<&'static str> = Vec::new();
+                if chat {
+                    subscribed_apps.push("chat");
+                }
+                if channels.iter().any(|c| c.starts_with("meet:")) {
+                    subscribed_apps.push("meet");
+                }
+                if channels
+                    .iter()
+                    .any(|c| c.starts_with("drive-") || c == "drive-alarm")
+                {
+                    subscribed_apps.push("drive");
+                }
                 let Ok(mut subscription) = hub.subscribe(channels).await else {
                     return;
                 };
@@ -472,9 +657,8 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                 });
                 // A revoke between authentication and LISTEN/registration cannot
                 // escape through a missed notification or a stale cache snapshot.
-                if cache_denies(&commands, &identity)
-                    || setjoin_authz::push::revoked(&commands.exec, &identity).await
-                {
+                if let Err(denial) = gate.revalidate_push_frame(&admission).await {
+                    let _ = socket.close(Some(close_frame_for_denial(&denial))).await;
                     return;
                 }
                 let (restart_tx, mut restart_rx) =
@@ -605,14 +789,11 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                         _=ping.tick()=>{if socket.send(Message::Ping(Vec::new().into())).await.is_err(){break}continue},
                         _=tokio::time::sleep_until(revalidate_at)=>{
                             revalidate_at = tokio::time::Instant::now() + jittered_revalidate_interval();
-                            let mut allowed = identity
-                                .expires_at()
-                                .is_some_and(|exp| jiff::Timestamp::now().as_second() < exp);
-                            allowed &= setjoin_authz::policy_gate::check_mailbox_lifecycle(commands.tx_factory.app_pool(), mailbox).await.unwrap_or(false);
-                            for channel in &admitted {
-                                let app=if channel.starts_with("chat:"){Some("chat")}else if channel.starts_with("meet:"){Some("meet")}else if channel.starts_with("drive-"){Some("drive")}else{None};
-                                if let Some(app)=app {allowed &=app_allowed(&commands.exec,&identity,app).await;}
-                            }
+                            let now_secs = jiff::Timestamp::now().as_second();
+                            let mut allowed = gate
+                                .revalidate_push_session(&admission, &subscribed_apps, now_secs)
+                                .await
+                                .is_ok();
                             if drive_alarm {allowed &=drive_admin(&commands.tx_factory,scope.actor()).await;}
                             if !allowed {let _=socket.close(Some(CloseFrame{code:CloseCode::Policy,reason:"authorization changed".into()})).await;break}
                             continue
@@ -655,45 +836,8 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                         Message::Binary(data) => data.to_vec(),
                         _ => continue,
                     };
-                    if cache_denies(&commands, &identity)
-                        || setjoin_authz::push::revoked(&commands.exec, &identity).await
-                    {
-                        if commands.denylist.as_ref().is_some_and(|d| !d.loaded()) {
-                            let _ = socket
-                                .close(Some(CloseFrame {
-                                    code: CloseCode::Restart,
-                                    reason: "session verification unavailable".into(),
-                                }))
-                                .await;
-                            break;
-                        }
-                        continue;
-                    }
-                    if devices
-                        .revoked(&commands.exec, worker.as_ref(), identity.device_id())
-                        .await
-                    {
-                        let _ = socket
-                            .close(Some(CloseFrame {
-                                code: CloseCode::Policy,
-                                reason: "device access revoked".into(),
-                            }))
-                            .await;
-                        break;
-                    }
-                    if !setjoin_authz::policy_gate::check_mailbox_lifecycle(
-                        commands.tx_factory.app_pool(),
-                        mailbox,
-                    )
-                    .await
-                    .unwrap_or(false)
-                    {
-                        let _ = socket
-                            .close(Some(CloseFrame {
-                                code: CloseCode::Policy,
-                                reason: "mailbox access suspended".into(),
-                            }))
-                            .await;
+                    if let Err(denial) = gate.revalidate_push_frame(&admission).await {
+                        let _ = socket.close(Some(close_frame_for_denial(&denial))).await;
                         break;
                     }
                     let Some(env) = super::ws_request::decode(&data) else {
@@ -740,8 +884,8 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                             let attach_op_seq = sh.begin_attach_op(conn_id);
                             let reply_tx = attach_reply_tx.clone();
                             let req_id = env.id.clone();
-                            let cmds = commands.clone();
-                            let ident = identity.clone();
+                            let gate_check = gate.clone();
+                            let adm_check = admission.clone();
                             let restart_cb = _restart_tx_keepalive.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
@@ -767,9 +911,10 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
                                         &valid,
                                         attach_op_seq,
                                         || async {
-                                            cache_denies(&cmds, &ident)
-                                                || setjoin_authz::push::revoked(&cmds.exec, &ident)
-                                                    .await
+                                            gate_check
+                                                .revalidate_push_frame(&adm_check)
+                                                .await
+                                                .is_err()
                                         },
                                     )
                                     .await;
@@ -867,45 +1012,6 @@ impl<K: KeySource + 'static> Intercept for WebSocketRoute<K> {
         })
     }
 }
-pub(super) fn cache_denies<K: KeySource>(
-    commands: &JmapCommands<K>,
-    identity: &PushIdentity,
-) -> bool {
-    commands.denylist.as_ref().is_some_and(|d| {
-        !d.loaded()
-            || match jiff::Timestamp::from_second(identity.issued_at()) {
-                Err(_) => true,
-                Ok(iat) => d.is_revoked(
-                    identity.user_id(),
-                    identity.token_id(),
-                    identity.token_family(),
-                    iat,
-                ),
-            }
-    })
-}
-pub(super) async fn enabled(exec: &setjoin_pg::AppPool, key: &str) -> bool {
-    exec.run_public_read_pipelined(
-        "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",
-        &[(&key, Type::TEXT)],
-    )
-    .await
-    .is_ok_and(|r| r[0].get::<_, bool>(0))
-}
-pub(super) async fn app_allowed(
-    exec: &setjoin_pg::AppPool,
-    identity: &PushIdentity,
-    app: &str,
-) -> bool {
-    !identity.is_guest()
-        || exec
-            .run_public_read_pipelined(
-                "SELECT check_user_app_entitlement($1,$2)",
-                &[(&identity.user_id(), Type::INT8), (&app, Type::TEXT)],
-            )
-            .await
-            .is_ok_and(|r| r[0].get::<_, bool>(0))
-}
 async fn drive_admin(tx_factory: &setjoin_authz::principals::TxFactory, actor: ActorId) -> bool {
     let Ok(principal) = tx_factory.mint_capability_user(actor, "", "").await else {
         return false;
@@ -920,23 +1026,20 @@ async fn drive_admin(tx_factory: &setjoin_authz::principals::TxFactory, actor: A
         .await
         .is_ok_and(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()) == Some(true))
 }
-pub(super) fn origin_host(raw: &str) -> Option<&str> {
-    if raw.trim() != raw || raw.bytes().any(|b| b.is_ascii_control()) {
-        return None;
+
+fn close_frame_for_denial(denial: &GateDenial) -> CloseFrame {
+    let (code, reason) = match denial {
+        GateDenial::DenylistUnavailable | GateDenial::Unavailable(_) => {
+            (CloseCode::Restart, "session verification unavailable")
+        }
+        GateDenial::DeviceRevoked => (CloseCode::Policy, "device access revoked"),
+        GateDenial::MailboxBlocked => (CloseCode::Policy, "mailbox access suspended"),
+        _ => (CloseCode::Policy, "session revoked"),
+    };
+    CloseFrame {
+        code,
+        reason: reason.into(),
     }
-    let rest = raw
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .or_else(|| raw.strip_prefix("//"))?;
-    let host = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
-    let parsed = if raw.starts_with("//") {
-        url::Url::parse(&format!("http:{raw}"))
-    } else {
-        url::Url::parse(raw)
-    }
-    .ok()?;
-    parsed.host_str()?;
-    Some(host)
 }
 pub(super) fn revoked_payload(payload: &str, identity: &PushIdentity) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
