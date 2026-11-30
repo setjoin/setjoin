@@ -291,18 +291,22 @@ async fn migration_delete_stops_running_job_and_imap_source_decrypts() -> Result
             dialer,
             dispatcher: None,
         });
-        let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            exec,
-            worker: __tx_worker,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            encryption_key: root_key.into(),
-            public_host: "mail.test".into(),
-            runner: Some(Runner {
-                orchestrator: orch.clone(),
-                worker,
-            }),
-        } };
+        let route = {
+            let __tx_worker = worker.clone();
+            MigrationRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                encryption_key: root_key.into(),
+                public_host: "mail.test".into(),
+                runner: Some(Runner {
+                    orchestrator: orch.clone(),
+                    worker,
+                }),
+            }
+        };
         let gw = Gateway::new(
             Config {
                 upstream: None,

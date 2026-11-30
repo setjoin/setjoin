@@ -129,14 +129,21 @@ async fn env_with_denylist(
     })));
     let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
     let component_only = denylist.is_some();
-    let route = JmapRoute(Arc::new({ let __tx_app = exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-        services: None,
-        worker: None,
-        denylist: denylist.clone(),
-        exec: __tx_app,
-        keys: jwks.clone(),
-        issuer: "mailserver".into(),
-    } }));
+    let route = JmapRoute(Arc::new({
+        let __tx_app = exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            services: None,
+            worker: None,
+            denylist: denylist.clone(),
+            exec: __tx_app,
+            keys: jwks.clone(),
+            issuer: "mailserver".into(),
+        }
+    }));
     let mut routes = RouteTable::proxy_all().with(route);
     if component_only {
         routes = routes.with_admission(
@@ -861,14 +868,21 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({ let __tx_app = e.exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-        services: None,
-        worker: None,
-        denylist: None,
-        exec: __tx_app,
-        keys,
-        issuer: "mailserver".into(),
-    } }));
+    let route = JmapRoute(Arc::new({
+        let __tx_app = e.exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            services: None,
+            worker: None,
+            denylist: None,
+            exec: __tx_app,
+            keys,
+            issuer: "mailserver".into(),
+        }
+    }));
     let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
     // Go-minted, Go-verified tokens, not ES256 signatures with a changed alg.
     let vectors: Value =
@@ -959,14 +973,21 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({ let __tx_app = e.exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-        services: None,
-        worker: None,
-        denylist: None,
-        exec: __tx_app,
-        keys,
-        issuer: "mailserver".into(),
-    } }));
+    let route = JmapRoute(Arc::new({
+        let __tx_app = e.exec.clone();
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            services: None,
+            worker: None,
+            denylist: None,
+            exec: __tx_app,
+            keys,
+            issuer: "mailserver".into(),
+        }
+    }));
     let gateway = common::gateway(upstream, "", RouteTable::proxy_all().with(route)).await;
     e.owner.query_typed(
         "INSERT INTO session_revocations (user_id, scope, jti, not_before, reason, expires_at) \

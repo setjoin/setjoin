@@ -955,18 +955,22 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         .await;
         let exec =
             ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1).map_err(|e| e.0)?;
-        let adapter = { let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?; ComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            exec,
-            worker: __tx_worker,
-            jobs: setjoin_gateway::compliance::SearchJobs::new(
-                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
-                1,
-            ),
-            store: None,
-            worm: None,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-        } };
+        let adapter = {
+            let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?;
+            ComplianceRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                jobs: setjoin_gateway::compliance::SearchJobs::new(
+                    setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+                    1,
+                ),
+                store: None,
+                worm: None,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+            }
+        };
         let mut inventory: Value =
             serde_json::from_str(include_str!("../../route-inventory.json"))?;
         let mut routes = Vec::new();

@@ -281,7 +281,9 @@ pub fn start_with_trust_cache(
     webhooks: Option<crate::webhook::Dispatcher>,
     cache: Arc<setjoin_mail_security::smime::trust::TrustCache>,
 ) -> Result<Option<SmtpRuntime>, String> {
-    start_with_trust_cache_and_tx(inbound, implicit, submission, get, gate, webhooks, cache, None)
+    start_with_trust_cache_and_tx(
+        inbound, implicit, submission, get, gate, webhooks, cache, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -408,8 +410,7 @@ pub fn start_with_trust_cache_and_tx(
                 if !enc.is_empty() || !hmac.is_empty() {
                     app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
                 }
-                let groups =
-                    Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
                 match worker_dsn.as_deref().filter(|v| !v.is_empty()) {
                     Some(w_dsn) => {
                         let mut wp = setjoin_pg::WorkerPool::from_dsn(w_dsn, 4)

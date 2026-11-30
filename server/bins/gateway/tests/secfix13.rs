@@ -96,18 +96,23 @@ impl World {
         runner: Option<setjoin_gateway::migration::Runner>,
         resolver: Arc<dyn HostResolver>,
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
-        let route = { let __tx_app = self.exec()?; let __tx_worker = common::patient_exec(&self.dsn, 4)?; IdentitySelfServiceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            exec: __tx_app,
-            worker: __tx_worker,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            webhook_codec: setjoin_platform::webhook_secret::SecretCodec::new(
-                b"blobs1-test-jwt-secret-for-recording",
-                setjoin_config_secret::CryptoProfile::parse(""),
-            ),
-            migration_runner: runner,
-            webhook_resolver: resolver,
-        } };
+        let route = {
+            let __tx_app = self.exec()?;
+            let __tx_worker = common::patient_exec(&self.dsn, 4)?;
+            IdentitySelfServiceRoute {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                exec: __tx_app,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                webhook_codec: setjoin_platform::webhook_secret::SecretCodec::new(
+                    b"blobs1-test-jwt-secret-for-recording",
+                    setjoin_config_secret::CryptoProfile::parse(""),
+                ),
+                migration_runner: runner,
+                webhook_resolver: resolver,
+            }
+        };
         let mut inventory: Value = serde_json::from_str(include_str!("../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().ok_or("routes")? {
             let mailserver = r["sources"].as_array().is_some_and(|xs| {
