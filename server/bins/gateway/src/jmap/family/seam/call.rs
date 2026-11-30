@@ -940,15 +940,38 @@ pub(crate) async fn worker_read(cx: &Cx<'_>, statement: WorkerRead) -> Result<St
     if let Some(list) = &list {
         bindings.push((list, Type::INT8));
     }
-    let rows = crate::policy_composition::worker_user_read(
-        &services.worker,
-        cx.primary.actor(),
-        sql,
-        &bindings,
-    )
-    .await
-    .map_err(|failure| project(&failure))?;
+    let rows = worker_user_read(&services.worker, cx.primary.actor(), sql, &bindings)
+        .await
+        .map_err(|failure| project(&failure))?;
     first_text(&rows).map_err(|failure| project(&failure))
+}
+
+async fn worker_user_read(
+    worker_pool: &setjoin_pg::WorkerPool,
+    actor: setjoin_contracts::ids::ActorId,
+    sql: &'static str,
+    params: &[Param<'_>],
+) -> Result<Vec<Row>, StatementFailure> {
+    worker_pool
+        .run_read_only_pipelined(Some(actor), None, sql, params)
+        .await
+}
+
+async fn worker_user_write<T, D>(
+    worker_pool: &setjoin_pg::WorkerPool,
+    actor: setjoin_contracts::ids::ActorId,
+    operation: OperationId,
+    sql: &'static str,
+    params: &[Param<'_>],
+    decode: D,
+) -> CommandOutcome<T, StatementFailure>
+where
+    D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+{
+    let deadline = Instant::now() + std::time::Duration::from_secs(30);
+    worker_pool
+        .run_user_write(actor, operation, deadline, sql, params, decode)
+        .await
 }
 
 /// A Go worker-pool write: one statement in its own transaction with the user GUC.
@@ -973,7 +996,7 @@ pub(crate) async fn worker_write(
     let decode = first_text;
     let outcome = match statement {
         WorkerWrite::TaskListCreate { name, color } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -988,7 +1011,7 @@ pub(crate) async fn worker_write(
             .await
         }
         WorkerWrite::TaskListUpdate { list, patch } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -1003,7 +1026,7 @@ pub(crate) async fn worker_write(
             .await
         }
         WorkerWrite::TaskListDelete { list } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -1014,7 +1037,7 @@ pub(crate) async fn worker_write(
             .await
         }
         WorkerWrite::TaskListAddMember { list, email } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -1029,7 +1052,7 @@ pub(crate) async fn worker_write(
             .await
         }
         WorkerWrite::TaskListRemoveMember { list, member } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -1049,7 +1072,7 @@ pub(crate) async fn worker_write(
             updates,
             destroys,
         } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,
@@ -1066,7 +1089,7 @@ pub(crate) async fn worker_write(
             .await
         }
         WorkerWrite::TaskAssigneeSetStatus { task, status } => {
-            crate::policy_composition::worker_user_write(
+            worker_user_write(
                 worker,
                 actor,
                 operation,

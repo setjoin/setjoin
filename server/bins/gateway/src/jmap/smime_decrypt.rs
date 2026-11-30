@@ -2,7 +2,7 @@
 //!
 //! Settled controls enforced here:
 //! 1. Charge the `120/min` per-user reader budget BEFORE any key or S3 object work.
-//! 2. Load decryption keys via `policy_composition::worker_mailbox_read`
+//! 2. Load decryption keys via `jmap::worker_mailbox_read`
 //!    (`WorkerPool` with `app.encryption_key`) filtered explicitly by
 //!    `user_id = $actor` (delegate mailbox access never confers the owner's
 //!    private keys).
@@ -52,7 +52,7 @@ async fn load_decrypt_keys(
         return Err(());
     };
     let actor_user_id = auth.actor().get();
-    let rows = crate::policy_composition::worker_mailbox_read(
+    let rows = super::worker_mailbox_read(
         worker,
         auth,
         "SELECT cert_pem, \

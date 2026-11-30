@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::workers::SessionDenylist;
+use setjoin_authz::session_denylist::SessionDenylist;
 use setjoin_pg::WorkerPool;
 
 pub(super) fn listed(var: &str, name: &str) -> bool {
@@ -279,7 +279,10 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
     let worker = std::env::var("DB_WORKER_DSN").ok();
     let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
         .map_err(|err| format!("DB_WORKER_DSN: {}", err.0))?;
-    Ok(Some((Arc::new(SessionDenylist::new(db)), direct)))
+    Ok(Some((
+        Arc::new(SessionDenylist::new(db.admin_pool())),
+        direct,
+    )))
 }
 
 pub(super) async fn shutdown_signal() {

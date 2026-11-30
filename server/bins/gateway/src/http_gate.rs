@@ -1,15 +1,11 @@
 //! Thin HTTP wire adapter around [`setjoin_authz::policy_gate::PolicyGate`] (#679).
 //!
-//! Replaces legacy `RuntimeAccess` and `SessionAdmission` execution on live HTTP
-//! routes while preserving streaming-body safety (`<= 1 MiB` proof buffering via
-//! `ChainedBody` only when all five `DEVICE_PROOF_HEADERS` are present) and
-//! exact `401`/`403`/`429`/`503` wire Problem Details & remediation headers.
+//! Preserves streaming-body safety (`<= 1 MiB` proof buffering via `ChainedBody`
+//! only when all five `DEVICE_PROOF_HEADERS` are present) and exact
+//! `401`/`403`/`429`/`503` wire Problem Details & remediation headers.
 
-use crate::{
-    routes::RequestContext,
-    runtime_access::{has_all_device_proof_headers, proof_body, LimitedWeb, LimitedWebHook},
-    Body, ClientIdentity,
-};
+use crate::{routes::RequestContext, Body, ClientIdentity};
+use http_body_util::BodyExt;
 use hyper::{header, HeaderMap, Method, Request, Response};
 use setjoin_authz::{
     policy_gate::{
@@ -19,8 +15,170 @@ use setjoin_authz::{
     policy_runtime::PolicyRuntime,
     token::{self, KeySource},
 };
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 use tokio::sync::{watch, Mutex};
+
+/// Request extension set when Conditional Access grants `limited_web` (#281 item 8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LimitedWeb(pub bool);
+
+/// Whether Conditional Access projected `limited_web` onto this request.
+pub fn is_limited_web<B>(r: &Request<B>) -> bool {
+    r.extensions().get::<LimitedWeb>().is_some_and(|v| v.0)
+}
+
+pub type LimitedWebHook = Arc<dyn Fn(&mut Request<Body>, bool) + Send + Sync>;
+
+const DEVICE_PROOF_MAX_BODY: usize = 1 << 20;
+const DEVICE_PROOF_HEADERS: [&str; 5] = [
+    "x-device-id",
+    "x-device-hmac",
+    "x-device-nonce",
+    "x-device-timestamp",
+    "x-device-body-sha256",
+];
+
+pub(crate) fn has_all_device_proof_headers(headers: &HeaderMap) -> bool {
+    DEVICE_PROOF_HEADERS
+        .iter()
+        .all(|h| headers.contains_key(*h))
+}
+
+/// Restores already-buffered frames ahead of an unconsumed remainder stream so
+/// an over-limit `proof_body` probe never silently truncates a downstream body (B6).
+struct ChainedBody {
+    prefix: std::collections::VecDeque<hyper::body::Frame<bytes::Bytes>>,
+    rest: Body,
+}
+
+impl hyper::body::Body for ChainedBody {
+    type Data = bytes::Bytes;
+    type Error = crate::BoxError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(frame) = self.prefix.pop_front() {
+            return std::task::Poll::Ready(Some(Ok(frame)));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty() && self.rest.is_end_stream()
+    }
+}
+
+pub(crate) async fn proof_body(r: &mut Request<Body>) -> Option<Vec<u8>> {
+    if let Some(len) = r
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if len > DEVICE_PROOF_MAX_BODY {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut frames = std::collections::VecDeque::new();
+    while let Some(frame) = r.body_mut().frame().await {
+        let frame = frame.ok()?;
+        let over_limit = frame
+            .data_ref()
+            .is_some_and(|data| bytes.len() + data.len() > DEVICE_PROOF_MAX_BODY);
+        if over_limit {
+            frames.push_back(frame);
+            let rest = std::mem::replace(
+                r.body_mut(),
+                http_body_util::Empty::<bytes::Bytes>::new()
+                    .map_err(|never| match never {})
+                    .boxed(),
+            );
+            *r.body_mut() = ChainedBody {
+                prefix: frames,
+                rest,
+            }
+            .boxed();
+            return None;
+        }
+        if let Some(data) = frame.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+        frames.push_back(frame);
+    }
+    *r.body_mut() = http_body_util::Full::new(bytes::Bytes::from(bytes.clone()))
+        .map_err(|never| match never {})
+        .boxed();
+    Some(bytes)
+}
+
+pub(crate) fn protected(r: &Request<Body>) -> bool {
+    let path = r
+        .uri()
+        .path()
+        .strip_prefix("/api/")
+        .map(|s| format!("/{s}"))
+        .unwrap_or_else(|| r.uri().path().to_owned());
+    include_str!("../data/route_inventory.golden")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .any(|(pattern, chain)| {
+            if !chain.split(" > ").any(|m| m == "requireAuth") {
+                return false;
+            }
+            let (method, pattern) = pattern.split_once(' ').unwrap_or(("*", pattern));
+            (method == "*"
+                || method == r.method().as_str()
+                || (method == "GET" && r.method() == Method::HEAD))
+                && crate::inventory::path_score(pattern, &path).is_some()
+        })
+}
+
+pub(crate) fn problem(
+    headers: &HeaderMap,
+    identity: &ClientIdentity,
+    status: u16,
+    detail: &str,
+) -> Response<Body> {
+    let id = crate::jmap::reply::request_id(
+        headers.get("x-request-id"),
+        crate::jmap::random().unwrap_or([0; 16]),
+    );
+    let mut response = crate::jmap::reply::response(
+        crate::problem::Problem::new(status, detail).body(),
+        identity.proto,
+        id,
+    );
+    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
+    response
+        .headers_mut()
+        .insert("content-type", "application/problem+json".parse().unwrap());
+    response
+}
+
+pub(crate) fn not_found(headers: &HeaderMap, identity: &ClientIdentity) -> Response<Body> {
+    let mut response = problem(headers, identity, 404, "not found");
+    crate::problem::set_body(&mut response, "404 page not found\n".into());
+    response
+        .headers_mut()
+        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    response
+}
+
+pub(crate) fn revoked_problem(
+    headers: &HeaderMap,
+    identity: &ClientIdentity,
+    detail: &str,
+) -> Response<Body> {
+    let mut response = problem(headers, identity, 401, detail);
+    crate::problem::set_body(
+        &mut response,
+        crate::problem::middleware(401, "session_revoked", detail),
+    );
+    response
+}
 
 /// [`GuestAllowlist`] implementation backed by the frozen Go guestgate rule table.
 pub struct GatewayGuestAllowlist;
@@ -30,12 +188,12 @@ impl GuestAllowlist for GatewayGuestAllowlist {
         let Ok(parsed) = Method::from_bytes(method.as_bytes()) else {
             return false;
         };
-        crate::admission::guest_allowed(&parsed, path)
+        crate::guest_allowlist::allowed(&parsed, path)
     }
 }
 
-/// [`setjoin_authz::policy_gate::DenylistView`] bridge for legacy `workers::SessionDenylist`.
-pub struct WorkersDenylistView(pub Arc<crate::workers::SessionDenylist>);
+/// [`setjoin_authz::policy_gate::DenylistView`] bridge for [`setjoin_authz::session_denylist::SessionDenylist`].
+pub struct WorkersDenylistView(pub Arc<setjoin_authz::session_denylist::SessionDenylist>);
 
 impl setjoin_authz::policy_gate::DenylistView for WorkersDenylistView {
     fn loaded(&self) -> bool {
@@ -143,21 +301,15 @@ impl<K: KeySource + 'static> HttpPolicyGate for PolicyGateHttpAdapter<K> {
             {
                 Ok(()) => None,
                 Err(GateDenial::GuestNotFound | GateDenial::GuestRefused) => {
-                    Some(crate::admission::not_found(headers, identity))
+                    Some(not_found(headers, identity))
                 }
-                Err(GateDenial::GuestInactive) => Some(crate::admission::problem(
-                    headers,
-                    identity,
-                    401,
-                    "Unauthorized",
-                )),
-                Err(GateDenial::Unavailable(_)) => Some(crate::admission::problem(
-                    headers,
-                    identity,
-                    503,
-                    "service unavailable",
-                )),
-                Err(_) => Some(crate::admission::not_found(headers, identity)),
+                Err(GateDenial::GuestInactive) => {
+                    Some(problem(headers, identity, 401, "Unauthorized"))
+                }
+                Err(GateDenial::Unavailable(_)) => {
+                    Some(problem(headers, identity, 503, "service unavailable"))
+                }
+                Err(_) => Some(not_found(headers, identity)),
             }
         })
     }
@@ -338,14 +490,11 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             false,
         )),
         GateDenial::GuestNotFound | GateDenial::GuestRefused => {
-            Err(crate::admission::not_found(req.headers(), &ctx.identity))
+            Err(not_found(req.headers(), &ctx.identity))
         }
-        GateDenial::GuestInactive => Err(crate::admission::problem(
-            req.headers(),
-            &ctx.identity,
-            401,
-            "Unauthorized",
-        )),
+        GateDenial::GuestInactive => {
+            Err(problem(req.headers(), &ctx.identity, 401, "Unauthorized"))
+        }
         GateDenial::SessionRevoked => Err(deny_gate(
             req,
             ctx,
@@ -426,24 +575,19 @@ async fn map_http_gate_denial<K: KeySource + 'static>(
             false,
             false,
         )),
-        GateDenial::MailboxBlocked => Err(crate::admission::problem(
+        GateDenial::MailboxBlocked => Err(problem(
             req.headers(),
             &ctx.identity,
             403,
             "mailbox access is suspended",
         )),
-        GateDenial::NoPrimaryMailbox => Err(crate::admission::problem(
+        GateDenial::NoPrimaryMailbox => Err(problem(
             req.headers(),
             &ctx.identity,
             403,
             "no primary mailbox",
         )),
-        GateDenial::TotpRefused => Err(crate::admission::problem(
-            req.headers(),
-            &ctx.identity,
-            401,
-            "Unauthorized",
-        )),
+        GateDenial::TotpRefused => Err(problem(req.headers(), &ctx.identity, 401, "Unauthorized")),
         GateDenial::Unavailable(_) => Err(unavailable_gate(req, ctx)),
     }
 }
@@ -452,7 +596,7 @@ pub(crate) fn unauthorized_challenge(
     headers: &HeaderMap,
     identity: &ClientIdentity,
 ) -> Response<Body> {
-    let mut response = crate::admission::problem(headers, identity, 401, "Unauthorized");
+    let mut response = problem(headers, identity, 401, "Unauthorized");
     response.headers_mut().insert(
         "www-authenticate",
         header::HeaderValue::from_static("Negotiate, Bearer realm=\"mailserver\""),
@@ -519,4 +663,75 @@ fn unavailable_gate(r: &Request<Body>, c: &RequestContext) -> Response<Body> {
         false,
         false,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use hyper::body::Frame;
+
+    struct ChunkStream(std::collections::VecDeque<Bytes>);
+    impl hyper::body::Body for ChunkStream {
+        type Data = Bytes;
+        type Error = crate::BoxError;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_body_restores_over_limit_stream_without_truncation() {
+        let chunk_a = vec![b'A'; 600_000];
+        let chunk_b = vec![b'B'; 600_000];
+        let chunk_c = vec![b'C'; 100_000];
+        let mut expected = Vec::with_capacity(1_300_000);
+        expected.extend_from_slice(&chunk_a);
+        expected.extend_from_slice(&chunk_b);
+        expected.extend_from_slice(&chunk_c);
+
+        let stream = ChunkStream(std::collections::VecDeque::from([
+            Bytes::from(chunk_a),
+            Bytes::from(chunk_b),
+            Bytes::from(chunk_c),
+        ]));
+        let mut req = Request::post("/api/upload").body(stream.boxed()).unwrap();
+        assert!(
+            proof_body(&mut req).await.is_none(),
+            ">1 MiB streamed body must return None"
+        );
+        let collected = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            collected.as_ref(),
+            expected.as_slice(),
+            "downstream body must remain 100% intact after >1 MiB proof_body probe (B6)"
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_body_short_circuits_on_large_content_length_and_requires_all_headers() {
+        let payload = vec![b'Z'; DEVICE_PROOF_MAX_BODY + 16];
+        let mut req = Request::post("/api/upload")
+            .header(header::CONTENT_LENGTH, payload.len().to_string())
+            .body(
+                http_body_util::Full::new(Bytes::from(payload.clone()))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+            .unwrap();
+        assert!(proof_body(&mut req).await.is_none());
+        let collected = req.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.as_ref(), payload.as_slice());
+
+        let mut partial = HeaderMap::new();
+        partial.insert("x-device-id", "1".parse().unwrap());
+        assert!(!has_all_device_proof_headers(&partial));
+        for h in DEVICE_PROOF_HEADERS {
+            partial.insert(h, "v".parse().unwrap());
+        }
+        assert!(has_all_device_proof_headers(&partial));
+    }
 }

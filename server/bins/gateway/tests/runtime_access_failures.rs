@@ -516,7 +516,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
             r.uri().path() == "/api/admin/conditional-access/break-glass"
         }
         fn handle(&self, r: Request<Body>, _: RequestContext) -> BoxFuture<Response<Body>> {
-            let limited = setjoin_gateway::runtime_access::is_limited_web(&r);
+            let limited = setjoin_gateway::http_gate::is_limited_web(&r);
             Box::pin(async move {
                 Response::new(common::full(if limited { "limited" } else { "full" }))
             })
@@ -585,7 +585,7 @@ async fn conditional_access_limited_web_projects_extension_and_invokes_hook(
                 if limited {
                     hook_flag.store(true, Ordering::SeqCst);
                     r.extensions_mut()
-                        .insert(setjoin_gateway::runtime_access::LimitedWeb(true));
+                        .insert(setjoin_gateway::http_gate::LimitedWeb(true));
                 }
             }));
         let gateway = Gateway::new(

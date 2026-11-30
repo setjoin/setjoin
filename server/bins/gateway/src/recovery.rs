@@ -23,7 +23,7 @@ pub struct RecoveryCommands<K: KeySource> {
     pub worker_exec: WorkerPool,
     pub keys: K,
     pub issuer: String,
-    pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
     pub control_plane_ready: bool,
     /// Required before claiming a staged abort. No mutation can fall back to Go.
     pub store: Option<Arc<dyn crate::recovery_worker::ObjectStore>>,
@@ -112,7 +112,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                 authorized.token_family(),
                 issued,
             ) {
-                return Err(crate::admission::revoked_problem(
+                return Err(crate::http_gate::revoked_problem(
                     req.headers(),
                     &ctx.identity,
                     "Session has been revoked. Sign in again.",
@@ -129,7 +129,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                 .await;
                 match cae {
                     Ok(Ok(rows)) if rows.first().is_some_and(|r| r.get::<_, bool>(0)) => {
-                        return Err(crate::admission::revoked_problem(
+                        return Err(crate::http_gate::revoked_problem(
                             req.headers(),
                             &ctx.identity,
                             "Session verification unavailable — re-authenticate.",
@@ -137,7 +137,7 @@ impl<K: KeySource> RecoveryCommands<K> {
                     }
                     Ok(Ok(_)) => {}
                     _ => {
-                        return Err(crate::admission::problem(
+                        return Err(crate::http_gate::problem(
                             req.headers(),
                             &ctx.identity,
                             503,

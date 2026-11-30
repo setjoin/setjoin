@@ -6,10 +6,10 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use setjoin_authz::{
+    device_cache::DeviceCache,
     policy_gate::{
-        check_push_app_entitlement, ws_origin_allowed, BoxFuture as GateBoxFuture,
-        DeviceRevocationView, GateAdmission, GateCredential, GateDenial, GateRequest, PolicyGate,
-        ProtocolSurface,
+        check_push_app_entitlement, ws_origin_allowed, BoxFuture as GateBoxFuture, GateAdmission,
+        GateCredential, GateDenial, GateRequest, PolicyGate, ProtocolSurface,
     },
     push::PushIdentity,
     token::{KeySource as AuthzKeySource, VerifyingKey},
@@ -152,37 +152,13 @@ pub struct WebSocketRoute<K: KeySource + 'static> {
     pub worker: Option<setjoin_pg::WorkerPool>,
     pub max_clients: usize,
     pub(super) clients: Arc<AtomicUsize>,
-    pub(super) devices: Arc<super::device_cache::DeviceCache>,
+    pub(super) devices: Arc<DeviceCache>,
     pub(super) policy_gate: Option<Arc<dyn PushPolicyGate>>,
-}
-
-struct JmapDeviceRevocationView {
-    devices: Arc<super::device_cache::DeviceCache>,
-    exec: setjoin_pg::AppPool,
-    worker: Option<setjoin_pg::WorkerPool>,
-}
-
-impl DeviceRevocationView for JmapDeviceRevocationView {
-    fn is_device_revoked<'a>(&'a self, device_id: &'a str) -> GateBoxFuture<'a, bool> {
-        Box::pin(async move {
-            self.devices
-                .revoked(&self.exec, self.worker.as_ref(), device_id)
-                .await
-        })
-    }
-
-    fn is_device_revoked_when_enabled<'a>(&'a self, device_id: &'a str) -> GateBoxFuture<'a, bool> {
-        Box::pin(async move {
-            self.devices
-                .revoked_enabled(self.worker.as_ref(), device_id)
-                .await
-        })
-    }
 }
 
 pub(super) fn build_fallback_policy_gate<K: KeySource + 'static>(
     commands: &Arc<JmapCommands<K>>,
-    devices: &Arc<super::device_cache::DeviceCache>,
+    devices: &Arc<DeviceCache>,
     worker: Option<&setjoin_pg::WorkerPool>,
 ) -> Arc<dyn PushPolicyGate> {
     let mut gate = PolicyGate::from_tx_factory(
@@ -191,11 +167,11 @@ pub(super) fn build_fallback_policy_gate<K: KeySource + 'static>(
         commands.issuer.clone(),
     )
     .with_guest_allowlist(Arc::new(crate::http_gate::GatewayGuestAllowlist))
-    .with_device_revocation(Arc::new(JmapDeviceRevocationView {
-        devices: devices.clone(),
-        exec: commands.exec.clone(),
-        worker: worker.cloned(),
-    }));
+    .with_device_revocation(
+        devices
+            .clone()
+            .into_revocation_view(commands.exec.clone(), worker.map(|w| w.admin_pool())),
+    );
     if let Some(denylist) = &commands.denylist {
         gate = gate.with_denylist(Arc::new(crate::http_gate::WorkersDenylistView(
             denylist.clone(),
@@ -205,7 +181,7 @@ pub(super) fn build_fallback_policy_gate<K: KeySource + 'static>(
 }
 
 impl<K: KeySource + 'static> WebSocketRoute<K> {
-    pub fn with_device_cache(mut self, devices: Arc<super::device_cache::DeviceCache>) -> Self {
+    pub fn with_device_cache(mut self, devices: Arc<DeviceCache>) -> Self {
         self.devices = devices;
         self
     }

@@ -87,10 +87,10 @@ impl<K: KeySource> JmapCommands<K> {
             return response;
         }
         if actor.mailbox_id() == 0 {
-            return crate::admission::problem(req.headers(), &ctx.identity, 500, "internal error");
+            return crate::http_gate::problem(req.headers(), &ctx.identity, 500, "internal error");
         }
         if actor.mailbox_blocked() {
-            return crate::admission::problem(
+            return crate::http_gate::problem(
                 req.headers(),
                 &ctx.identity,
                 403,
@@ -108,7 +108,7 @@ impl<K: KeySource> JmapCommands<K> {
             .mint_primary_mailbox_from_authorized(&authorized, &client_ip)
             .await
         else {
-            return crate::admission::problem(
+            return crate::http_gate::problem(
                 req.headers(),
                 &ctx.identity,
                 403,
