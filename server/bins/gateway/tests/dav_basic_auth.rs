@@ -219,7 +219,6 @@ async fn spawn_gateway_with_runtime(
         chain: Some(chain),
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
-        runtime: None,
         kerberos: None,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
@@ -564,7 +563,7 @@ async fn dav_and_drive_native_basic_auth_runtime_gates() -> Result<(), BoxError>
 
         // 5, 6, 7: All runtime flags ON ->
         //   5) wrong Basic password on DAV/Drive still returns route 401 with WWW-Authenticate;
-        //   6) Basic on non-DAV protected route still gets RuntimeAccess 401 "Authentication required.";
+        //   6) Basic on non-DAV protected route still gets PolicyGateHttpAdapter 401 "Authentication required.";
         //   7) Negotiate on DAV/Drive still forwards to Go upstream.
         set_runtime_flags(&owner, &RUNTIME_FLAGS).await?;
         let go_hits = Arc::new(AtomicUsize::new(0));

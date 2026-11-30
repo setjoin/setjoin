@@ -22,8 +22,8 @@ OFF entry returns the whole request to Go; no mutator forwards after starting.
 
 Normal blob and recovery routes use `deny::admit` (`Scope::Member`) +
 `deny::answer`; `/mail-attachment/{sha256}` uses `admit_attachment` +
-`deny::answer` (with `requires_session() == false` so `RuntimeAccess` handles
-`Proof::attachment`). Recovery admits members via `admit` decoupled from
+`deny::answer` (with `requires_session() == false` so `PolicyGateHttpAdapter` handles
+`ProtocolSurface::AttachmentTransfer`). Recovery admits members via `admit` decoupled from
 `control_plane_ready` and `feature.client_recovery_ingest` before its tighter
 recovery budget, then enforces auth -> denylist (`401 session_revoked`, or cold
 `401` only when `feature.cae_runtime` is ON) -> enabled (`404`; `store` required

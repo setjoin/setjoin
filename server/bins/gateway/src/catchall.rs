@@ -104,7 +104,7 @@ impl CatchallRoute {
     ) -> Self {
         self.with_auth_mode(exec, keys, issuer)
     }
-    /// Main pairs this with RouteTable::with_admission: the outer guest belt
+    /// Main pairs this with RouteTable::with_policy_gate: the outer guest belt
     /// has already answered its errors before mux/alias dispatch.
     pub fn with_terminal_auth<K: KeySource + 'static>(
         self,

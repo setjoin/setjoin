@@ -47,9 +47,9 @@ async fn unified_all_uses_single_shared_db_direct_connection() {
     let mut proc = common::OwnedChild::spawn(&mut cmd);
     common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
 
-    // Trigger an HTTP request so Gateway's RuntimeAccess::initialize() & run()
-    // have definitely subscribed to conditional_access, group_membership_changed,
-    // and session_revoke on the shared ListenHub.
+    // Trigger an HTTP request so Gateway's PolicyRuntime has definitely subscribed
+    // to conditional_access, group_membership_changed, and session_revoke on
+    // the shared ListenHub.
     common::wait_http_ready(http_addr, "/_gateway/healthz", Duration::from_secs(5)).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
 

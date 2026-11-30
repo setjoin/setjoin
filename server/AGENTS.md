@@ -116,7 +116,7 @@ Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentica
 - `crates/tls` (`setjoin-tls`, #413, #559, #560) — slim pure-`rustls` TLS transport, atomic PEM hot-reloading (`ReloadingPem`), and optional HTTP mTLS `PeerCertificate`; [contract](crates/tls/DOX.md).
 
 
-Shared HTTP runtime gates and F03 evaluator (#187): [gateway contract](bins/gateway/runtime-access.DOX.md).
+Shared HTTP runtime gates (`PolicyRuntime` / `PolicyGate`) and F03 evaluator (#187, #679/#680): [gateway contract](bins/gateway/runtime-access.DOX.md).
 
 Terminal HTTP denials and mailbox-less guest discovery (#188): [gateway](bins/gateway/DOX.md#terminal-shared-admission-406) and [authz](crates/authz/DOX.md#mailbox-less-http-guest-proof-406).
 Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailbox-less-user-transactions-188).

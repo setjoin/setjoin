@@ -7,9 +7,9 @@ use crate::jmap::{
     limit::{EdgeLimit, Limiter},
     JmapCommands, JmapRoute,
 };
-use crate::workers::SessionDenylist;
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
+use setjoin_authz::session_denylist::SessionDenylist;
 use setjoin_authz::token::KeySource;
 use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
@@ -344,7 +344,6 @@ async fn build_with_keys<K: KeySource + 'static>(
         chain: chain.clone(),
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: threat.map(|gate| gate as Arc<dyn setjoin_threat::ThreatGate>),
-        runtime: None,
         kerberos,
     };
     let chat_compliance = crate::chat_compliance::ChatComplianceRoute {

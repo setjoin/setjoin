@@ -1,7 +1,7 @@
 //! #359 Part A integration suite: verifies every former `deny.rs:100` refusal class
 //! (impersonation `act`, `Guest`, `MailboxBlocked`, `NoPrimaryMailbox`, `AlternativeCredential`),
 //! the `deploy_remote_fence` R2 fix, the `rule_config_template_create` NULLIF fix,
-//! Drive `b.rs` guest defense-in-depth without `SessionAdmission`, and guest malformed `act <= 0`.
+//! Drive `b.rs` guest defense-in-depth without `PolicyGateHttpAdapter`, and guest malformed `act <= 0`.
 use crate::common;
 #[allow(unused_imports)]
 use crate::platform_oracle;
@@ -940,7 +940,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
     }
 }
 
-/// Required Test 4 + 5: Drive `b.rs` guest defense-in-depth WITHOUT `SessionAdmission`
+/// Required Test 4 + 5: Drive `b.rs` guest defense-in-depth WITHOUT `PolicyGateHttpAdapter`
 /// (`GET /api/drive/versions/{id}/content` -> 200; `HEAD .../content`, `GET /api/drive/audit-actions`,
 /// `GET /api/drive/export/{token}` -> 404), PLUS guest + malformed `act <= 0` -> 401 on
 /// `Scope::User` and `Scope::DriveUser`.
@@ -1110,7 +1110,7 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
         }));
         let guest_bearer = format!("Bearer {}", token(guest, json!({"acct": "guest"})));
 
-        // Defense-in-depth WITHOUT SessionAdmission:
+        // Defense-in-depth WITHOUT PolicyGateHttpAdapter:
         // GET /api/drive/versions/{id}/content -> 200 for guest
         let content_path = format!("/api/drive/versions/{version}/content");
         let (status, _, bytes) =

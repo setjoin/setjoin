@@ -36,7 +36,7 @@ pub struct SmtpRuntime {
     /// Sockets whose admin toggle is off: systemd keeps them, every connection is
     /// accepted and closed at once (Go does not bind a disabled listener).
     closed: Vec<TcpListener>,
-    revocations: Arc<crate::workers::SessionDenylist>,
+    revocations: Arc<setjoin_authz::session_denylist::SessionDenylist>,
     direct: String,
     listen_hub: Option<setjoin_pg::ListenHub>,
     flags: Arc<dyn Flags>,
@@ -349,7 +349,9 @@ pub fn start_with_trust_cache_and_tx(
     let enforce = boolean(get, "SMTP_INBOUND_TLS_ENFORCE")?;
     let blobs = Arc::new(MessageBlobs(S3Store::from_env()?));
     let registry = Arc::new(ProtocolSessionRegistry::default());
-    let revocations = Arc::new(crate::workers::SessionDenylist::new(db.clone()));
+    let revocations = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        db.admin_pool(),
+    ));
     revocations.attach_protocol(registry.clone());
     let dns = Arc::new(SystemDns::new()?);
     let pipeline = inbound_config(get, cache)?;

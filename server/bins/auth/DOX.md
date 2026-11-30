@@ -92,8 +92,8 @@ and `PolicyGate` (`PolicyGateHttpAdapter`, replacing legacy `SessionAdmission` i
 execute before `setjoin-auth`. Internally, `AuthServer::load_shared` (`src/lib.rs`) composes
 `setjoin_authz::policy_runtime::PolicyRuntime` + `PolicyGate` (sharing `AdminWorkerPool` and
 subscribing `GroupResolver` to `setjoind`'s shared `ListenHub`), while `ca.rs` and `saml.rs`
-use `setjoin_authz::policy_runtime::pre_auth_read`. (Retired `src/policy_composition.rs`
-remains until `#680`.)
+use `setjoin_authz::policy_runtime::pre_auth_read`. (Legacy `src/policy_composition.rs`
+was deleted in `#680`.)
 Mutations retain CSRF and authenticated source IP. Pending JSON preserves struct
 order and no added cache policy; HEAD preserves representation length. Terms
 acceptance ignores request identity, maps stale/missing/disabled documents to

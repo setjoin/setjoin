@@ -36,3 +36,69 @@ pub(super) const RULES: &[(&str, &str, &str)] = &[
     ("GET", "exact", "/rtc"),
     ("GET", "prefix", "/rtc/"),
 ];
+
+/// Native data mirrors every rule of frozen Go's guest allowlist.
+pub(crate) fn allowed(method: &hyper::Method, path: &str) -> bool {
+    struct Rule {
+        method: &'static str,
+        kind: &'static str,
+        pattern: &'static str,
+        regex: Option<regex::Regex>,
+    }
+    static RULES: std::sync::OnceLock<Vec<Rule>> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        self::RULES
+            .iter()
+            .map(|&(method, kind, pattern)| {
+                assert!(
+                    matches!(kind, "exact" | "prefix" | "root-prefix" | "regex"),
+                    "unknown guest rule"
+                );
+                Rule {
+                    method,
+                    kind,
+                    pattern,
+                    regex: (kind == "regex")
+                        .then(|| regex::Regex::new(pattern).expect("frozen guest regex")),
+                }
+            })
+            .collect()
+    });
+    let decoded = String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned();
+    let p = if decoded.starts_with("/api/") {
+        &decoded[4..]
+    } else {
+        &decoded
+    };
+    rules.iter().any(|r| {
+        if !r.method.is_empty() && r.method != method.as_str() {
+            return false;
+        }
+        match r.kind {
+            "exact" => p == r.pattern,
+            "prefix" => p.starts_with(r.pattern),
+            "root-prefix" => decoded.starts_with(r.pattern),
+            "regex" => r.regex.as_ref().unwrap().is_match(p),
+            _ => false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::Method;
+
+    #[test]
+    fn guest_allowlist_matches_exact_prefix_root_and_regex_rules() {
+        assert!(allowed(&Method::GET, "/rtc"));
+        assert!(allowed(&Method::GET, "/api/rtc/token"));
+        assert!(!allowed(&Method::POST, "/rtc"));
+        assert!(allowed(&Method::GET, "/.well-known/jmap"));
+        assert!(allowed(&Method::GET, "/api/.well-known/jmap"));
+        assert!(allowed(&Method::GET, "/api/drive/versions/42/content"));
+        assert!(!allowed(&Method::GET, "/api/drive/versions/abc/content"));
+        assert!(allowed(&Method::GET, "/guest-invite/tok"));
+        assert!(!allowed(&Method::GET, "/api/guest-invite/tok"));
+    }
+}

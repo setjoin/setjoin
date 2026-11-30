@@ -1,7 +1,7 @@
 //! Shared HTTP Basic (#355a) and Kerberos/SPNEGO Negotiate (#355b) credential
 //! verification for DAV and native Drive token routes.
 use crate::{
-    runtime_access::{has_all_device_proof_headers, proof_body, RuntimeGate},
+    http_gate::{has_all_device_proof_headers, proof_body},
     Body, RequestContext,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -101,7 +101,6 @@ pub struct DavBasicAuth {
     pub chain: Option<Arc<Chain>>,
     pub password_cache: Arc<PasswordCache>,
     pub threat: Option<Arc<dyn ThreatGate>>,
-    pub runtime: Option<Arc<dyn RuntimeGate>>,
     pub kerberos: Option<Arc<dyn KerberosValidator>>,
 }
 
@@ -111,7 +110,6 @@ impl Default for DavBasicAuth {
             chain: None,
             password_cache: Arc::new(PasswordCache::new()),
             threat: None,
-            runtime: None,
             kerberos: None,
         }
     }
@@ -534,7 +532,7 @@ async fn map_dav_denial(
             crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
         }
         GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
-            crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
+            crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
         }
     }
 }
@@ -574,13 +572,13 @@ async fn map_drive_native_denial(
         ),
         GateDenial::GuestNotFound | GateDenial::GuestRefused => {
             if is_jwt {
-                crate::admission::not_found(r.headers(), &c.identity)
+                crate::http_gate::not_found(r.headers(), &c.identity)
             } else {
                 crate::deny::unauthorized(r.headers(), c)
             }
         }
         GateDenial::GuestInactive => {
-            crate::admission::problem(r.headers(), &c.identity, 401, "Unauthorized")
+            crate::http_gate::problem(r.headers(), &c.identity, 401, "Unauthorized")
         }
         GateDenial::SessionRevoked => dav_reply(
             r,
@@ -683,7 +681,7 @@ async fn map_drive_native_denial(
             crate::jmap::limit::rate_limited(r.headers().get("x-request-id"))
         }
         GateDenial::TlsRequired | GateDenial::Unavailable(_) => {
-            crate::admission::problem(r.headers(), &c.identity, 503, "service unavailable")
+            crate::http_gate::problem(r.headers(), &c.identity, 503, "service unavailable")
         }
         GateDenial::InvalidCredential
         | GateDenial::SpnegoFailed

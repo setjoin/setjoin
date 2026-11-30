@@ -79,7 +79,7 @@ async fn env(db: &Db) -> Env {
 
 async fn env_with_denylist(
     db: &Db,
-    denylist: Option<Arc<setjoin_gateway::workers::SessionDenylist>>,
+    denylist: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
 ) -> Env {
     let owner = db.connect().await.expect("owner connection");
     let mut saved = Vec::new();
@@ -205,8 +205,10 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
         return Ok(());
     };
     let _serial = SERIAL.lock().await;
-    let worker = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
-        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap(),
+    let worker = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2)
+            .unwrap()
+            .admin_pool(),
     ));
     let e = env_with_denylist(&db, Some(worker.clone())).await;
     let result = std::panic::AssertUnwindSafe(async {

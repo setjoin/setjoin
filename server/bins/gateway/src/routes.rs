@@ -69,9 +69,6 @@ pub trait Intercept: Send + Sync + 'static {
 #[derive(Clone, Default)]
 pub struct RouteTable {
     routes: Vec<Arc<dyn Intercept>>,
-    pub(crate) runtime: Option<Arc<dyn crate::runtime_access::RuntimeGate>>,
-
-    pub(crate) admission: Option<Arc<dyn crate::admission::Admission>>,
     pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,
 }
@@ -89,28 +86,6 @@ impl RouteTable {
 
     pub fn with_policy_gate(mut self, gate: impl crate::http_gate::HttpPolicyGate) -> Self {
         self.policy_gate = Some(Arc::new(gate));
-        self
-    }
-
-    pub fn with_runtime(mut self, runtime: impl crate::runtime_access::RuntimeGate) -> Self {
-        self.runtime = Some(Arc::new(runtime));
-        self
-    }
-
-    /// Install the deployment-owned verifier for final native HTTP denials.
-    pub fn with_admission<K: setjoin_authz::token::KeySource + 'static>(
-        mut self,
-        guest: setjoin_pg::AppPool,
-        keys: Arc<K>,
-        issuer: String,
-        denylist: Option<Arc<crate::workers::SessionDenylist>>,
-    ) -> Self {
-        self.admission = Some(Arc::new(crate::admission::SessionAdmission {
-            guest,
-            keys,
-            issuer,
-            denylist,
-        }));
         self
     }
 

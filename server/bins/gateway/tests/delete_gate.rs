@@ -5,9 +5,9 @@
 //! auth + #355b Kerberos/Negotiate forwarding).
 //! Member bearer controls prove each route is served natively. A mismatch is a finding:
 //! never copy observed output into EXPECT. The guard pins the Hop cells.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use base64::Engine;
 use common::{body_bytes, full, send, BoxError};
 use hyper::Request;
@@ -64,7 +64,7 @@ const ALL: &[&str] = &[
     "token-binding",
 ];
 /// Member tokens carry no `device` claim (drive native-token refuses device-bound tokens),
-/// so `device-trust` returns 403 `device_compliance_unverifiable` at RuntimeAccess.
+/// so `device-trust` returns 403 `device_compliance_unverifiable` at PolicyGate.
 const DT_OFF: &[&str] = &[
     "default",
     "guest-program-off",
@@ -73,8 +73,8 @@ const DT_OFF: &[&str] = &[
 ];
 const DT_ON: &[&str] = &["device-trust"];
 /// Reviewed outcomes. Hop cells only shrink (guard: MATRIX_HOPS = 0 — absolute ban).
-/// `#355a` + `#355b` (`runtime_access.rs:665`) let DAV/Drive Basic & Negotiate past
-/// `RuntimeAccess::check` in all cells: Basic (app-password-only) and Negotiate
+/// `#355a` + `#355b` let DAV/Drive Basic & Negotiate pass through
+/// `PolicyGate` in all cells: Basic (app-password-only) and Negotiate
 /// (Kerberos/SPNEGO via libgssapi) are both rejected natively (`401`) with zero Go hops.
 const EXPECT: &[(&[&str], &str, Outcome)] = &[
     (ALL, "caldav-basic", Native(401)),
