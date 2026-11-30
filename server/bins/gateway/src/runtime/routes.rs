@@ -283,28 +283,10 @@ async fn build_with_keys<K: KeySource + 'static>(
     )?
     .with_tx_factory(tx_factory.clone());
     let (attachment_secret, attachment_previous_secret) = crate::f16::attachment_secrets_from_env();
-    let runtime =
-        crate::runtime_access::RuntimeAccess::new(exec.clone(), keys.clone(), issuer.clone())
-            .with_attachment_secrets(attachment_secret, attachment_previous_secret)
-            .with_workers(shared_worker_pool.clone())
-            .with_sessions(denylist.clone())
-            .with_direct(
-                env("DB_DIRECT_DSN")
-                    .or_else(|| listen_hub.as_ref().map(|_| String::new()))
-                    .ok_or("DB_DIRECT_DSN required for runtime gates")?,
-            )
-            .with_device_secret(
-                crate::telemetry::device_hmac_key_from_env(),
-                setjoin_config_secret::CryptoProfile::parse(
-                    &env("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
-                ),
-            );
-    let runtime = match listen_hub.clone() {
-        Some(hub) => runtime.with_listen_hub(hub),
-        None => runtime,
-    };
-    let runtime = Arc::new(runtime);
-    let denylist = runtime.session_cache();
+    let direct_dsn = env("DB_DIRECT_DSN");
+    if direct_dsn.is_none() && listen_hub.is_none() {
+        return Err("DB_DIRECT_DSN required for runtime gates".into());
+    }
     let kerberos: Option<Arc<dyn setjoin_authz::kerberos::KerberosValidator>> = if settings
         .boolean("kerberos.enabled")
     {
@@ -328,11 +310,41 @@ async fn build_with_keys<K: KeySource + 'static>(
     } else {
         None
     };
+    let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
+        dsn.clone(),
+        compliance_worker_dsn.clone(),
+        issuer.clone(),
+    );
+    pr_cfg.direct_dsn = direct_dsn;
+    pr_cfg.attachment_secret = attachment_secret;
+    pr_cfg.attachment_previous_secret = attachment_previous_secret;
+    pr_cfg.device_hmac_key = setjoin_authz::policy_runtime::device_hmac_key_from_env();
+    pr_cfg.crypto_profile = setjoin_config_secret::CryptoProfile::parse(
+        &env("CRYPTO_ALGORITHM_PROFILE").unwrap_or_default(),
+    );
+    pr_cfg.auth_chain = chain.clone();
+    pr_cfg.kerberos = kerberos.clone();
+    pr_cfg.threat = threat.clone().map(|gate| {
+        Arc::new(crate::dav_auth::ThreatBridge(
+            gate as Arc<dyn setjoin_threat::ThreatGate>,
+        )) as Arc<dyn setjoin_authz::policy_gate::ThreatAdapter>
+    });
+    pr_cfg.guest_allowlist = Some(Arc::new(crate::http_gate::GatewayGuestAllowlist));
+    let (pr_stop_tx, pr_stop_rx) = tokio::sync::watch::channel(false);
+    let policy_runtime = setjoin_authz::policy_runtime::PolicyRuntime::build_with_pools(
+        pr_cfg,
+        exec.clone(),
+        shared_worker_pool.admin_pool(),
+        keys.clone(),
+        listen_hub.clone(),
+        pr_stop_rx,
+    )
+    .await?;
     let dav_basic = crate::dav_auth::DavBasicAuth {
         chain: chain.clone(),
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: threat.map(|gate| gate as Arc<dyn setjoin_threat::ThreatGate>),
-        runtime: Some(runtime.clone() as Arc<dyn crate::runtime_access::RuntimeGate>),
+        runtime: None,
         kerberos,
     };
     let chat_compliance = crate::chat_compliance::ChatComplianceRoute {
@@ -467,7 +479,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         let route = crate::caldav::CalDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
             .await
             .with_tx_factory(tx_factory.clone())
-            .with_basic_auth(dav_basic.clone());
+            .with_basic_auth(dav_basic.clone())
+            .with_policy_gate(policy_runtime.policy_gate().clone());
         if let Some(hub) = listen_hub.clone() {
             route.start_timezone_hub(hub);
         } else if let Some(direct) = env("DB_DIRECT_DSN") {
@@ -486,7 +499,8 @@ async fn build_with_keys<K: KeySource + 'static>(
             crate::carddav::CardDavRoute::new(exec.clone(), keys.clone(), issuer.clone())
                 .with_tx_factory(tx_factory.clone())
                 .with_worker(compliance.worker.clone())
-                .with_basic_auth(dav_basic.clone()),
+                .with_basic_auth(dav_basic.clone())
+                .with_policy_gate(policy_runtime.policy_gate().clone()),
         )
     } else {
         None
@@ -783,7 +797,8 @@ async fn build_with_keys<K: KeySource + 'static>(
     )
     .with_tx_factory(tx_factory.clone())
     .with_basic_auth(dav_basic)
-    .with_chain(chain);
+    .with_chain(chain)
+    .with_policy_gate(policy_runtime.policy_gate().clone());
     if let Some(authority) = auth_authority.clone() {
         drive_native = drive_native.with_authority(authority);
     }
@@ -844,7 +859,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         commands.clone(),
         env("DB_DIRECT_DSN").unwrap_or_default(),
     )
-    .with_device_cache(runtime.device_cache());
+    .with_policy_gate(policy_runtime.policy_gate().clone());
     if let Some(hub) = listen_hub {
         push = push.with_listen_hub(hub);
     }
@@ -865,7 +880,6 @@ async fn build_with_keys<K: KeySource + 'static>(
         registry: push.registry.clone(),
     };
     let mut table = table
-        .with_admission(assist_exec.clone(), keys.clone(), issuer.clone(), denylist)
         .with(event_source)
         .with(push)
         .with(presence)
@@ -957,8 +971,12 @@ async fn build_with_keys<K: KeySource + 'static>(
         table = table.with(crate::f16::F16Route::new(config));
     }
     table = table.with(crate::f15::F15Route::new(office));
+    let http_policy_gate =
+        crate::http_gate::PolicyGateHttpAdapter::from_runtime(policy_runtime, pr_stop_tx);
     Ok((
-        table.with_catchall(catchall).with_runtime(runtime),
+        table
+            .with_catchall(catchall)
+            .with_policy_gate(http_policy_gate),
         Some(edge),
     ))
 }

@@ -970,10 +970,25 @@ async fn run_inner(
         let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
-            .with_direct(db.direct.clone())
-            .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
+        let rt_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
+        let rt_resolver = Arc::new(
+            setjoin_authz::device::DeviceResolver::new(
+                exec.clone(),
+                b"blobs1-test-jwt-secret-for-recording".to_vec(),
+                setjoin_config_secret::CryptoProfile::Standard,
+            )
+            .with_worker(rt_worker.admin_pool()),
+        );
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+                crate::common::tx_factory_with(&exec, &Some(&rt_worker)),
+                Arc::new(common::recovery_keys()),
+                "mailserver",
+            )
+            .with_device_resolver(rt_resolver)
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
+        gate.engine().initialize().await;
         let adapter = Probe {
             inner: ConditionalAccessRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: status_mutant,
@@ -987,7 +1002,7 @@ async fn run_inner(
             }
         }
         let table=RouteTable::proxy_all().with(adapter);
-        let table=if gate_mutant{table}else{table.with_runtime(runtime)};
+        let table=if gate_mutant{table}else{table.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate))};
         let gateway = Gateway::new(
             Config {
                 upstream: go.map(|g| format!("http://{}", g.address).parse()).transpose()?,

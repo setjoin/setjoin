@@ -51,7 +51,7 @@ pub(crate) async fn admission_allowed(pool: &AppPool, flag: Option<&str>) -> boo
 /// `mailserver/internal/jmap/statecodec.go`), in wire order. `identity` is
 /// `users.updated_at` as unix seconds; the rest are the mailbox counters and
 /// the satellite `MAX(jmap_state)` cursors.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionState {
     pub email: i64,
     pub mailbox: i64,
@@ -287,6 +287,75 @@ pub(crate) async fn caller(pool: &AppPool, s: &Session) -> Caller {
         return Caller::Unavailable;
     };
     finish_caller(step, &st_rows)
+}
+
+/// Load `SessionState` for a member already admitted by [`crate::policy_gate::PolicyGate`],
+/// reusing user-scoped and mailbox-scoped read contracts without re-running revocation checks.
+pub(crate) async fn load_session_state(
+    pool: &AppPool,
+    actor: setjoin_contracts::ids::ActorId,
+    primary_mailbox: Option<setjoin_contracts::ids::MailboxId>,
+) -> Option<SessionState> {
+    let user = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
+    let user_id = actor.get();
+    let rows = pool
+        .run_user_read_pipelined(
+            &user,
+            "SELECT m.jmap_email_state::int8, m.jmap_mailbox_state::int8, \
+                    m.jmap_thread_state::int8, m.jmap_tag_state::int8, \
+                    floor(extract(epoch FROM u.updated_at))::int8 \
+               FROM mailboxes m JOIN users u ON u.id = m.user_id \
+              WHERE m.user_id = $1 AND m.is_primary = TRUE LIMIT 1",
+            &[(&user_id, Type::INT8)],
+        )
+        .await
+        .ok()?;
+    let Some(r) = rows.first() else {
+        return Some(SessionState::default());
+    };
+    let (Some(email), Some(mailbox), Some(thread), Some(tag), Some(identity)) = (
+        r.get::<_, Option<i64>>(0),
+        r.get::<_, Option<i64>>(1),
+        r.get::<_, Option<i64>>(2),
+        r.get::<_, Option<i64>>(3),
+        r.get::<_, Option<i64>>(4),
+    ) else {
+        return None;
+    };
+    let Some(mb_id) = primary_mailbox else {
+        return Some(SessionState {
+            email,
+            mailbox,
+            thread,
+            tag,
+            calendar: 0,
+            contact: 0,
+            task: 0,
+            identity,
+        });
+    };
+    let verified_mb =
+        setjoin_pg::mint::mailbox(actor, mb_id, setjoin_contracts::ids::Generation(1));
+    let mb_raw = mb_id.get();
+    let st_rows = pool
+        .run_mailbox_read_pipelined(
+            &verified_mb,
+            CALLER_MAILBOX_STATES_SQL,
+            &[(&mb_raw, Type::INT8)],
+        )
+        .await
+        .ok()?;
+    let sr = st_rows.first()?;
+    Some(SessionState {
+        email,
+        mailbox,
+        thread,
+        tag,
+        calendar: sr.get::<_, Option<i64>>(0)?,
+        contact: sr.get::<_, Option<i64>>(1)?,
+        task: sr.get::<_, Option<i64>>(2)?,
+        identity,
+    })
 }
 
 /// Active actor roles, using `shared/permissions.ResolveAuthority`'s live

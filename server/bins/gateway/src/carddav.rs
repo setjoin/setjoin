@@ -2,7 +2,10 @@
 use crate::caldav::{read_body, reply};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Request, Response};
-use setjoin_authz::token::KeySource;
+use setjoin_authz::{
+    policy_gate::{PolicyGate, ProtocolSurface},
+    token::KeySource,
+};
 use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 mod gal;
@@ -17,6 +20,7 @@ pub struct CardDavRoute<K: KeySource + 'static> {
     pub issuer: String,
     basic: crate::dav_auth::DavBasicAuth,
     tx_factory: setjoin_authz::principals::TxFactory,
+    policy_gate: Option<Arc<PolicyGate<K>>>,
 }
 impl<K: KeySource + 'static> CardDavRoute<K> {
     pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
@@ -28,6 +32,7 @@ impl<K: KeySource + 'static> CardDavRoute<K> {
             issuer,
             basic: crate::dav_auth::DavBasicAuth::default(),
             tx_factory,
+            policy_gate: None,
         }
     }
     pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
@@ -42,8 +47,15 @@ impl<K: KeySource + 'static> CardDavRoute<K> {
         self.basic = basic;
         self
     }
+    pub fn with_policy_gate(mut self, policy_gate: Arc<PolicyGate<K>>) -> Self {
+        self.policy_gate = Some(policy_gate);
+        self
+    }
 }
 impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
+    fn owns_policy_gate(&self, _r: &Request<Body>) -> bool {
+        true
+    }
     fn requires_session(&self, _: &Request<Body>) -> bool {
         true
     }
@@ -60,103 +72,35 @@ impl<K: KeySource + 'static> Intercept for CardDavRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, worker, keys, issuer, basic, tx) = (
+        let (_exec, worker, keys, issuer, basic, tx, policy_gate) = (
             self.exec.clone(),
             self.worker.clone(),
             self.keys.clone(),
             self.issuer.clone(),
             self.basic.clone(),
             self.tx_factory.clone(),
+            self.policy_gate.clone(),
         );
         Box::pin(async move {
-            let auth = match crate::deny::admit(
-                &exec,
-                &*keys,
-                &issuer,
-                &r,
-                crate::deny::Scope::User,
-            )
-            .await
+            let (auth, user_principal) = match basic
+                .admit_dav(
+                    policy_gate.as_deref(),
+                    &tx,
+                    &keys,
+                    &issuer,
+                    ProtocolSurface::CardDav,
+                    &mut r,
+                    &c,
+                )
+                .await
             {
-                Ok(auth) => auth,
-                Err(crate::deny::Refusal::AlternativeCredential)
-                    if crate::dav_auth::has_scheme(r.headers(), b"Negotiate ") =>
-                {
-                    let user = match basic.authenticate_negotiate(&tx, &mut r, &c).await {
-                        Ok(user) => user,
-                        Err(response) => return response,
-                    };
-                    match setjoin_authz::authorize_basic_member_on_pool(
-                        tx.app_pool(),
-                        user.user_id,
-                        user.email,
-                    )
-                    .await
-                    {
-                        Ok(auth) => auth,
-                        Err(refusal) => {
-                            return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                        }
-                    }
-                }
-                Err(crate::deny::Refusal::AlternativeCredential)
-                    if crate::dav_auth::has_scheme(r.headers(), b"Basic ") =>
-                {
-                    let user = match basic.authenticate(&tx, &mut r, &c).await {
-                        Ok(user) => user,
-                        Err(response) => return response,
-                    };
-                    match setjoin_authz::authorize_basic_member_on_pool(
-                        tx.app_pool(),
-                        user.user_id,
-                        user.email,
-                    )
-                    .await
-                    {
-                        Ok(auth) => auth,
-                        Err(refusal) => {
-                            return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                        }
-                    }
-                }
-                Err(refusal) => {
-                    return crate::deny::native_or_unauthorized(refusal, r.headers(), &c);
-                }
+                Ok(ok) => ok,
+                Err(response) => return response,
             };
             let id = crate::jmap::reply::request_id(
                 r.headers().get("x-request-id"),
                 crate::jmap::random().unwrap_or([0; 16]),
             );
-            let client_ip = c.identity.client_ip.to_string();
-            let Ok(user_principal) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return reply(500, String::new(), None, c.identity.proto, id);
-            };
-            if !setjoin_calendar::entitled_app(&tx, &user_principal, "contacts")
-                .await
-                .unwrap_or(false)
-            {
-                let _ = setjoin_calendar::carddav::blocked_audit(&tx, &user_principal, &client_ip)
-                    .await;
-                let instance =
-                    crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
-                let mut response = reply(
-                    403,
-                    crate::problem::Problem::new(
-                        403,
-                        "Access to this application is not permitted for your account.",
-                    )
-                    .kind("https://setjoin.com/errors/forbidden")
-                    .instance(&instance)
-                    .body(),
-                    Some("application/problem+json"),
-                    c.identity.proto,
-                    id,
-                );
-                if let Ok(language) = crate::chat_channels::problem_language(r.headers()).parse() {
-                    response.headers_mut().insert("content-language", language);
-                }
-                return response;
-            }
             if !r.uri().path().starts_with("/carddav") {
                 return reply(
                     404,

@@ -47,6 +47,13 @@ pub trait Intercept: Send + Sync + 'static {
     fn skips_outer_guest_belt(&self, _req: &Request<Body>) -> bool {
         false
     }
+    /// Whether this route owns its own [`setjoin_authz::policy_gate::PolicyGate`]
+    /// admission (e.g. DAV Basic/Negotiate, Drive native token, WS/SSE upgrades).
+    /// When true, the outer HTTP adapter skips calling `PolicyGate::admit` so
+    /// replay caches, nonces, and threat counters are never double-spent.
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        false
+    }
     /// Head-only match (method, URI, headers); the body is not read here.
     fn matches(&self, req: &Request<Body>) -> bool;
     /// Prove Go's guest belt admits this caller before spending a route budget.
@@ -65,6 +72,7 @@ pub struct RouteTable {
     pub(crate) runtime: Option<Arc<dyn crate::runtime_access::RuntimeGate>>,
 
     pub(crate) admission: Option<Arc<dyn crate::admission::Admission>>,
+    pub(crate) policy_gate: Option<Arc<dyn crate::http_gate::HttpPolicyGate>>,
     pub(crate) catchall: bool,
 }
 
@@ -77,6 +85,11 @@ impl RouteTable {
     /// The empty table: every request proxies to Go.
     pub fn proxy_all() -> Self {
         Self::default()
+    }
+
+    pub fn with_policy_gate(mut self, gate: impl crate::http_gate::HttpPolicyGate) -> Self {
+        self.policy_gate = Some(Arc::new(gate));
+        self
     }
 
     pub fn with_runtime(mut self, runtime: impl crate::runtime_access::RuntimeGate) -> Self {

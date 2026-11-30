@@ -9,6 +9,7 @@ fn full(raw: String) -> Body {
 }
 use setjoin_authz::{
     auth_authority::{AuthAuthority, AuthAuthorityError, DriveTokenRequest},
+    policy_gate::PolicyGate,
     push,
     token::KeySource,
 };
@@ -32,6 +33,7 @@ pub struct NativeTokenRoute<K: KeySource + 'static> {
     authority: Option<Arc<dyn AuthAuthority>>,
     basic: crate::dav_auth::DavBasicAuth,
     tx_factory: setjoin_authz::principals::TxFactory,
+    policy_gate: Option<Arc<PolicyGate<K>>>,
 }
 impl<K: KeySource + 'static> NativeTokenRoute<K> {
     pub fn new(exec: AppPool, keys: Arc<K>, issuer: String, secret: Option<&str>) -> Self {
@@ -50,10 +52,15 @@ impl<K: KeySource + 'static> NativeTokenRoute<K> {
             authority: None,
             basic: crate::dav_auth::DavBasicAuth::default(),
             tx_factory,
+            policy_gate: None,
         }
     }
     pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
+        self
+    }
+    pub fn with_policy_gate(mut self, policy_gate: Arc<PolicyGate<K>>) -> Self {
+        self.policy_gate = Some(policy_gate);
         self
     }
     /// Delegate Drive native-token minting to an [`AuthAuthority`] when no
@@ -87,19 +94,10 @@ fn response(status: u16, raw: String, problem: bool) -> Response<Body> {
         .body(full(raw))
         .unwrap()
 }
-fn denied() -> Response<Body> {
-    let mut r = response(
-        401,
-        crate::problem::Problem::new(401, "Unauthorized").body(),
-        true,
-    );
-    r.headers_mut().insert(
-        "www-authenticate",
-        "Negotiate, Bearer realm=\"mailserver\"".parse().unwrap(),
-    );
-    r
-}
 impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        true
+    }
     fn requires_session(&self, _req: &Request<Body>) -> bool {
         true
     }
@@ -116,7 +114,7 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, context: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer, signer, authority, basic, tx_factory) = (
+        let (_exec, keys, issuer, signer, authority, basic, tx_factory, policy_gate) = (
             self.exec.clone(),
             self.keys.clone(),
             self.issuer.clone(),
@@ -124,15 +122,10 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
             self.authority.clone(),
             self.basic.clone(),
             self.tx_factory.clone(),
+            self.policy_gate.clone(),
         );
         Box::pin(async move {
-            if !push::http_admission_allowed(&exec).await {
-                return response(
-                    503,
-                    crate::problem::Problem::new(503, "service unavailable").body(),
-                    true,
-                );
-            } // shared policy/runtime components #405/#420
+            // Preserve CSRF-before-auth ordering (#491) ahead of credential parsing & PolicyGate.
             if !matches!(
                 *r.method(),
                 hyper::Method::GET | hyper::Method::HEAD | hyper::Method::OPTIONS
@@ -144,45 +137,21 @@ impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
                     true,
                 );
             }
-            let source = match setjoin_authz::token::presented(r.headers()) {
-                Some(token) => push::authenticate_drive(&exec, &*keys, &issuer, &token)
-                    .await
-                    .ok(),
-                None => None,
+            let admission = match basic
+                .admit_drive_native(
+                    policy_gate.as_deref(),
+                    &tx_factory,
+                    &keys,
+                    &issuer,
+                    &mut r,
+                    &context,
+                )
+                .await
+            {
+                Ok(adm) => adm,
+                Err(resp) => return resp,
             };
-            let source = match source {
-                Some(source) => source,
-                None if crate::dav_auth::has_scheme(r.headers(), b"Basic ") => {
-                    match basic.authenticate(&tx_factory, &mut r, &context).await {
-                        Ok(user) => push::PushIdentity::from_basic(user.user_id, user.email),
-                        Err(resp) => return resp,
-                    }
-                }
-                None if crate::dav_auth::has_scheme(r.headers(), b"Negotiate ") => {
-                    match basic
-                        .authenticate_negotiate(&tx_factory, &mut r, &context)
-                        .await
-                    {
-                        Ok(user) => push::PushIdentity::from_basic(user.user_id, user.email),
-                        Err(resp) => return resp,
-                    }
-                }
-                None => return denied(),
-            };
-            if source.is_guest() {
-                return crate::admission::not_found(r.headers(), &context.identity);
-            } // guest program admission #406
-            if push::revoked(&exec, &source).await {
-                return response(
-                    401,
-                    crate::problem::middleware(
-                        401,
-                        "session_revoked",
-                        "Session has been revoked. Sign in again.",
-                    ),
-                    true,
-                );
-            }
+            let source = admission.to_push_identity();
             if let Some(signer) = signer {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)

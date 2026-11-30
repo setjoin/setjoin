@@ -243,13 +243,16 @@ async fn gated(
     limit: u64,
 ) -> Result<SocketAddr, BoxError> {
     let guest = setjoin_pg::AppPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?;
-    let routes = RouteTable::proxy_all()
-        .with_admission(
+    let gate = Arc::new(
+        setjoin_authz::policy_gate::PolicyGate::new(
             guest,
             Arc::new(common::recovery_keys()),
-            "mailserver".into(),
-            None,
+            "mailserver",
         )
+        .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+    );
+    let routes = RouteTable::proxy_all()
+        .with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate))
         .with_catchall(CatchallRoute::new());
     serve(Gateway::new(
         config(

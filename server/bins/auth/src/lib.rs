@@ -89,6 +89,24 @@ fn body_cap() -> usize {
         1 << 20
     }
 }
+/// Shared `KeySource` combining `setjoin-auth`'s rotating ES256 [`KeySet`] with
+/// its HS256/SM2 [`LegacyKeys`] for [`setjoin_authz::policy_runtime::PolicyRuntime`].
+#[derive(Clone)]
+pub struct AuthKeySource {
+    pub keys: Arc<setjoin_authz::signing_keys::KeySet>,
+    pub legacy: setjoin_authz::legacy_jwt::LegacyKeys,
+}
+
+impl setjoin_authz::token::KeySource for AuthKeySource {
+    fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
+        Some(&self.legacy)
+    }
+
+    async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+        setjoin_authz::token::KeySource::key(self.keys.as_ref(), kid).await
+    }
+}
+
 pub struct AuthServer {
     saml: Option<Arc<setjoin_identity::saml::Registry>>,
     rp: Option<Arc<setjoin_identity::rp::Registry>>,
@@ -104,6 +122,8 @@ pub struct AuthServer {
     /// device check-in parity).
     app_db: setjoin_pg::AuthDb,
     pre_auth_pool: Option<setjoin_pg::AdminWorkerPool>,
+    policy_runtime: Option<Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>>,
+    policy_gate: Option<Arc<setjoin_authz::policy_gate::PolicyGate<AuthKeySource>>>,
     device_resolver: setjoin_authz::device::DeviceResolver,
     keys: Option<Arc<setjoin_authz::signing_keys::KeySet>>,
     legacy: Option<setjoin_authz::legacy_jwt::LegacyKeys>,
@@ -121,7 +141,7 @@ pub struct AuthServer {
     /// answer 503 without one.
     gate: Option<Arc<setjoin_threat::Gate>>,
     /// Fallback CA policy engine when `ThreatGate` is absent (#351).
-    ca_engine: setjoin_authz::policy::eval::Engine,
+    ca_engine: Arc<setjoin_authz::policy::eval::Engine>,
     /// Captcha tokens already accepted by this process (#349 single-use).
     captcha_used: captcha::UsedSet,
     /// True when running in-process alongside `http` inside `setjoind` (#543).
@@ -225,7 +245,7 @@ impl AuthServer {
             Vec::new(),
             setjoin_config_secret::CryptoProfile::Standard,
         );
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(app_pool.clone());
+        let ca_engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
         Self {
             saml: None,
             rp: None,
@@ -237,6 +257,8 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime: None,
+            policy_gate: None,
             device_resolver,
             keys: None,
             legacy: None,
@@ -277,6 +299,38 @@ impl AuthServer {
     /// Borrow the underlying long-lived request `AppPool`.
     pub fn app_pool(&self) -> &setjoin_pg::AppPool {
         &self.app_pool
+    }
+
+    /// Unified [`setjoin_authz::policy_runtime::PolicyRuntime`] when loaded with
+    /// an `AdminWorkerPool` (#679).
+    pub fn policy_runtime(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_runtime::PolicyRuntime<AuthKeySource>>> {
+        self.policy_runtime.as_ref()
+    }
+
+    /// Unified [`setjoin_authz::policy_gate::PolicyGate`] constructed from the
+    /// shared `PolicyRuntime` when loaded with an `AdminWorkerPool` (#679).
+    pub fn policy_gate(
+        &self,
+    ) -> Option<&Arc<setjoin_authz::policy_gate::PolicyGate<AuthKeySource>>> {
+        self.policy_gate.as_ref()
+    }
+
+    /// Subscribe `PolicyRuntime`'s `GroupResolver` to a shared [`setjoin_pg::ListenHub`].
+    pub async fn subscribe_policy_hub(
+        &self,
+        hub: &setjoin_pg::ListenHub,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        let rt = self.policy_runtime.as_ref()?;
+        match rt.subscribe_group_resolver_to_hub(hub, stop).await {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("setjoin-auth: failed to subscribe PolicyRuntime GroupResolver: {err}");
+                None
+            }
+        }
     }
     pub async fn load(app_pool: setjoin_pg::AppPool, config: Config) -> Result<Self, String> {
         Self::load_with_rp_http(
@@ -479,8 +533,42 @@ impl AuthServer {
         } else {
             None
         };
-        let ca_engine = setjoin_authz::policy::eval::Engine::new(app_pool.clone());
-        ca_engine.initialize().await;
+        let keys_arc = Arc::new(keys);
+        let (_pr_stop_tx, pr_stop_rx) = tokio::sync::watch::channel(false);
+        let (policy_runtime, policy_gate, ca_engine) = match &pre_auth_pool {
+            Some(admin) => {
+                let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
+                    &config.dsn,
+                    config.worker_dsn.as_deref().unwrap_or(""),
+                    &config.issuer,
+                )
+                .with_managed_auth_chain(false)
+                .with_device_secret(config.secret.as_bytes().to_vec(), config.profile);
+                if let Some(ref geo_db) = geo {
+                    pr_cfg = pr_cfg.with_geo(geo_db.clone());
+                }
+                let runtime = setjoin_authz::policy_runtime::PolicyRuntime::build_with_pools(
+                    pr_cfg,
+                    app_pool.clone(),
+                    admin.clone(),
+                    Arc::new(AuthKeySource {
+                        keys: Arc::clone(&keys_arc),
+                        legacy: legacy.clone(),
+                    }),
+                    None,
+                    pr_stop_rx,
+                )
+                .await?;
+                let gate = runtime.policy_gate().clone();
+                let engine = runtime.engine().clone();
+                (Some(Arc::new(runtime)), Some(gate), engine)
+            }
+            None => {
+                let engine = Arc::new(setjoin_authz::policy::eval::Engine::new(app_pool.clone()));
+                engine.initialize().await;
+                (None, None, engine)
+            }
+        };
         Ok(Self {
             saml,
             rp,
@@ -518,8 +606,10 @@ impl AuthServer {
             auth_db,
             app_db,
             pre_auth_pool,
+            policy_runtime,
+            policy_gate,
             device_resolver,
-            keys: Some(Arc::new(keys)),
+            keys: Some(keys_arc),
             legacy: Some(legacy),
             config,
             unified,
@@ -2152,6 +2242,11 @@ pub async fn serve_until_with_hub(
     shutdown: impl std::future::Future<Output = ()>,
 ) {
     // These subscriptions keep the native SSO & CA registries current for this server.
+    let (_policy_stop_tx, policy_stop_rx) = tokio::sync::watch::channel(false);
+    let _policy_group_listener = match hub {
+        Some(hub) => server.subscribe_policy_hub(hub, policy_stop_rx).await,
+        None => None,
+    };
     let _saml_listener = match hub {
         Some(hub) => server.start_saml_listener_with_hub(hub).await,
         None => server.start_saml_listener().await,

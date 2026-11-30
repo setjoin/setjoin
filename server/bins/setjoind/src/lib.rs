@@ -320,6 +320,8 @@ struct InProcessAuthBundle {
     _saml_listener: Option<setjoin_identity::saml::Listener>,
     _rp_listener: Option<setjoin_identity::rp::Listener>,
     _ca_listener: Option<setjoin_auth::ca::CaListener>,
+    _policy_group_stop: tokio::sync::watch::Sender<bool>,
+    _policy_group_listener: Option<tokio::task::JoinHandle<()>>,
     auth_runtime: Option<setjoin_threat::RuntimeTasks>,
 }
 
@@ -411,16 +413,19 @@ async fn init_in_process_auth(
             .with_gate(gate.clone())
             .with_boot_posture(boot_posture),
     );
-    let (saml_listener, rp_listener, ca_listener) = match listen_hub {
+    let (_policy_group_stop, policy_group_rx) = tokio::sync::watch::channel(false);
+    let (saml_listener, rp_listener, ca_listener, policy_group_listener) = match listen_hub {
         Some(hub) => (
             server.start_saml_listener_with_hub(hub).await,
             server.start_rp_listener_with_hub(hub).await,
             server.start_ca_listener_with_hub(hub).await,
+            server.subscribe_policy_hub(hub, policy_group_rx).await,
         ),
         None => (
             server.start_saml_listener().await,
             server.start_rp_listener().await,
             server.start_ca_listener(),
+            None,
         ),
     };
     let authority: Arc<dyn AuthAuthority> = Arc::new(InProcessAuthAuthority::new(server.clone()));
@@ -438,6 +443,8 @@ async fn init_in_process_auth(
         _saml_listener: saml_listener,
         _rp_listener: rp_listener,
         _ca_listener: ca_listener,
+        _policy_group_stop,
+        _policy_group_listener: policy_group_listener,
         auth_runtime,
     })
 }

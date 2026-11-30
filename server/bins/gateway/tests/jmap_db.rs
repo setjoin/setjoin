@@ -63,7 +63,7 @@ struct Env {
     b: Account,
     saved: Vec<(String, Option<bool>)>,
     guests: Mutex<Vec<i64>>,
-    sessions: Option<Arc<setjoin_gateway::workers::SessionDenylist>>,
+    sessions: Option<Arc<setjoin_authz::session_denylist::SessionDenylist>>,
 }
 
 fn now() -> i64 {
@@ -143,30 +143,41 @@ async fn env_with_denylist(
         }
     }));
     let mut routes = RouteTable::proxy_all().with(route);
-    if component_only {
-        routes = routes.with_admission(
-            setjoin_pg::AppPool::from_dsn(&db.dsn, 2).expect("worker pool"),
-            jwks.clone(),
-            "mailserver".into(),
-            denylist,
-        );
-    }
-    // An explicitly injected cold cache tests the adapter seam alone. All other
-    // cases use production's central runtime chain, including flag-ON cases.
     let sessions = if component_only {
+        let dl = denylist.unwrap();
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::new(
+                setjoin_pg::AppPool::from_dsn(&db.dsn, 2).expect("worker pool"),
+                jwks,
+                "mailserver",
+            )
+            .with_denylist(Arc::new(setjoin_gateway::http_gate::WorkersDenylistView(
+                dl,
+            )))
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
+        routes =
+            routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
         None
     } else {
         let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap();
-        let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
-            exec.clone(),
-            jwks,
-            "mailserver".into(),
-        )
-        .with_workers(worker_db)
-        .with_direct(db.direct.clone());
-        let sessions = runtime.session_cache();
-        routes = routes.with_runtime(runtime);
-        sessions
+        let dl = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
+            worker_db.admin_pool(),
+        ));
+        let _ = dl.refresh_once().await;
+        let gate = Arc::new(
+            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+                crate::common::tx_factory_with(&exec, &Some(&worker_db)),
+                jwks,
+                "mailserver",
+            )
+            .with_denylist(dl.clone())
+            .with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)),
+        );
+        gate.engine().initialize().await;
+        routes =
+            routes.with_policy_gate(setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(gate));
+        Some(dl)
     };
     let gateway = common::gateway_limited(
         upstream,

@@ -103,11 +103,14 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
  let shared_store=Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?);
  let route=AttachmentRoute(Arc::new(AttachmentCommands{exec:setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?,issuer:"mailserver".into(),secret:if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},previous_secret:(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()),store:shared_store.clone()}));
  let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let entry=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["path"]=="/mail-attachment/{sha256}").unwrap();entry["state"]=json!("ON");entry["upstream"]=json!("local-rust");
- let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,Arc::new(common::recovery_keys()),"mailserver".into())
-    .with_attachment_secrets(if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()))
-    .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?)
-    .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
- let table=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route)).with_runtime(runtime)} else if skip_gate {RouteTable::proxy_all().with(route)} else {RouteTable::proxy_all().with(route).with_runtime(runtime)};
+ let rt_app=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?;
+ let rt_worker=setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?;
+ let rt_secrets=if case=="gate-allow-previous"{vec![b"rotated-attachment-secret-for-recording".to_vec(),b"blobs1-test-jwt-secret-for-recording".to_vec()]}else{vec![b"blobs1-test-jwt-secret-for-recording".to_vec()]};
+ let rt_resolver=Arc::new(setjoin_authz::device::DeviceResolver::new(rt_app.clone(),b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard).with_worker(rt_worker.admin_pool()));
+ let rt_gate=Arc::new(setjoin_authz::policy_gate::PolicyGate::from_tx_factory(crate::common::tx_factory_with(&rt_app,&Some(&rt_worker)),Arc::new(common::recovery_keys()),"mailserver").with_attachment_secrets(rt_secrets).with_device_resolver(rt_resolver).with_guest_allowlist(Arc::new(setjoin_gateway::http_gate::GatewayGuestAllowlist)));
+ rt_gate.engine().initialize().await;
+ let rt_adapter=setjoin_gateway::http_gate::PolicyGateHttpAdapter::new(rt_gate);
+ let table=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route)).with_policy_gate(rt_adapter)} else if skip_gate {RouteTable::proxy_all().with(route)} else {RouteTable::proxy_all().with(route).with_policy_gate(rt_adapter)};
  let table=if recording {table}else{table.with(setjoin_gateway::blobs::BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; setjoin_gateway::blobs::BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
    exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:shared_store,
  } })))};
