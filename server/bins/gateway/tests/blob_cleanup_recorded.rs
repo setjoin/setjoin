@@ -15,7 +15,7 @@ use fake_s3::DriveS3;
 use serde_json::{json, Value};
 use setjoin_conformance::harness::Db;
 use setjoin_gateway::{blob_cleanup::BlobCleanup, recovery_worker::S3Store};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::Client;
@@ -136,7 +136,7 @@ async fn blob_cleanup_seed_plus_one_tick() -> Result<(), BoxError> {
         "test-access",
         "test-secret",
     )?);
-    let worker = BlobCleanup::new(WorkerDatabase::new(&db.dsn)?, store);
+    let worker = BlobCleanup::new(WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?, store);
 
     let result: Result<(), BoxError> = async {
         // 1. Replay immutable frozen-Go `blob-idle` golden.

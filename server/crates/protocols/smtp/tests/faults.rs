@@ -93,7 +93,7 @@ async fn lost_commit(cut: CommitCut) {
     let addr = listener.local_addr().unwrap();
     let (stop, rx) = watch::channel(false);
     let server = setjoin_smtp::Server::new()
-        .with_database(setjoin_pg::workers::WorkerDatabase::new(&dsn).unwrap());
+        .with_database(setjoin_pg::WorkerPool::from_dsn(&dsn, 8).unwrap());
     let task = tokio::spawn(Arc::new(server).serve(listener, rx));
     let outcome = std::panic::AssertUnwindSafe(async {
         let mut socket = TcpStream::connect(addr).await.unwrap();

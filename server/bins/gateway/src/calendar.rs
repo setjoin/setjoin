@@ -12,8 +12,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::workers::WorkerDatabase;
-use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure};
+use setjoin_pg::{CommandOutcome, Rejection, ScopedExecutor, StatementFailure, WorkerPool};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
@@ -29,7 +28,7 @@ pub struct CalendarRoute<K: KeySource + 'static> {
     /// The BYPASSRLS credential of the public booking reducers.
     pub worker: ScopedExecutor,
     /// Plain-`INSERT` credential of the outbound queue.
-    pub queue: Option<WorkerDatabase>,
+    pub queue: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<dyn ObjectStore>>,

@@ -283,7 +283,8 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),
@@ -546,7 +547,8 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),
@@ -730,7 +732,8 @@ async fn run_job_honors_start_rejection_and_recovery_fences_live_jobs() -> Resul
 
         let make_orch = || -> Result<Orchestrator, BoxError> {
             Ok(Orchestrator::new(RunnerConfig {
-                db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+                db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                    .map_err(|e| e.0)?
                     .with_audit_keys(root.clone(), String::new()),
                 store: Arc::new(MemStore),
                 root: root.clone(),
@@ -874,7 +877,8 @@ async fn legacy_ics_and_vcf_imports_bump_state_and_emit_notifications() -> Resul
         let mut contact_listener = db.listen(&format!("contact:{}", acc.mailbox)).await?;
         let root = "22".repeat(32);
         let runner = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root,
@@ -1039,7 +1043,8 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
 
         let root = "22".repeat(32);
         let orchestrator = Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(root.clone(), String::new()),
             store: Arc::new(MemStore),
             root: root.clone(),

@@ -1,7 +1,7 @@
 //! Seed-plus-one-tick parity at the worker/DB seam, with immutable Go effects.
 use setjoin_conformance::harness::Db;
 use setjoin_federation::{db::WorkerPool, reap::Reaper};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool as PgWorkerPool;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -15,7 +15,7 @@ async fn residue_reap_seed_plus_one_tick() {
         .await
         .unwrap();
     Reaper::new(Arc::new(WorkerPool::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        PgWorkerPool::from_dsn(&db.dsn, 8).unwrap(),
     )))
     .tick()
     .await

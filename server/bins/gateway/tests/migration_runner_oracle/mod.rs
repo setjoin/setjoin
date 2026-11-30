@@ -427,7 +427,8 @@ async fn exercise(
     );
     let orchestrator = Orchestrator::with_provider_client(
         RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys(plan::root(), String::new()),
             store: Arc::new(store),
             root: plan::root(),
@@ -437,18 +438,22 @@ async fn exercise(
         providers.map(|p| p.peer.client.clone()),
     );
     let adapter = Probe {
-        inner: { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            exec,
-            worker: __tx_worker,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            encryption_key: plan::root(),
-            public_host: "mail.test".into(),
-            runner: Some(Runner {
-                orchestrator,
-                worker,
-            }),
-        } },
+        inner: {
+            let __tx_worker = worker.clone();
+            MigrationRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                encryption_key: plan::root(),
+                public_host: "mail.test".into(),
+                runner: Some(Runner {
+                    orchestrator,
+                    worker,
+                }),
+            }
+        },
         changed_status: mutant,
     };
     let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

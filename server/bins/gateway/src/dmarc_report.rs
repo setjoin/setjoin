@@ -5,10 +5,7 @@
 //! rows. Writes run on the worker credential (`setjoin_worker`).
 use base64::Engine as _;
 use flate2::{Compression, GzBuilder};
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use std::{future::Future, io::Write, net::IpAddr, time::Duration};
 
 pub const NAME: &str = "dmarc-report";
@@ -16,7 +13,7 @@ pub const INITIAL_DELAY: Duration = Duration::from_secs(300);
 pub const INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
 pub struct DmarcReport {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     hostname: String,
 }
 
@@ -322,8 +319,8 @@ Content-Transfer-Encoding: base64\r\n\r\n\
 }
 
 impl DmarcReport {
-    pub fn new(db: WorkerDatabase, hostname: String) -> Self {
-        Self { db, hostname }
+    pub fn new(pool: WorkerPool, hostname: String) -> Self {
+        Self { pool, hostname }
     }
 
     /// Go's `Run`: first report after five minutes, then 24 hours after each finished pass.
@@ -339,11 +336,11 @@ impl DmarcReport {
 
     /// One `sendReports` pass. Public: the oracle drives exactly one tick.
     pub async fn tick(&self) {
-        let c = match self.db.connect_session().await {
-            Ok(c) => c,
-            Err(e) => return warn("connect failed", e),
+        let mut tx = match self.pool.begin_repeatable_read_only().await {
+            Ok(tx) => tx,
+            Err(e) => return warn("connect failed", &e.message),
         };
-        let rows = match c
+        let rows = match tx
             .query(
                 "SELECT DISTINCT ON (report_uri COLLATE \"C\", domain COLLATE \"C\") report_uri, domain FROM dmarc_reports \
                  WHERE created_at < now() - interval '1 hour' \
@@ -353,8 +350,14 @@ impl DmarcReport {
             .await
         {
             Ok(rows) => rows,
-            Err(e) => return warn("query failed", e),
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return warn("query failed", &e.message);
+            }
         };
+        if let Err(e) = tx.commit().await {
+            return warn("query commit failed", &e.message);
+        }
         for row in rows {
             let (Ok(uri), Ok(domain)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1))
             else {
@@ -365,7 +368,7 @@ impl DmarcReport {
                 eprintln!("dmarc report worker: skipping non-mailto RUA {uri}");
                 continue;
             }
-            let Some(xml) = self.build(&c, &domain).await else {
+            let Some(xml) = self.build(&domain).await else {
                 continue;
             };
             let now = jiff::Timestamp::now();
@@ -387,7 +390,14 @@ impl DmarcReport {
             );
             let from = format!("dmarc-reports@{}", self.hostname);
             let rcpts = vec![email.clone()];
-            if let Err(e) = c
+            let mut tx = match self.pool.begin_read_write().await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    warn(&format!("enqueue failed for {domain}"), &e.message);
+                    continue;
+                }
+            };
+            if let Err(e) = tx
                 .execute(
                     "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status) \
                      VALUES ($1, $2, $3, $4, 'pending')",
@@ -400,24 +410,50 @@ impl DmarcReport {
                 )
                 .await
             {
-                warn(&format!("enqueue failed for {domain}"), e);
+                let _ = tx.rollback().await;
+                warn(&format!("enqueue failed for {domain}"), &e.message);
+                continue;
+            }
+            if let Err(e) = tx.commit().await {
+                warn(&format!("enqueue failed for {domain}"), &e.message);
                 continue;
             }
             // Go ignores the DELETE's error.
-            let _ = c
-                .execute(
-                    "DELETE FROM dmarc_reports WHERE domain = $1",
-                    &[(&domain, Type::TEXT)],
-                )
-                .await;
+            if let Ok(mut tx) = self.pool.begin_read_write().await {
+                match tx
+                    .execute(
+                        "DELETE FROM dmarc_reports WHERE domain = $1",
+                        &[(&domain, Type::TEXT)],
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = tx.commit().await;
+                    }
+                    Err(_) => {
+                        let _ = tx.rollback().await;
+                    }
+                }
+            }
         }
     }
 
     /// `buildAggregateXML` (#245): deterministic org-name lookup (`ORDER BY end_time DESC, id DESC`),
     /// real `source_ip` resolution from `message_trace` when available, and per-row
     /// `dkim`/`spf` outcome records. `None` means no data to report.
-    async fn build(&self, c: &WorkerConnection, domain: &str) -> Option<String> {
-        let meta = c
+    async fn build(&self, domain: &str) -> Option<String> {
+        let mut tx = self.pool.begin_repeatable_read_only().await.ok()?;
+        let out = self.build_in_tx(&mut tx, domain).await;
+        if out.is_some() {
+            let _ = tx.commit().await;
+        } else {
+            let _ = tx.rollback().await;
+        }
+        out
+    }
+
+    async fn build_in_tx(&self, tx: &mut WorkerTx, domain: &str) -> Option<String> {
+        let meta = tx
             .query(
                 "SELECT COALESCE(policy_domain, domain), COALESCE(policy_pct, 100)::int \
                  FROM dmarc_reports WHERE domain = $1 ORDER BY end_time DESC, id DESC LIMIT 1",
@@ -434,7 +470,7 @@ impl DmarcReport {
             .as_ref()
             .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, i32>(1).ok()))
             .unwrap_or(100);
-        let rows = c
+        let rows = tx
             .query(
                 "SELECT total_count::bigint, count_none::bigint, count_pass::bigint, count_fail::bigint, \
                  count_temperror::bigint, count_permperror::bigint, \
@@ -469,7 +505,7 @@ impl DmarcReport {
             if total <= 0 {
                 continue;
             }
-            let source_ip = self.resolve_source_ip(c, domain, begin, end).await;
+            let source_ip = self.resolve_source_ip(tx, domain, begin, end).await;
             records.extend(records_for_row(
                 &source_ip,
                 total,
@@ -499,14 +535,14 @@ impl DmarcReport {
 
     async fn resolve_source_ip(
         &self,
-        c: &WorkerConnection,
+        tx: &mut WorkerTx,
         domain: &str,
         begin: i64,
         end: i64,
     ) -> String {
         let begin_f = begin as f64;
         let end_f = end as f64;
-        let ip = c
+        let ip = tx
             .query(
                 "SELECT COALESCE(NULLIF(details->>'source_ip', ''), NULLIF(remote_host, '')) \
                  FROM message_trace \

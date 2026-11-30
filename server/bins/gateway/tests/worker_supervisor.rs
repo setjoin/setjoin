@@ -662,7 +662,7 @@ async fn durable_worm_arming_restart_404_403_invalid_and_dlq_replay() -> Result<
         .await?;
 
     let pool = WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-    let queue = WorkQueue::new(pool);
+    let queue = WorkQueue::new(pool.clone());
 
     let make_payload = |sha: &str, days: i64| -> WormArmPayload {
         let until = blob_retention::retain_until(Timestamp::now(), days);
@@ -988,7 +988,7 @@ async fn legacy_admin_jobs_and_guest_digest_drain_then_retire_parity(
     };
     let admin = db.connect().await?;
     let pool = WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
-    let queue = WorkQueue::new(pool);
+    let queue = WorkQueue::new(pool.clone());
 
     // 1. Prove a peer-owned 'running' bulk_role_jobs row is NEVER clobbered by startup/drain,
     //    while both WorkQueue-triggered and legacy pre-upgrade 'queued' rows drain cleanly.
@@ -1066,10 +1066,9 @@ async fn legacy_admin_jobs_and_guest_digest_drain_then_retire_parity(
         .get(0);
     enqueue_eap_apply(&queue, wq_eap).await?;
 
-    let wdb = WorkerDatabase::new(&db.dsn)?;
     let consumer = LegacyJobDrainConsumer::new(
-        Some(Arc::new(BulkRoleJobs { db: wdb.clone() })),
-        Some(Arc::new(EapJobs::new(wdb))),
+        Some(Arc::new(BulkRoleJobs { db: pool.clone() })),
+        Some(Arc::new(EapJobs::new(pool))),
         None,
     );
     let handled = consumer.drain_once(&queue, "legacy-drain-node").await?;
@@ -1742,5 +1741,67 @@ async fn supervisor_config_reuses_injected_worker_pool_and_still_enforces_bypass
     .await?;
     assert!(!sup.verified_role().is_empty());
     sup.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_ignores_schedule_leases_off_and_uses_schedule_runner(
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::common::boot::CommandBootExt;
+    use std::process::{Command, Stdio};
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("ws-no-legacy-schedule-fallback") else {
+        return Ok(());
+    };
+    let admin = db.connect().await?;
+    admin
+        .execute(
+            "DELETE FROM public.worker_schedules WHERE task_name = 'prune-greylist'",
+            &[],
+        )
+        .await?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+        .env_clear()
+        .env("GATEWAY_LISTEN", "127.0.0.1:0")
+        .env("DB_DSN", db.app_dsn())
+        .env("DB_WORKER_DSN", db.worker_dsn())
+        .env("DB_DIRECT_DSN", db.worker_dsn())
+        .env("RUST_WORKERS_ON", "cron:prune-greylist")
+        .env("SETJOIN_SCHEDULE_LEASES", "off")
+        .env("SETJOIN_PG_DEADLINE_MS", "30000")
+        .env("SETJOIN_AUTHZ_PRECHECK_TIMEOUT_MS", "15000")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn_boot()?;
+
+    let mut registered = false;
+    for _ in 0..100 {
+        if child.try_wait()?.is_some() {
+            break;
+        }
+        registered = admin
+            .query_one(
+                "SELECT EXISTS (SELECT 1 FROM public.worker_schedules WHERE task_name = 'prune-greylist')",
+                &[],
+            )
+            .await?
+            .get::<_, bool>(0);
+        if registered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if child.try_wait()?.is_none() {
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGTERM);
+        }
+    }
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output()).await??;
+    assert!(
+        registered,
+        "ScheduleRunner must register prune-greylist in worker_schedules even when SETJOIN_SCHEDULE_LEASES=off (stderr: {})",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

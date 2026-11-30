@@ -1,6 +1,6 @@
 //! Go's process-local MTA-STS cache, loaded from its persistent policy table.
 use crate::mail_auth::{Dns, DnsType};
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::sync::Arc;
 
 /// HTTP boundary: 200-only, no redirects, 10 seconds and at most 65536 bytes.
@@ -177,12 +177,12 @@ fn discover_policy_id(txt: &[String]) -> Option<String> {
     (!id.is_empty()).then_some(id)
 }
 pub(super) struct MtaSts {
-    db: WorkerDatabase,
+    db: WorkerPool,
     network: Option<(Arc<dyn Dns>, Arc<dyn PolicyFetch>)>,
     cache: Mutex<Option<HashMap<String, Policy>>>,
 }
 impl MtaSts {
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
             network: None,
@@ -197,12 +197,26 @@ impl MtaSts {
         let mut cache = self.cache.lock().await;
         if cache.is_none() {
             let mut loaded = HashMap::new();
-            if let Ok(connection) = self.db.connect_session().await {
-                if let Ok(rows)=connection.query("SELECT domain,policy_json::text,to_char(fetched_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM mta_sts_policies",&[]).await {
-                    for row in rows {
-                        let (Ok(domain),Ok(raw),Ok(fetched))=(row.try_get::<_,String>(0),row.try_get::<_,String>(1),row.try_get::<_,String>(2)) else {continue};
-                        let Ok(fetched)=fetched.parse::<jiff::Timestamp>().map(jiff::Timestamp::as_nanosecond) else{continue};
-                        if let Some(policy)=Policy::from_json(&raw,fetched).filter(Policy::valid) {loaded.insert(domain,policy);}
+            if let Ok(rows) = crate::worker_query(
+                &self.db,
+                "SELECT domain,policy_json::text,to_char(fetched_at AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') FROM mta_sts_policies",
+                &[],
+            )
+            .await
+            {
+                for row in rows {
+                    let (Ok(domain), Ok(raw), Ok(fetched)) = (
+                        row.try_get::<_, String>(0),
+                        row.try_get::<_, String>(1),
+                        row.try_get::<_, String>(2),
+                    ) else {
+                        continue;
+                    };
+                    let Ok(fetched) = fetched.parse::<jiff::Timestamp>().map(jiff::Timestamp::as_nanosecond) else {
+                        continue;
+                    };
+                    if let Some(policy) = Policy::from_json(&raw, fetched).filter(Policy::valid) {
+                        loaded.insert(domain, policy);
                     }
                 }
             }
@@ -271,14 +285,12 @@ impl MtaSts {
         };
         if policy.mode == "none" {
             self.cache.lock().await.as_mut().unwrap().remove(domain);
-            if let Ok(connection) = self.db.connect_session().await {
-                let _ = connection
-                    .execute(
-                        "DELETE FROM mta_sts_policies WHERE domain = $1",
-                        &[(&domain, Type::TEXT)],
-                    )
-                    .await;
-            }
+            let _ = crate::worker_query(
+                &self.db,
+                "DELETE FROM mta_sts_policies WHERE domain = $1",
+                &[(&domain, Type::TEXT)],
+            )
+            .await;
             return None;
         }
         self.cache
@@ -289,9 +301,12 @@ impl MtaSts {
             .insert(domain.into(), policy.clone());
         let timestamp = at.to_string();
         let raw=serde_json::json!({"Version":policy.version,"Mode":policy.mode,"MX":policy.mx,"MaxAge":policy.max_age,"CachedAt":timestamp}).to_string();
-        if let Ok(connection) = self.db.connect_session().await {
-            let _=connection.query("INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES($1,$2::jsonb,$3::timestamptz) ON CONFLICT(domain) DO UPDATE SET policy_json=$2::jsonb,fetched_at=$3::timestamptz",&[(&domain,Type::TEXT),(&raw,Type::TEXT),(&timestamp,Type::TEXT)]).await;
-        }
+        let _ = crate::worker_query(
+            &self.db,
+            "INSERT INTO mta_sts_policies(domain,policy_json,fetched_at) VALUES($1,$2::jsonb,$3::timestamptz) ON CONFLICT(domain) DO UPDATE SET policy_json=$2::jsonb,fetched_at=$3::timestamptz",
+            &[(&domain, Type::TEXT), (&raw, Type::TEXT), (&timestamp, Type::TEXT)],
+        )
+        .await;
         Some(policy)
     }
 }

@@ -375,15 +375,31 @@ pub fn plan(c: &Ctx<'_>) -> Plan {
             shown = body.clone();
             wanted = 400
         }
-        "bad-api-version" | "bad-metadata" | "spec-no-type" | "spec-unknown-field"
-        | "unknown-type" | "bad-endpoint" | "bad-ad-subject" | "bad-capability"
-        | "unknown-field-doc" | "path-mismatch" | "doc-string" | "doc-array" | "doc-number"
-        | "doc-bool" | "doc-api-type" | "doc-kind-type" | "doc-kind-object"
-        | "doc-metadata-string" | "doc-metadata-array" | "doc-key-type" | "doc-display-type"
-        | "doc-type-before-unknown" | "doc-unknown-before-type"
-        | "doc-metadata-unknown-before-type" | "doc-metadata-type-before-unknown" => {
-            wanted = 400
-        }
+        "bad-api-version"
+        | "bad-metadata"
+        | "spec-no-type"
+        | "spec-unknown-field"
+        | "unknown-type"
+        | "bad-endpoint"
+        | "bad-ad-subject"
+        | "bad-capability"
+        | "unknown-field-doc"
+        | "path-mismatch"
+        | "doc-string"
+        | "doc-array"
+        | "doc-number"
+        | "doc-bool"
+        | "doc-api-type"
+        | "doc-kind-type"
+        | "doc-kind-object"
+        | "doc-metadata-string"
+        | "doc-metadata-array"
+        | "doc-key-type"
+        | "doc-display-type"
+        | "doc-type-before-unknown"
+        | "doc-unknown-before-type"
+        | "doc-metadata-unknown-before-type"
+        | "doc-metadata-type-before-unknown" => wanted = 400,
         "if-match-new" => {
             headers.push(("if-match".into(), "\"1\"".into()));
             wanted = 412

@@ -3,6 +3,7 @@
 //! requests from Rust with no Go upstream. `simulate` is not in this oracle (forwarded to Go
 //! until #405 ports the policy engine).
 use crate::common::{self, BoxError};
+use futures_util::FutureExt;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
@@ -12,7 +13,6 @@ use setjoin_gateway::{
 };
 use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
-use futures_util::FutureExt;
 
 struct Probe {
     inner: ConditionalAccessRoute<setjoin_gateway::jmap::jwks::Jwks>,
@@ -38,11 +38,13 @@ impl Intercept for Probe {
     }
 }
 
-fn admin_token(user:i64)->String{admin_token_with(user,json!({}))}
-fn admin_token_with(user: i64, extra:Value) -> String {
+fn admin_token(user: i64) -> String {
+    admin_token_with(user, json!({}))
+}
+fn admin_token_with(user: i64, extra: Value) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
     use p256::ecdsa::{signature::Signer, SigningKey};
-    let source = common::recovery_token_with(user,extra);
+    let source = common::recovery_token_with(user, extra);
     let fields = source.split('.').collect::<Vec<_>>();
     let mut claims: Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(fields[1]).unwrap()).unwrap();
@@ -251,9 +253,16 @@ fn fixture_time(s: &str) -> bool {
     if s.starts_with("2025-09-") {
         return true;
     }
-    let Some(rest) = s.strip_prefix("2026-10-01") else { return false };
-    let Some(rest) = rest.strip_prefix(['T', ' ']) else { return false };
-    let time = rest.trim_end_matches(['Z']).trim_end_matches("+00:00").trim_end_matches("+00");
+    let Some(rest) = s.strip_prefix("2026-10-01") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(['T', ' ']) else {
+        return false;
+    };
+    let time = rest
+        .trim_end_matches(['Z'])
+        .trim_end_matches("+00:00")
+        .trim_end_matches("+00");
     matches!(time, "12:00:00" | "12:00:00.25" | "12:00:00.5" | "12:30:00")
 }
 
@@ -328,7 +337,10 @@ const TABLES: [(&str, &str); 6] = [
         "SELECT to_jsonb(r)::text FROM session_revocations r ORDER BY id",
     ),
 ];
-async fn snapshot(c: &tokio_postgres::Client,devices:bool) -> Result<Vec<(String, Vec<Value>)>, BoxError> {
+async fn snapshot(
+    c: &tokio_postgres::Client,
+    devices: bool,
+) -> Result<Vec<(String, Vec<Value>)>, BoxError> {
     let mut out = vec![];
     for (name, sql) in TABLES {
         out.push((name.to_string(), rows(c, sql).await?));
@@ -398,10 +410,13 @@ async fn run_inner(
     kind: &str,
     shared: Option<&common::go_oracle::GoOracle>,
 ) -> Result<(), BoxError> {
-    let gate_mutant=kind.ends_with("-gate-mutant");
-    let status_mutant=kind.ends_with("-status-mutant");
-    let mutant=gate_mutant||status_mutant;
-    let label=kind.strip_suffix("-gate-mutant").or_else(||kind.strip_suffix("-status-mutant")).unwrap_or(kind);
+    let gate_mutant = kind.ends_with("-gate-mutant");
+    let status_mutant = kind.ends_with("-status-mutant");
+    let mutant = gate_mutant || status_mutant;
+    let label = kind
+        .strip_suffix("-gate-mutant")
+        .or_else(|| kind.strip_suffix("-status-mutant"))
+        .unwrap_or(kind);
     let Some(db) = Db::for_case("ca2-http") else {
         return Ok(());
     };
@@ -861,32 +876,84 @@ async fn run_inner(
         .iter()
         .map(|r| r.get::<_, String>(0))
         .collect::<Vec<_>>();
-    if action=="gate" {
-        let enabled:Vec<String>=if label.starts_with("trust-"){vec!["feature.device_trust_enforcement".into()]}
-        else if label.starts_with("lockdown-"){vec!["feature.conditional_access".into(),"feature.device_lockdown".into()]}
-        else{vec!["feature.cae_runtime".into(),"feature.conditional_access".into()]};
+    if action == "gate" {
+        let enabled: Vec<String> = if label.starts_with("trust-") {
+            vec!["feature.device_trust_enforcement".into()]
+        } else if label.starts_with("lockdown-") {
+            vec![
+                "feature.conditional_access".into(),
+                "feature.device_lockdown".into(),
+            ]
+        } else {
+            vec![
+                "feature.cae_runtime".into(),
+                "feature.conditional_access".into(),
+            ]
+        };
         owner.execute("UPDATE feature_toggles SET enabled=(key=ANY($1::text[])) WHERE key IN ('feature.cae_runtime','feature.conditional_access','feature.device_lockdown','feature.device_trust_enforcement','feature.token_binding')",&[&enabled]).await?;
-        if label.starts_with("cae-dpop") {owner.execute("UPDATE feature_toggles SET enabled=true WHERE key='feature.token_binding'",&[]).await?;}
-        let bg=if label.ends_with("no-exclude"){json!([])}else if label.ends_with("break-glass"){json!([a.user,t.user])}else{json!([t.user])};
+        if label.starts_with("cae-dpop") {
+            owner
+                .execute(
+                    "UPDATE feature_toggles SET enabled=true WHERE key='feature.token_binding'",
+                    &[],
+                )
+                .await?;
+        }
+        let bg = if label.ends_with("no-exclude") {
+            json!([])
+        } else if label.ends_with("break-glass") {
+            json!([a.user, t.user])
+        } else {
+            json!([t.user])
+        };
         owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_break_glass_user_ids'",&[&bg.to_string()]).await?;
-        owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_fail_mode'",&[&json!(if label=="cae-fail-open"{"open"}else{"closed"}).to_string()]).await?;
-        let actions=if matches!(label,"cae-allow"|"cae-notify")||label.starts_with("cae-dpop")||label.starts_with("cae-sif")||label=="cae-revoked"{json!({"grants":[{"type":"allow"}]})}
-        else if matches!(label,"cae-step-up"|"cae-satisfied"){json!({"grants":[{"type":"require_acr","acr":"aal2"}],"reason":"authzgates step up"})}
-        else{json!({"grants":[{"type":"block"}],"reason":"authzgates block"})};
+        owner
+            .execute(
+                "UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_fail_mode'",
+                &[&json!(if label == "cae-fail-open" {
+                    "open"
+                } else {
+                    "closed"
+                })
+                .to_string()],
+            )
+            .await?;
+        let actions = if matches!(label, "cae-allow" | "cae-notify")
+            || label.starts_with("cae-dpop")
+            || label.starts_with("cae-sif")
+            || label == "cae-revoked"
+        {
+            json!({"grants":[{"type":"allow"}]})
+        } else if matches!(label, "cae-step-up" | "cae-satisfied") {
+            json!({"grants":[{"type":"require_acr","acr":"aal2"}],"reason":"authzgates step up"})
+        } else {
+            json!({"grants":[{"type":"block"}],"reason":"authzgates block"})
+        };
         owner.execute("UPDATE conditional_access_policies SET scope_type='user',scope_target=$2,actions=$3::text::jsonb WHERE id=$1",&[&POL_D,&a.user.to_string(),&actions.to_string()]).await?;
-        if label.starts_with("lockdown-"){
-            for (id,user,fp) in [(946010i64,a.user,"authzgates-own"),(946011,b.user,"authzgates-other")] {
-                let state=if id==946010&&label=="lockdown-unapproved"{"enrolled"}else{"approved"};
+        if label.starts_with("lockdown-") {
+            for (id, user, fp) in [
+                (946010i64, a.user, "authzgates-own"),
+                (946011, b.user, "authzgates-other"),
+            ] {
+                let state = if id == 946010 && label == "lockdown-unapproved" {
+                    "enrolled"
+                } else {
+                    "approved"
+                };
                 owner.execute("INSERT INTO devices(id,user_id,fingerprint,hmac_secret,enroll_state,created_at,updated_at) VALUES($1,$2,$3,'authzgates-device-secret',$4,'2026-10-01T12:00:00Z','2026-10-01T12:00:00Z')",&[&id,&user,&fp,&state]).await?;
             }
-            if label=="lockdown-revoked"{owner.execute("UPDATE devices SET revoked_at='2026-10-01T12:00:00Z',enroll_state='revoked' WHERE id=946010",&[]).await?;}
+            if label == "lockdown-revoked" {
+                owner.execute("UPDATE devices SET revoked_at='2026-10-01T12:00:00Z',enroll_state='revoked' WHERE id=946010",&[]).await?;
+            }
         }
-        if label=="trust-revoked"{
+        if label == "trust-revoked" {
             use sha2::Digest;
-            let hash=sha2::Sha256::digest(b"authzgates-fingerprint").to_vec();
+            let hash = sha2::Sha256::digest(b"authzgates-fingerprint").to_vec();
             owner.execute("INSERT INTO user_devices(id,user_id,device_name,platform,fingerprint_hash,offline_approval,registered_at) VALUES(946012,$1,'Revoked phone','ios',$2,'revoked','2026-10-01T12:00:00Z')",&[&b.user,&hash]).await?;
         }
-        if label=="cae-revoked"{owner.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,expires_at) VALUES($1,'jti','authzgates-session','authzgates-test',now()+interval '1 hour')",&[&a.user]).await?;}
+        if label == "cae-revoked" {
+            owner.execute("INSERT INTO session_revocations(user_id,scope,jti,reason,expires_at) VALUES($1,'jti','authzgates-session','authzgates-test',now()+interval '1 hour')",&[&a.user]).await?;
+        }
     }
     let result = std::panic::AssertUnwindSafe(async {
         let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
@@ -905,7 +972,7 @@ async fn run_inner(
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(worker.clone(),setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?)
+            .with_workers(worker.clone(), setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
             .with_direct(db.direct.clone())
             .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
         let adapter = Probe {
@@ -1275,8 +1342,12 @@ async fn run_inner(
         }
         Ok::<_, BoxError>(())
     }).catch_unwind().await.unwrap_or_else(|_| Err("oracle assertion panicked".into()));
-    owner.execute("DELETE FROM user_devices WHERE id=946012",&[]).await?;
-    owner.execute("DELETE FROM devices WHERE id IN (946010,946011)",&[]).await?;
+    owner
+        .execute("DELETE FROM user_devices WHERE id=946012", &[])
+        .await?;
+    owner
+        .execute("DELETE FROM devices WHERE id IN (946010,946011)", &[])
+        .await?;
     owner.execute("UPDATE feature_toggles ft SET enabled=(j.value::text)::boolean FROM jsonb_each($1::text::jsonb) j WHERE ft.key=j.key",&[&gate_toggles]).await?;
     // Cleanup runs on every path and touches only this case's rows.
     owner.execute("DELETE FROM rust_operation_receipts WHERE family='F03' AND operation_id::text<>ALL($1)", &[&receipts]).await?;
@@ -1341,35 +1412,73 @@ fn record(path: &std::path::Path, value: &Value) -> Result<(), BoxError> {
     }
 }
 
-fn check_envelopes(value:&mut Value)->Result<(),BoxError>{
-    match value{
-        Value::Object(map)=>{
-            if let Some(encoded)=map.get("hmac_secret_enc").and_then(Value::as_str){
-                let encoded=encoded.strip_prefix("\\x").ok_or("bytea device envelope")?;
-                let bytes:Vec<u8>=(0..encoded.len()).step_by(2).map(|i|u8::from_str_radix(&encoded[i..i+2],16)).collect::<Result<_,_>>()?;
-                let plain=setjoin_config_secret::open_column(&bytes,b"blobs1-test-jwt-secret-for-recording").map_err(|_|"device envelope authentication failed")?;
-                if plain!=b"authzgates-device-secret"||map["hmac_secret_key_id"]!="v1"{return Err("device envelope plaintext/key version changed".into());}
-                map.insert("hmac_secret_enc".into(),json!("<sealed>"));
+fn check_envelopes(value: &mut Value) -> Result<(), BoxError> {
+    match value {
+        Value::Object(map) => {
+            if let Some(encoded) = map.get("hmac_secret_enc").and_then(Value::as_str) {
+                let encoded = encoded.strip_prefix("\\x").ok_or("bytea device envelope")?;
+                let bytes: Vec<u8> = (0..encoded.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&encoded[i..i + 2], 16))
+                    .collect::<Result<_, _>>()?;
+                let plain = setjoin_config_secret::open_column(
+                    &bytes,
+                    b"blobs1-test-jwt-secret-for-recording",
+                )
+                .map_err(|_| "device envelope authentication failed")?;
+                if plain != b"authzgates-device-secret" || map["hmac_secret_key_id"] != "v1" {
+                    return Err("device envelope plaintext/key version changed".into());
+                }
+                map.insert("hmac_secret_enc".into(), json!("<sealed>"));
             }
-            for value in map.values_mut(){check_envelopes(value)?;}
-        },Value::Array(items)=>{for item in items{check_envelopes(item)?;}},_=>{}
-    }Ok(())
+            for value in map.values_mut() {
+                check_envelopes(value)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                check_envelopes(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
-fn device_headers(id:i64,now:i64,uri:String,label:&str)->Vec<(String,String)>{
-    use sha2::{Digest,Sha256};use hmac::{Hmac,Mac};
-    let ts=now.to_string();let hash=format!("{:x}",Sha256::digest(b""));let nonce=format!("authzgates-{label}");
-    let challenge=format!("{id}:{ts}:GET:{uri}:{hash}:{nonce}");
-    let mut mac=Hmac::<Sha256>::new_from_slice(b"authzgates-device-secret").unwrap();mac.update(challenge.as_bytes());
-    let signature=if label=="lockdown-invalid"{"00".repeat(32)}else{format!("{:x}",mac.finalize().into_bytes())};
-    vec![("x-device-id".into(),id.to_string()),("x-device-timestamp".into(),ts),("x-device-body-sha256".into(),hash),("x-device-nonce".into(),nonce),("x-device-hmac".into(),signature)]
+fn device_headers(id: i64, now: i64, uri: String, label: &str) -> Vec<(String, String)> {
+    use hmac::{Hmac, Mac};
+    use sha2::{Digest, Sha256};
+    let ts = now.to_string();
+    let hash = format!("{:x}", Sha256::digest(b""));
+    let nonce = format!("authzgates-{label}");
+    let challenge = format!("{id}:{ts}:GET:{uri}:{hash}:{nonce}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(b"authzgates-device-secret").unwrap();
+    mac.update(challenge.as_bytes());
+    let signature = if label == "lockdown-invalid" {
+        "00".repeat(32)
+    } else {
+        format!("{:x}", mac.finalize().into_bytes())
+    };
+    vec![
+        ("x-device-id".into(), id.to_string()),
+        ("x-device-timestamp".into(), ts),
+        ("x-device-body-sha256".into(), hash),
+        ("x-device-nonce".into(), nonce),
+        ("x-device-hmac".into(), signature),
+    ]
 }
-fn dpop_proof(now:i64,access_token:&str)->(String,String){
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as URL,Engine};
-    use p256::ecdsa::{SigningKey,signature::Signer};use sha2::Digest;
-    let doc:Value=serde_json::from_str(include_str!("../../../../tests/conformance/jmap/test-jwks.json")).unwrap();
-    let jwk=&doc["keys"][0];let jkt=setjoin_authz::dpop::thumbprint(jwk).unwrap();
-    let h=URL.encode(json!({"alg":"ES256","typ":"dpop+jwt","jwk":jwk}).to_string());
+fn dpop_proof(now: i64, access_token: &str) -> (String, String) {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as URL, Engine};
+    use p256::ecdsa::{signature::Signer, SigningKey};
+    use sha2::Digest;
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../tests/conformance/jmap/test-jwks.json"
+    ))
+    .unwrap();
+    let jwk = &doc["keys"][0];
+    let jkt = setjoin_authz::dpop::thumbprint(jwk).unwrap();
+    let h = URL.encode(json!({"alg":"ES256","typ":"dpop+jwt","jwk":jwk}).to_string());
     let p=URL.encode(json!({"htm":"GET","htu":"https://mail.test/api/admin/conditional-access/break-glass","iat":now,"jti":"authzgates-dpop-proof","ath":URL.encode(sha2::Sha256::digest(access_token.as_bytes()))}).to_string());
-    let key=SigningKey::from_slice(&[0x11;32]).unwrap();let sig:p256::ecdsa::Signature=key.sign(format!("{h}.{p}").as_bytes());
-    (jkt,format!("{h}.{p}.{}",URL.encode(sig.to_bytes())))
+    let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+    let sig: p256::ecdsa::Signature = key.sign(format!("{h}.{p}").as_bytes());
+    (jkt, format!("{h}.{p}.{}", URL.encode(sig.to_bytes())))
 }

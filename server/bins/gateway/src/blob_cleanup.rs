@@ -12,7 +12,7 @@
 
 use crate::blob_gc::{BlobGcWorker, DEFAULT_TICK_BUDGET};
 use crate::recovery_worker::{ObjectStore, S3Store};
-use setjoin_pg::{workers::WorkerDatabase, WorkerPool};
+use setjoin_pg::WorkerPool;
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
@@ -37,8 +37,7 @@ pub async fn run_supervised_tick<S: ObjectStore>(
     store: Arc<S>,
     cancel: CancellationToken,
 ) -> Result<(), String> {
-    let db = pool.worker_database()?;
-    let gc = BlobGcWorker::new(db, store)
+    let gc = BlobGcWorker::new(pool.clone(), store)
         .with_tick_budget(DEFAULT_TICK_BUDGET)
         .with_cancel(cancel);
     gc.tick().await.map(|_| ())
@@ -46,13 +45,13 @@ pub async fn run_supervised_tick<S: ObjectStore>(
 
 /// Standalone/test driver wrapping [`BlobGcWorker`] for unit and integration tests.
 pub struct BlobCleanup<S = S3Store> {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     store: Arc<S>,
 }
 
 impl<S: ObjectStore> BlobCleanup<S> {
-    pub fn new(db: WorkerDatabase, store: Arc<S>) -> Self {
-        Self { db, store }
+    pub fn new(pool: WorkerPool, store: Arc<S>) -> Self {
+        Self { pool, store }
     }
 
     pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
@@ -69,7 +68,7 @@ impl<S: ObjectStore> BlobCleanup<S> {
     /// Honors `BLOB_GC_MODE=off` as an operator emergency kill-switch (never falls
     /// back to retired legacy `ref_count` / `blob_cleanup_queue` logic).
     pub async fn tick(&self) {
-        let gc = BlobGcWorker::new(self.db.clone(), self.store.clone());
+        let gc = BlobGcWorker::new(self.pool.clone(), self.store.clone());
         if let Err(e) = gc.tick().await {
             eprintln!("blob-cleanup: mark-and-sweep tick failed: {e}");
         }

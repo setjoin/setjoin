@@ -9,7 +9,7 @@ pub struct ChatComplianceRoute<K: KeySource + 'static> {
     pub worker: ScopedExecutor,
     pub keys: Arc<K>,
     pub issuer: String,
-    pub database: setjoin_pg::workers::WorkerDatabase,
+    pub database: setjoin_pg::WorkerPool,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub tx_factory: setjoin_authz::principals::TxFactory,
 }

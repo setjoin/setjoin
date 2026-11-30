@@ -814,7 +814,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
         let route_impl = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
-            queue: Some(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?),
+            queue: Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)?),
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             store: Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(

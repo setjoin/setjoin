@@ -1,7 +1,7 @@
 //! Queue transport on the worker credential. See DOX.md for Go's failure cuts.
 use futures_util::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
 use serde_json::json;
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -34,33 +34,20 @@ pub use network::SystemNetwork;
 mod wire;
 pub use wire::Timeouts;
 use wire::{Failure, Reply, Session};
-// A failed statement is never retried. Subsequent independent statements may
-// reconnect, as pgxpool does after discarding a failed session in frozen Go.
+// Pooled worker transactions (`WorkerPool`).
 struct Statements {
-    db: WorkerDatabase,
-    connection: Mutex<Option<setjoin_pg::workers::WorkerConnection>>,
+    db: WorkerPool,
 }
 impl Statements {
-    fn new(db: WorkerDatabase, connection: setjoin_pg::workers::WorkerConnection) -> Self {
-        Self {
-            db,
-            connection: Mutex::new(Some(connection)),
-        }
+    fn new(db: WorkerPool) -> Self {
+        Self { db }
     }
     async fn query(
         &self,
         sql: &str,
         params: &[setjoin_pg::Param<'_>],
     ) -> Result<Vec<setjoin_pg::Row>, String> {
-        let mut cached = self.connection.lock().await;
-        if cached.is_none() {
-            *cached = Some(self.db.connect_session().await.map_err(|e| e.to_string())?)
-        }
-        let result = cached.as_ref().unwrap().query(sql, params).await;
-        if result.is_err() {
-            *cached = None
-        };
-        result
+        crate::worker_query(&self.db, sql, params).await
     }
     async fn execute(&self, sql: &str, params: &[setjoin_pg::Param<'_>]) -> Result<(), String> {
         self.query(sql, params).await.map(|_| ())
@@ -134,7 +121,7 @@ fn recipient(address: &str, host: &str, result: Result<Reply, Failure>) -> Recip
 pub struct OutboundWorker {
     transport: Option<Arc<transport::TransportSecurity>>,
     transform: Option<Arc<dyn ForwardTransform>>,
-    db: WorkerDatabase,
+    db: WorkerPool,
     blobs: Arc<dyn RawSource>,
     network: Arc<dyn Network>,
     hostname: String,
@@ -146,7 +133,7 @@ pub struct OutboundWorker {
 }
 impl OutboundWorker {
     pub fn new(
-        db: WorkerDatabase,
+        db: WorkerPool,
         blobs: Arc<dyn RawSource>,
         network: Arc<dyn Network>,
         hostname: String,
@@ -292,41 +279,40 @@ impl OutboundWorker {
     }
     async fn pending(&self) -> Result<Vec<Item>, String> {
         self.refresh_transport_features().await;
-        let connection = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        self.refresh_policy(&connection).await;
-        let depth = connection
-            .query(
-                "SELECT COUNT(*) FROM outbound_queue WHERE status IN ('pending','deferred')",
-                &[],
-            )
-            .await;
+        self.refresh_policy().await;
+        let depth = crate::worker_query(
+            &self.db,
+            "SELECT COUNT(*) FROM outbound_queue WHERE status IN ('pending','deferred')",
+            &[],
+        )
+        .await;
         if let Ok(rows) = depth {
             let depth = rows[0].get::<_, i64>(0);
             if depth > 1000 {
                 eprintln!("outbound queue backlog depth={depth}");
-                if let Err(err) = connection
-                    .execute(
-                        "SELECT pg_notify('admin:alert', json_build_object('type','queue_backlog','depth',$1::bigint)::text)",
-                        &[(&depth, Type::INT8)],
-                    )
-                    .await
+                if let Err(err) = crate::worker_query(
+                    &self.db,
+                    "SELECT pg_notify('admin:alert', json_build_object('type','queue_backlog','depth',$1::bigint)::text)",
+                    &[(&depth, Type::INT8)],
+                )
+                .await
                 {
                     eprintln!("outbound-mail: backlog alert notify failed: {err}");
                 }
             }
         }
-        drop(connection);
-        let connection = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        let mut stream=connection.rows("SELECT q.id,q.message_id,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",&[]).await?;
+        let rows = crate::worker_query(
+            &self.db,
+            "SELECT q.id,q.message_id,q.from_addr,q.rcpt_addrs,q.attempt_count,q.mailbox_id,q.message_pk,m.received_at::text,q.forward_unwrap_links FROM outbound_queue q LEFT JOIN messages m ON m.id=q.message_pk WHERE q.status IN ('pending','deferred') AND q.next_attempt_at<=now() ORDER BY q.queued_at ASC LIMIT 10",
+            &[],
+        )
+        .await?;
         let mut items = vec![];
-        // Go keeps already-scanned rows and ignores Rows.Err on a stream fault.
-        while let Ok(Some(row)) = stream.next().await {
+        for row in rows {
             if let Some(item) = Item::read(row) {
                 items.push(item)
             }
         }
-        drop(stream);
-        drop(connection);
         Ok(items)
     }
     pub async fn tick(&self) -> Result<(), String> {
@@ -335,8 +321,7 @@ impl OutboundWorker {
         for item in items {
             deliveries.push(async move {
                 let _permit = self.permits.acquire().await.map_err(|e| e.to_string())?;
-                let connection = self.db.connect_session().await.map_err(|e| e.to_string())?;
-                self.deliver_item(&Statements::new(self.db.clone(), connection), &item)
+                self.deliver_item(&Statements::new(self.db.clone()), &item)
                     .await;
                 Ok::<_, String>(())
             })
@@ -366,7 +351,7 @@ impl OutboundWorker {
                     for item in items {
                         let permit=tokio::select!{_=&mut stop=>break 'running,permit=worker.permits.clone().acquire_owned()=>permit};
                         let Ok(permit)=permit else{break 'running};let worker=worker.clone();
-                        tasks.spawn(async move {let _permit=permit;match worker.db.connect_session().await {Ok(conn)=>worker.deliver_item(&Statements::new(worker.db.clone(),conn),&item).await,Err(e)=>eprintln!("outbound-mail: {e}")}});
+                        tasks.spawn(async move {let _permit=permit;worker.deliver_item(&Statements::new(worker.db.clone()),&item).await});
                     }
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{if let Some(Err(e))=result{eprintln!("outbound-mail: {e}")}}
@@ -376,12 +361,12 @@ impl OutboundWorker {
         while tasks.join_next().await.is_some() {}
         worker.close().await;
     }
-    async fn refresh_policy(&self, connection: &setjoin_pg::workers::WorkerConnection) {
+    async fn refresh_policy(&self) {
         let mut cached = self.policy.lock().await;
         if Instant::now() < cached.0 {
             return;
         }
-        if let Ok(rows)=connection.query("SELECT key,value->>0 FROM system_config WHERE key IN ('outbound_tls_enforce_domains','outbound_tls_skip_domains','outbound_tls_global_mode')",&[]).await{
+        if let Ok(rows)=crate::worker_query(&self.db, "SELECT key,value->>0 FROM system_config WHERE key IN ('outbound_tls_enforce_domains','outbound_tls_skip_domains','outbound_tls_global_mode')",&[]).await{
             let mut policy=TlsPolicy::default();for row in rows{let (Ok(key),Ok(value))=(row.try_get::<_,String>(0),row.try_get::<_,String>(1))else{continue};match key.as_str(){"outbound_tls_enforce_domains"=>policy.enforce=serde_json::from_str(&value).unwrap_or_default(),"outbound_tls_skip_domains"=>policy.skip=serde_json::from_str(&value).unwrap_or_default(),"outbound_tls_global_mode"=>policy.global=value=="enforce",_=>{}}};cached.1=policy;
         }
         cached.0 = Instant::now() + Duration::from_secs(300);
@@ -467,8 +452,7 @@ impl OutboundWorker {
         if !failed.is_empty() {
             let remaining: Vec<String> = failed.iter().map(|r| r.address.clone()).collect();
             if let Some(first) = accepted.iter().find(|r| !r.address.is_empty()) {
-                let details =
-                    json!({"delivered":accepted.len(),"total":results.len()}).to_string();
+                let details = json!({"delivered":accepted.len(),"total":results.len()}).to_string();
                 let _ = connection
                     .execute(
                         "INSERT INTO message_trace(message_id,event,from_addr,rcpt_addr,remote_host,details) VALUES($1,'delivered',$2,$3,$4,$5::jsonb)",

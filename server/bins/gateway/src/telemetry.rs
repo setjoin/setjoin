@@ -5,7 +5,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 use serde::Deserialize;
 use setjoin_authz::device::{DeviceRequest, DeviceResolver, VerifiedDevice};
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor, Type};
+use setjoin_pg::{ScopedExecutor, Type, WorkerPool};
 use setjoin_static::telemetry::Report;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -105,14 +105,29 @@ pub fn device_hmac_key_from_env() -> Vec<u8> {
         .into_bytes()
 }
 
+fn worker_pool() -> Option<WorkerPool> {
+    static POOL: OnceLock<Mutex<Option<(String, Option<String>, WorkerPool)>>> = OnceLock::new();
+    let request = std::env::var("DB_DSN").unwrap_or_default();
+    let worker = std::env::var("DB_WORKER_DSN").ok();
+    let mut guard = POOL.get_or_init(Default::default).lock().ok()?;
+    if let Some((req, wrk, pool)) = guard.as_ref() {
+        if req == &request && wrk == &worker {
+            return Some(pool.clone());
+        }
+    }
+    let pool = WorkerPool::from_dsns(&request, worker.as_deref(), 4).ok()?;
+    *guard = Some((request, worker, pool.clone()));
+    Some(pool)
+}
+
 async fn insert_report(
-    db: &WorkerDatabase,
+    pool: &WorkerPool,
     device: &VerifiedDevice,
     report: &Report,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let usage = serde_json::to_string(&report.feature_usage)?;
-    db.connect()
-        .await?
+) -> Result<(), String> {
+    let usage = serde_json::to_string(&report.feature_usage).map_err(|e| e.to_string())?;
+    let mut tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    let res = tx
         .query(
             "INSERT INTO device_telemetry(device_id,app_version,os_version,crash_count,uptime_hours,feature_usage) \
              VALUES($1,$2,$3,$4,$5,$6::text::jsonb)",
@@ -125,8 +140,14 @@ async fn insert_report(
                 (&usage, Type::TEXT),
             ],
         )
-        .await?;
-    Ok(())
+        .await;
+    match res {
+        Ok(_) => tx.commit().await.map_err(|e| e.message),
+        Err(e) => {
+            let _ = tx.rollback().await;
+            Err(e.message)
+        }
+    }
 }
 
 pub async fn serve(
@@ -190,11 +211,9 @@ pub async fn serve(
     if !admitted(device.id()) {
         return reply(429, Some("rate limit exceeded"), c, id);
     }
-    let request = std::env::var("DB_DSN").unwrap_or_default();
-    let worker = std::env::var("DB_WORKER_DSN").ok();
     let inserted = async {
-        let db = WorkerDatabase::from_dsns(&request, worker.as_deref()).ok()?;
-        insert_report(&db, &device, &report).await.ok()
+        let pool = worker_pool()?;
+        insert_report(&pool, &device, &report).await.ok()
     }
     .await;
     if inserted.is_none() {

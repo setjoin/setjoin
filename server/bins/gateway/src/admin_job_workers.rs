@@ -9,8 +9,7 @@
 //! Go's timing. Go's copy must be off first (`GO_WORKERS_OFF=<name>`, #259).
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
-use setjoin_pg::Type;
+use setjoin_pg::{Param, Row, StatementFailure, Type, WorkerPool, WorkerTx};
 use std::future::Future;
 use std::time::Duration;
 
@@ -33,14 +32,24 @@ pub fn new_uuid() -> String {
     )
 }
 
-async fn begin(c: &WorkerConnection) -> Result<(), Error> {
-    c.query("BEGIN", &[]).await.map(|_| ())
+fn format_pg_error(failure: StatementFailure) -> Error {
+    match failure.sqlstate.as_deref() {
+        Some(code) => format!("ERROR: {} (SQLSTATE {code})", failure.message),
+        None => failure.message,
+    }
 }
-async fn commit(c: &WorkerConnection) -> Result<(), Error> {
-    c.query("COMMIT", &[]).await.map(|_| ())
-}
-async fn rollback(c: &WorkerConnection) {
-    let _ = c.query("ROLLBACK", &[]).await;
+
+async fn query_rw(pool: &WorkerPool, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, Error> {
+    let mut tx = pool.begin_read_write().await.map_err(format_pg_error)?;
+    let rows = match tx.query(sql, params).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(format_pg_error(e));
+        }
+    };
+    tx.commit().await.map_err(format_pg_error)?;
+    Ok(rows)
 }
 
 /// Go's ticker loop: wait `interval`, run `body`, until `stop` resolves. A tick
@@ -76,7 +85,7 @@ async fn every<F, Fut>(
 /// `bulk-role-jobs` (Go `bulkroles.Worker`): claim, apply and settle in ONE
 /// transaction so the row stays locked for the whole run.
 pub struct BulkRoleJobs {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
 }
 
 impl BulkRoleJobs {
@@ -86,8 +95,8 @@ impl BulkRoleJobs {
     /// NEVER called at runtime startup (#549): blind `UPDATE ... WHERE status='running'`
     /// clobbers active jobs on peer HA nodes.
     pub async fn reclaim(&self) -> Result<(), Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        c.query(
+        query_rw(
+            &self.db,
             "UPDATE bulk_role_jobs SET status='queued', updated_at=now() WHERE status='running'",
             &[],
         )
@@ -98,9 +107,12 @@ impl BulkRoleJobs {
     /// Execute one specific queued `bulk_role_jobs` row by ID (used by the
     /// durable `WorkQueue` `admin.bulk_role_apply` consumer, #549).
     pub async fn process_job_by_id(&self, job_id: i64) -> Result<bool, Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        begin(&c).await?;
-        let rows = match c
+        let mut tx = self
+            .db
+            .begin_read_write_bounded(Duration::from_secs(300))
+            .await
+            .map_err(format_pg_error)?;
+        let rows = match tx
             .query(
                 "SELECT id FROM bulk_role_jobs WHERE id=$1 AND status='queued' FOR UPDATE SKIP LOCKED",
                 &[(&job_id, Type::INT8)],
@@ -109,36 +121,35 @@ impl BulkRoleJobs {
         {
             Ok(rows) => rows,
             Err(error) => {
-                rollback(&c).await;
-                return Err(error);
+                let _ = tx.rollback().await;
+                return Err(format_pg_error(error));
             }
         };
         if rows.is_empty() {
-            rollback(&c).await;
+            let _ = tx.rollback().await;
             return Ok(false);
         }
-        if let Err(error) = c
+        if let Err(error) = tx
             .query(
                 "UPDATE bulk_role_jobs SET status='running', updated_at=now() WHERE id=$1",
                 &[(&job_id, Type::INT8)],
             )
             .await
         {
-            rollback(&c).await;
-            return Err(error);
+            let _ = tx.rollback().await;
+            return Err(format_pg_error(error));
         }
-        let applied = c
-            .query_detailed("SELECT bulk_role_job_apply($1)", &[(&job_id, Type::INT8)])
+        let applied = tx
+            .query("SELECT bulk_role_job_apply($1)", &[(&job_id, Type::INT8)])
             .await
             .map(|_| ());
-        self.settle_applied(&c, job_id, applied).await
+        self.settle_applied(tx, job_id, applied).await
     }
 
     /// One Go ticker iteration: drain every queued job (legacy drain-then-retire leg).
     pub async fn tick(&self) -> Result<(), Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
         loop {
-            match self.process_once(&c).await {
+            match self.process_once().await {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error) => {
@@ -149,49 +160,57 @@ impl BulkRoleJobs {
         }
     }
 
-    pub async fn process_once(&self, c: &WorkerConnection) -> Result<bool, Error> {
-        begin(c).await?;
-        let claimed = self.claim_and_apply(c).await;
+    pub async fn process_once(&self) -> Result<bool, Error> {
+        self.process_once_bounded(Duration::from_secs(300)).await
+    }
+
+    pub async fn process_once_bounded(&self, timeout: Duration) -> Result<bool, Error> {
+        let mut tx = self
+            .db
+            .begin_read_write_bounded(timeout)
+            .await
+            .map_err(format_pg_error)?;
+        let claimed = self.claim_and_apply(&mut tx).await;
         let (id, applied) = match claimed {
             Ok(None) => {
-                rollback(c).await;
+                let _ = tx.rollback().await;
                 return Ok(false);
             }
             Ok(Some(found)) => found,
             Err(error) => {
-                rollback(c).await;
+                let _ = tx.rollback().await;
                 return Err(error);
             }
         };
-        self.settle_applied(c, id, applied).await
+        self.settle_applied(tx, id, applied).await
     }
 
     async fn settle_applied(
         &self,
-        c: &WorkerConnection,
+        mut tx: WorkerTx,
         id: i64,
-        applied: Result<(), setjoin_pg::StatementFailure>,
+        applied: Result<(), StatementFailure>,
     ) -> Result<bool, Error> {
         match applied {
             Ok(()) => {
                 // The reducer may have set status='error'; only promote running to done.
-                let finish = c
+                let finish = tx
                     .query(
                         "UPDATE bulk_role_jobs SET status='done',updated_at=now() WHERE id=$1 AND status='running'",
                         &[(&id, Type::INT8)],
                     )
                     .await;
                 if let Err(error) = finish {
-                    rollback(c).await;
-                    return Err(error);
+                    let _ = tx.rollback().await;
+                    return Err(format_pg_error(error));
                 }
-                commit(c).await?;
+                tx.commit().await.map_err(format_pg_error)?;
                 Ok(true)
             }
             Err(failure) => {
                 // The failed statement left the transaction aborted: roll back (the
                 // job returns to queued).
-                rollback(c).await;
+                let _ = tx.rollback().await;
                 let detail = match failure.sqlstate.as_deref() {
                     Some(code) => format!("ERROR: {} (SQLSTATE {code})", failure.message),
                     None => failure.message.clone(),
@@ -205,12 +224,12 @@ impl BulkRoleJobs {
                     );
                     return Err(text);
                 }
-                if let Err(mark) = c
-                    .query(
-                        "UPDATE bulk_role_jobs SET status='error', updated_at=now(), error=$2 WHERE id=$1",
-                        &[(&id, Type::INT8), (&text, Type::TEXT)],
-                    )
-                    .await
+                if let Err(mark) = query_rw(
+                    &self.db,
+                    "UPDATE bulk_role_jobs SET status='error', updated_at=now(), error=$2 WHERE id=$1",
+                    &[(&id, Type::INT8), (&text, Type::TEXT)],
+                )
+                .await
                 {
                     eprintln!(
                         "bulkroles: failed to mark job error id={id}: {mark} (original {detail})"
@@ -224,27 +243,29 @@ impl BulkRoleJobs {
     /// `Ok(None)` when the queue is empty; otherwise the job id and the reducer's outcome.
     async fn claim_and_apply(
         &self,
-        c: &WorkerConnection,
-    ) -> Result<Option<(i64, Result<(), setjoin_pg::StatementFailure>)>, Error> {
-        let rows = c
+        tx: &mut WorkerTx,
+    ) -> Result<Option<(i64, Result<(), StatementFailure>)>, Error> {
+        let rows = tx
             .query(
                 "SELECT id FROM bulk_role_jobs WHERE status='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1",
                 &[],
             )
-            .await?;
+            .await
+            .map_err(format_pg_error)?;
         let Some(row) = rows.first() else {
             return Ok(None);
         };
         let id: i64 = row
             .try_get(0)
             .map_err(|e| format!("bulkroles: invalid job id: {e}"))?;
-        c.query(
+        tx.query(
             "UPDATE bulk_role_jobs SET status='running',updated_at=now() WHERE id=$1",
             &[(&id, Type::INT8)],
         )
-        .await?;
-        let applied = c
-            .query_detailed("SELECT bulk_role_job_apply($1)", &[(&id, Type::INT8)])
+        .await
+        .map_err(format_pg_error)?;
+        let applied = tx
+            .query("SELECT bulk_role_job_apply($1)", &[(&id, Type::INT8)])
             .await
             .map(|_| ());
         Ok(Some((id, applied)))
@@ -266,21 +287,21 @@ impl BulkRoleJobs {
 /// Process-local in-memory DLQ (`failures`) and blind multi-node startup `reclaim()`
 /// are retired.
 pub struct EapJobs {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
 }
 
 impl EapJobs {
     pub const INTERVAL: Duration = Duration::from_secs(3);
 
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(db: WorkerPool) -> Self {
         Self { db }
     }
 
     /// Frozen-Go parity helper for `admin_job_workers_recorded` only.
     /// NEVER called at runtime startup (#549).
     pub async fn reclaim(&self) -> Result<(), Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        c.query(
+        query_rw(
+            &self.db,
             "UPDATE eap_apply_jobs SET status='queued', updated_at=now() WHERE status='running'",
             &[],
         )
@@ -291,11 +312,12 @@ impl EapJobs {
     /// Execute one specific queued `eap_apply_jobs` row by ID (used by the
     /// durable `WorkQueue` `admin.eap_apply` consumer, #549).
     pub async fn process_job_by_id(&self, job_id: i64) -> Result<bool, Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        begin(&c)
+        let mut tx = self
+            .db
+            .begin_read_write_bounded(Duration::from_secs(300))
             .await
-            .map_err(|e| format!("eapjobs: begin tx: {e}"))?;
-        let claim = c
+            .map_err(|e| format!("eapjobs: begin tx: {}", format_pg_error(e)))?;
+        let claim = tx
             .query(
                 "UPDATE eap_apply_jobs SET status = 'running', updated_at = now() \
                  WHERE id = (SELECT id FROM eap_apply_jobs WHERE id = $1 AND status = 'queued' FOR UPDATE SKIP LOCKED) \
@@ -306,32 +328,33 @@ impl EapJobs {
         let rows = match claim {
             Ok(rows) => rows,
             Err(error) => {
-                rollback(&c).await;
-                return Err(format!("eapjobs: claim job: {error}"));
+                let _ = tx.rollback().await;
+                return Err(format!("eapjobs: claim job: {}", format_pg_error(error)));
             }
         };
         let Some(row) = rows.first() else {
-            rollback(&c).await;
+            let _ = tx.rollback().await;
             return Ok(false);
         };
-        self.apply_claimed(&c, row).await
+        self.apply_claimed(tx, row).await
     }
 
     /// One Go ticker iteration: drain queued jobs via `FOR UPDATE SKIP LOCKED`.
     pub async fn tick(&self) -> Result<(), Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
         loop {
-            if !self.process_one(&c).await? {
+            if !self.process_one().await? {
                 return Ok(());
             }
         }
     }
 
-    async fn process_one(&self, c: &WorkerConnection) -> Result<bool, Error> {
-        begin(c)
+    async fn process_one(&self) -> Result<bool, Error> {
+        let mut tx = self
+            .db
+            .begin_read_write_bounded(Duration::from_secs(300))
             .await
-            .map_err(|e| format!("eapjobs: begin tx: {e}"))?;
-        let claim = c
+            .map_err(|e| format!("eapjobs: begin tx: {}", format_pg_error(e)))?;
+        let claim = tx
             .query(
                 "UPDATE eap_apply_jobs SET status = 'running', updated_at = now() \
                  WHERE id = ( SELECT id FROM eap_apply_jobs WHERE status = 'queued' ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1 ) \
@@ -342,39 +365,35 @@ impl EapJobs {
         let rows = match claim {
             Ok(rows) => rows,
             Err(error) => {
-                rollback(c).await;
-                return Err(format!("eapjobs: claim job: {error}"));
+                let _ = tx.rollback().await;
+                return Err(format!("eapjobs: claim job: {}", format_pg_error(error)));
             }
         };
         let Some(row) = rows.first() else {
-            rollback(c).await;
+            let _ = tx.rollback().await;
             return Ok(false);
         };
-        self.apply_claimed(c, row).await
+        self.apply_claimed(tx, row).await
     }
 
-    async fn apply_claimed(
-        &self,
-        c: &WorkerConnection,
-        row: &setjoin_pg::Row,
-    ) -> Result<bool, Error> {
+    async fn apply_claimed(&self, mut tx: WorkerTx, row: &Row) -> Result<bool, Error> {
         let job: i64 = match row.try_get(0) {
             Ok(id) => id,
             Err(e) => {
-                rollback(c).await;
+                let _ = tx.rollback().await;
                 return Err(format!("eapjobs: invalid job id: {e}"));
             }
         };
         let policy: Option<i64> = match row.try_get(1) {
             Ok(policy) => policy,
             Err(e) => {
-                rollback(c).await;
+                let _ = tx.rollback().await;
                 return Err(format!("eapjobs: invalid policy_id: {e}"));
             }
         };
 
         // Total up front: the bulk apply sweeps every policy-enabled primary mailbox.
-        match c
+        match tx
             .query(
                 "SELECT email_address_policy_match_count(NULL,NULL,NULL,NULL)",
                 &[],
@@ -383,23 +402,29 @@ impl EapJobs {
         {
             Ok(rows) => {
                 if let Some(total) = rows.first().and_then(|r| r.try_get::<_, i32>(0).ok()) {
-                    if let Err(error) = c
+                    if let Err(error) = tx
                         .query(
                             "UPDATE eap_apply_jobs SET total=$2 WHERE id=$1",
                             &[(&job, Type::INT8), (&total, Type::INT4)],
                         )
                         .await
                     {
-                        eprintln!("eapjobs: failed to set initial total job={job}: {error}");
+                        eprintln!(
+                            "eapjobs: failed to set initial total job={job}: {}",
+                            format_pg_error(error)
+                        );
                     }
                 }
             }
             Err(error) => {
-                eprintln!("eapjobs: failed to count total candidates job={job}: {error}")
+                eprintln!(
+                    "eapjobs: failed to count total candidates job={job}: {}",
+                    format_pg_error(error)
+                )
             }
         }
 
-        let applied = c
+        let applied = tx
             .query(
                 "SELECT email_address_policy_apply_bulk($1)",
                 &[(&policy, Type::INT8)],
@@ -410,15 +435,16 @@ impl EapJobs {
                 .first()
                 .and_then(|r| r.try_get::<_, i32>(0).ok())
                 .unwrap_or(0),
-            Err(error) => {
+            Err(failure) => {
+                let error = format_pg_error(failure);
                 // The transaction is aborted: record the failure on a clean statement.
-                rollback(c).await;
-                if let Err(update) = c
-                    .query(
-                        "UPDATE eap_apply_jobs SET status = 'error', error = $2, updated_at = now() WHERE id = $1",
-                        &[(&job, Type::INT8), (&error, Type::TEXT)],
-                    )
-                    .await
+                let _ = tx.rollback().await;
+                if let Err(update) = query_rw(
+                    &self.db,
+                    "UPDATE eap_apply_jobs SET status = 'error', error = $2, updated_at = now() WHERE id = $1",
+                    &[(&job, Type::INT8), (&error, Type::TEXT)],
+                )
+                .await
                 {
                     eprintln!("eapjobs: failed to mark job as error job={job}: {update} (reducer {error})");
                 }
@@ -426,19 +452,19 @@ impl EapJobs {
                 return Err(error);
             }
         };
-        if let Err(error) = c
+        if let Err(error) = tx
             .query(
                 "UPDATE eap_apply_jobs SET status = 'done', applied = $2, total = $2, updated_at = now() WHERE id = $1",
                 &[(&job, Type::INT8), (&applied, Type::INT4)],
             )
             .await
         {
-            rollback(c).await;
-            return Err(format!("eapjobs: mark done: {error}"));
+            let _ = tx.rollback().await;
+            return Err(format!("eapjobs: mark done: {}", format_pg_error(error)));
         }
-        commit(c)
+        tx.commit()
             .await
-            .map_err(|e| format!("eapjobs: commit: {e}"))?;
+            .map_err(|e| format!("eapjobs: commit: {}", format_pg_error(e)))?;
         eprintln!("eapjobs: job completed job={job} policy={policy:?} applied={applied}");
         Ok(true)
     }
@@ -513,14 +539,14 @@ struct BatchProgress<'a> {
 /// `identity-operations` (Go `identityops.Worker`): leases one job per tick from
 /// `identity_job_claim` and settles every batch through a reducer.
 pub struct IdentityOperations {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     worker_id: String,
 }
 
 impl IdentityOperations {
     pub const INTERVAL: Duration = Duration::from_secs(2);
 
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
             worker_id: new_uuid(),
@@ -529,13 +555,12 @@ impl IdentityOperations {
 
     /// One Go `tick`: claim at most one job and run it.
     pub async fn tick(&self) -> Result<(), Error> {
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        let rows = c
-            .query(
-                "SELECT identity_job_claim($1::uuid)::text",
-                &[(&self.worker_id, Type::TEXT)],
-            )
-            .await?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT identity_job_claim($1::uuid)::text",
+            &[(&self.worker_id, Type::TEXT)],
+        )
+        .await?;
         let raw: Option<String> = rows.first().and_then(|r| r.get::<_, Option<String>>(0));
         let Some(raw) = raw.filter(|r| r != "null") else {
             return Ok(());
@@ -546,25 +571,25 @@ impl IdentityOperations {
             return Err("decode identity job claim: %!w(<nil>)".into());
         }
         let outcome = match job.kind.as_str() {
-            "upgrade_backfill" => self.run_backfill(&c, &job).await,
-            "diagnostics" => self.run_diagnostics(&c, &job).await,
+            "upgrade_backfill" => self.run_backfill(&job).await,
+            "diagnostics" => self.run_diagnostics(&job).await,
             other => Err(format!("unsupported identity job kind {other:?}")),
         };
         let Err(failure) = outcome else {
             return Ok(());
         };
         let retryable = job.failure_count < 20;
-        if let Err(settle) = c
-            .query(
-                "SELECT identity_job_fail($1::uuid,$2::uuid,$3,$4)",
-                &[
-                    (&job.job_id, Type::TEXT),
-                    (&self.worker_id, Type::TEXT),
-                    (&"IDENTITY_JOB_EXECUTION", Type::TEXT),
-                    (&retryable, Type::BOOL),
-                ],
-            )
-            .await
+        if let Err(settle) = query_rw(
+            &self.db,
+            "SELECT identity_job_fail($1::uuid,$2::uuid,$3,$4)",
+            &[
+                (&job.job_id, Type::TEXT),
+                (&self.worker_id, Type::TEXT),
+                (&"IDENTITY_JOB_EXECUTION", Type::TEXT),
+                (&retryable, Type::BOOL),
+            ],
+        )
+        .await
         {
             return Err(format!(
                 "identity job failed ({failure}), settle failed: {settle}"
@@ -577,7 +602,7 @@ impl IdentityOperations {
         Ok(())
     }
 
-    async fn run_backfill(&self, c: &WorkerConnection, job: &ClaimedJob) -> Result<(), Error> {
+    async fn run_backfill(&self, job: &ClaimedJob) -> Result<(), Error> {
         let current: Cursor = job
             .progress
             .as_ref()
@@ -591,12 +616,12 @@ impl IdentityOperations {
                 _ => return Err("invalid persisted backfill cursor".into()),
             }
         };
-        let rows = c
-            .query(
-                "SELECT identity_legacy_backfill($1::bigint,$2::integer)::text",
-                &[(&after, Type::INT8), (&500i32, Type::INT4)],
-            )
-            .await?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT identity_legacy_backfill($1::bigint,$2::integer)::text",
+            &[(&after, Type::INT8), (&500i32, Type::INT4)],
+        )
+        .await?;
         let raw: Option<String> = rows[0].get(0);
         let batch: Batch = serde_json::from_str(raw.as_deref().unwrap_or("null"))
             .map_err(|e| format!("decode identity backfill result: {e}"))?;
@@ -619,7 +644,8 @@ impl IdentityOperations {
         })
         .map_err(|e| e.to_string())?;
         let conflicts = batch.conflicts_recorded + current.conflicts_recorded > 0;
-        c.query(
+        query_rw(
+            &self.db,
             "SELECT identity_job_batch_settle($1::uuid,$2::uuid,$3::jsonb,$4::jsonb,$5,$6)",
             &[
                 (&job.job_id, Type::TEXT),
@@ -634,7 +660,7 @@ impl IdentityOperations {
         .map(|_| ())
     }
 
-    async fn run_diagnostics(&self, c: &WorkerConnection, job: &ClaimedJob) -> Result<(), Error> {
+    async fn run_diagnostics(&self, job: &ClaimedJob) -> Result<(), Error> {
         #[derive(Deserialize)]
         struct Scope {
             #[serde(rename = "sinceSeconds", default)]
@@ -650,7 +676,7 @@ impl IdentityOperations {
         else {
             return Err("invalid diagnostic request scope".into());
         };
-        let evidence = self.diagnostic_evidence(c, job, since).await?;
+        let evidence = self.diagnostic_evidence(job, since).await?;
         let created = go_rfc3339_nano(jiff::Timestamp::now());
         let manifest = manifest_json(job, &created, since);
         let artifact = build_diagnostic_zip(&manifest, &evidence)?;
@@ -663,7 +689,8 @@ impl IdentityOperations {
             artifact.len(),
             evidence.len()
         );
-        c.query(
+        query_rw(
+            &self.db,
             "SELECT identity_job_complete($1::uuid,$2::uuid,'completed',$3::jsonb,$4,$5::jsonb,$6::jsonb)",
             &[
                 (&job.job_id, Type::TEXT),
@@ -680,44 +707,64 @@ impl IdentityOperations {
 
     async fn diagnostic_evidence(
         &self,
-        c: &WorkerConnection,
         job: &ClaimedJob,
         since: i64,
     ) -> Result<Vec<String>, Error> {
-        let mut rows = Vec::new();
-        if let Some(source) = &job.source_id {
-            let id = match source.parse::<i64>() {
-                Ok(n) if n > 0 => n,
-                _ => return Err("invalid claimed source id".into()),
-            };
-            let found = c
+        let mut tx = self
+            .db
+            .begin_repeatable_read_only()
+            .await
+            .map_err(format_pg_error)?;
+        let out = async {
+            let mut rows = Vec::new();
+            if let Some(source) = &job.source_id {
+                let id = match source.parse::<i64>() {
+                    Ok(n) if n > 0 => n,
+                    _ => return Err("invalid claimed source id".into()),
+                };
+                let found = tx
+                    .query(
+                        "SELECT jsonb_build_object( 'type','source', 'sourceId',s.id::text, 'sourceKey',s.source_key, 'kind',s.kind, 'state',s.state, 'generation',s.generation::text, 'mappingVersion',s.mapping_version::text, 'readMode',s.read_mode, 'lastSuccessAt',s.last_success_at, 'lastFailureAt',s.last_failure_at, 'lastErrorCode',s.last_error_code, 'inbox',jsonb_build_object( 'pending',(SELECT count(*) FROM identity_source_inbox i WHERE i.source_id=s.id AND i.state='pending'), 'quarantined',(SELECT count(*) FROM identity_source_inbox i WHERE i.source_id=s.id AND i.state='quarantined') ), 'divergences',jsonb_build_object( 'critical',(SELECT count(*) FROM identity_shadow_divergences d WHERE d.source_id=s.id AND d.state='open' AND d.divergence_class IN ( 'person_mismatch','authority_mismatch','access_mismatch')), 'expectedAmbiguity',(SELECT count(*) FROM identity_shadow_divergences d WHERE d.source_id=s.id AND d.state='open' AND d.divergence_class='expected_legacy_ambiguity') ) )::text FROM identity_sources s WHERE s.id=$1",
+                        &[(&id, Type::INT8)],
+                    )
+                    .await
+                    .map_err(format_pg_error)?;
+                let row = found.first().ok_or("no rows in result set")?;
+                rows.push(row.get::<_, String>(0));
+            }
+            if let Some(transition) = &job.transition_id {
+                let found = tx
+                    .query(
+                        "SELECT jsonb_build_object( 'type','transition', 'transitionId',t.id, 'state',t.state, 'generation',t.transition_generation::text, 'transitionType',t.kind, 'createdAt',t.created_at, 'updatedAt',t.updated_at, 'effects',COALESCE(( SELECT jsonb_agg(jsonb_build_object( 'effectId',e.effect_id,'kind',e.effect_kind, 'state',e.state,'attemptCount',e.attempt_count, 'lastErrorCode',e.last_error_code ) ORDER BY e.effect_kind) FROM identity_transition_effects e WHERE e.transition_id=t.id ),'[]'::jsonb) )::text FROM identity_transitions t WHERE t.id=$1::uuid",
+                        &[(transition, Type::TEXT)],
+                    )
+                    .await
+                    .map_err(format_pg_error)?;
+                let row = found.first().ok_or("no rows in result set")?;
+                rows.push(row.get::<_, String>(0));
+            }
+            let since = i32::try_from(since).map_err(|e| e.to_string())?;
+            let metrics = tx
                 .query(
-                    "SELECT jsonb_build_object( 'type','source', 'sourceId',s.id::text, 'sourceKey',s.source_key, 'kind',s.kind, 'state',s.state, 'generation',s.generation::text, 'mappingVersion',s.mapping_version::text, 'readMode',s.read_mode, 'lastSuccessAt',s.last_success_at, 'lastFailureAt',s.last_failure_at, 'lastErrorCode',s.last_error_code, 'inbox',jsonb_build_object( 'pending',(SELECT count(*) FROM identity_source_inbox i WHERE i.source_id=s.id AND i.state='pending'), 'quarantined',(SELECT count(*) FROM identity_source_inbox i WHERE i.source_id=s.id AND i.state='quarantined') ), 'divergences',jsonb_build_object( 'critical',(SELECT count(*) FROM identity_shadow_divergences d WHERE d.source_id=s.id AND d.state='open' AND d.divergence_class IN ( 'person_mismatch','authority_mismatch','access_mismatch')), 'expectedAmbiguity',(SELECT count(*) FROM identity_shadow_divergences d WHERE d.source_id=s.id AND d.state='open' AND d.divergence_class='expected_legacy_ambiguity') ) )::text FROM identity_sources s WHERE s.id=$1",
-                    &[(&id, Type::INT8)],
+                    "SELECT jsonb_build_object( 'type','boundedMetrics', 'sinceSeconds',$1::integer, 'jobs',jsonb_build_object( 'queued',(SELECT count(*) FROM identity_jobs WHERE state='queued'), 'running',(SELECT count(*) FROM identity_jobs WHERE state='running') ), 'transitions',jsonb_build_object( 'pendingEffects',(SELECT count(*) FROM identity_transition_effects WHERE state<>'completed'), 'failedEffects',(SELECT count(*) FROM identity_transition_effects WHERE state='failed') ), 'candidates',jsonb_build_object( 'pending',(SELECT count(*) FROM identity_match_candidates WHERE status='pending'), 'deferred',(SELECT count(*) FROM identity_match_candidates WHERE status='deferred') ) )::text",
+                    &[(&since, Type::INT4)],
                 )
-                .await?;
-            let row = found.first().ok_or("no rows in result set")?;
-            rows.push(row.get::<_, String>(0));
+                .await
+                .map_err(format_pg_error)?;
+            rows.push(metrics[0].get::<_, String>(0));
+            Ok(rows)
         }
-        if let Some(transition) = &job.transition_id {
-            let found = c
-                .query(
-                    "SELECT jsonb_build_object( 'type','transition', 'transitionId',t.id, 'state',t.state, 'generation',t.transition_generation::text, 'transitionType',t.kind, 'createdAt',t.created_at, 'updatedAt',t.updated_at, 'effects',COALESCE(( SELECT jsonb_agg(jsonb_build_object( 'effectId',e.effect_id,'kind',e.effect_kind, 'state',e.state,'attemptCount',e.attempt_count, 'lastErrorCode',e.last_error_code ) ORDER BY e.effect_kind) FROM identity_transition_effects e WHERE e.transition_id=t.id ),'[]'::jsonb) )::text FROM identity_transitions t WHERE t.id=$1::uuid",
-                    &[(transition, Type::TEXT)],
-                )
-                .await?;
-            let row = found.first().ok_or("no rows in result set")?;
-            rows.push(row.get::<_, String>(0));
+        .await;
+        match out {
+            Ok(rows) => {
+                tx.commit().await.map_err(format_pg_error)?;
+                Ok(rows)
+            }
+            Err(e) => {
+                let _ = tx.rollback().await;
+                Err(e)
+            }
         }
-        let since = i32::try_from(since).map_err(|e| e.to_string())?;
-        let metrics = c
-            .query(
-                "SELECT jsonb_build_object( 'type','boundedMetrics', 'sinceSeconds',$1::integer, 'jobs',jsonb_build_object( 'queued',(SELECT count(*) FROM identity_jobs WHERE state='queued'), 'running',(SELECT count(*) FROM identity_jobs WHERE state='running') ), 'transitions',jsonb_build_object( 'pendingEffects',(SELECT count(*) FROM identity_transition_effects WHERE state<>'completed'), 'failedEffects',(SELECT count(*) FROM identity_transition_effects WHERE state='failed') ), 'candidates',jsonb_build_object( 'pending',(SELECT count(*) FROM identity_match_candidates WHERE status='pending'), 'deferred',(SELECT count(*) FROM identity_match_candidates WHERE status='deferred') ) )::text",
-                &[(&since, Type::INT4)],
-            )
-            .await?;
-        rows.push(metrics[0].get::<_, String>(0));
-        Ok(rows)
     }
 
     pub async fn run_until(self: std::sync::Arc<Self>, stop: impl Future<Output = ()>) {
@@ -903,7 +950,7 @@ struct Effect {
 /// identity effects (notice, LiveKit eviction, auth sessions) and session
 /// eviction intents, both settled through reducers or Go's own statements.
 pub struct IdentityTransitions {
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     pub rooms: Option<Rooms>,
     worker_id: String,
 }
@@ -911,7 +958,7 @@ pub struct IdentityTransitions {
 impl IdentityTransitions {
     pub const INTERVAL: Duration = Duration::from_secs(5);
 
-    pub fn new(db: WorkerDatabase, rooms: Option<Rooms>) -> Self {
+    pub fn new(db: WorkerPool, rooms: Option<Rooms>) -> Self {
         Self {
             db,
             rooms,
@@ -921,34 +968,27 @@ impl IdentityTransitions {
 
     /// One Go iteration: `drain` then `drainSessionEvictions`.
     pub async fn tick(&self) {
-        let c = match self.db.connect_session().await {
-            Ok(c) => c,
-            Err(error) => {
-                eprintln!("identity transition effect claim failed: {error}");
-                return;
-            }
-        };
-        self.drain(&c).await;
-        self.drain_session_evictions(&c).await;
+        self.drain().await;
+        self.drain_session_evictions().await;
     }
 
-    async fn drain(&self, c: &WorkerConnection) {
+    async fn drain(&self) {
         for _ in 0..TRANSITION_BATCH {
-            match self.claim(c).await {
+            match self.claim().await {
                 Err(error) => {
                     eprintln!("identity transition effect claim failed: {error}");
                     return;
                 }
                 Ok(None) => return,
-                Ok(Some(effect)) => match self.process(c, &effect).await {
-                    Err(error) => self.fail(c, &effect, &error).await,
-                    Ok(()) => self.complete(c, &effect).await,
+                Ok(Some(effect)) => match self.process(&effect).await {
+                    Err(error) => self.fail(&effect, &error).await,
+                    Ok(()) => self.complete(&effect).await,
                 },
             }
         }
     }
 
-    async fn claim(&self, c: &WorkerConnection) -> Result<Option<Effect>, Error> {
+    async fn claim(&self) -> Result<Option<Effect>, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Claimed {
@@ -961,12 +1001,12 @@ impl IdentityTransitions {
             #[serde(default)]
             attempt_count: i64,
         }
-        let rows = c
-            .query(
-                "SELECT identity_transition_effect_claim($1,$2)::text",
-                &[(&self.worker_id, Type::TEXT), (&120i32, Type::INT4)],
-            )
-            .await?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT identity_transition_effect_claim($1,$2)::text",
+            &[(&self.worker_id, Type::TEXT), (&120i32, Type::INT4)],
+        )
+        .await?;
         let raw: Option<String> = rows
             .first()
             .and_then(|r| r.get::<_, Option<String>>(0))
@@ -992,7 +1032,7 @@ impl IdentityTransitions {
         }))
     }
 
-    async fn process(&self, c: &WorkerConnection, e: &Effect) -> Result<(), Error> {
+    async fn process(&self, e: &Effect) -> Result<(), Error> {
         let (base, rollback) = match e.kind.strip_prefix("rollback_") {
             Some(base) => (base, true),
             None => (e.kind.as_str(), false),
@@ -1005,7 +1045,8 @@ impl IdentityTransitions {
                 } else {
                     "committed"
                 };
-                c.query(
+                query_rw(
+                    &self.db,
                     "SELECT app_notify( 'identity_transition', jsonb_build_object( 'transitionId',$1::text,'state',$2::text )::text )",
                     &[(&e.transition_id, Type::TEXT), (&state, Type::TEXT)],
                 )
@@ -1013,12 +1054,12 @@ impl IdentityTransitions {
                 .map(|_| ())
             }
             "livekit_sessions" => {
-                let targets = c
-                    .query(
-                        "SELECT target_key,(extract(epoch FROM evict_until)*1000000)::bigint FROM identity_transition_effect_targets WHERE transition_id=$1::uuid AND effect_kind=$2 AND completed_at IS NULL ORDER BY target_key",
-                        &[(&e.transition_id, Type::TEXT), (&e.kind, Type::TEXT)],
-                    )
-                    .await?;
+                let targets = query_rw(
+                    &self.db,
+                    "SELECT target_key,(extract(epoch FROM evict_until)*1000000)::bigint FROM identity_transition_effect_targets WHERE transition_id=$1::uuid AND effect_kind=$2 AND completed_at IS NULL ORDER BY target_key",
+                    &[(&e.transition_id, Type::TEXT), (&e.kind, Type::TEXT)],
+                )
+                .await?;
                 if targets.is_empty() {
                     return Ok(());
                 }
@@ -1032,7 +1073,8 @@ impl IdentityTransitions {
                         return Err("invalid LiveKit target".into());
                     };
                     rooms.evict_through(room, identity, until).await?;
-                    c.query(
+                    query_rw(
+                        &self.db,
                         "UPDATE identity_transition_effect_targets SET completed_at=statement_timestamp(),last_error=NULL WHERE transition_id=$1::uuid AND effect_kind=$2 AND target_key=$3",
                         &[
                             (&e.transition_id, Type::TEXT),
@@ -1048,34 +1090,34 @@ impl IdentityTransitions {
         }
     }
 
-    async fn complete(&self, c: &WorkerConnection, e: &Effect) {
-        if let Err(error) = c
-            .query(
-                "SELECT identity_transition_effect_complete($1,$2::uuid,$3::uuid,NULL)",
-                &[
-                    (&self.worker_id, Type::TEXT),
-                    (&e.transition_id, Type::TEXT),
-                    (&e.effect_id, Type::TEXT),
-                ],
-            )
-            .await
+    async fn complete(&self, e: &Effect) {
+        if let Err(error) = query_rw(
+            &self.db,
+            "SELECT identity_transition_effect_complete($1,$2::uuid,$3::uuid,NULL)",
+            &[
+                (&self.worker_id, Type::TEXT),
+                (&e.transition_id, Type::TEXT),
+                (&e.effect_id, Type::TEXT),
+            ],
+        )
+        .await
         {
             eprintln!("identity transition effect completion failed: {error}");
         }
     }
 
-    async fn fail(&self, c: &WorkerConnection, e: &Effect, effect_error: &str) {
-        if let Err(error) = c
-            .query(
-                "SELECT identity_transition_effect_fail($1,$2::uuid,$3::uuid,$4,NULL)",
-                &[
-                    (&self.worker_id, Type::TEXT),
-                    (&e.transition_id, Type::TEXT),
-                    (&e.effect_id, Type::TEXT),
-                    (&"effect_failed", Type::TEXT),
-                ],
-            )
-            .await
+    async fn fail(&self, e: &Effect, effect_error: &str) {
+        if let Err(error) = query_rw(
+            &self.db,
+            "SELECT identity_transition_effect_fail($1,$2::uuid,$3::uuid,$4,NULL)",
+            &[
+                (&self.worker_id, Type::TEXT),
+                (&e.transition_id, Type::TEXT),
+                (&e.effect_id, Type::TEXT),
+                (&"effect_failed", Type::TEXT),
+            ],
+        )
+        .await
         {
             eprintln!("identity transition effect failure recording failed: {error}");
         }
@@ -1085,14 +1127,14 @@ impl IdentityTransitions {
         );
     }
 
-    async fn drain_session_evictions(&self, c: &WorkerConnection) {
+    async fn drain_session_evictions(&self) {
         for _ in 0..TRANSITION_BATCH {
-            let rows = match c
-                .query(
-                    "UPDATE identity_session_eviction_intents SET attempt_count=attempt_count+1, last_attempt_at=statement_timestamp(), next_attempt_at=statement_timestamp()+interval '2 minutes' WHERE id=( SELECT id FROM identity_session_eviction_intents WHERE completed_at IS NULL AND next_attempt_at<=statement_timestamp() ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1 ) RETURNING id,room_name,identity,(extract(epoch FROM retry_until)*1000000)::bigint,attempt_count",
-                    &[],
-                )
-                .await
+            let rows = match query_rw(
+                &self.db,
+                "UPDATE identity_session_eviction_intents SET attempt_count=attempt_count+1, last_attempt_at=statement_timestamp(), next_attempt_at=statement_timestamp()+interval '2 minutes' WHERE id=( SELECT id FROM identity_session_eviction_intents WHERE completed_at IS NULL AND next_attempt_at<=statement_timestamp() ORDER BY next_attempt_at,id FOR UPDATE SKIP LOCKED LIMIT 1 ) RETURNING id,room_name,identity,(extract(epoch FROM retry_until)*1000000)::bigint,attempt_count",
+                &[],
+            )
+            .await
             {
                 Ok(rows) => rows,
                 Err(error) => {
@@ -1108,14 +1150,13 @@ impl IdentityTransitions {
             let identity: String = row.get(2);
             let retry_until: i64 = row.get(3);
             let attempts: i32 = row.get(4);
-            self.process_session_eviction(c, id, &room, &identity, retry_until, attempts)
+            self.process_session_eviction(id, &room, &identity, retry_until, attempts)
                 .await;
         }
     }
 
     async fn process_session_eviction(
         &self,
-        c: &WorkerConnection,
         id: i64,
         room: &str,
         identity: &str,
@@ -1128,12 +1169,12 @@ impl IdentityTransitions {
         };
         let succeeded = removed.is_ok();
         if succeeded && now_micros() >= retry_until {
-            if let Err(error) = c
-                .query(
-                    "UPDATE identity_session_eviction_intents SET completed_at=statement_timestamp(), next_attempt_at=statement_timestamp(),last_error=NULL WHERE id=$1",
-                    &[(&id, Type::INT8)],
-                )
-                .await
+            if let Err(error) = query_rw(
+                &self.db,
+                "UPDATE identity_session_eviction_intents SET completed_at=statement_timestamp(), next_attempt_at=statement_timestamp(),last_error=NULL WHERE id=$1",
+                &[(&id, Type::INT8)],
+            )
+            .await
             {
                 eprintln!("identity session eviction completion failed intent_id={id}: {error}");
             }
@@ -1146,12 +1187,12 @@ impl IdentityTransitions {
             last_error = error.clone();
             // Bounded retry: past the cap the intent is parked beyond every claim window.
             if attempts >= MAX_SESSION_EVICTION_ATTEMPTS {
-                match c
-                    .query(
-                        "UPDATE identity_session_eviction_intents SET next_attempt_at='infinity', last_error=NULLIF($2,'') WHERE id=$1",
-                        &[(&id, Type::INT8), (&last_error, Type::TEXT)],
-                    )
-                    .await
+                match query_rw(
+                    &self.db,
+                    "UPDATE identity_session_eviction_intents SET next_attempt_at='infinity', last_error=NULLIF($2,'') WHERE id=$1",
+                    &[(&id, Type::INT8), (&last_error, Type::TEXT)],
+                )
+                .await
                 {
                     Ok(_) => {
                         eprintln!("identity session eviction intent exhausted, dead-lettered intent_id={id} room={room} identity={identity} attempts={attempts} last_error={last_error}");
@@ -1163,16 +1204,16 @@ impl IdentityTransitions {
                 }
             }
         }
-        if let Err(error) = c
-            .query(
-                "UPDATE identity_session_eviction_intents SET next_attempt_at=statement_timestamp()+make_interval(secs=>$2), last_error=NULLIF($3,'') WHERE id=$1",
-                &[
-                    (&id, Type::INT8),
-                    (&delay, Type::INT4),
-                    (&last_error, Type::TEXT),
-                ],
-            )
-            .await
+        if let Err(error) = query_rw(
+            &self.db,
+            "UPDATE identity_session_eviction_intents SET next_attempt_at=statement_timestamp()+make_interval(secs=>$2), last_error=NULLIF($3,'') WHERE id=$1",
+            &[
+                (&id, Type::INT8),
+                (&delay, Type::INT4),
+                (&last_error, Type::TEXT),
+            ],
+        )
+        .await
         {
             eprintln!("identity session eviction reschedule failed intent_id={id}: {error}");
         }

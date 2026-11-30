@@ -563,12 +563,11 @@ pub async fn run_subsystems(
         });
         let auth_notify_drain = resolved_dsn
             .and_then(|dsn| {
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-                    .ok()
+                setjoin_pg::WorkerPool::from_dsns(&dsn, resolved_worker.as_deref(), 4).ok()
             })
-            .map(|db| {
+            .map(|pool| {
                 let stop = shutdown.clone();
-                let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
+                let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
                 tokio::spawn(async move {
                     worker.run_until(stop.cancelled_owned()).await;
                 })
@@ -708,20 +707,6 @@ pub async fn run_subsystems(
                 .ok()
                 .filter(|s| !s.is_empty())
         });
-    if !subsystems.workers {
-        if let Some(dsn) = resolved_dsn.as_ref() {
-            if let Ok(db) =
-                setjoin_pg::workers::WorkerDatabase::from_dsns(dsn, resolved_worker.as_deref())
-            {
-                let stop = shutdown.clone();
-                let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
-                extra_tasks.push(tokio::spawn(async move {
-                    drainer.run_until(stop.cancelled_owned()).await;
-                }));
-            }
-        }
-    }
-
     let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
     let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
     let pool_size = std::env::var("GATEWAY_DB_POOL")
@@ -730,8 +715,7 @@ pub async fn run_subsystems(
         .unwrap_or(8)
         .max(2);
     let injected_worker_pool = resolved_dsn.as_ref().and_then(|dsn| {
-        let target = resolved_worker.as_deref().unwrap_or(dsn.as_str());
-        setjoin_pg::WorkerPool::from_dsn(target, pool_size)
+        setjoin_pg::WorkerPool::from_dsns(dsn, resolved_worker.as_deref(), pool_size)
             .ok()
             .map(|p| {
                 if !enc_key.is_empty() || !hmac_key.is_empty() {
@@ -741,6 +725,15 @@ pub async fn run_subsystems(
                 }
             })
     });
+    if !subsystems.workers {
+        if let Some(pool) = injected_worker_pool.clone() {
+            let stop = shutdown.clone();
+            let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+            extra_tasks.push(tokio::spawn(async move {
+                drainer.run_until(stop.cancelled_owned()).await;
+            }));
+        }
+    }
     let injected_tx_factory = if subsystems.http || subsystems.protocols {
         match resolved_dsn.as_ref() {
             Some(dsn) => match setjoin_pg::AppPool::from_dsn(dsn, pool_size) {
@@ -781,13 +774,6 @@ pub async fn run_subsystems(
         None
     };
 
-    let schedule_leases = !matches!(
-        std::env::var("SETJOIN_SCHEDULE_LEASES")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("off" | "false" | "0")
-    );
     let options = RuntimeOptions {
         subsystems,
         auth_authority,
@@ -804,7 +790,7 @@ pub async fn run_subsystems(
         boot_posture,
         always_run_notify_drain: subsystems.workers,
         enable_work_queue: false,
-        use_schedule_leases: subsystems.workers && schedule_leases,
+        use_schedule_leases: subsystems.workers,
         require_worker_bypassrls: subsystems.workers,
         tx_factory: injected_tx_factory,
         worker_pool: injected_worker_pool,

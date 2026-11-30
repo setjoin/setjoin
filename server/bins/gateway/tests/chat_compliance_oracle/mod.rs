@@ -246,7 +246,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
  let _=(&exec,&worker);
  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
  for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F04" && r["slice"]=="chat-compliance"{if recording{r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}}}
- let adapter=setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),database:setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
+ let adapter=setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),database:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap(),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
  let routes=RouteTable::proxy_all().with(qualification::Status{inner:adapter,change:mutant=="status"});
  // Production adapter; ordinary replay has no Go upstream.
  let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;

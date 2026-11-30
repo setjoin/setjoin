@@ -237,7 +237,7 @@ async fn replay_cases_locked(corpus: &str, only: Option<&str>) {
         let addr = listener.local_addr().unwrap();
         let (stop, rx) = watch::channel(false);
         let server = setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_tls_enforce(case["enforce"] == true)
             .with_greylisting(case["greylist"] == true)
             .with_delivery_features(setjoin_smtp::DeliveryFeatures {

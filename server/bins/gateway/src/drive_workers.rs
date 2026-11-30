@@ -9,10 +9,7 @@
 //! per-key advisory lock held across the storage delete (ARCH-028 exception:
 //! the unit spans an S3 call, so no reducer can own it).
 use crate::recovery_worker::{ListedObject, ObjectStore, S3Store};
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use sha2::{Digest, Sha256};
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -64,21 +61,28 @@ pub fn parse_canonical_chunk_key(key: &str) -> Option<(&str, &str)> {
     }
 }
 
-async fn rollback(conn: &WorkerConnection) {
-    let _ = conn.batch("ROLLBACK").await;
-}
-
-async fn lock_chunk(conn: &WorkerConnection, scope: &str, sha: &str) -> Result<(), String> {
-    conn.query(
+async fn lock_chunk(tx: &mut WorkerTx, scope: &str, sha: &str) -> Result<(), String> {
+    tx.query(
         "SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))",
         &[(&scope, Type::TEXT), (&sha, Type::TEXT)],
     )
     .await
     .map(|_| ())
+    .map_err(|e| e.message)
+}
+
+async fn begin_bounded_chunk_tx(pool: &WorkerPool) -> Result<WorkerTx, String> {
+    pool.begin_read_write_bounded_with(
+        Duration::from_secs(15),
+        Some(Duration::from_secs(8)),
+        Some(Duration::from_secs(3)),
+    )
+    .await
+    .map_err(|e| e.message)
 }
 
 pub struct DriveMaintenance {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     store: Arc<S3Store>,
     /// Go's nil-safe `SetRetention` handle: `false` leaves WORM chunks pending.
     retention: bool,
@@ -94,9 +98,9 @@ struct GcRow {
 }
 
 impl DriveMaintenance {
-    pub fn new(db: WorkerDatabase, store: Arc<S3Store>, retention: bool) -> Self {
+    pub fn new(pool: WorkerPool, store: Arc<S3Store>, retention: bool) -> Self {
         Self {
-            db,
+            pool,
             store,
             retention,
             scan_after: tokio::sync::Mutex::new(String::new()),
@@ -119,42 +123,57 @@ impl DriveMaintenance {
     /// Each step is error-isolated, as in Go: a failure logs and does not block
     /// the others. Version prune is deliberately not called (Go does not).
     pub async fn tick(&self) {
-        let conn = match self.db.connect().await {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("drive worker: sweep failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = self.sweep(&conn).await {
+        if let Err(e) = self.sweep().await {
             eprintln!("drive worker: sweep failed: {e}");
         }
-        if let Err(e) = self.gc_chunks(&conn).await {
+        if let Err(e) = self.gc_chunks().await {
             eprintln!("drive worker: chunk GC failed: {e}");
         }
-        self.reap_canonical_orphans(&conn).await;
+        self.reap_canonical_orphans().await;
         self.reap_tmp().await;
-        self.retry_pending_worm_locks(&conn).await;
+        self.retry_pending_worm_locks().await;
     }
 
-    async fn sweep(&self, conn: &WorkerConnection) -> Result<(), String> {
-        let rows = conn
+    async fn sweep(&self) -> Result<(), String> {
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx
             .query("SELECT drive_maintenance_sweep()::text", &[])
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let result: String = rows.first().map(|r| r.get(0)).unwrap_or_default();
         eprintln!("drive maintenance sweep: {result}");
         Ok(())
     }
 
-    async fn gc_chunks(&self, conn: &WorkerConnection) -> Result<(), String> {
-        let rows = conn
+    async fn gc_chunks(&self) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "SELECT q.scope_key, q.sha256, c.ref_count, (c.retain_until IS NOT NULL AND c.retain_until > now()), c.storage_ref
 		  FROM drive_chunk_gc_queue q JOIN drive_chunks c USING (scope_key, sha256)
 		 LIMIT $1",
                 &[(&GC_BATCH, Type::INT8)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let batch: Vec<GcRow> = rows
             .iter()
             .map(|r| GcRow {
@@ -168,19 +187,35 @@ impl DriveMaintenance {
         for r in batch {
             if r.ref_count > 0 {
                 // Re-referenced since queueing: drop the queue row only.
-                if let Err(e) = conn
-                    .execute(
-                        "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
-                        &[(&r.scope, Type::TEXT), (&r.sha, Type::TEXT)],
-                    )
-                    .await
-                {
-                    eprintln!("drive worker: gc dequeue failed: {e}");
+                match self.pool.begin_read_write().await {
+                    Ok(mut tx) => {
+                        match tx
+                            .execute(
+                                "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
+                                &[(&r.scope, Type::TEXT), (&r.sha, Type::TEXT)],
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                if let Err(e) = tx.commit().await {
+                                    eprintln!(
+                                        "drive worker: gc dequeue commit failed: {}",
+                                        e.message
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.rollback().await;
+                                eprintln!("drive worker: gc dequeue failed: {}", e.message);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!("drive worker: gc dequeue failed: {}", e.message),
                 }
             } else if r.retained {
                 // WORM-retained: stays queued for a later tick.
             } else {
-                self.gc_delete_one(conn, &r).await;
+                self.gc_delete_one(&r).await;
             }
         }
         Ok(())
@@ -189,18 +224,22 @@ impl DriveMaintenance {
     /// The row goes first (re-checking `ref_count=0` and the queue verdict in
     /// the DELETE), the storage object second, under the per-key advisory lock
     /// that every producer takes (see Go's `gcDeleteOne`).
-    async fn gc_delete_one(&self, conn: &WorkerConnection, r: &GcRow) {
+    async fn gc_delete_one(&self, r: &GcRow) {
         let (scope, sha) = (&r.scope, &r.sha);
         let params = || -> [setjoin_pg::Param<'_>; 2] { [(scope, Type::TEXT), (sha, Type::TEXT)] };
-        if let Err(e) = conn.batch("BEGIN").await {
-            eprintln!("drive worker: gc begin failed: {e}");
+        let mut tx = match begin_bounded_chunk_tx(&self.pool).await {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("drive worker: gc begin failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = lock_chunk(&mut tx, scope, sha).await {
+            eprintln!("drive worker: gc chunk lock failed: {e}");
+            let _ = tx.rollback().await;
             return;
         }
-        if let Err(e) = lock_chunk(conn, scope, sha).await {
-            eprintln!("drive worker: gc chunk lock failed: {e}");
-            return rollback(conn).await;
-        }
-        let deleted = match conn
+        let deleted = match tx
             .execute(
                 "DELETE FROM drive_chunks c
 		 WHERE c.scope_key=$1 AND c.sha256=$2 AND c.ref_count=0
@@ -212,36 +251,42 @@ impl DriveMaintenance {
         {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("drive worker: gc chunk delete failed: {e}");
-                return rollback(conn).await;
+                eprintln!("drive worker: gc chunk delete failed: {}", e.message);
+                let _ = tx.rollback().await;
+                return;
             }
         };
-        if let Err(e) = conn
+        if let Err(e) = tx
             .execute(
                 "DELETE FROM drive_chunk_gc_queue WHERE scope_key=$1 AND sha256=$2",
                 &params(),
             )
             .await
         {
-            eprintln!("drive worker: gc dequeue failed: {e}");
-            return rollback(conn).await;
+            eprintln!("drive worker: gc dequeue failed: {}", e.message);
+            let _ = tx.rollback().await;
+            return;
         }
-        if let Err(e) = conn.batch("COMMIT").await {
-            eprintln!("drive worker: gc commit failed: {e}");
-            return rollback(conn).await;
+        if let Err(e) = tx.commit().await {
+            eprintln!("drive worker: gc commit failed: {}", e.message);
+            return;
         }
         if deleted == 0 {
             return; // re-referenced since the batch read; the object stays live
         }
-        if let Err(e) = conn.batch("BEGIN").await {
-            eprintln!("drive worker: gc remove begin failed: {e}");
+        let mut tx = match begin_bounded_chunk_tx(&self.pool).await {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("drive worker: gc remove begin failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = lock_chunk(&mut tx, scope, sha).await {
+            eprintln!("drive worker: gc remove lock failed: {e}");
+            let _ = tx.rollback().await;
             return;
         }
-        if let Err(e) = lock_chunk(conn, scope, sha).await {
-            eprintln!("drive worker: gc remove lock failed: {e}");
-            return rollback(conn).await;
-        }
-        let registered = match conn
+        let registered = match tx
             .query(
                 "SELECT EXISTS (SELECT 1 FROM drive_chunks WHERE scope_key=$1 AND sha256=$2)",
                 &params(),
@@ -250,28 +295,33 @@ impl DriveMaintenance {
         {
             Ok(rows) => rows.first().is_some_and(|r| r.get::<_, bool>(0)),
             Err(e) => {
-                eprintln!("drive worker: gc re-reference recheck failed, leaving storage object alone: {e}");
-                return rollback(conn).await;
+                eprintln!("drive worker: gc re-reference recheck failed, leaving storage object alone: {}", e.message);
+                let _ = tx.rollback().await;
+                return;
             }
         };
         if registered {
             eprintln!("drive worker: gc skip, chunk re-registered since commit (race averted)");
-            return rollback(conn).await;
+            let _ = tx.rollback().await;
+            return;
         }
         if let Err(e) = self.store.remove(&r.storage_ref).await {
             eprintln!("drive worker: gc storage remove failed (DB row already gone, orphaned object): {e}");
-            return rollback(conn).await;
+            let _ = tx.rollback().await;
+            return;
         }
-        if let Err(e) = conn.batch("COMMIT").await {
-            eprintln!("drive worker: gc remove transaction close failed: {e}");
-            rollback(conn).await;
+        if let Err(e) = tx.commit().await {
+            eprintln!(
+                "drive worker: gc remove transaction close failed: {}",
+                e.message
+            );
         }
     }
 
     /// Inventories `drive/` for objects whose promote succeeded but whose
     /// registration failed. Exact key grammar, age, an authoritative absence
     /// check and the advisory lock are all required before a delete.
-    async fn reap_canonical_orphans(&self, conn: &WorkerConnection) {
+    async fn reap_canonical_orphans(&self) {
         let mut cursor = self.scan_after.lock().await;
         let now = jiff::Timestamp::now();
         let mut listed = 0usize;
@@ -308,7 +358,7 @@ impl DriveMaintenance {
                 if !stale(modified, now) {
                     continue;
                 }
-                self.reap_canonical_orphan(conn, scope, sha, &key).await;
+                self.reap_canonical_orphan(scope, sha, &key).await;
             }
             match next {
                 Some(t) => token = Some(t),
@@ -323,22 +373,20 @@ impl DriveMaintenance {
         }
     }
 
-    async fn reap_canonical_orphan(
-        &self,
-        conn: &WorkerConnection,
-        scope: &str,
-        sha: &str,
-        key: &str,
-    ) {
-        if let Err(e) = conn.batch("BEGIN").await {
-            eprintln!("drive worker: canonical orphan begin failed: {e}");
+    async fn reap_canonical_orphan(&self, scope: &str, sha: &str, key: &str) {
+        let mut tx = match begin_bounded_chunk_tx(&self.pool).await {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("drive worker: canonical orphan begin failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = lock_chunk(&mut tx, scope, sha).await {
+            eprintln!("drive worker: canonical orphan lock failed: {e}");
+            let _ = tx.rollback().await;
             return;
         }
-        if let Err(e) = lock_chunk(conn, scope, sha).await {
-            eprintln!("drive worker: canonical orphan lock failed: {e}");
-            return rollback(conn).await;
-        }
-        let registered = match conn
+        let registered = match tx
             .query(
                 "SELECT EXISTS (SELECT 1 FROM drive_chunks WHERE scope_key=$1 AND sha256=$2)",
                 &[(&scope, Type::TEXT), (&sha, Type::TEXT)],
@@ -347,20 +395,25 @@ impl DriveMaintenance {
         {
             Ok(rows) => rows.first().is_some_and(|r| r.get::<_, bool>(0)),
             Err(e) => {
-                eprintln!("drive worker: canonical orphan DB check failed, leaving storage object alone: {e}");
-                return rollback(conn).await;
+                eprintln!("drive worker: canonical orphan DB check failed, leaving storage object alone: {}", e.message);
+                let _ = tx.rollback().await;
+                return;
             }
         };
         if registered {
-            return rollback(conn).await;
+            let _ = tx.rollback().await;
+            return;
         }
         if let Err(e) = self.store.remove(key).await {
             eprintln!("drive worker: canonical orphan remove failed, will retry: {e}");
-            return rollback(conn).await;
+            let _ = tx.rollback().await;
+            return;
         }
-        if let Err(e) = conn.batch("COMMIT").await {
-            eprintln!("drive worker: canonical orphan transaction close failed: {e}");
-            rollback(conn).await;
+        if let Err(e) = tx.commit().await {
+            eprintln!(
+                "drive worker: canonical orphan transaction close failed: {}",
+                e.message
+            );
         }
     }
 
@@ -398,11 +451,18 @@ impl DriveMaintenance {
     /// Re-applies Object-Lock for chunks whose apply failed (`worm_pending` is
     /// a stored generated column, so nothing is queued and nothing is lost on
     /// a crash). Without a retention handle every GXP chunk stays pending.
-    async fn retry_pending_worm_locks(&self, conn: &WorkerConnection) {
+    async fn retry_pending_worm_locks(&self) {
         if !self.retention {
             return;
         }
-        let rows = match conn
+        let mut tx = match self.pool.begin_repeatable_read_only().await {
+            Ok(tx) => tx,
+            Err(e) => {
+                eprintln!("drive worker: worm-pending query failed: {}", e.message);
+                return;
+            }
+        };
+        let rows = match tx
             .query(
                 "SELECT c.scope_key, c.sha256,
 		        to_char(c.retain_until AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US'), s.worm_mode
@@ -416,10 +476,18 @@ impl DriveMaintenance {
         {
             Ok(rows) => rows,
             Err(e) => {
-                eprintln!("drive worker: worm-pending query failed: {e}");
+                let _ = tx.rollback().await;
+                eprintln!("drive worker: worm-pending query failed: {}", e.message);
                 return;
             }
         };
+        if let Err(e) = tx.commit().await {
+            eprintln!(
+                "drive worker: worm-pending query commit failed: {}",
+                e.message
+            );
+            return;
+        }
         for row in &rows {
             let scope: String = row.get(0);
             let sha: String = row.get(1);
@@ -435,16 +503,29 @@ impl DriveMaintenance {
                 eprintln!("drive worker: worm retry apply failed, will retry next tick: {e}");
                 continue;
             }
-            if let Err(e) = conn
-                .execute(
-                    "UPDATE drive_chunks
+            match self.pool.begin_read_write().await {
+                Ok(mut tx) => {
+                    match tx
+                        .execute(
+                            "UPDATE drive_chunks
 			   SET worm_applied_until = GREATEST(coalesce(worm_applied_until, '-infinity'), $3::text::timestamptz)
 			 WHERE scope_key = $1 AND sha256 = $2",
-                    &[(&scope, Type::TEXT), (&sha, Type::TEXT), (&until, Type::TEXT)],
-                )
-                .await
-            {
-                eprintln!("drive worker: worm mark-applied failed: {e}");
+                            &[(&scope, Type::TEXT), (&sha, Type::TEXT), (&until, Type::TEXT)],
+                        )
+                        .await
+                    {
+                        Ok(_) => {
+                            if let Err(e) = tx.commit().await {
+                                eprintln!("drive worker: worm mark-applied commit failed: {}", e.message);
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.rollback().await;
+                            eprintln!("drive worker: worm mark-applied failed: {}", e.message);
+                        }
+                    }
+                }
+                Err(e) => eprintln!("drive worker: worm mark-applied failed: {}", e.message),
             }
         }
     }
@@ -467,7 +548,7 @@ impl Default for PreviewBounds {
 }
 
 pub struct DrivePreview {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     store: Arc<S3Store>,
     /// `DRIVE_PREVIEW_CMD`; empty means inert (metadata-card fallback).
     cmd: String,
@@ -475,9 +556,9 @@ pub struct DrivePreview {
 }
 
 impl DrivePreview {
-    pub fn new(db: WorkerDatabase, store: Arc<S3Store>, cmd: String) -> Self {
+    pub fn new(pool: WorkerPool, store: Arc<S3Store>, cmd: String) -> Self {
         Self {
-            db,
+            pool,
             store,
             cmd,
             bounds: PreviewBounds::default(),
@@ -510,14 +591,14 @@ impl DrivePreview {
     /// Claims up to five pending versions (a benign duplicate-render race with
     /// a second replica, as in Go: `drive_preview_attach` is last-attach-wins).
     pub async fn tick(&self) {
-        let conn = match self.db.connect().await {
-            Ok(c) => c,
+        let mut tx = match self.pool.begin_repeatable_read_only().await {
+            Ok(tx) => tx,
             Err(e) => {
-                eprintln!("drive preview worker: claim query failed: {e}");
+                eprintln!("drive preview worker: claim query failed: {}", e.message);
                 return;
             }
         };
-        let rows = match conn
+        let rows = match tx
             .query(
                 "SELECT v.id, CASE WHEN s.classification = 'regular' THEN 'g' ELSE 's' || s.id END
 		  FROM drive_file_versions v JOIN drive_spaces s ON s.id = v.space_id
@@ -530,29 +611,61 @@ impl DrivePreview {
         {
             Ok(rows) => rows,
             Err(e) => {
-                eprintln!("drive preview worker: claim query failed: {e}");
+                let _ = tx.rollback().await;
+                eprintln!("drive preview worker: claim query failed: {}", e.message);
                 return;
             }
         };
+        if let Err(e) = tx.commit().await {
+            eprintln!(
+                "drive preview worker: claim query commit failed: {}",
+                e.message
+            );
+            return;
+        }
         let batch: Vec<(i64, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         for (id, scope) in batch {
-            if let Err(e) = self.render(&conn, id, &scope).await {
+            if let Err(e) = self.render(id, &scope).await {
                 eprintln!("drive preview worker: render failed for version {id}: {e}");
-                if let Err(e) = conn
-                    .execute(
-                        "SELECT drive_preview_attach($1::bigint, NULL, NULL, 'failed')",
-                        &[(&id, Type::INT8)],
-                    )
-                    .await
-                {
-                    eprintln!("drive preview worker: mark-failed attach failed: {e}");
+                match self.pool.begin_read_write().await {
+                    Ok(mut tx) => {
+                        match tx
+                            .execute(
+                                "SELECT drive_preview_attach($1::bigint, NULL, NULL, 'failed')",
+                                &[(&id, Type::INT8)],
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                if let Err(e) = tx.commit().await {
+                                    eprintln!("drive preview worker: mark-failed attach commit failed: {}", e.message);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = tx.rollback().await;
+                                eprintln!(
+                                    "drive preview worker: mark-failed attach failed: {}",
+                                    e.message
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
+                        "drive preview worker: mark-failed attach failed: {}",
+                        e.message
+                    ),
                 }
             }
         }
     }
 
-    async fn render(&self, conn: &WorkerConnection, id: i64, scope: &str) -> Result<(), String> {
-        let rows = conn
+    async fn render(&self, id: i64, scope: &str) -> Result<(), String> {
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| format!("read content manifest: {}", e.message))?;
+        let rows = match tx
             .query(
                 "SELECT c.storage_ref, c.size_bytes
 		  FROM drive_version_chunks vc
@@ -562,7 +675,16 @@ impl DrivePreview {
                 &[(&id, Type::INT8)],
             )
             .await
-            .map_err(|e| format!("read content manifest: {e}"))?;
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format!("read content manifest: {}", e.message));
+            }
+        };
+        tx.commit()
+            .await
+            .map_err(|e| format!("read content manifest: {}", e.message))?;
         let manifest: Vec<(String, i32)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         if manifest.is_empty() {
             return Err("empty content manifest".into());
@@ -615,16 +737,31 @@ impl DrivePreview {
             out.push(serde_json::json!({"sha256": sha, "size": chunk.len()}));
         }
         let manifest = serde_json::to_string(&out).map_err(|e| e.to_string())?;
-        conn.execute(
-            "SELECT drive_preview_attach($1::bigint, $2::text, $3::text::jsonb, 'ready')",
-            &[
-                (&id, Type::INT8),
-                (&whole, Type::TEXT),
-                (&manifest, Type::TEXT),
-            ],
-        )
-        .await
-        .map_err(|e| format!("attach: {e}"))?;
+        let mut tx = self
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(|e| format!("attach: {}", e.message))?;
+        let res = tx
+            .execute(
+                "SELECT drive_preview_attach($1::bigint, $2::text, $3::text::jsonb, 'ready')",
+                &[
+                    (&id, Type::INT8),
+                    (&whole, Type::TEXT),
+                    (&manifest, Type::TEXT),
+                ],
+            )
+            .await;
+        match res {
+            Ok(_) => tx
+                .commit()
+                .await
+                .map_err(|e| format!("attach: {}", e.message))?,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(format!("attach: {}", e.message));
+            }
+        }
         Ok(())
     }
 }

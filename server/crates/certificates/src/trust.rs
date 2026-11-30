@@ -7,7 +7,7 @@
 //! Go adds its embedded Mozilla bundle to every pool; a Rust verifier consults the bundle
 //! separately, so a pool here holds only the database part. Pools are built lazily, cached per
 //! domain (0 is no or an unknown domain) and cleared on `smime_trust_changed`.
-use setjoin_pg::{workers::WorkerConnection, ScopedExecutor, Type};
+use setjoin_pg::{ScopedExecutor, Type};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -84,14 +84,13 @@ impl TrustCache {
         }).await
     }
 
-    /// Same worker-only authority for a dedicated SMTP delivery connection.
-    pub async fn pool_for_session(&self, worker: &WorkerConnection, domain: i64) -> Arc<TrustPool> {
-        self.load(domain, async {
-            worker.query(
-                "SELECT cert_pem, fingerprint FROM smime_trust_anchors WHERE domain_id IS NULL OR domain_id=$1::bigint",
-                &[(&domain, Type::INT8)],
-            ).await.unwrap_or_default().iter().filter_map(|r|Some((r.try_get(0).ok()?,r.try_get(1).ok()?))).collect()
-        }).await
+    /// Same domain-cached lookup for callers reading `smime_trust_anchors` through `WorkerPool`.
+    pub async fn pool_with(
+        &self,
+        domain: i64,
+        rows: impl std::future::Future<Output = Vec<(String, String)>>,
+    ) -> Arc<TrustPool> {
+        self.load(domain, rows).await
     }
 
     async fn load(

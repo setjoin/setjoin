@@ -418,7 +418,7 @@ async fn run_inner(
             .map_err(|e| e.0)?
             .with_audit_keys(KEY.repeat(32), String::new());
         let runtime = Arc::new(setjoin_gateway::directory_sync_workers::LdapRuntime::with_codec(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
             Some(codec.clone()),
         ));
         let adapter = Probe {

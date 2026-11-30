@@ -166,10 +166,8 @@ async fn persisted_mta_sts_mx_and_tls_requirements_match_recorded_go() {
                 .with_dane(false);
                 if case["transport"]["feature.mta_sts"] == true {
                     security = security.with_mta_sts(
-                        setjoin_pg::workers::WorkerDatabase::new(
-                            &std::env::var("TEST_DB_DSN").unwrap(),
-                        )
-                        .unwrap(),
+                        setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                            .unwrap(),
                     );
                 }
                 worker.with_transport_security(std::sync::Arc::new(security))
@@ -232,8 +230,9 @@ async fn fetched_mta_sts_persists_and_reuses_the_policy_like_go() {
                         )
                         .with_dane(false)
                         .with_policy_fetch(
-                            setjoin_pg::workers::WorkerDatabase::new(
+                            setjoin_pg::WorkerPool::from_dsn(
                                 &std::env::var("TEST_DB_DSN").unwrap(),
+                                8,
                             )
                             .unwrap(),
                             std::sync::Arc::new(auth_dns::FixtureDns(case["dns"].clone())),
@@ -292,10 +291,8 @@ async fn tls_rpt_aggregates_dane_failures_like_recorded_go() {
                     FailedLookup,
                 ))
                 .with_reporting(
-                    setjoin_pg::workers::WorkerDatabase::new(
-                        &std::env::var("TEST_DB_DSN").unwrap(),
-                    )
-                    .unwrap(),
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                        .unwrap(),
                     std::sync::Arc::new(auth_dns::FixtureDns(case["dns"].clone())),
                 ),
             ))
@@ -323,10 +320,9 @@ async fn tls_rpt_outcomes_and_uri_discovery_match_recorded_go() {
                     } else {
                         std::sync::Arc::new(FailedLookup)
                     };
-                let db = setjoin_pg::workers::WorkerDatabase::new(
-                    &std::env::var("TEST_DB_DSN").unwrap(),
-                )
-                .unwrap();
+                let db =
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                        .unwrap();
                 let dns = std::sync::Arc::new(auth_dns::FixtureDns(case["dns"].clone()));
                 let mut security =
                     setjoin_smtp::outbound::transport::TransportSecurity::new(lookup).with_dane(
@@ -359,10 +355,8 @@ async fn live_dane_enable_rechecks_the_idle_pool_before_the_next_tick_like_go() 
                 ))
                 .with_dane(false)
                 .with_live_features(
-                    setjoin_pg::workers::WorkerDatabase::new(
-                        &std::env::var("TEST_DB_DSN").unwrap(),
-                    )
-                    .unwrap(),
+                    setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                        .unwrap(),
                 ),
             ))
         },
@@ -386,10 +380,8 @@ async fn cached_mta_sts_json_aliases_nulls_and_type_errors_match_recorded_go() {
                     ))
                     .with_dane(false)
                     .with_mta_sts(
-                        setjoin_pg::workers::WorkerDatabase::new(
-                            &std::env::var("TEST_DB_DSN").unwrap(),
-                        )
-                        .unwrap(),
+                        setjoin_pg::WorkerPool::from_dsn(&std::env::var("TEST_DB_DSN").unwrap(), 8)
+                            .unwrap(),
                     ),
                 ))
             },
@@ -403,7 +395,7 @@ async fn cached_mta_sts_json_aliases_nulls_and_type_errors_match_recorded_go() {
 #[tokio::test]
 async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx() {
     use futures_util::future::BoxFuture;
-    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_pg::WorkerPool;
     use setjoin_smtp::{
         mail_auth::{Dns, DnsError, DnsType},
         outbound::{transport::TransportSecurity, Network, OutboundWorker, PolicyFetch, RawSource},
@@ -546,13 +538,13 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
             .with_policy_fetch(
-                WorkerDatabase::new(&db.dsn).unwrap(),
+                WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
                 dns.clone(),
                 fetch.clone(),
             ),
     );
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
@@ -640,7 +632,7 @@ async fn mta_sts_txt_id_change_refetches_cached_policy_and_matches_wildcard_mx()
 async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and_mode_none_clears_db(
 ) {
     use futures_util::future::BoxFuture;
-    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_pg::WorkerPool;
     use setjoin_smtp::{
         mail_auth::{Dns, DnsError, DnsType},
         outbound::{transport::TransportSecurity, Network, OutboundWorker, PolicyFetch, RawSource},
@@ -746,13 +738,13 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
             .with_policy_fetch(
-                WorkerDatabase::new(&db.dsn).unwrap(),
+                WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
                 dns.clone(),
                 fetch.clone(),
             ),
     );
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(NeverConnectNet),
         "fixture.local".into(),
@@ -844,7 +836,7 @@ async fn mta_sts_txt_id_rotation_fetch_failure_retains_cached_enforce_policy_and
 #[tokio::test]
 async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     use futures_util::future::BoxFuture;
-    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_pg::WorkerPool;
     use setjoin_smtp::outbound::{
         transport::TransportSecurity, Network, OutboundWorker, RawSource,
     };
@@ -963,10 +955,10 @@ async fn tls_rpt_post_tls_smtp_550_is_not_classified_as_tls_failure() {
     let security = Arc::new(
         TransportSecurity::new(Arc::new(FailedLookup))
             .with_dane(false)
-            .with_reporting(WorkerDatabase::new(&db.dsn).unwrap(), dns),
+            .with_reporting(WorkerPool::from_dsn(&db.dsn, 8).unwrap(), dns),
     );
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),

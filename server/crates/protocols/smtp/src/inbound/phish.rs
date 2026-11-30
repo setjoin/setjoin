@@ -1,7 +1,7 @@
 use super::Pipeline;
 use crate::submission::Flags;
 use setjoin_mime as mime;
-use setjoin_pg::{workers::WorkerConnection, Type};
+use setjoin_pg::{Type, WorkerPool};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verdict {
@@ -20,7 +20,7 @@ impl Pipeline {
     /// anti-phish detectors for the resolved recipient mailbox.
     pub async fn phish(
         &self,
-        db: &WorkerConnection,
+        db: &WorkerPool,
         flags: Option<&dyn Flags>,
         mailbox_id: i64,
         name: &str,
@@ -50,7 +50,7 @@ impl Pipeline {
                 .as_ref()
                 .is_none_or(|(until, _)| *until < std::time::Instant::now())
             {
-                match db.query("SELECT lower(display_name) FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>''",&[]).await {
+                match crate::worker_query(db, "SELECT lower(display_name) FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>''",&[]).await {
                     Ok(rows)=> *names=Some((std::time::Instant::now()+self.config.user_cache_ttl,rows.iter().map(|r|r.get::<_,String>(0)).collect())),
                     Err(_)=>available=false,
                 }
@@ -71,7 +71,7 @@ impl Pipeline {
                 } else {
                     self.config.name_threshold
                 } as f32;
-                if let Ok(rows)=db.query("SELECT display_name,similarity(display_name,$1) AS score FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>'' AND similarity(display_name,$1)>=$2 ORDER BY score DESC LIMIT 1",&[(&lower(&name),Type::TEXT),(&threshold,Type::FLOAT4)]).await {
+                if let Ok(rows)=crate::worker_query(db, "SELECT display_name,similarity(display_name,$1) AS score FROM users WHERE enabled=TRUE AND display_name IS NOT NULL AND display_name<>'' AND similarity(display_name,$1)>=$2 ORDER BY score DESC LIMIT 1",&[(&lower(&name),Type::TEXT),(&threshold,Type::FLOAT4)]).await {
                     if let Some(row)=rows.first() {
                         let matched:String=row.get(0);let score:f32=row.get(1);
                         evidence.push(format!("display_name_fuzzy_match:{}:{:.2}",lower(&matched),f64::from(score)));
@@ -157,26 +157,26 @@ impl Pipeline {
                         }
                         cache.insert(key, now);
                     };
-                let known = db
-                    .query(
-                        "SELECT EXISTS(SELECT 1 FROM antiphish_contact_graph WHERE mailbox_id=$1 AND sender_email=$2)",
-                        &[(&mailbox_id, Type::INT8), (&from, Type::TEXT)],
-                    )
-                    .await
-                    .ok()
-                    .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()));
+                let known = crate::worker_query(
+                    db,
+                    "SELECT EXISTS(SELECT 1 FROM antiphish_contact_graph WHERE mailbox_id=$1 AND sender_email=$2)",
+                    &[(&mailbox_id, Type::INT8), (&from, Type::TEXT)],
+                )
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|r| r.try_get::<_, bool>(0).ok()));
                 match known {
                     Some(true) => {
                         let mut cache = self.contact_negative.lock().await;
                         record_negative(&mut cache, cache_key);
                     }
                     Some(false) => {
-                        if let Ok(rows) = db
-                            .query(
-                                "SELECT sender_email FROM antiphish_contact_graph WHERE mailbox_id=$1 AND lower(sender_name)=lower($2) AND sender_email<>$3 LIMIT 1",
-                                &[(&mailbox_id, Type::INT8), (&name, Type::TEXT), (&from, Type::TEXT)],
-                            )
-                            .await
+                        if let Ok(rows) = crate::worker_query(
+                            db,
+                            "SELECT sender_email FROM antiphish_contact_graph WHERE mailbox_id=$1 AND lower(sender_name)=lower($2) AND sender_email<>$3 LIMIT 1",
+                            &[(&mailbox_id, Type::INT8), (&name, Type::TEXT), (&from, Type::TEXT)],
+                        )
+                        .await
                         {
                             if let Some(matched_addr) = rows
                                 .first()

@@ -11,7 +11,7 @@ use setjoin_federation::{
     log::Logger,
     service::{Config, Service, TypingChannel},
 };
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool as PgWorkerPool;
 use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -31,7 +31,7 @@ fn make_service(
     cfg.resolver = Some(resolver);
     Service::new(
         cfg,
-        Arc::new(WorkerPool::new(WorkerDatabase::new(db_dsn).unwrap())),
+        Arc::new(WorkerPool::new(PgWorkerPool::from_dsn(db_dsn, 8).unwrap())),
         Arc::new(AtomicBool::new(true)),
         identity(domain.strip_suffix(".test").unwrap()),
         Logger::stderr(),

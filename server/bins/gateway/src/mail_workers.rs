@@ -1,7 +1,7 @@
 //! F05 worker adapters. Reducers own all database transitions.
 use crate::webhook::{CloudEvent, Dispatcher};
 use serde::Deserialize;
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Param, Row, Type, WorkerPool};
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Purge {
@@ -21,15 +21,35 @@ struct Claim {
     payload: Option<serde_json::Map<String, serde_json::Value>>,
 }
 pub struct MailWork {
-    pub db: WorkerDatabase,
+    pub pool: WorkerPool,
     webhooks: Option<Dispatcher>,
 }
 
 pub struct MailboxLifecycle {
-    pub db: WorkerDatabase,
+    pub pool: WorkerPool,
     id: String,
     media: Option<(String, String, String)>,
     webhooks: Option<Dispatcher>,
+}
+
+fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
+    match err.sqlstate.as_deref() {
+        Some(code) if !code.is_empty() => format!("ERROR: {} (SQLSTATE {code})", err.message),
+        _ => err.message,
+    }
+}
+
+async fn query_rw(pool: &WorkerPool, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+    let mut tx = pool.begin_read_write().await.map_err(format_pg_error)?;
+    let rows = match tx.query(sql, params).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(format_pg_error(e));
+        }
+    };
+    tx.commit().await.map_err(format_pg_error)?;
+    Ok(rows)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,29 +109,26 @@ impl MailboxLifecycle {
         }
         self
     }
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(pool: WorkerPool) -> Self {
         Self {
-            db,
+            pool,
             id: format!("mailbox-lifecycle-{}", crate::admin_job_workers::new_uuid()),
             media: None,
             webhooks: None,
         }
     }
     pub async fn tick(&self) {
-        let Ok(c) = self.db.connect_session().await else {
-            return;
-        };
-        self.effects(&c).await;
-        self.purges(&c).await;
+        self.effects().await;
+        self.purges().await;
     }
-    async fn purges(&self, c: &setjoin_pg::workers::WorkerConnection) {
+    async fn purges(&self) {
         for _ in 0..100 {
-            let Ok(rows) = c
-                .query(
-                    "SELECT mailbox_purge_claim($1,600)::text",
-                    &[(&self.id, Type::TEXT)],
-                )
-                .await
+            let Ok(rows) = query_rw(
+                &self.pool,
+                "SELECT mailbox_purge_claim($1,600)::text",
+                &[(&self.id, Type::TEXT)],
+            )
+            .await
             else {
                 return;
             };
@@ -139,39 +156,39 @@ impl MailboxLifecycle {
             {
                 return;
             }
-            if let Err(error) = c
-                .query(
-                    "SELECT mailbox_purge_execute($1,$2::uuid,$3::uuid,$4)",
+            if let Err(error) = query_rw(
+                &self.pool,
+                "SELECT mailbox_purge_execute($1,$2::uuid,$3::uuid,$4)",
+                &[
+                    (&actor, Type::INT8),
+                    (&p.purge_request_id, Type::TEXT),
+                    (&p.operation_id, Type::TEXT),
+                    (&p.request_digest, Type::TEXT),
+                ],
+            )
+            .await
+            {
+                let _ = query_rw(
+                    &self.pool,
+                    "SELECT mailbox_purge_fail($1,$2::uuid,$3)",
                     &[
-                        (&actor, Type::INT8),
+                        (&self.id, Type::TEXT),
                         (&p.purge_request_id, Type::TEXT),
-                        (&p.operation_id, Type::TEXT),
-                        (&p.request_digest, Type::TEXT),
+                        (&error, Type::TEXT),
                     ],
                 )
-                .await
-            {
-                let _ = c
-                    .query(
-                        "SELECT mailbox_purge_fail($1,$2::uuid,$3)",
-                        &[
-                            (&self.id, Type::TEXT),
-                            (&p.purge_request_id, Type::TEXT),
-                            (&error, Type::TEXT),
-                        ],
-                    )
-                    .await;
+                .await;
             }
         }
     }
-    async fn effects(&self, c: &setjoin_pg::workers::WorkerConnection) {
+    async fn effects(&self) {
         for _ in 0..100 {
-            let Ok(rows) = c
-                .query(
-                    "SELECT mailbox_lifecycle_effect_claim($1,600)::text",
-                    &[(&self.id, Type::TEXT)],
-                )
-                .await
+            let Ok(rows) = query_rw(
+                &self.pool,
+                "SELECT mailbox_lifecycle_effect_claim($1,600)::text",
+                &[(&self.id, Type::TEXT)],
+            )
+            .await
             else {
                 return;
             };
@@ -200,15 +217,15 @@ impl MailboxLifecycle {
                 return;
             }
             let result = match effect.kind.as_str() {
-                "revoke_sessions" | "revoke_delegates" | "notify_clients" => c
-                    .query(
-                        "SELECT mailbox_lifecycle_effect_apply($1,$2)",
-                        &[(&self.id, Type::TEXT), (&id, Type::INT8)],
-                    )
-                    .await
-                    .map(|_| ()),
+                "revoke_sessions" | "revoke_delegates" | "notify_clients" => query_rw(
+                    &self.pool,
+                    "SELECT mailbox_lifecycle_effect_apply($1,$2)",
+                    &[(&self.id, Type::TEXT), (&id, Type::INT8)],
+                )
+                .await
+                .map(|_| ()),
                 "evict_media" if effect.targets.is_empty() => Ok(()),
-                "evict_media" => self.evict(c, id, &effect.targets).await,
+                "evict_media" => self.evict(id, &effect.targets).await,
                 "lifecycle_webhook" => match effect.event.as_ref() {
                     Some(event) if !event.id.is_empty() && !event.kind.is_empty() => {
                         match &self.webhooks {
@@ -236,37 +253,32 @@ impl MailboxLifecycle {
                 )),
             };
             if let Err(error) = result {
-                let _ = c
-                    .query(
-                        "SELECT mailbox_lifecycle_effect_fail($1,$2,$3)",
-                        &[
-                            (&self.id, Type::TEXT),
-                            (&id, Type::INT8),
-                            (&error, Type::TEXT),
-                        ],
-                    )
-                    .await;
+                let _ = query_rw(
+                    &self.pool,
+                    "SELECT mailbox_lifecycle_effect_fail($1,$2,$3)",
+                    &[
+                        (&self.id, Type::TEXT),
+                        (&id, Type::INT8),
+                        (&error, Type::TEXT),
+                    ],
+                )
+                .await;
             } else if matches!(effect.kind.as_str(), "evict_media" | "lifecycle_webhook") {
                 // A lost/failed acknowledgement is not a processing failure.
                 // Go leaves the lease for recovery rather than calling fail.
-                if let Err(error) = c
-                    .query(
-                        "SELECT mailbox_lifecycle_effect_complete($1,$2)",
-                        &[(&self.id, Type::TEXT), (&id, Type::INT8)],
-                    )
-                    .await
+                if let Err(error) = query_rw(
+                    &self.pool,
+                    "SELECT mailbox_lifecycle_effect_complete($1,$2)",
+                    &[(&self.id, Type::TEXT), (&id, Type::INT8)],
+                )
+                .await
                 {
                     eprintln!("mailbox lifecycle completion failed: {error}");
                 }
             }
         }
     }
-    async fn evict(
-        &self,
-        c: &setjoin_pg::workers::WorkerConnection,
-        id: i64,
-        targets: &[serde_json::Value],
-    ) -> Result<(), String> {
+    async fn evict(&self, id: i64, targets: &[serde_json::Value]) -> Result<(), String> {
         let Some((url, key, secret)) = &self.media else {
             return Err("LiveKit is not configured".into());
         };
@@ -290,7 +302,8 @@ impl MailboxLifecycle {
                 }
                 tokio::time::sleep(remaining.min(std::time::Duration::from_secs(5))).await;
             }
-            c.query(
+            query_rw(
+                &self.pool,
                 "SELECT mailbox_lifecycle_effect_target_complete($1,$2,$3,$4)",
                 &[
                     (&self.id, Type::TEXT),
@@ -360,31 +373,31 @@ impl MailWork {
         self.webhooks = Some(dispatcher);
         self
     }
-    pub fn new(db: WorkerDatabase) -> Self {
-        Self { db, webhooks: None }
+    pub fn new(pool: WorkerPool) -> Self {
+        Self {
+            pool,
+            webhooks: None,
+        }
     }
     pub async fn tick(&self) {
-        let Ok(c) = self.db.connect_session().await else {
-            return;
-        };
         // Go isolates the two maintenance failures and still attempts the claim.
         for sql in [
             "SELECT mail_work_sla_scan(100)",
             "SELECT mail_work_digest_dispatch(100)",
         ] {
-            if let Err(error) = c.query(sql, &[]).await {
+            if let Err(error) = query_rw(&self.pool, sql, &[]).await {
                 eprintln!("mail-work: {error}");
             }
         }
         let kinds = vec![
             "push", "digest", "metric", "webhook", "task", "chat", "drive",
         ];
-        let Ok(rows) = c
-            .query(
-                "SELECT mail_work_outbox_claim($1,100)::text",
-                &[(&kinds, Type::TEXT_ARRAY)],
-            )
-            .await
+        let Ok(rows) = query_rw(
+            &self.pool,
+            "SELECT mail_work_outbox_claim($1,100)::text",
+            &[(&kinds, Type::TEXT_ARRAY)],
+        )
+        .await
         else {
             return;
         };
@@ -399,21 +412,21 @@ impl MailWork {
                 let result = self.webhook(&item).await;
                 match result {
                     Ok(()) => {
-                        let receipt=serde_json::json!({"outboxId":item.id,"eventId":item.event_id.unwrap_or_default(),"outcome":"enqueued"}).to_string();
-                        let _ = c
-                            .query(
-                                "SELECT mail_work_outbox_finish($1,true,$2::jsonb,NULL)",
-                                &[(&item.id, Type::INT8), (&receipt, Type::TEXT)],
-                            )
-                            .await;
+                        let receipt = serde_json::json!({"outboxId":item.id,"eventId":item.event_id.unwrap_or_default(),"outcome":"enqueued"}).to_string();
+                        let _ = query_rw(
+                            &self.pool,
+                            "SELECT mail_work_outbox_finish($1,true,$2::jsonb,NULL)",
+                            &[(&item.id, Type::INT8), (&receipt, Type::TEXT)],
+                        )
+                        .await;
                     }
                     Err(error) => {
-                        let _ = c
-                            .query(
-                                "SELECT mail_work_outbox_finish($1,false,NULL,$2)",
-                                &[(&item.id, Type::INT8), (&error, Type::TEXT)],
-                            )
-                            .await;
+                        let _ = query_rw(
+                            &self.pool,
+                            "SELECT mail_work_outbox_finish($1,false,NULL,$2)",
+                            &[(&item.id, Type::INT8), (&error, Type::TEXT)],
+                        )
+                        .await;
                     }
                 }
                 continue;
@@ -423,24 +436,24 @@ impl MailWork {
             } else {
                 "SELECT mail_work_outbox_dispatch_local($1)::text"
             };
-            let result = c.query(sql, &[(&item.id, Type::INT8)]).await;
+            let result = query_rw(&self.pool, sql, &[(&item.id, Type::INT8)]).await;
             match result {
                 Ok(rows) => {
                     let receipt: String = rows[0].get(0);
-                    let _ = c
-                        .query(
-                            "SELECT mail_work_outbox_finish($1,true,$2::jsonb,NULL)",
-                            &[(&item.id, Type::INT8), (&receipt, Type::TEXT)],
-                        )
-                        .await;
+                    let _ = query_rw(
+                        &self.pool,
+                        "SELECT mail_work_outbox_finish($1,true,$2::jsonb,NULL)",
+                        &[(&item.id, Type::INT8), (&receipt, Type::TEXT)],
+                    )
+                    .await;
                 }
                 Err(error) => {
-                    let _ = c
-                        .query(
-                            "SELECT mail_work_outbox_finish($1,false,NULL,$2)",
-                            &[(&item.id, Type::INT8), (&error, Type::TEXT)],
-                        )
-                        .await;
+                    let _ = query_rw(
+                        &self.pool,
+                        "SELECT mail_work_outbox_finish($1,false,NULL,$2)",
+                        &[(&item.id, Type::INT8), (&error, Type::TEXT)],
+                    )
+                    .await;
                 }
             }
         }

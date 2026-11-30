@@ -11,7 +11,7 @@ use common::{go_oracle, BoxError};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::setup_control::{bind, serve, Control};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::{
     collections::BTreeMap,
     os::unix::fs::PermissionsExt,
@@ -557,7 +557,7 @@ async fn control_socket_matches_recorded_go() -> Result<(), BoxError> {
     let socket = dir.join("control.sock");
     std::env::set_var("S3_ENDPOINT", s3.to_string());
     let control = Arc::new(Control {
-        db: WorkerDatabase::new(&db.dsn)?,
+        pool: WorkerPool::from_dsn(&db.dsn, 2)?,
         primary: Some(setjoin_gateway::setup_control::primary_from_env(&|n| {
             std::env::var(n).ok()
         })?),
@@ -650,7 +650,7 @@ async fn an_unconfigured_token_fails_closed() -> Result<(), BoxError> {
     let _ = std::fs::remove_dir_all(&dir);
     let socket = dir.join("control.sock");
     let control = Arc::new(Control {
-        db: WorkerDatabase::new("postgres://nobody@127.0.0.1:1/none")?,
+        pool: WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 2)?,
         primary: None,
         token: String::new(),
     });

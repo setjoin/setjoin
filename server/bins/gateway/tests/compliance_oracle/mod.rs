@@ -167,7 +167,10 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
         }
         let exec=ScopedExecutor::from_dsn_with(&request_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
         let worker=ScopedExecutor::from_dsn_with(&worker_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
-        let jobs=setjoin_gateway::compliance::SearchJobs::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,2);
+        let jobs = setjoin_gateway::compliance::SearchJobs::new(
+            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+            2,
+        );
         let adapter=ComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),worm:None,exec,worker,jobs,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
         let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().unwrap() {if r["family"]=="F04" && r["slice"]=="ediscovery" { if recording {r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}r["oracle_commands"]=json!([""]); }}
@@ -608,7 +611,7 @@ pub async fn forwarding() -> Result<(), BoxError> {
             exec: __tx_app,
             worker: __tx_worker,
             jobs: setjoin_gateway::compliance::SearchJobs::new(
-                setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
                 1,
             ),
             keys: Arc::new(common::recovery_keys()),
@@ -952,18 +955,22 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         .await;
         let exec =
             ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1).map_err(|e| e.0)?;
-        let adapter = { let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?; ComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            exec,
-            worker: __tx_worker,
-            jobs: setjoin_gateway::compliance::SearchJobs::new(
-                setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
-                1,
-            ),
-            store: None,
-            worm: None,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-        } };
+        let adapter = {
+            let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?;
+            ComplianceRoute {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                exec,
+                worker: __tx_worker,
+                jobs: setjoin_gateway::compliance::SearchJobs::new(
+                    setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+                    1,
+                ),
+                store: None,
+                worm: None,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+            }
+        };
         let mut inventory: Value =
             serde_json::from_str(include_str!("../../route-inventory.json"))?;
         let mut routes = Vec::new();

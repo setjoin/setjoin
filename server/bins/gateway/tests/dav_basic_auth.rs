@@ -17,7 +17,7 @@ use setjoin_gateway::{
     runtime_access::{RuntimeAccess, RuntimeGate},
     Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::{workers::WorkerDatabase, ScopedExecutor};
+use setjoin_pg::ScopedExecutor;
 use setjoin_threat::{ConnectionMeta, ThreatAction, ThreatGate};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
@@ -186,7 +186,10 @@ async fn spawn_gateway_with_runtime(
     let worker_exec = common::patient_exec(&db.dsn, 2)?;
     let tx_factory = common::tx_factory(exec, Some(&worker_exec));
     let mut runtime = RuntimeAccess::new(exec.clone(), keys.clone(), "mailserver".into())
-        .with_workers(worker_exec, WorkerDatabase::new(&db.dsn)?)
+        .with_workers(
+            worker_exec,
+            setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
+        )
         .with_direct(db.direct.clone());
     if let Some(master) = device_master {
         runtime = runtime.with_device_secret(master, CryptoProfile::Standard);
@@ -199,7 +202,7 @@ async fn spawn_gateway_with_runtime(
         password_cache: Arc::new(setjoin_authz::basic::PasswordCache::new()),
         threat: Some(threat),
         runtime: Some(runtime.clone()),
-                kerberos: None,
+        kerberos: None,
     };
     let caldav = CalDavRoute::new(exec.clone(), keys.clone(), "mailserver".into())
         .await

@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use crate::workers::SessionDenylist;
-use setjoin_pg::workers::WorkerDatabase;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{ScopedExecutor, WorkerPool};
 
 pub(super) fn listed(var: &str, name: &str) -> bool {
     std::env::var(var)
@@ -25,8 +24,8 @@ pub(super) fn ldap_runtime(
         return Ok(None);
     };
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?;
     Ok(Some(Arc::new(
         crate::directory_sync_workers::LdapRuntime::from_env(db),
     )))
@@ -69,8 +68,8 @@ pub(super) fn ad_runtime() -> Result<Option<Arc<crate::directory_sync_workers::A
         return Ok(None);
     };
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?;
     Ok(Some(Arc::new(
         crate::directory_sync_workers::AdRuntime::from_env(db),
     )))
@@ -109,8 +108,8 @@ pub(super) fn identity_source_runtime(
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for identity-source-runtime")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?;
     Ok(Some(Arc::new(
         crate::directory_sync_workers::IdentitySourceRuntime::from_env(db, decode_source),
     )))
@@ -149,8 +148,8 @@ pub(super) fn admin_job_workers() -> Result<AdminJobs, String> {
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for the Admin identity job workers")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
@@ -278,34 +277,9 @@ pub(super) fn session_worker() -> Result<Option<(Arc<SessionDenylist>, String)>,
         .filter(|dsn| !dsn.is_empty())
         .ok_or("DB_DIRECT_DSN is required for the session listener")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|err| format!("DB_WORKER_DSN: {err}"))?;
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|err| format!("DB_WORKER_DSN: {}", err.0))?;
     Ok(Some((Arc::new(SessionDenylist::new(db)), direct)))
-}
-
-pub(super) fn recovery_worker(
-) -> Result<Option<crate::recovery_worker::RecoveryCleanup<crate::recovery_worker::S3Store>>, String>
-{
-    use crate::recovery_worker::{RecoveryCleanup, S3Store};
-    let configured = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-    if !configured
-        .split(',')
-        .any(|name| name.trim() == "mail-recovery-cleanup")
-    {
-        return Ok(None);
-    }
-    let request = std::env::var("DB_DSN").map_err(|_| "DB_DSN is required for workers")?;
-    let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|err| format!("DB_WORKER_DSN: {err}"))?
-        .with_audit_keys(
-            std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-            std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-        );
-    Ok(Some(RecoveryCleanup::new(
-        db,
-        Arc::new(S3Store::from_env()?),
-    )))
 }
 
 pub(super) async fn shutdown_signal() {
@@ -331,12 +305,12 @@ pub(super) fn approval_worker(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or(request);
-    let _ = WorkerDatabase::new(&worker).map_err(|_| "invalid worker DSN")?;
+    let _ = WorkerPool::from_dsn(&worker, 1).map_err(|_| "invalid worker DSN")?;
     let direct = std::env::var("DB_DIRECT_DSN")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or("DB_DIRECT_DSN is required for approval-notify")?;
-    let _ = WorkerDatabase::new(&direct).map_err(|_| "invalid direct DSN")?;
+    let _ = WorkerPool::from_dsn(&direct, 1).map_err(|_| "invalid direct DSN")?;
     let secret = crate::approvals::link_secret_from_env();
     let hostname = std::env::var("HOSTNAME")
         .ok()
@@ -366,7 +340,7 @@ pub(super) fn guest_lifecycle() -> Result<Option<Arc<crate::guest_worker::GuestL
         return Ok(None);
     };
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
@@ -381,7 +355,7 @@ pub(super) fn guest_lifecycle() -> Result<Option<Arc<crate::guest_worker::GuestL
         Some(url)
     };
     Ok(Some(Arc::new(crate::guest_worker::GuestLifecycle {
-        db,
+        pool,
         endpoint,
         key,
         secret,
@@ -399,13 +373,13 @@ pub(super) fn booking_expiry() -> Result<Option<crate::booking_worker::BookingEx
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for booking-expiry")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
-    Ok(Some(crate::booking_worker::BookingExpiry::new(db)))
+    Ok(Some(crate::booking_worker::BookingExpiry::new(pool)))
 }
 
 /// `RUST_WORKERS_ON=user-risk` takes Go's user-risk cron (#314); two scorers would run the
@@ -419,13 +393,13 @@ pub(super) fn user_risk_worker() -> Result<Option<crate::user_risk_worker::UserR
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for user-risk")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
-    Ok(Some(crate::user_risk_worker::UserRisk::new(db)))
+    Ok(Some(crate::user_risk_worker::UserRisk::new(pool)))
 }
 
 /// The process's webhook dispatcher (#302): Rust handlers dispatch through it and the two
@@ -436,10 +410,15 @@ pub(super) fn webhook_dispatcher() -> Result<Option<crate::webhook::Dispatcher>,
         return Ok(None);
     };
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
+    let pool = setjoin_pg::WorkerPool::from_dsns_with(
+        &request,
+        worker.as_deref(),
+        16,
+        crate::webhook::pool_timeouts(),
+    )
+    .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
     Ok(Some(crate::webhook::Dispatcher::new(
-        db,
+        pool,
         Some(webhook_codec()),
     )))
 }
@@ -490,9 +469,9 @@ pub(super) fn notify_drain_worker(
         return Ok(None);
     };
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
-    Ok(Some(crate::notify_drain::NotifyIntentDrain::new(db)))
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?;
+    Ok(Some(crate::notify_drain::NotifyIntentDrain::new(pool)))
 }
 
 /// Durable WorkQueue consumer (`work-queue`, Wave 2.1 #548): promotes due
@@ -580,9 +559,11 @@ pub(super) fn secevents_worker() -> Result<Option<crate::secevents::SecurityEven
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for security-event-delivery")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
-    Ok(Some(crate::secevents::SecurityEventDelivery::new(db, None)))
+    Ok(Some(crate::secevents::SecurityEventDelivery::new(
+        pool, None,
+    )))
 }
 
 /// `RUST_WORKERS_ON=tls-rpt-report` takes Go's `tls-rpt-report` (#323): the daily TLS-RPT
@@ -599,10 +580,10 @@ pub(super) fn tls_rpt_worker() -> Result<Option<Arc<crate::tls_rpt::TlsRptReport
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for tls-rpt-report")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
     Ok(Some(Arc::new(crate::tls_rpt::TlsRptReport::new(
-        db,
+        pool,
         std::env::var("HOSTNAME").unwrap_or_default(),
     ))))
 }
@@ -640,7 +621,7 @@ pub(super) fn meet_reconcile_worker() -> Result<Option<crate::meet_worker::MeetR
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for meet-reconcile")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
@@ -648,7 +629,7 @@ pub(super) fn meet_reconcile_worker() -> Result<Option<crate::meet_worker::MeetR
         );
     let store = crate::recovery_worker::S3Store::from_env()?;
     Ok(Some(crate::meet_worker::MeetReconcile::new(
-        db,
+        pool,
         crate::meet_livekit::LiveKit::from_env(),
         Some(store),
     )))
@@ -670,24 +651,33 @@ pub(super) async fn dmarc_report_worker() -> Result<Option<crate::dmarc_report::
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for dmarc-report")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
-    let enabled = db
-        .connect()
+    let mut tx = pool
+        .begin_repeatable_read_only()
         .await
-        .map_err(|e| format!("dmarc-report: {e}"))?
+        .map_err(|e| format!("dmarc-report: {}", e.message))?;
+    let rows = match tx
         .query(
             "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.dmarc_reporting'),true)",
             &[],
         )
         .await
-        .map_err(|e| format!("dmarc-report: {e}"))?
-        .first()
-        .is_some_and(|r| r.get::<_, bool>(0));
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(format!("dmarc-report: {}", e.message));
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|e| format!("dmarc-report: {}", e.message))?;
+    let enabled = rows.first().is_some_and(|r| r.get::<_, bool>(0));
     if !enabled {
         eprintln!("DMARC reporting disabled by feature toggle");
         return Ok(None);
@@ -696,7 +686,7 @@ pub(super) async fn dmarc_report_worker() -> Result<Option<crate::dmarc_report::
         .ok()
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| "localhost".into());
-    Ok(Some(DmarcReport::new(db, hostname)))
+    Ok(Some(DmarcReport::new(pool, hostname)))
 }
 
 /// `RUST_WORKERS_ON=push-intent-drain` takes Go's `push-intent-drain` (#408):
@@ -716,7 +706,7 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for push-intent-drain")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
@@ -744,7 +734,7 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
     let store = crate::recovery_worker::S3Store::from_env()
         .map_err(|e| format!("push-intent-drain needs the object store: {e}"))?;
     Ok(Some(PushIntentDrain::new(
-        db,
+        pool,
         providers,
         Some(GuestDigest {
             store: Arc::new(store),
@@ -757,13 +747,13 @@ pub(super) fn push_drain_worker() -> Result<Option<crate::push_drain::PushIntent
 
 /// Worker credential for the Drive workers: the sweep, chunk queue and render
 /// queue are cross-tenant by design (Go runs them on `workerPool`).
-pub(super) fn drive_worker_database(name: &str) -> Result<WorkerDatabase, String> {
+pub(super) fn drive_worker_pool(name: &str) -> Result<setjoin_pg::WorkerPool, String> {
     let request = std::env::var("DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| format!("DB_DSN is required for {name}"))?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    WorkerDatabase::from_dsns(&request, worker.as_deref())
+    setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))
 }
 
@@ -778,10 +768,10 @@ pub(super) fn drive_maintenance_worker(
     if !listed("RUST_WORKERS_ON", MAINTENANCE) {
         return Ok(None);
     }
-    let db = drive_worker_database(MAINTENANCE)?;
+    let pool = drive_worker_pool(MAINTENANCE)?;
     let store = crate::recovery_worker::S3Store::from_env()
         .map_err(|e| format!("drive-maintenance needs the object store: {e}"))?;
-    Ok(Some(DriveMaintenance::new(db, Arc::new(store), true)))
+    Ok(Some(DriveMaintenance::new(pool, Arc::new(store), true)))
 }
 
 /// `RUST_WORKERS_ON=drive-preview` takes Go's rendition worker (#409). Inert
@@ -792,11 +782,11 @@ pub(super) fn drive_preview_worker() -> Result<Option<crate::drive_workers::Driv
     if !listed("RUST_WORKERS_ON", PREVIEW) {
         return Ok(None);
     }
-    let db = drive_worker_database(PREVIEW)?;
+    let pool = drive_worker_pool(PREVIEW)?;
     let store = crate::recovery_worker::S3Store::from_env()
         .map_err(|e| format!("drive-preview needs the object store: {e}"))?;
     Ok(Some(DrivePreview::new(
-        db,
+        pool,
         Arc::new(store),
         std::env::var("DRIVE_PREVIEW_CMD").unwrap_or_default(),
     )))
@@ -833,30 +823,15 @@ pub(super) fn subscription_sync(
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for calendar-subscription-sync")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
     Ok(Some(Arc::new(
-        crate::subscription_sync::SubscriptionSync::new(db),
+        crate::subscription_sync::SubscriptionSync::new(pool),
     )))
-}
-
-pub(super) fn chat_reaper() -> Result<Option<crate::chat_workers::UnfurlReaper>, String> {
-    if !std::env::var("RUST_WORKERS_ON")
-        .unwrap_or_default()
-        .split(',')
-        .any(|name| name.trim() == "chat-unfurl-reap")
-    {
-        return Ok(None);
-    }
-    let request = std::env::var("DB_DSN").map_err(|_| "DB_DSN is required for the Chat reaper")?;
-    let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
-    Ok(Some(crate::chat_workers::UnfurlReaper::new(db)))
 }
 
 /// `RUST_WORKERS_ON=drive-watch` takes the Go `drive-watch` fan-out; both would
@@ -877,7 +852,7 @@ pub(super) fn drive_watch_worker(
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or(request);
-    let _ = WorkerDatabase::new(&worker).map_err(|_| "invalid worker DSN")?;
+    let _ = WorkerPool::from_dsn(&worker, 1).map_err(|_| "invalid worker DSN")?;
     let direct = std::env::var("DB_DIRECT_DSN")
         .ok()
         .filter(|s| !s.is_empty())
@@ -886,61 +861,6 @@ pub(super) fn drive_watch_worker(
         setjoin_drive::watch::DriveWatch::new(worker),
         direct,
     )))
-}
-
-/// `RUST_WORKERS_ON=cron:<task>` takes one Go cron task (#365). Each name needs
-/// `GO_WORKERS_OFF=cron:<task>` (or `cron`) first; the scheduler then holds only
-/// that task's own lock, never Go's scheduler lock. Only tasks with a Rust
-/// callback are accepted, so an unported task cannot be switched off by mistake.
-pub(super) async fn cron_scheduler(
-    work_queue_active: bool,
-) -> Result<Option<crate::workers::CronScheduler>, String> {
-    let configured = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-    let tasks: Vec<_> = configured
-        .split(',')
-        .map(str::trim)
-        .filter_map(|name| name.strip_prefix("cron:"))
-        // Wave 2.1 (#548): mutual exclusion with WorkQueue scheduled_actions
-        // consumer while keeping cron_catalog.rs:34 intact for parity tests.
-        .filter(|name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
-        .collect();
-    if tasks.is_empty() {
-        return Ok(None);
-    }
-    let request = std::env::var("DB_DSN")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or("DB_DSN is required for cron tasks")?;
-    let worker = std::env::var("DB_WORKER_DSN")
-        .ok()
-        .filter(|s| !s.is_empty());
-    let mut db = WorkerDatabase::from_dsns(&request, worker.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
-    let (encryption, hmac) = (
-        std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-        std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-    );
-    if !encryption.is_empty() || !hmac.is_empty() {
-        db = db.with_audit_keys(encryption.clone(), hmac.clone());
-    }
-    // Owner credential only for the two statements that need schema ownership.
-    let owner_dsn = std::env::var("DB_OWNER_DSN").ok().filter(|s| !s.is_empty());
-    let mut owner = WorkerDatabase::from_dsns(
-        owner_dsn.as_deref().unwrap_or(&request),
-        owner_dsn.as_deref().or(worker.as_deref()),
-    )
-    .map_err(|e| format!("DB_OWNER_DSN: {e}"))?;
-    if !encryption.is_empty() || !hmac.is_empty() {
-        owner = owner.with_audit_keys(encryption, hmac);
-    }
-    let dbs = crate::cron_catalog::CronDatabases {
-        worker: db.clone(),
-        owner,
-    };
-    let go_off = std::env::var("GO_WORKERS_OFF").unwrap_or_default();
-    let mut scheduler = crate::workers::CronScheduler::per_task(db.clone());
-    crate::cron_catalog::register_cron_tasks(&mut scheduler, &tasks, &dbs, &go_off).await?;
-    Ok(Some(scheduler))
 }
 
 /// #295: shared-effect workers transfer independently by their frozen Go names.
@@ -964,16 +884,16 @@ pub(super) async fn mail_worker_adapters(
         .filter(|s| !s.is_empty())
         .ok_or("DB_DSN is required for mail workers")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
     let dispatcher = dispatcher.ok_or("DB_DSN is required for mail workers")?;
-    let mail_work = work.then(|| MailWork::new(db.clone()).with_dispatcher(dispatcher.clone()));
+    let mail_work = work.then(|| MailWork::new(pool.clone()).with_dispatcher(dispatcher.clone()));
     let mailbox_lifecycle = lifecycle.then(|| {
-        MailboxLifecycle::new(db)
+        MailboxLifecycle::new(pool)
             .with_dispatcher(dispatcher.clone())
             .with_media(
                 &std::env::var("LIVEKIT_URL").unwrap_or_default(),
@@ -1006,8 +926,8 @@ pub(super) async fn migration_runner(
         std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
         std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
     );
-    let db = WorkerDatabase::from_dsns(&request, worker_dsn.as_deref())
-        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
+    let db = setjoin_pg::WorkerPool::from_dsns(&request, worker_dsn.as_deref(), 4)
+        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
         .with_audit_keys(keys.0.clone(), keys.1.clone());
     let store = crate::recovery_worker::S3Store::from_env()
         .map_err(|e| format!("migration-runner needs the object store: {e}"))?;
@@ -1039,15 +959,22 @@ pub(super) fn exchange_deletion_worker(
     if !listed("RUST_WORKERS_ON", NAME) {
         return Ok(None);
     }
-    let db = drive_worker_database(NAME)?.with_audit_keys(
-        std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
-        std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
-    );
+    let request = std::env::var("DB_DSN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("DB_DSN is required for {NAME}"))?;
+    let worker = std::env::var("DB_WORKER_DSN").ok();
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
+        .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
+        .with_audit_keys(
+            std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
+            std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
+        );
     let store = crate::recovery_worker::S3Store::from_env()
         .map_err(|e| format!("exchange-assessment-deletion needs the object store: {e}"))?;
     let signer = crate::exchange::signer_from_env()?
         .ok_or("exchange-assessment-deletion needs the continuity signing key")?;
-    Ok(Some(DeletionWorker::new(db, Arc::new(store), signer)))
+    Ok(Some(DeletionWorker::new(pool, Arc::new(store), signer)))
 }
 /// Shared DB effects: Go's trainer must be stopped before Rust can subscribe.
 pub(super) fn spam_trainer_worker(
@@ -1065,12 +992,12 @@ pub(super) fn spam_trainer_worker(
         .filter(|s| !s.is_empty())
         .ok_or("DB_DIRECT_DSN is required for spam-trainer")?;
     let worker = std::env::var("DB_WORKER_DSN").ok();
-    let db = WorkerDatabase::from_dsns(&request, worker.as_deref())
+    let pool = setjoin_pg::WorkerPool::from_dsns(&request, worker.as_deref(), 2)
         .map_err(|e| format!("DB_WORKER_DSN: {e}"))?
         .with_audit_keys(
             std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default(),
             std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
         );
     let store = crate::recovery_worker::S3Store::from_env()?;
-    Ok(Some((SpamTrainer::new(db, Some(store)), direct)))
+    Ok(Some((SpamTrainer::new(pool, Some(store)), direct)))
 }

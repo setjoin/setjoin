@@ -15,10 +15,7 @@
 //! `app.encryption_key`, so the worker database must carry the audit keys.
 //! Provider transports and capability-URL scrubbing live in `setjoin-push`.
 use crate::{guest_mail, recovery_worker::ObjectStore};
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Row, Type,
-};
+use setjoin_pg::{Param, Row, Type, WorkerPool, WorkerTx};
 use std::{future::Future, sync::Arc, time::Duration};
 
 pub const NAME: &str = "push-intent-drain";
@@ -44,10 +41,9 @@ pub struct GuestDigest {
 }
 
 pub struct PushIntentDrain {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     providers: tokio::sync::Mutex<setjoin_push::Set>,
     digest: Option<GuestDigest>,
-    connection: tokio::sync::Mutex<Option<WorkerConnection>>,
 }
 
 struct Device {
@@ -70,16 +66,58 @@ fn warn(message: &str) {
 
 impl PushIntentDrain {
     pub fn new(
-        db: WorkerDatabase,
+        pool: WorkerPool,
         providers: setjoin_push::Set,
         digest: Option<GuestDigest>,
     ) -> Self {
         Self {
-            db,
+            pool,
             providers: tokio::sync::Mutex::new(providers),
             digest,
-            connection: tokio::sync::Mutex::new(None),
         }
+    }
+
+    async fn query_ro(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx.query(sql, params).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(rows)
+    }
+
+    async fn query_rw(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx.query(sql, params).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(rows)
+    }
+
+    async fn exec_rw(&self, sql: &str, params: &[Param<'_>]) -> Result<u64, String> {
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let count = match tx.execute(sql, params).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(count)
     }
 
     pub async fn run_until(&self, stop: impl Future<Output = ()> + Send) {
@@ -92,22 +130,11 @@ impl PushIntentDrain {
         }
     }
 
-    /// One tick. Any failure drops the session so the next tick reconnects.
+    /// One tick.
     pub async fn tick(&self) {
-        let mut slot = self.connection.lock().await;
-        if slot.is_none() {
-            match self.db.connect_session().await {
-                Ok(connection) => *slot = Some(connection),
-                Err(_) => {
-                    warn("pushjobs: process failed");
-                    return;
-                }
-            }
-        }
-        let conn = slot.as_ref().expect("connected above");
         let mut failed = false;
         loop {
-            match self.process_one(conn).await {
+            match self.process_one().await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
@@ -119,7 +146,7 @@ impl PushIntentDrain {
         }
         // Chat drains after mail within one tick, as in Go.
         loop {
-            match self.process_one_chat(conn).await {
+            match self.process_one_chat().await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
@@ -129,31 +156,30 @@ impl PushIntentDrain {
                 }
             }
         }
-        if conn
-            .execute(
-                "DELETE FROM chat_push_intents WHERE status IN ('done','failed') AND created_at < now() - make_interval(secs => $1)",
-                &[(&CHAT_REAP_SECS, Type::FLOAT8)],
-            )
-            .await
-            .is_err()
+        if !failed
+            && self
+                .exec_rw(
+                    "DELETE FROM chat_push_intents WHERE status IN ('done','failed') AND created_at < now() - make_interval(secs => $1)",
+                    &[(&CHAT_REAP_SECS, Type::FLOAT8)],
+                )
+                .await
+                .is_err()
         {
             warn("pushjobs(chat): reap failed");
-            failed = true;
         }
         loop {
-            match self.drain_guest_digests(conn).await {
+            match self.drain_guest_digests().await {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
                     warn("pushjobs(guest-digest): drain failed");
-                    failed = true;
-                    break;
+                    return;
                 }
             }
         }
         if self.digest.is_some() {
-            if conn
-                .execute(
+            if self
+                .exec_rw(
                     "DELETE FROM guest_notification_intents WHERE sent_at IS NOT NULL AND created_at < now()-interval '7 days'",
                     &[],
                 )
@@ -161,10 +187,10 @@ impl PushIntentDrain {
                 .is_err()
             {
                 warn("pushjobs(guest-digest): reap sent failed");
-                failed = true;
+                return;
             }
-            if conn
-                .execute(
+            if self
+                .exec_rw(
                     "UPDATE guest_notification_intents SET sent_at=now() WHERE sent_at IS NULL AND created_at < now()-interval '7 days'",
                     &[],
                 )
@@ -172,11 +198,7 @@ impl PushIntentDrain {
                 .is_err()
             {
                 warn("pushjobs(guest-digest): reap stale failed");
-                failed = true;
             }
-        }
-        if failed {
-            *slot = None;
         }
     }
 
@@ -184,7 +206,6 @@ impl PushIntentDrain {
 
     async fn claim(
         &self,
-        conn: &WorkerConnection,
         table: &'static str,
         returning: &'static str,
     ) -> Result<Option<Row>, String> {
@@ -202,20 +223,15 @@ impl PushIntentDrain {
 		 )
 		 RETURNING {returning}"
         );
-        Ok(conn
-            .query(&sql, &[(&LEASE_SECS, Type::FLOAT8)])
+        Ok(self
+            .query_rw(&sql, &[(&LEASE_SECS, Type::FLOAT8)])
             .await?
             .into_iter()
             .next())
     }
 
-    async fn mark_done(
-        &self,
-        conn: &WorkerConnection,
-        table: &'static str,
-        id: i64,
-    ) -> Result<(), String> {
-        conn.execute(
+    async fn mark_done(&self, table: &'static str, id: i64) -> Result<(), String> {
+        self.exec_rw(
             &format!("UPDATE {table} SET status='done', next_attempt_at=now(), last_error=NULL WHERE id=$1"),
             &[(&id, Type::INT8)],
         )
@@ -227,15 +243,14 @@ impl PushIntentDrain {
     /// attempts are exhausted. `attempts` was already incremented by the claim.
     async fn retry_or_fail(
         &self,
-        conn: &WorkerConnection,
         table: &'static str,
         id: i64,
         attempts: i32,
         message: &str,
     ) -> Result<(), String> {
         if attempts >= MAX_ATTEMPTS {
-            return conn
-                .execute(
+            return self
+                .exec_rw(
                     &format!("UPDATE {table} SET status='failed', last_error=$2, next_attempt_at=now() WHERE id=$1"),
                     &[(&id, Type::INT8), (&message, Type::TEXT)],
                 )
@@ -243,7 +258,7 @@ impl PushIntentDrain {
                 .map(|_| ());
         }
         let backoff = (60u64 << attempts.clamp(1, 6)).min(3600) as f64;
-        conn.execute(
+        self.exec_rw(
             &format!("UPDATE {table} SET status='pending', next_attempt_at=now()+make_interval(secs => $2), last_error=$3 WHERE id=$1"),
             &[(&id, Type::INT8), (&backoff, Type::FLOAT8), (&message, Type::TEXT)],
         )
@@ -254,13 +269,9 @@ impl PushIntentDrain {
     /// Go's `sharedpush.ResolveDevices`: unrevoked devices of one user, token
     /// decrypted in SQL; unreadable rows are skipped (counted, never logged
     /// with contents), empty tokens are dropped.
-    async fn resolve_devices(
-        &self,
-        conn: &WorkerConnection,
-        user: i64,
-    ) -> Result<Vec<Device>, String> {
-        let rows = conn
-            .query(
+    async fn resolve_devices(&self, user: i64) -> Result<Vec<Device>, String> {
+        let rows = self
+            .query_ro(
                 "
 		SELECT id, push_provider, push_decrypt_token(push_token_enc)
 		  FROM push_devices
@@ -320,10 +331,9 @@ impl PushIntentDrain {
 
     // ---- mail leg --------------------------------------------------------
 
-    async fn process_one(&self, conn: &WorkerConnection) -> Result<bool, String> {
+    async fn process_one(&self) -> Result<bool, String> {
         let Some(row) = self
             .claim(
-                conn,
                 PUSH_INTENTS,
                 "id, mailbox_id, message_id, received_at::text, attempts",
             )
@@ -338,8 +348,8 @@ impl PushIntentDrain {
         let attempts: i32 = row.get(4);
 
         // Policy gate: a FALSE verdict is terminal-done, never a retry.
-        let verdict = conn
-            .query(
+        let verdict = self
+            .query_ro(
                 "SELECT push_should_notify($1,$2,$3::timestamptz)",
                 &[
                     (&mailbox, Type::INT8),
@@ -351,58 +361,46 @@ impl PushIntentDrain {
         let notify = match verdict {
             Ok(rows) => rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false),
             Err(error) => {
-                self.retry_or_fail(conn, PUSH_INTENTS, id, attempts, &format!("gate: {error}"))
+                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("gate: {error}"))
                     .await?;
                 return Ok(true);
             }
         };
         if !notify {
-            self.mark_done(conn, PUSH_INTENTS, id).await?;
+            self.mark_done(PUSH_INTENTS, id).await?;
             return Ok(true);
         }
 
-        let (payload, user) = match self.build_payload(conn, mailbox, message, &received).await {
+        let (payload, user) = match self.build_payload(mailbox, message, &received).await {
             Ok(Some(built)) => built,
             Ok(None) => {
                 // Message/mailbox vanished: nothing to send.
-                self.mark_done(conn, PUSH_INTENTS, id).await?;
+                self.mark_done(PUSH_INTENTS, id).await?;
                 return Ok(true);
             }
             Err(error) => {
-                self.retry_or_fail(
-                    conn,
-                    PUSH_INTENTS,
-                    id,
-                    attempts,
-                    &format!("payload: {error}"),
-                )
-                .await?;
+                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("payload: {error}"))
+                    .await?;
                 return Ok(true);
             }
         };
-        let devices = match self.resolve_devices(conn, user).await {
+        let devices = match self.resolve_devices(user).await {
             Ok(devices) => devices,
             Err(error) => {
-                self.retry_or_fail(
-                    conn,
-                    PUSH_INTENTS,
-                    id,
-                    attempts,
-                    &format!("devices: {error}"),
-                )
-                .await?;
+                self.retry_or_fail(PUSH_INTENTS, id, attempts, &format!("devices: {error}"))
+                    .await?;
                 return Ok(true);
             }
         };
         if devices.is_empty() {
-            self.mark_done(conn, PUSH_INTENTS, id).await?;
+            self.mark_done(PUSH_INTENTS, id).await?;
             return Ok(true);
         }
 
         let outcome = self.eval_sends(&devices, payload.as_bytes()).await;
         for device in &outcome.prune {
-            match conn
-                .execute(
+            match self
+                .exec_rw(
                     "UPDATE push_devices SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
                     &[(device, Type::INT8)],
                 )
@@ -418,9 +416,9 @@ impl PushIntentDrain {
         // One delivery (or an all-pruned/all-unmatched outcome) is terminal;
         // only all-failed-with-retryable-errors retries.
         if outcome.any_success || !outcome.retryable {
-            self.mark_done(conn, PUSH_INTENTS, id).await?;
+            self.mark_done(PUSH_INTENTS, id).await?;
         } else {
-            self.retry_or_fail(conn, PUSH_INTENTS, id, attempts, &outcome.last_err)
+            self.retry_or_fail(PUSH_INTENTS, id, attempts, &outcome.last_err)
                 .await?;
         }
         Ok(true)
@@ -430,13 +428,12 @@ impl PushIntentDrain {
     /// or mailbox no longer exists. Go marshals a map, so keys are sorted.
     async fn build_payload(
         &self,
-        conn: &WorkerConnection,
         mailbox: i64,
         message: i64,
         received: &str,
     ) -> Result<Option<(String, i64)>, String> {
-        let rows = conn
-            .query(
+        let rows = self
+            .query_ro(
                 "
 		SELECT COALESCE(m.from_addr,''), COALESCE(m.from_name,''), COALESCE(m.subject,''),
 		       COALESCE(m.message_id,''), mb.email, mb.user_id
@@ -479,10 +476,9 @@ impl PushIntentDrain {
 
     // ---- chat leg --------------------------------------------------------
 
-    async fn process_one_chat(&self, conn: &WorkerConnection) -> Result<bool, String> {
+    async fn process_one_chat(&self) -> Result<bool, String> {
         let Some(row) = self
             .claim(
-                conn,
                 CHAT_INTENTS,
                 "id, channel_id, message_id, sender_user_id, attempts",
             )
@@ -496,21 +492,21 @@ impl PushIntentDrain {
         let sender: i64 = row.get(3);
         let attempts: i32 = row.get(4);
 
-        let loaded = match self.load_chat_message(conn, message, channel).await {
+        let loaded = match self.load_chat_message(message, channel).await {
             Ok(loaded) => loaded,
             Err(error) => {
-                self.retry_or_fail(conn, CHAT_INTENTS, id, attempts, &format!("load: {error}"))
+                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("load: {error}"))
                     .await?;
                 return Ok(true);
             }
         };
         let Some(mut meta) = loaded else {
-            self.mark_done(conn, CHAT_INTENTS, id).await?;
+            self.mark_done(CHAT_INTENTS, id).await?;
             return Ok(true);
         };
 
-        let newer = conn
-            .query(
+        let newer = self
+            .query_ro(
                 "
 		SELECT EXISTS (SELECT 1 FROM chat_push_intents WHERE channel_id=$1 AND status='pending' AND id>$2)",
                 &[(&channel, Type::INT8), (&id, Type::INT8)],
@@ -519,35 +515,23 @@ impl PushIntentDrain {
         let newer_pending = match newer {
             Ok(rows) => rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false),
             Err(error) => {
-                self.retry_or_fail(
-                    conn,
-                    CHAT_INTENTS,
-                    id,
-                    attempts,
-                    &format!("coalesce: {error}"),
-                )
-                .await?;
+                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("coalesce: {error}"))
+                    .await?;
                 return Ok(true);
             }
         };
         // An older intent is dropped when a newer one is pending for the
         // channel, unless the message was a broadcast or personally mentioned.
         if newer_pending && !meta.broadcast && meta.mentioned.is_empty() {
-            self.mark_done(conn, CHAT_INTENTS, id).await?;
+            self.mark_done(CHAT_INTENTS, id).await?;
             return Ok(true);
         }
 
-        let roster = match self.load_chat_roster(conn, channel).await {
+        let roster = match self.load_chat_roster(channel).await {
             Ok(roster) => roster,
             Err(error) => {
-                self.retry_or_fail(
-                    conn,
-                    CHAT_INTENTS,
-                    id,
-                    attempts,
-                    &format!("roster: {error}"),
-                )
-                .await?;
+                self.retry_or_fail(CHAT_INTENTS, id, attempts, &format!("roster: {error}"))
+                    .await?;
                 return Ok(true);
             }
         };
@@ -561,8 +545,8 @@ impl PushIntentDrain {
             if *user == sender {
                 continue;
             }
-            let gate = conn
-                .query(
+            let gate = self
+                .query_ro(
                     "SELECT chat_push_should_notify($1,$2,$3)",
                     &[
                         (user, Type::INT8),
@@ -579,7 +563,7 @@ impl PushIntentDrain {
                 Ok(rows) if !rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false) => continue,
                 Ok(_) => {}
             }
-            let devices = match self.resolve_devices(conn, *user).await {
+            let devices = match self.resolve_devices(*user).await {
                 Ok(devices) => devices,
                 Err(_) => {
                     warn("pushjobs(chat): resolve devices failed");
@@ -597,8 +581,8 @@ impl PushIntentDrain {
             let outcome = self.eval_sends(&devices, payload.as_bytes()).await;
             if !outcome.prune.is_empty() {
                 // One batched revoke per fanout.
-                if conn
-                    .execute(
+                if self
+                    .exec_rw(
                         "UPDATE push_devices SET revoked_at = now()\n\t\t\t\t WHERE id = ANY($1::bigint[]) AND revoked_at IS NULL",
                         &[(&outcome.prune, Type::INT8_ARRAY)],
                     )
@@ -612,18 +596,17 @@ impl PushIntentDrain {
                 warn("pushjobs(chat): send failed");
             }
         }
-        self.mark_done(conn, CHAT_INTENTS, id).await?;
+        self.mark_done(CHAT_INTENTS, id).await?;
         Ok(true)
     }
 
     async fn load_chat_message(
         &self,
-        conn: &WorkerConnection,
         message: i64,
         channel: i64,
     ) -> Result<Option<ChatMeta>, String> {
-        let rows = conn
-            .query(
+        let rows = self
+            .query_ro(
                 "
 		SELECT m.seq, (m.broadcast IS NOT NULL), c.kind, c.name
 		  FROM chat_messages m
@@ -645,8 +628,8 @@ impl PushIntentDrain {
             sender_name: String::new(),
             mentioned: Vec::new(),
         };
-        for row in conn
-            .query(
+        for row in self
+            .query_ro(
                 "SELECT mentioned_user_id FROM chat_mentions WHERE message_id = $1",
                 &[(&message, Type::INT8)],
             )
@@ -657,13 +640,9 @@ impl PushIntentDrain {
         Ok(Some(meta))
     }
 
-    async fn load_chat_roster(
-        &self,
-        conn: &WorkerConnection,
-        channel: i64,
-    ) -> Result<Vec<(i64, String)>, String> {
-        Ok(conn
-            .query(
+    async fn load_chat_roster(&self, channel: i64) -> Result<Vec<(i64, String)>, String> {
+        Ok(self
+            .query_ro(
                 "
 		SELECT ccm.user_id, COALESCE(u.display_name, '')
 		  FROM chat_channel_members ccm
@@ -686,22 +665,20 @@ impl PushIntentDrain {
         let Some(digest) = &self.digest else {
             return Ok(false);
         };
-        let conn = self.db.connect().await.map_err(|e| e.to_string())?;
-        let window = self.digest_window(&conn).await?;
-        self.process_guest_digest(&conn, digest, guest, window)
-            .await
+        let window = self.digest_window().await?;
+        self.process_guest_digest(digest, guest, window).await
     }
 
     /// At most one guest batch; `true` means a batch was sent or terminalized
     /// and another pass may help (active/throttled/locked guests are no
     /// progress, so they cannot spin the drain loop).
-    async fn drain_guest_digests(&self, conn: &WorkerConnection) -> Result<bool, String> {
+    async fn drain_guest_digests(&self) -> Result<bool, String> {
         let Some(digest) = &self.digest else {
             return Ok(false);
         };
-        let window = self.digest_window(conn).await?;
-        let guests = conn
-            .query(
+        let window = self.digest_window().await?;
+        let guests = self
+            .query_ro(
                 "SELECT DISTINCT user_id FROM guest_notification_intents\n\t\t  WHERE sent_at IS NULL ORDER BY user_id",
                 &[],
             )
@@ -709,19 +686,16 @@ impl PushIntentDrain {
             .map_err(|e| format!("guest-digest: list pending guests: {e}"))?;
         for guest in guests {
             let guest: i64 = guest.get(0);
-            if self
-                .process_guest_digest(conn, digest, guest, window)
-                .await?
-            {
+            if self.process_guest_digest(digest, guest, window).await? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    async fn digest_window(&self, conn: &WorkerConnection) -> Result<i32, String> {
-        let rows = conn
-            .query(
+    async fn digest_window(&self) -> Result<i32, String> {
+        let rows = self
+            .query_ro(
                 "SELECT value #>> '{}' FROM system_config WHERE key='guest.digest_window_minutes'",
                 &[],
             )
@@ -744,51 +718,58 @@ impl PushIntentDrain {
     /// 30 s timeout bounds that network-I/O tradeoff (Go parity).
     async fn process_guest_digest(
         &self,
-        conn: &WorkerConnection,
         digest: &GuestDigest,
         guest: i64,
         window: i32,
     ) -> Result<bool, String> {
-        conn.batch("BEGIN")
+        let mut tx = self
+            .pool
+            .begin_read_write_bounded_with(
+                DIGEST_SEND_TIMEOUT,
+                Some(DIGEST_SEND_TIMEOUT),
+                Some(Duration::from_secs(3)),
+            )
             .await
-            .map_err(|e| format!("guest-digest: begin guest transaction: {e}"))?;
-        match self.guest_digest_body(conn, digest, guest, window).await {
-            Ok((progress, committed)) => {
-                if !committed {
-                    let _ = conn.batch("ROLLBACK").await;
-                }
+            .map_err(|e| format!("guest-digest: begin guest transaction: {}", e.message))?;
+        match self.guest_digest_body(&mut tx, digest, guest, window).await {
+            Ok(Some(progress)) => {
+                commit(tx).await?;
                 Ok(progress)
             }
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                Ok(false)
+            }
             Err(error) => {
-                let _ = conn.batch("ROLLBACK").await;
+                let _ = tx.rollback().await;
                 Err(error)
             }
         }
     }
 
-    /// `(progress, committed)`. Paths that return without a commit roll back.
+    /// `Some(progress)` means ready to commit; `None` means roll back with no progress.
     async fn guest_digest_body(
         &self,
-        conn: &WorkerConnection,
+        tx: &mut WorkerTx,
         digest: &GuestDigest,
         guest: i64,
         window: i32,
-    ) -> Result<(bool, bool), String> {
-        let locked: bool = conn
+    ) -> Result<Option<bool>, String> {
+        let locked: bool = tx
             .query(
                 "SELECT pg_try_advisory_xact_lock(hashtextextended('setjoin.pushjobs.guest_digest:' || ($1::bigint)::text, 0))",
                 &[(&guest, Type::INT8)],
             )
             .await
-            .map_err(|e| format!("guest-digest: acquire guest lock: {e}"))?
+            .map_err(|e| format!("guest-digest: acquire guest lock: {}", e.message))?
             .first()
             .map(|r| r.get(0))
             .unwrap_or(false);
         if !locked {
-            return Ok((false, false));
+            return Ok(None);
         }
 
-        let status = conn
+        let status = tx
             .query(
                 "
 		SELECT ga.status, ga.invited_email, u.enabled
@@ -797,7 +778,7 @@ impl PushIntentDrain {
                 &[(&guest, Type::INT8)],
             )
             .await
-            .map_err(|e| format!("guest-digest: read guest status: {e}"))?;
+            .map_err(|e| format!("guest-digest: read guest status: {}", e.message))?;
         let (invited_email, usable) = match status.first() {
             None => (String::new(), false),
             Some(row) => (
@@ -806,12 +787,11 @@ impl PushIntentDrain {
             ),
         };
         if !usable {
-            let progress = self.tombstone(conn, guest).await?;
-            commit(conn).await?;
-            return Ok((progress, true));
+            let progress = self.tombstone(tx, guest).await?;
+            return Ok(Some(progress));
         }
 
-        let active: bool = conn
+        let active: bool = tx
             .query(
                 "
 		SELECT EXISTS (SELECT 1 FROM sessions
@@ -819,14 +799,14 @@ impl PushIntentDrain {
                 &[(&guest, Type::INT8)],
             )
             .await
-            .map_err(|e| format!("guest-digest: check active session: {e}"))?
+            .map_err(|e| format!("guest-digest: check active session: {}", e.message))?
             .first()
             .map(|r| r.get(0))
             .unwrap_or(false);
         if active {
-            return Ok((false, false));
+            return Ok(None);
         }
-        let throttled: bool = conn
+        let throttled: bool = tx
             .query(
                 "
 		SELECT EXISTS (SELECT 1 FROM guest_notification_intents
@@ -834,15 +814,15 @@ impl PushIntentDrain {
                 &[(&guest, Type::INT8), (&window, Type::INT4)],
             )
             .await
-            .map_err(|e| format!("guest-digest: check throttle: {e}"))?
+            .map_err(|e| format!("guest-digest: check throttle: {}", e.message))?
             .first()
             .map(|r| r.get(0))
             .unwrap_or(false);
         if throttled {
-            return Ok((false, false));
+            return Ok(None);
         }
 
-        let batch = conn
+        let batch = tx
             .query(
                 "
 		SELECT id,kind,ref FROM guest_notification_intents
@@ -851,13 +831,13 @@ impl PushIntentDrain {
                 &[(&guest, Type::INT8)],
             )
             .await
-            .map_err(|e| format!("guest-digest: load batch: {e}"))?;
+            .map_err(|e| format!("guest-digest: load batch: {}", e.message))?;
         if batch.is_empty() {
-            return Ok((false, false));
+            return Ok(None);
         }
         let ids: Vec<i64> = batch.iter().map(|r| r.get(0)).collect();
 
-        let org: String = conn
+        let org: String = tx
             .query(
                 "
 		SELECT COALESCE(NULLIF((SELECT value #>> '{}' FROM system_config WHERE key='org.name'),''),
@@ -865,7 +845,7 @@ impl PushIntentDrain {
                 &[],
             )
             .await
-            .map_err(|e| format!("guest-digest: read organization name: {e}"))?
+            .map_err(|e| format!("guest-digest: read organization name: {}", e.message))?
             .first()
             .map(|r| r.get(0))
             .unwrap_or_default();
@@ -873,15 +853,14 @@ impl PushIntentDrain {
         for row in &batch {
             let kind: String = row.get(1);
             let reference: String = row.get(2);
-            let line = self.render_line(conn, guest, &kind, &reference).await?;
+            let line = self.render_line(tx, guest, &kind, &reference).await?;
             if !line.is_empty() {
                 lines.push(line);
             }
         }
         if lines.is_empty() {
-            let progress = self.stamp(conn, guest, &ids).await?;
-            commit(conn).await?;
-            return Ok((progress, true));
+            let progress = self.stamp(tx, guest, &ids).await?;
+            return Ok(Some(progress));
         }
 
         let subject = if lines.len() > 1 {
@@ -898,7 +877,7 @@ impl PushIntentDrain {
             // The sender error may contain message content; only this
             // sanitized result is reported and the batch stays pending.
             send_system_mail(
-                conn,
+                tx,
                 digest.store.as_ref(),
                 "digest/",
                 &digest.from_addr,
@@ -909,17 +888,16 @@ impl PushIntentDrain {
             )
             .await
             .map_err(|_| "guest-digest: send failed".to_string())?;
-            let progress = self.stamp(conn, guest, &ids).await?;
-            commit(conn).await?;
-            Ok::<_, String>((progress, true))
+            let progress = self.stamp(tx, guest, &ids).await?;
+            Ok::<_, String>(Some(progress))
         };
         tokio::time::timeout(DIGEST_SEND_TIMEOUT, send)
             .await
             .map_err(|_| "guest-digest: send failed".to_string())?
     }
 
-    async fn tombstone(&self, conn: &WorkerConnection, guest: i64) -> Result<bool, String> {
-        conn.execute(
+    async fn tombstone(&self, tx: &mut WorkerTx, guest: i64) -> Result<bool, String> {
+        tx.execute(
             "
 		WITH batch AS (
 		  SELECT id FROM guest_notification_intents
@@ -931,17 +909,12 @@ impl PushIntentDrain {
         )
         .await
         .map(|n| n > 0)
-        .map_err(|e| format!("guest-digest: tombstone batch: {e}"))
+        .map_err(|e| format!("guest-digest: tombstone batch: {}", e.message))
     }
 
-    async fn stamp(
-        &self,
-        conn: &WorkerConnection,
-        guest: i64,
-        ids: &[i64],
-    ) -> Result<bool, String> {
+    async fn stamp(&self, tx: &mut WorkerTx, guest: i64, ids: &[i64]) -> Result<bool, String> {
         let ids = ids.to_vec();
-        let changed = conn
+        let changed = tx
             .execute(
                 "
 		UPDATE guest_notification_intents SET sent_at=now()
@@ -949,7 +922,7 @@ impl PushIntentDrain {
                 &[(&guest, Type::INT8), (&ids, Type::INT8_ARRAY)],
             )
             .await
-            .map_err(|e| format!("guest-digest: stamp batch: {e}"))?;
+            .map_err(|e| format!("guest-digest: stamp batch: {}", e.message))?;
         if changed != ids.len() as u64 {
             return Err(format!(
                 "guest-digest: stamp batch changed {changed} of {} rows",
@@ -963,7 +936,7 @@ impl PushIntentDrain {
     /// the batch closed.
     async fn render_line(
         &self,
-        conn: &WorkerConnection,
+        tx: &mut WorkerTx,
         guest: i64,
         kind: &str,
         reference: &str,
@@ -997,7 +970,7 @@ impl PushIntentDrain {
                         "dm",
                     )
                 };
-                let rows = conn
+                let rows = tx
                     .query(
                         sql,
                         &[
@@ -1007,7 +980,7 @@ impl PushIntentDrain {
                         ],
                     )
                     .await
-                    .map_err(|e| format!("guest-digest: render {label}: {e}"))?;
+                    .map_err(|e| format!("guest-digest: render {label}: {}", e.message))?;
                 let Some(row) = rows.first() else {
                     return Ok(String::new());
                 };
@@ -1030,7 +1003,7 @@ impl PushIntentDrain {
                 let Some(meeting) = go_parse_positive(reference) else {
                     return Ok(String::new());
                 };
-                let rows = conn
+                let rows = tx
                     .query(
                         "
 			SELECT m.title,COALESCE(to_char(m.scheduled_start AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI UTC'),'time not set')
@@ -1040,7 +1013,7 @@ impl PushIntentDrain {
                         &[(&meeting, Type::INT8), (&guest, Type::INT8)],
                     )
                     .await
-                    .map_err(|e| format!("guest-digest: render meeting: {e}"))?;
+                    .map_err(|e| format!("guest-digest: render meeting: {}", e.message))?;
                 let Some(row) = rows.first() else {
                     return Ok(String::new());
                 };
@@ -1055,10 +1028,10 @@ impl PushIntentDrain {
     }
 }
 
-async fn commit(conn: &WorkerConnection) -> Result<(), String> {
-    conn.batch("COMMIT")
+async fn commit(tx: WorkerTx) -> Result<(), String> {
+    tx.commit()
         .await
-        .map_err(|e| format!("guest-digest: commit guest transaction: {e}"))
+        .map_err(|e| format!("guest-digest: commit guest transaction: {}", e.message))
 }
 
 // ---- chat helpers ----------------------------------------------------------
@@ -1271,7 +1244,7 @@ fn build_system_mime(
 /// together).
 #[allow(clippy::too_many_arguments)]
 async fn send_system_mail(
-    conn: &WorkerConnection,
+    tx: &mut WorkerTx,
     store: &dyn ObjectStore,
     prefix: &str,
     from_addr: &str,
@@ -1288,7 +1261,7 @@ async fn send_system_mail(
         return Err("store blob".into());
     }
     let recipients = vec![to_addr.to_owned()];
-    conn.execute(
+    tx.execute(
         "INSERT INTO outbound_queue (message_id, from_addr, rcpt_addrs, raw_ref, status)\n\t\t VALUES ($1, $2, $3, $4, 'pending')",
         &[
             (&message_id, Type::TEXT),
