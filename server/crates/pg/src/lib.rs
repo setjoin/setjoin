@@ -62,13 +62,15 @@ pub mod workers;
 pub use auth::MailboxAuthContext;
 pub use auth_db::{AuthDb, ProvenContract};
 #[cfg(feature = "mint")]
-pub use capability::{mint, AdminWorkerPool, PreAuthReadTx};
+pub use capability::mint;
 pub use capability::{
     AdminReadTx, AdminReducerOutcome, AdminRollbackOnlyTx, AdminSensitiveRead, AdminWriteTx,
     AppPool, AuditEvent, AuditEventError, Audited, MailboxTx, ReadOnly, ReadWrite, Standard,
     Unaudited, UserTx, VerifiedAdmin, VerifiedMailbox, VerifiedUser, DEFAULT_EFFECT_CONCURRENCY,
     EFFECT_BODY_TIMEOUT, EFFECT_IDLE_IN_TX_TIMEOUT_MS,
 };
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
+pub use capability::{AdminWorkerPool, PreAuthReadTx};
 #[cfg(feature = "worker-pool")]
 pub use capability::{WorkerPool, WorkerTx};
 pub use command::{

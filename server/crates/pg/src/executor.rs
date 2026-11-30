@@ -42,8 +42,8 @@ pub type Param<'a> = (&'a (dyn ToSql + Sync), Type);
 /// The one reducer statement selected after a credential read under its fence.
 /// Values are server-derived proof results, never a new privilege context.
 pub struct ProvenStatement {
-    sql: &'static str,
-    params: Vec<(Box<dyn ToSql + Sync + Send>, Type)>,
+    pub(crate) sql: &'static str,
+    pub(crate) params: Vec<(Box<dyn ToSql + Sync + Send>, Type)>,
 }
 impl ProvenStatement {
     pub fn new(sql: &'static str) -> Self {

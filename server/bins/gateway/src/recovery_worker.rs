@@ -200,6 +200,113 @@ pub struct RecoveryCleanup<S> {
     store: Arc<S>,
 }
 
+/// Canonical worker name for recovery chunk cleanup (`RUST_WORKERS_ON` & `worker_schedules`).
+pub const NAME: &str = "mail-recovery-cleanup";
+/// Schedule timeout ceiling (seconds) registered in `worker_schedules` (<= 600s).
+pub const SCHEDULE_TIMEOUT_SECS: i32 = 300;
+
+/// Execute one bounded recovery upload cleanup tick using [`setjoin_pg::WorkerPool`]
+/// (`WorkerSupervisor` `ScheduleRunner` callback):
+/// 1. Commit `SELECT mail_recovery_uploads_expire()` (with deployment audit keys)
+///    before selecting eligible chunks;
+/// 2. Select up to 256 expired/aborted/rejected/deduplicated/quarantined chunks;
+/// 3. Delete each chunk from object storage and acknowledge in PostgreSQL.
+pub async fn run_supervised_tick_with_pool<S: ObjectStore>(
+    pool: &setjoin_pg::WorkerPool,
+    store: Arc<S>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), String> {
+    // Tx 1: expire uploads and commit before batch selection, preserving Go's
+    // separate transactions even if batch selection or object deletion fails.
+    let mut expire_tx = pool.begin_read_write().await.map_err(|e| e.message)?;
+    if let Err(err) = expire_tx
+        .query("SELECT mail_recovery_uploads_expire()", &[])
+        .await
+    {
+        let _ = expire_tx.rollback().await;
+        return Err(err.message);
+    }
+    expire_tx.commit().await.map_err(|e| e.message)?;
+
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+
+    let mut select_tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let rows = match select_tx
+        .query(
+            "SELECT chunk.session_id::text, chunk.item_id, chunk.start_offset, chunk.object_key \
+             FROM mail_recovery_upload_chunks chunk \
+             JOIN mail_recovery_upload_sessions session ON session.id=chunk.session_id \
+             WHERE session.status IN ('quarantined','deduplicated','rejected','aborted','expired') \
+             ORDER BY chunk.created_at LIMIT 256",
+            &[],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(err) => {
+            let _ = select_tx.rollback().await;
+            return Err(err.message);
+        }
+    };
+    select_tx.commit().await.map_err(|e| e.message)?;
+
+    let items: Vec<(String, String, i64, String)> = rows
+        .into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+        .collect();
+
+    for (session_id, item_id, offset, key) in items {
+        if cancel.is_cancelled() {
+            break;
+        }
+        if let Err(error) = store.remove(&key).await {
+            eprintln!("recovery chunk cleanup deferred: {error}");
+            continue;
+        }
+        let mut ack_tx = match pool.begin_read_write().await {
+            Ok(tx) => tx,
+            Err(error) => {
+                eprintln!(
+                    "recovery chunk cleanup acknowledgement failed: {}",
+                    error.message
+                );
+                continue;
+            }
+        };
+        if let Err(error) = ack_tx
+            .query(
+                "SELECT mail_recovery_chunk_cleanup_complete($1::text::uuid,$2,$3,$4)",
+                &[
+                    (&session_id, setjoin_pg::Type::TEXT),
+                    (&item_id, setjoin_pg::Type::TEXT),
+                    (&offset, setjoin_pg::Type::INT8),
+                    (&key, setjoin_pg::Type::TEXT),
+                ],
+            )
+            .await
+        {
+            let _ = ack_tx.rollback().await;
+            eprintln!(
+                "recovery chunk cleanup acknowledgement failed: {}",
+                error.message
+            );
+            continue;
+        }
+        if let Err(error) = ack_tx.commit().await {
+            eprintln!(
+                "recovery chunk cleanup acknowledgement failed: {}",
+                error.message
+            );
+        }
+    }
+    Ok(())
+}
+
 impl<S: ObjectStore> RecoveryCleanup<S> {
     pub fn new(db: WorkerDatabase, store: Arc<S>) -> Self {
         Self { db, store }

@@ -674,32 +674,32 @@ pub async fn run_subsystems(
 
     // Wave 2.1 (#548): run NotifyIntentDrain unconditionally whenever any
     // subsystem that can invoke app_notify is active, using resolved config DSN.
+    let resolved_dsn = auth_bundle
+        .as_ref()
+        .map(|b| b.config_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
+    let resolved_worker = auth_bundle
+        .as_ref()
+        .and_then(|b| b.config_worker_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.worker_dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| {
+            std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
     if !subsystems.workers {
-        let resolved_dsn = auth_bundle
-            .as_ref()
-            .map(|b| b.config_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
-        let resolved_worker = auth_bundle
-            .as_ref()
-            .and_then(|b| b.config_worker_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.worker_dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| {
-                std::env::var("DB_WORKER_DSN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(dsn) = resolved_dsn {
+        if let Some(dsn) = resolved_dsn.as_ref() {
             if let Ok(db) =
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
+                setjoin_pg::workers::WorkerDatabase::from_dsns(dsn, resolved_worker.as_deref())
             {
                 let stop = shutdown.clone();
                 let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
@@ -709,6 +709,65 @@ pub async fn run_subsystems(
             }
         }
     }
+
+    let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+    let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+    let pool_size = std::env::var("GATEWAY_DB_POOL")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(2);
+    let injected_worker_pool = resolved_dsn.as_ref().and_then(|dsn| {
+        let target = resolved_worker.as_deref().unwrap_or(dsn.as_str());
+        setjoin_pg::WorkerPool::from_dsn(target, pool_size)
+            .ok()
+            .map(|p| {
+                if !enc_key.is_empty() || !hmac_key.is_empty() {
+                    p.with_audit_keys(enc_key.clone(), hmac_key.clone())
+                } else {
+                    p
+                }
+            })
+    });
+    let injected_tx_factory = if subsystems.http || subsystems.protocols {
+        match resolved_dsn.as_ref() {
+            Some(dsn) => match setjoin_pg::AppPool::from_dsn(dsn, pool_size) {
+                Ok(mut app_pool) => {
+                    if !enc_key.is_empty() || !hmac_key.is_empty() {
+                        app_pool = app_pool.with_audit_keys(enc_key, hmac_key);
+                    }
+                    let groups =
+                        Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                    if let Some(hub) = listen_hub.as_ref() {
+                        let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+                        if let Ok(handle) = groups.clone().subscribe_listen_hub(hub, watch_rx).await
+                        {
+                            let stop = shutdown.clone();
+                            extra_tasks.push(tokio::spawn(async move {
+                                stop.cancelled().await;
+                                let _ = watch_tx.send(true);
+                                let _ = handle.await;
+                            }));
+                        }
+                    }
+                    Some(match injected_worker_pool.as_ref() {
+                        Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                            app_pool,
+                            wp.admin_pool(),
+                            groups,
+                        ),
+                        None => setjoin_authz::principals::TxFactory::with_group_resolver(
+                            app_pool, groups,
+                        ),
+                    })
+                }
+                Err(_) => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
 
     let schedule_leases = !matches!(
         std::env::var("SETJOIN_SCHEDULE_LEASES")
@@ -735,6 +794,8 @@ pub async fn run_subsystems(
         enable_work_queue: false,
         use_schedule_leases: subsystems.workers && schedule_leases,
         require_worker_bypassrls: subsystems.workers,
+        tx_factory: injected_tx_factory,
+        worker_pool: injected_worker_pool,
     };
 
     let result = run_with_options(configuration, options).await;
