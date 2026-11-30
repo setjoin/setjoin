@@ -1,0 +1,522 @@
+//! Process-local revocation mirror and registry of stateful sessions (#678).
+//!
+//! Hoisted into `setjoin-authz` backed strictly by `AdminWorkerPool` (`setjoin_worker`,
+//! `BYPASSRLS`) and `ListenHub` (`DirectListener` fallback when no shared hub is provided),
+//! with zero `WorkerPool` dependency.
+
+use jiff::Timestamp;
+use setjoin_pg::{
+    workers::{DirectListener, SessionRevocation},
+    AdminWorkerPool, ListenEvent, ListenHub,
+};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, Mutex, Weak},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+pub type DenylistError = Box<dyn std::error::Error + Send + Sync>;
+pub type CloseSession = Arc<dyn Fn() + Send + Sync>;
+
+/// Scope=`all` protocol revocation record dispatched to attached protocol session
+/// registries (IMAP, SMTP submission, LDAP) without introducing a crate cycle.
+#[derive(Clone, Debug)]
+pub struct ProtocolRevocationRow {
+    pub user_id: i64,
+    pub not_before: SystemTime,
+    pub expires_at: Option<SystemTime>,
+    pub scope_all: bool,
+}
+
+/// Zero-cycle sink implemented by protocol session registries (`setjoin-threat` / `setjoin-imap`).
+pub trait ProtocolSessionSink: Send + Sync {
+    fn reconcile(&self, rows: &[ProtocolRevocationRow]);
+    fn apply(&self, row: &ProtocolRevocationRow);
+}
+
+struct LiveSession {
+    user_id: i64,
+    issued_at_nanos: i128,
+    jti: String,
+    family: String,
+    close: CloseSession,
+}
+
+#[derive(Default)]
+struct DenylistState {
+    rows: Vec<SessionRevocation>,
+    protocol_rows: HashMap<(i64, String, String), SessionRevocation>,
+    loaded: bool,
+    listening: bool,
+    generation: u64,
+    next_session: u64,
+    sessions: HashMap<u64, LiveSession>,
+}
+
+/// Process-local revocation mirror and registry of stateful sessions.
+///
+/// The snapshot is fetched across tenants using only [`AdminWorkerPool`].
+pub struct SessionDenylist {
+    db: AdminWorkerPool,
+    state: Arc<Mutex<DenylistState>>,
+    refresh_gate: tokio::sync::Mutex<()>,
+    protocol_registry: Mutex<Option<Arc<dyn ProtocolSessionSink>>>,
+}
+
+impl SessionDenylist {
+    pub fn new(db: AdminWorkerPool) -> Self {
+        Self {
+            db,
+            state: Arc::new(Mutex::new(DenylistState::default())),
+            refresh_gate: tokio::sync::Mutex::new(()),
+            protocol_registry: Mutex::new(None),
+        }
+    }
+
+    /// Attach a protocol session registry (IMAP, SMTP submission, LDAP).
+    pub fn attach_protocol(&self, registry: Arc<dyn ProtocolSessionSink>) {
+        let rows = self
+            .state
+            .lock()
+            .expect("denylist lock")
+            .protocol_rows
+            .values()
+            .filter_map(protocol_row)
+            .collect::<Vec<_>>();
+        registry.reconcile(&rows);
+        *self
+            .protocol_registry
+            .lock()
+            .expect("protocol registry lock") = Some(registry);
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.state.lock().expect("denylist lock").loaded
+    }
+
+    pub fn listening(&self) -> bool {
+        self.state.lock().expect("denylist lock").listening
+    }
+
+    pub fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: Timestamp) -> bool {
+        self.state
+            .lock()
+            .expect("denylist lock")
+            .rows
+            .iter()
+            .any(|row| matches_session(row, user_id, utc_nanos(issued_at), jti, family))
+    }
+
+    /// A registration stays active until its handle is dropped or revoked.
+    pub fn register_session(
+        &self,
+        user_id: i64,
+        issued_at: Timestamp,
+        jti: &str,
+        family: &str,
+        close: CloseSession,
+    ) -> SessionRegistration {
+        let mut state = self.state.lock().expect("denylist lock");
+        if user_id <= 0 || utc_nanos(issued_at) == GO_ZERO_TIME {
+            return SessionRegistration {
+                state: Weak::new(),
+                id: None,
+            };
+        }
+        prune_protocol_rows(&mut state, utc_nanos(Timestamp::now()));
+        if state
+            .protocol_rows
+            .values()
+            .any(|row| matches_session(row, user_id, utc_nanos(issued_at), jti, family))
+        {
+            drop(state);
+            close();
+            return SessionRegistration {
+                state: Weak::new(),
+                id: None,
+            };
+        }
+        state.next_session += 1;
+        let id = state.next_session;
+        state.sessions.insert(
+            id,
+            LiveSession {
+                user_id,
+                issued_at_nanos: utc_nanos(issued_at),
+                jti: jti.to_owned(),
+                family: family.to_owned(),
+                close,
+            },
+        );
+        SessionRegistration {
+            state: Arc::downgrade(&self.state),
+            id: Some(id),
+        }
+    }
+
+    /// One Go-equivalent reconciliation tick. Failed reads keep the previous
+    /// snapshot; a concurrent notification cannot be overwritten by a stale read.
+    pub async fn refresh_once(&self) -> Result<(), DenylistError> {
+        let _guard = self.refresh_gate.lock().await;
+        let generation = self.state.lock().expect("denylist lock").generation;
+        let mut rows = self
+            .db
+            .active_session_revocations()
+            .await
+            .map_err(|e| std::io::Error::other(e.message))?;
+        if let Some(registry) = self
+            .protocol_registry
+            .lock()
+            .expect("protocol registry lock")
+            .as_ref()
+        {
+            registry.reconcile(&rows.iter().filter_map(protocol_row).collect::<Vec<_>>());
+        }
+        let mut state = self.state.lock().expect("denylist lock");
+        let now = utc_nanos(Timestamp::now());
+        prune_protocol_rows(&mut state, now);
+        for row in &rows {
+            apply_protocol_row(&mut state, row.clone(), now);
+        }
+        if state.generation != generation {
+            rows.extend(state.rows.clone());
+        }
+        state.rows = compact_rows(rows, now);
+        state.loaded = true;
+        let closures = take_revoked_sessions(&mut state);
+        drop(state);
+        for close in closures {
+            close();
+        }
+        Ok(())
+    }
+
+    fn apply_notification(&self, payload: &str) -> Result<(), DenylistError> {
+        let value: serde_json::Value = serde_json::from_str(payload)?;
+        let string = |key: &str| -> Result<&str, DenylistError> {
+            match value.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(""),
+                Some(serde_json::Value::String(value)) => Ok(value),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid revocation field",
+                )
+                .into()),
+            }
+        };
+        let user_id = match value.get("user_id") {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(value) => value.as_i64().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid revocation user")
+            })?,
+        };
+        let not_before = utc_nanos(string("not_before")?.parse::<Timestamp>()?);
+        let expires = match string("expires_at")? {
+            "" => None,
+            value => Some(utc_nanos(value.parse::<Timestamp>()?)),
+        };
+        let row = SessionRevocation {
+            user_id,
+            scope: string("scope")?.to_owned(),
+            jti: string("jti")?.to_owned(),
+            family: string("family_id")?.to_owned(),
+            not_before_nanos: not_before,
+            expires_at_nanos: expires,
+        };
+        if let Some(registry) = self
+            .protocol_registry
+            .lock()
+            .expect("protocol registry lock")
+            .as_ref()
+        {
+            if let Some(row) = protocol_row(&row) {
+                registry.apply(&row);
+            }
+        }
+        let mut state = self.state.lock().expect("denylist lock");
+        let now = utc_nanos(Timestamp::now());
+        prune_protocol_rows(&mut state, now);
+        apply_protocol_row(&mut state, row.clone(), now);
+        let mut rows = std::mem::take(&mut state.rows);
+        rows.push(row);
+        state.rows = compact_rows(rows, now);
+        state.generation = state.generation.wrapping_add(1);
+        let closures = take_revoked_sessions(&mut state);
+        drop(state);
+        for close in closures {
+            close();
+        }
+        Ok(())
+    }
+
+    async fn listen(self: Arc<Self>, direct_dsn: String) {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let connection = tokio::time::timeout(
+                Duration::from_secs(2),
+                DirectListener::connect(&direct_dsn, "session_revoke"),
+            )
+            .await;
+            let mut listener = match connection {
+                Ok(Ok(listener)) => listener,
+                _ => {
+                    eprintln!("session denylist: direct LISTEN unavailable; retrying");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            backoff = Duration::from_secs(1);
+            self.state.lock().expect("denylist lock").listening = true;
+            let _guard = ListenerReadiness(self.state.clone());
+            // Subscribe before reconciling, so reconnect gaps are repaired now
+            // and changes racing this snapshot remain queued on the listener.
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
+                Ok(Ok(()))
+            ) {
+                eprintln!("session denylist: reconnect reconcile failed; keeping prior snapshot");
+            }
+            while let Some(notification) = listener.recv().await {
+                if self.apply_notification(notification.payload()).is_err() {
+                    eprintln!("session denylist: malformed session_revoke notification");
+                }
+            }
+            let _ = listener.close().await;
+            drop(_guard);
+            tokio::time::sleep(backoff).await;
+        }
+    }
+
+    /// Run reconciliation with a dedicated `DirectListener` fallback.
+    pub async fn run(
+        self: Arc<Self>,
+        direct_dsn: String,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), DenylistError> {
+        let listener = self.clone().listen(direct_dsn);
+        tokio::pin!(listener);
+        tokio::pin!(shutdown);
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                _ = &mut listener => return Err(std::io::Error::other("session listener stopped").into()),
+                _ = ticker.tick() => {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await, Ok(Ok(()))) {
+                        eprintln!("session denylist: reconcile failed; keeping prior snapshot");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Multiplex `session_revoke` over a shared [`setjoin_pg::ListenHub`] (#543).
+    pub async fn run_with_hub(
+        self: Arc<Self>,
+        hub: ListenHub,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), DenylistError> {
+        tokio::pin!(shutdown);
+        let mut sub = match hub.subscribe("session_revoke").await {
+            Ok(sub) => sub,
+            Err(_) => {
+                shutdown.await;
+                return Ok(());
+            }
+        };
+        self.state.lock().expect("denylist lock").listening = true;
+        let _guard = ListenerReadiness(self.state.clone());
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
+            Ok(Ok(()))
+        ) {
+            eprintln!("session denylist: initial reconcile failed; keeping prior snapshot");
+        }
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                event = sub.recv() => {
+                    match event {
+                        Some(ListenEvent::Notification(notif)) => {
+                            if self.apply_notification(&notif.payload).is_err() {
+                                eprintln!("session denylist: malformed session_revoke notification");
+                            }
+                        }
+                        Some(ListenEvent::ResyncRequired { .. }) => {
+                            if !matches!(
+                                tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await,
+                                Ok(Ok(()))
+                            ) {
+                                eprintln!("session denylist: resync reconcile failed; keeping prior snapshot");
+                            }
+                        }
+                        None => return Ok(()),
+                    }
+                }
+                _ = ticker.tick() => {
+                    if !matches!(tokio::time::timeout(Duration::from_secs(2), self.refresh_once()).await, Ok(Ok(()))) {
+                        eprintln!("session denylist: reconcile failed; keeping prior snapshot");
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl crate::policy_gate::DenylistView for SessionDenylist {
+    fn loaded(&self) -> bool {
+        self.loaded()
+    }
+
+    fn is_revoked(&self, user_id: i64, jti: &str, family: &str, issued_at: i64) -> bool {
+        let ts = Timestamp::from_second(issued_at).unwrap_or(Timestamp::UNIX_EPOCH);
+        self.is_revoked(user_id, jti, family, ts)
+    }
+}
+
+fn protocol_row(row: &SessionRevocation) -> Option<ProtocolRevocationRow> {
+    if row.scope != "all" || row.not_before_nanos <= 0 {
+        return None;
+    }
+    let time = |n: i128| UNIX_EPOCH.checked_add(Duration::from_nanos(u64::try_from(n).ok()?));
+    Some(ProtocolRevocationRow {
+        user_id: row.user_id,
+        not_before: time(row.not_before_nanos)?,
+        expires_at: row.expires_at_nanos.and_then(time),
+        scope_all: true,
+    })
+}
+
+struct ListenerReadiness(Arc<Mutex<DenylistState>>);
+
+impl Drop for ListenerReadiness {
+    fn drop(&mut self) {
+        self.0.lock().expect("denylist lock").listening = false;
+    }
+}
+
+fn utc_nanos(time: Timestamp) -> i128 {
+    time.as_nanosecond()
+}
+
+const GO_ZERO_TIME: i128 = -62_135_596_800_i128 * 1_000_000_000;
+
+fn prune_protocol_rows(state: &mut DenylistState, now: i128) {
+    state
+        .protocol_rows
+        .retain(|_, row| row.expires_at_nanos.is_none_or(|expires| expires > now));
+}
+
+fn apply_protocol_row(state: &mut DenylistState, mut row: SessionRevocation, now: i128) {
+    if row.user_id <= 0
+        || row.not_before_nanos == GO_ZERO_TIME
+        || row.expires_at_nanos.is_some_and(|expires| expires <= now)
+    {
+        return;
+    }
+    let key_part = match row.scope.as_str() {
+        "all" => "",
+        "jti" if !row.jti.is_empty() => &row.jti,
+        "family" if !row.family.is_empty() => &row.family,
+        _ => return,
+    };
+    let key = (row.user_id, row.scope.clone(), key_part.to_owned());
+    if row.scope == "all"
+        && state
+            .protocol_rows
+            .get(&key)
+            .is_some_and(|old| old.not_before_nanos >= row.not_before_nanos)
+    {
+        return;
+    }
+    // Go's protocol registry keeps pre-expires_at notifications for 31 days.
+    if row.expires_at_nanos.is_none() {
+        row.expires_at_nanos = Some(now + 31_i128 * 24 * 60 * 60 * 1_000_000_000);
+    }
+    state.protocol_rows.insert(key, row);
+}
+
+fn matches_session(
+    row: &SessionRevocation,
+    user_id: i64,
+    issued: i128,
+    jti: &str,
+    family: &str,
+) -> bool {
+    row.user_id == user_id
+        && match row.scope.as_str() {
+            "all" => issued <= row.not_before_nanos,
+            "jti" => !jti.is_empty() && row.jti == jti,
+            "family" => !family.is_empty() && row.family == family,
+            _ => false,
+        }
+}
+
+fn compact_rows(rows: Vec<SessionRevocation>, now: i128) -> Vec<SessionRevocation> {
+    let mut compact: HashMap<(i64, String, String), SessionRevocation> = HashMap::new();
+    for row in rows {
+        if row.user_id <= 0
+            || row.not_before_nanos == GO_ZERO_TIME
+            || row.expires_at_nanos.is_some_and(|expires| expires <= now)
+        {
+            continue;
+        }
+        let key_part = match row.scope.as_str() {
+            "all" => "",
+            "jti" if !row.jti.is_empty() => &row.jti,
+            "family" if !row.family.is_empty() => &row.family,
+            _ => continue,
+        };
+        let key = (row.user_id, row.scope.clone(), key_part.to_owned());
+        if compact
+            .get(&key)
+            .is_none_or(|old| row.not_before_nanos > old.not_before_nanos)
+        {
+            compact.insert(key, row);
+        }
+    }
+    compact.into_values().collect()
+}
+
+fn take_revoked_sessions(state: &mut DenylistState) -> Vec<CloseSession> {
+    let ids: Vec<_> = state
+        .sessions
+        .iter()
+        .filter_map(|(id, session)| {
+            state
+                .protocol_rows
+                .values()
+                .any(|row| {
+                    matches_session(
+                        row,
+                        session.user_id,
+                        session.issued_at_nanos,
+                        &session.jti,
+                        &session.family,
+                    )
+                })
+                .then_some(*id)
+        })
+        .collect();
+    ids.into_iter()
+        .filter_map(|id| state.sessions.remove(&id).map(|s| s.close))
+        .collect()
+}
+
+pub struct SessionRegistration {
+    state: Weak<Mutex<DenylistState>>,
+    id: Option<u64>,
+}
+
+impl Drop for SessionRegistration {
+    fn drop(&mut self) {
+        if let (Some(state), Some(id)) = (self.state.upgrade(), self.id) {
+            state.lock().expect("denylist lock").sessions.remove(&id);
+        }
+    }
+}

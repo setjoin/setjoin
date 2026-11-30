@@ -474,3 +474,25 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
   `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+
+## Deepening A2.1: Hoisted `PolicyRuntime`, `SessionDenylist`, `DeviceCache`, & `PolicyGate` parity (#678)
+
+- **`session_denylist::SessionDenylist` (`crates/authz/src/session_denylist.rs`)** and
+  **`device_cache::DeviceCache` (`crates/authz/src/device_cache.rs`)** are hoisted into
+  `setjoin-authz`, backed strictly by `AppPool` and `AdminWorkerPool` (zero `WorkerPool`,
+  zero `setjoin-pg/worker-pool`), and wire directly into `PolicyGate` via `DenylistView`,
+  `DeviceRevocationView`, and zero-cycle `ProtocolSessionSink` (`ProtocolSessionRegistry`).
+- **`policy_runtime::PolicyRuntime` (`crates/authz/src/policy_runtime.rs`)** composes
+  `AppPool`, `AdminWorkerPool`, `ListenHub` (`DirectListener` fallback), `GroupResolver`,
+  `Engine`, `SessionDenylist`, `DeviceCache`, `[attachment_secret, attachment_previous_secret]`,
+  `DeviceResolver`, `TxFactory`, and `PolicyGate`.
+- **`policy_gate::PolicyGate` parity**: resolves 5-header `DEVICE_PROOF_HEADERS` HMAC binding
+  over full external `path_and_query` (without stripping `/api`, `#281` item 7) whenever
+  presented (not only under `device_lockdown`), propagates `device_bound` + `enroll_state`,
+  evaluates `terms_of_use_acceptance` under `AppPool` RLS when CA returns `remediation = "terms"`,
+  projects `GateAdmission::limited_web()`, supports `AttachmentTransfer` JWT-first +
+  attachment-token fallback on `GET|HEAD /mail-attachment/*` with DPoP/`sif` enforcement,
+  passes exact `ProtocolSurface::protocol_name()` on DAV `Negotiate` with caller-side tarpit
+  delays, and enforces full `revalidate_push_session` (`expires_at`, `SessionDenylist`, durable
+  revocations, `DeviceCache`, guest status/toggle, `check_mailbox_lifecycle`, and
+  `check_app_entitlement` for all users).
