@@ -10,6 +10,7 @@ const dpopMock = vi.hoisted(() => ({
 vi.mock('$lib/auth/dpop', () => dpopMock);
 
 import {
+	adminEdgeClient,
 	createEdgeClient,
 	createDpopEdgeFetch,
 	EdgeProblemError,
@@ -410,5 +411,59 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 		vi.stubGlobal('fetch', fetchMock);
 
 		await expect(listRules()).rejects.toThrow('personal rule edits disabled by policy');
+	});
+
+	it('adminEdgeClient enforces no-store cache, /login redirect on 401, and Admin access required on plain 403', async () => {
+		const redirects: string[] = [];
+		const original = window.location;
+		Object.defineProperty(window, 'location', {
+			value: {
+				host: 'localhost:5173',
+				get href() {
+					return 'http://localhost:5173/';
+				},
+				set href(v: string) {
+					redirects.push(v);
+				}
+			},
+			configurable: true
+		});
+
+		try {
+			const fetchMock = vi
+				.fn()
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify([]), {
+						status: 200,
+						headers: { 'content-type': 'application/json' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'forbidden' }), {
+						status: 403,
+						headers: { 'content-type': 'application/problem+json' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ detail: 'unauthorized' }), {
+						status: 401,
+						headers: { 'content-type': 'application/problem+json' }
+					})
+				);
+			vi.stubGlobal('fetch', fetchMock);
+
+			const okRes = await adminEdgeClient.GET('/api/admin/roles');
+			expect(okRes.response.status).toBe(200);
+			expect(fetchMock).toHaveBeenCalledWith(
+				'/api/admin/roles',
+				expect.objectContaining({ method: 'GET', cache: 'no-store' })
+			);
+
+			await expect(adminEdgeClient.GET('/api/admin/roles')).rejects.toThrow('Admin access required');
+			await expect(adminEdgeClient.GET('/api/admin/roles')).rejects.toThrow('Session expired');
+			expect(redirects).toEqual(['/login']);
+		} finally {
+			Object.defineProperty(window, 'location', { value: original, configurable: true });
+		}
 	});
 });

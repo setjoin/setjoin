@@ -1,4 +1,4 @@
-import { createEdgeClient, toEdgeProblemError } from '$lib/edge/client';
+import { adminEdgeClient, toEdgeProblemError } from '$lib/edge/client';
 
 export interface AccessReviewCampaign {
 	id: number;
@@ -35,14 +35,8 @@ export interface BulkResult {
 	skipped: number;
 }
 
-const accessReviewsEdge = createEdgeClient({
-	cache: 'no-store',
-	loginRedirect: '/login',
-	forbiddenMessage: 'Admin access required'
-});
-
 export async function listAccessReviews(): Promise<AccessReviewCampaign[]> {
-	const { data, error, response } = await accessReviewsEdge.GET('/api/admin/access-reviews');
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/access-reviews');
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response);
 	}
@@ -50,7 +44,7 @@ export async function listAccessReviews(): Promise<AccessReviewCampaign[]> {
 }
 
 export async function getAccessReview(id: number): Promise<AccessReviewDetail> {
-	const { data, error, response } = await accessReviewsEdge.GET('/api/admin/access-reviews/{id}', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/access-reviews/{id}', {
 		params: { path: { id } }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -60,7 +54,7 @@ export async function getAccessReview(id: number): Promise<AccessReviewDetail> {
 }
 
 export async function startAccessReview(name: string): Promise<number> {
-	const { data, error, response } = await accessReviewsEdge.POST('/api/admin/access-reviews', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/access-reviews', {
 		body: { name }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -75,7 +69,7 @@ export async function decideAccessReviewItem(
 	decision: 'keep' | 'revoke',
 	note?: string
 ): Promise<void> {
-	const { error, response } = await accessReviewsEdge.PUT(
+	const { error, response } = await adminEdgeClient.PUT(
 		'/api/admin/access-reviews/{id}/items/{itemId}',
 		{
 			params: { path: { id: campaignId, itemId } },
@@ -92,7 +86,7 @@ export async function decideAccessReviewBulk(
 	itemIds: number[],
 	decision: 'keep' | 'revoke'
 ): Promise<BulkResult> {
-	const { data, error, response } = await accessReviewsEdge.PUT('/api/admin/access-reviews/{id}/items', {
+	const { data, error, response } = await adminEdgeClient.PUT('/api/admin/access-reviews/{id}/items', {
 		params: { path: { id: campaignId } },
 		body: { itemIds, decision }
 	});
@@ -103,7 +97,7 @@ export async function decideAccessReviewBulk(
 }
 
 export async function closeAccessReview(campaignId: number): Promise<void> {
-	const { error, response } = await accessReviewsEdge.POST('/api/admin/access-reviews/{id}/close', {
+	const { error, response } = await adminEdgeClient.POST('/api/admin/access-reviews/{id}/close', {
 		params: { path: { id: campaignId } }
 	});
 	if (!response.ok || error !== undefined) {
