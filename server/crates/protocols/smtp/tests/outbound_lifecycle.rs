@@ -1,6 +1,6 @@
 //! Scheduling and cancellation observed by a real silent MX socket.
 use futures_util::future::BoxFuture;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -46,7 +46,7 @@ async fn worker_waits_for_its_first_tick_and_cancellation_closes_a_silent_mx() {
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         Arc::new(InlineOnly),
         Arc::new(Peer(listener.local_addr().unwrap())),
         "fixture.local".into(),

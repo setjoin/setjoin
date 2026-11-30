@@ -1,8 +1,8 @@
 //! The IMAP swap's activation contract (#345): sockets handed over by systemd,
 //! Go's listener off, the threat gate required, TLS and limits wired, and a real
 //! login through the gateway's wiring on the constrained database role.
-use crate::common::boot::CommandBootExt;
 use crate::common;
+use crate::common::boot::CommandBootExt;
 
 use futures_util::future::BoxFuture;
 use setjoin_gateway::imap_runtime;
@@ -41,7 +41,7 @@ impl ThreatGate for TestGate {
 /// The shared webhook dispatcher the daemon builds; nothing here delivers.
 fn hooks() -> Option<setjoin_gateway::webhook::Dispatcher> {
     Some(setjoin_gateway::webhook::Dispatcher::new(
-        setjoin_pg::workers::WorkerDatabase::new("postgres://nobody@127.0.0.1:9/none").unwrap(),
+        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap(),
         None,
     ))
 }

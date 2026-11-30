@@ -136,7 +136,8 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
         )
         .await?;
     let runner = Orchestrator::new(RunnerConfig {
-        db: setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?
+        db: setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+            .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new()),
         store: Arc::new(NoStore),
         root: "22".repeat(32),

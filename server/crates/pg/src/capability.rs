@@ -1913,6 +1913,36 @@ pub struct WorkerTx {
 }
 
 #[cfg(feature = "worker-pool")]
+/// Closed set of transaction-local SMTP feature-skip GUCs allowed on [`WorkerTx`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerSkipGuc {
+    Rules,
+    Vacation,
+    Dlp,
+    Journaling,
+    Retention,
+    Fts,
+    Audit,
+    ExternalSenderFirstTime,
+}
+
+#[cfg(feature = "worker-pool")]
+impl WorkerSkipGuc {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Rules => "app.skip_rules",
+            Self::Vacation => "app.skip_vacation",
+            Self::Dlp => "app.skip_dlp",
+            Self::Journaling => "app.skip_journaling",
+            Self::Retention => "app.skip_retention",
+            Self::Fts => "app.skip_fts",
+            Self::Audit => "app.skip_audit",
+            Self::ExternalSenderFirstTime => "app.skip_external_sender_first_time",
+        }
+    }
+}
+
+#[cfg(feature = "worker-pool")]
 impl WorkerTx {
     pub async fn query(
         &mut self,
@@ -2008,6 +2038,40 @@ impl WorkerTx {
                 ],
             )
             .await?;
+        Ok(())
+    }
+
+    /// Set a code-owned transaction-local feature-skip GUC (`app.skip_*`).
+    pub async fn set_skip_guc(
+        &mut self,
+        guc: WorkerSkipGuc,
+        skip: bool,
+    ) -> Result<(), StatementFailure> {
+        if self.read_only {
+            return Err(StatementFailure::refused(
+                "worker read-only transaction refuses set_skip_guc",
+            ));
+        }
+        let value = if skip { "true" } else { "false" };
+        let stream = self
+            .lease
+            .client()
+            .query_typed_raw(
+                "SELECT set_config($1,$2,true)",
+                [
+                    (&(guc.name()) as &(dyn ToSql + Sync), Type::TEXT),
+                    (&value as &(dyn ToSql + Sync), Type::TEXT),
+                ],
+            )
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?;
+        futures_util::pin_mut!(stream);
+        while stream
+            .try_next()
+            .await
+            .map_err(|e| StatementFailure::from_db(&e))?
+            .is_some()
+        {}
         Ok(())
     }
 
@@ -4472,6 +4536,26 @@ impl WorkerPool {
         Self::from_dsn_with(dsn, max_size, Timeouts::resolved())
     }
 
+    /// Use `worker_dsn` when non-empty; otherwise fall back to `request_dsn`.
+    pub fn from_dsns(
+        request_dsn: &str,
+        worker_dsn: Option<&str>,
+        max_size: usize,
+    ) -> Result<Self, ConfigError> {
+        Self::from_dsns_with(request_dsn, worker_dsn, max_size, Timeouts::resolved())
+    }
+
+    /// Use `worker_dsn` when non-empty; otherwise fall back to `request_dsn`, with explicit timeouts.
+    pub fn from_dsns_with(
+        request_dsn: &str,
+        worker_dsn: Option<&str>,
+        max_size: usize,
+        timeouts: Timeouts,
+    ) -> Result<Self, ConfigError> {
+        let dsn = worker_dsn.filter(|s| !s.is_empty()).unwrap_or(request_dsn);
+        Self::from_dsn_with(dsn, max_size, timeouts)
+    }
+
     pub fn from_dsn_with(
         dsn: &str,
         max_size: usize,
@@ -4503,6 +4587,60 @@ impl WorkerPool {
         self.audit_keys.is_some()
     }
 
+    /// Cross-tenant session revocation snapshot using a repeatable-read worker
+    /// pool transaction (`WorkerTx`).
+    pub async fn active_session_revocations(
+        &self,
+    ) -> Result<Vec<crate::workers::SessionRevocation>, StatementFailure> {
+        let mut tx = self.begin_repeatable_read_only().await?;
+        let rows = match tx
+            .query(
+                "SELECT user_id, scope, COALESCE(jti,''), COALESCE(family_id,''), \
+                 (extract(epoch FROM not_before)*1000000)::bigint, \
+                 (extract(epoch FROM expires_at)*1000000)::bigint \
+                 FROM session_revocations WHERE expires_at > now()",
+                &[],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err);
+            }
+        };
+        let revocations = rows
+            .into_iter()
+            .map(|row| crate::workers::SessionRevocation {
+                user_id: row.get(0),
+                scope: row.get(1),
+                jti: row.get(2),
+                family: row.get(3),
+                not_before_nanos: i128::from(row.get::<_, i64>(4)) * 1_000,
+                expires_at_nanos: Some(i128::from(row.get::<_, i64>(5)) * 1_000),
+            })
+            .collect();
+        tx.commit().await?;
+        Ok(revocations)
+    }
+
+    /// Acquire a session-level PostgreSQL advisory lock
+    /// (`pg_try_advisory_lock(hashtextextended($1, 0))`) on a dedicated
+    /// connection using this pool's worker DSN, returning `None` when another
+    /// session already holds the key.
+    pub async fn try_session_lock(
+        &self,
+        key: &str,
+    ) -> Result<Option<crate::workers::SingletonLease>, String> {
+        let dsn = self
+            .dsn
+            .as_deref()
+            .ok_or_else(|| "worker pool has no DSN configured".to_owned())?;
+        crate::workers::try_session_lock_dsn(dsn, key.to_owned())
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Derive a dedicated session-capable [`crate::workers::WorkerDatabase`]
     /// inheriting this boot-verified `WorkerPool`'s DSN and audit keys (#551).
     pub fn worker_database(&self) -> Result<crate::workers::WorkerDatabase, String> {
@@ -4525,6 +4663,23 @@ impl WorkerPool {
             pool: self.pool.clone(),
             audit_keys: self.audit_keys.clone(),
         }
+    }
+
+    /// Derive a `ScopedExecutor` over this pool's worker DSN (temporary bridge
+    /// for callers like SMTP submission that still construct an internal `ScopedExecutor`).
+    pub fn to_scoped_executor(
+        &self,
+        max_size: usize,
+    ) -> Result<crate::ScopedExecutor, ConfigError> {
+        let dsn = self
+            .dsn
+            .as_deref()
+            .ok_or_else(|| ConfigError("worker pool has no DSN configured".to_owned()))?;
+        let mut exec = crate::ScopedExecutor::from_dsn(dsn, max_size)?;
+        if let Some(keys) = &self.audit_keys {
+            exec = exec.with_audit_keys(keys.encryption.clone(), keys.audit_hmac.clone());
+        }
+        Ok(exec)
     }
 
     fn worker_preamble(&self) -> Preamble {
@@ -4555,6 +4710,57 @@ impl WorkerPool {
             lock_key: None,
         };
         execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
+    }
+
+    /// Execute a single admitted autocommit statement on `WorkerPool`
+    /// (`BYPASSRLS`) using the unnamed protocol without wrapping in `BEGIN`/`COMMIT`.
+    pub async fn query_statement(
+        &self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        admit(sql).map_err(StatementFailure::refused)?;
+        let encoded = pre_encode_params(params)?;
+        let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+        let lease = self
+            .pool
+            .get()
+            .await
+            .map_err(|_| StatementFailure::refused("worker pool unavailable"))?;
+        let run = async {
+            let stream = lease.client().query_typed_raw(sql, typed).await?;
+            futures_util::pin_mut!(stream);
+            let mut rows = Vec::new();
+            while let Some(row) = stream.try_next().await? {
+                rows.push(row);
+            }
+            Ok::<Vec<Row>, tokio_postgres::Error>(rows)
+        };
+        match tokio::time::timeout(self.pool.timeouts.statement, run).await {
+            Ok(Ok(rows)) => {
+                if !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Ok(rows)
+            }
+            Ok(Err(error)) => {
+                let server_fatal = error
+                    .as_db_error()
+                    .is_some_and(|db| matches!(db.severity(), "FATAL" | "PANIC"));
+                if error.as_db_error().is_some() && !server_fatal && !lease.is_closed() {
+                    lease.keep();
+                } else {
+                    lease.quarantine();
+                }
+                Err(StatementFailure::from_db(&error))
+            }
+            Err(_) => {
+                lease.quarantine();
+                Err(StatementFailure::refused("worker statement timed out"))
+            }
+        }
     }
 
     /// Run a `BEGIN READ WRITE` user-attributed reducer command on `WorkerPool`

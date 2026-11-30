@@ -131,7 +131,7 @@ async fn observer_rejects_missing_attempt_wrong_recipient_double_attempt_and_mis
 #[tokio::test]
 async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient() {
     use futures_util::future::BoxFuture;
-    use setjoin_pg::workers::WorkerDatabase;
+    use setjoin_pg::WorkerPool;
     use setjoin_smtp::outbound::{Network, OutboundWorker, RawSource};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -234,7 +234,7 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
     }
 
     let worker = OutboundWorker::new(
-        WorkerDatabase::new(&db.dsn).unwrap(),
+        WorkerPool::from_dsn(&db.dsn, 8).unwrap(),
         Arc::new(NoRaw),
         Arc::new(StaticNet(addr)),
         "fixture.local".into(),
@@ -280,12 +280,16 @@ async fn partial_delivery_narrows_rcpt_addrs_and_retries_only_failed_recipient()
 
     let seen = seen_rcpts.lock().unwrap().clone();
     assert_eq!(
-        seen.iter().filter(|r| r.as_str() == "RCPT TO:<two@dest.test>").count(),
+        seen.iter()
+            .filter(|r| r.as_str() == "RCPT TO:<two@dest.test>")
+            .count(),
         1,
         "already-accepted recipient must not be re-delivered on retry: {seen:?}"
     );
     assert_eq!(
-        seen.iter().filter(|r| r.as_str() == "RCPT TO:<one@dest.test>").count(),
+        seen.iter()
+            .filter(|r| r.as_str() == "RCPT TO:<one@dest.test>")
+            .count(),
         2,
         "failed recipient must be retried on tick 2: {seen:?}"
     );

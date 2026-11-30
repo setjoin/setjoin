@@ -610,10 +610,10 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(worker.clone(),setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?)
+            .with_workers(worker.clone(), setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
             .with_direct(db.direct.clone());
         let adapter = Probe {
-            inner: AdminIdentityV2Route { exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?))) },
+            inner: AdminIdentityV2Route { exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?))) },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

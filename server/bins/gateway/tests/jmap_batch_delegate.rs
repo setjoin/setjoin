@@ -136,7 +136,7 @@ async fn env(db: &Db) -> Env {
         keys: jwks.clone(),
         issuer: "mailserver".into(),
     }));
-    let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+    let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap();
     let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
         exec.clone(),
         jwks,

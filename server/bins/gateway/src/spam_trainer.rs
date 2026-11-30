@@ -2,10 +2,7 @@
 //! credentials come from the gateway's existing infrastructure adapters.
 use crate::{mail_security_input::SpamTrain, recovery_worker::S3Store};
 use setjoin_mail_security::spam_model::Model;
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool};
 use std::{collections::HashMap, future::Future, time::Duration};
 
 pub const NAME: &str = "spam-trainer";
@@ -16,7 +13,7 @@ pub const INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_QUEUE: usize = 1000;
 
 pub struct SpamTrainer {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     store: Option<S3Store>,
     pending: HashMap<i64, SpamTrain>,
 }
@@ -26,9 +23,9 @@ fn warn(what: &str, error: impl std::fmt::Display) {
 }
 
 impl SpamTrainer {
-    pub fn new(db: WorkerDatabase, store: Option<S3Store>) -> Self {
+    pub fn new(pool: WorkerPool, store: Option<S3Store>) -> Self {
         Self {
-            db,
+            pool,
             store,
             pending: HashMap::new(),
         }
@@ -171,12 +168,8 @@ impl SpamTrainer {
             let event = self.pending.remove(&id).expect("pending key");
             users.entry(event.user_id).or_default().push(event);
         }
-        let connection = match self.db.connect_session().await {
-            Ok(c) => c,
-            Err(e) => return warn("connect failed", e),
-        };
         for (user, events) in users {
-            let (mut model, expect) = match load(&connection, user).await {
+            let (mut model, expect) = match load(&self.pool, user).await {
                 Ok(Some(model)) => model,
                 Ok(None) => continue,
                 Err(e) => {
@@ -186,7 +179,7 @@ impl SpamTrainer {
             };
             let mut trained: i32 = 0;
             for event in events {
-                match self.fetch(&connection, user, event.message_id).await {
+                match self.fetch(user, event.message_id).await {
                     Ok(raw) => {
                         model.train(&raw, event.is_spam);
                         trained = trained.saturating_add(1);
@@ -201,8 +194,15 @@ impl SpamTrainer {
             // Each SaveModel transaction is one statement. Snapshot CAS and
             // disabled checks are in that write, never a check-then-write.
             // Count actual trained messages per batch (#320).
+            let mut tx = match self.pool.begin_read_write().await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    warn("persist failed", &e.message);
+                    continue;
+                }
+            };
             let saved = if expect.is_empty() {
-                connection.execute(
+                tx.execute(
                     "INSERT INTO user_spam_model (user_id, model_bytes, sample_count, trained_at) \
                      VALUES ($1, $2, $3, now()) \
                      ON CONFLICT (user_id) DO UPDATE SET \
@@ -210,45 +210,68 @@ impl SpamTrainer {
                        sample_count = EXCLUDED.sample_count, trained_at = now() \
                      WHERE user_spam_model.disabled = FALSE \
                        AND octet_length(user_spam_model.model_bytes) = 0",
-                    &[(&user, Type::INT8), (&bytes, Type::BYTEA), (&trained, Type::INT4)],
-                ).await
+                    &[
+                        (&user, Type::INT8),
+                        (&bytes, Type::BYTEA),
+                        (&trained, Type::INT4),
+                    ],
+                )
+                .await
             } else {
-                connection
-                    .execute(
-                        "UPDATE user_spam_model \
+                tx.execute(
+                    "UPDATE user_spam_model \
                      SET model_bytes = $2, sample_count = sample_count + $4, trained_at = now() \
                      WHERE user_id = $1 AND disabled = FALSE AND model_bytes = $3",
-                        &[
-                            (&user, Type::INT8),
-                            (&bytes, Type::BYTEA),
-                            (&expect, Type::BYTEA),
-                            (&trained, Type::INT4),
-                        ],
-                    )
-                    .await
+                    &[
+                        (&user, Type::INT8),
+                        (&bytes, Type::BYTEA),
+                        (&expect, Type::BYTEA),
+                        (&trained, Type::INT4),
+                    ],
+                )
+                .await
             };
             match saved {
-                Ok(0) => warn("save fenced; batch dropped", user),
-                Ok(_) => eprintln!("spam trainer: model updated user_id={user} trained={trained}"),
-                Err(e) => warn("persist failed", e),
+                Ok(0) => {
+                    let _ = tx.commit().await;
+                    warn("save fenced; batch dropped", user);
+                }
+                Ok(_) => match tx.commit().await {
+                    Ok(()) => {
+                        eprintln!("spam trainer: model updated user_id={user} trained={trained}")
+                    }
+                    Err(e) => warn("persist failed", &e.message),
+                },
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    warn("persist failed", &e.message);
+                }
             }
         }
     }
 
-    async fn fetch(
-        &self,
-        c: &WorkerConnection,
-        user: i64,
-        message: i64,
-    ) -> Result<Vec<u8>, String> {
-        let rows = c
+    async fn fetch(&self, user: i64, message: i64) -> Result<Vec<u8>, String> {
+        let mut tx = self
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "SELECT m.raw_ref FROM messages m \
              JOIN mailboxes mb ON mb.id = m.mailbox_id \
              WHERE m.id = $1 AND mb.user_id = $2",
                 &[(&message, Type::INT8), (&user, Type::INT8)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let row = rows.first().ok_or("message not owned by training user")?;
         let raw: String = row.try_get(0).map_err(|e| e.to_string())?;
         if raw.contains(['\r', '\n']) {
@@ -282,13 +305,25 @@ impl SpamTrainer {
     }
 }
 
-async fn load(c: &WorkerConnection, user: i64) -> Result<Option<(Model, Vec<u8>)>, String> {
-    let rows = c
+async fn load(pool: &WorkerPool, user: i64) -> Result<Option<(Model, Vec<u8>)>, String> {
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| e.message)?;
+    let rows = match tx
         .query(
             "SELECT model_bytes, disabled FROM user_spam_model WHERE user_id = $1",
             &[(&user, Type::INT8)],
         )
-        .await?;
+        .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+    };
+    tx.commit().await.map_err(|e| e.message)?;
     let Some(row) = rows.first() else {
         return Ok(Some((Model::new(user), Vec::new())));
     };

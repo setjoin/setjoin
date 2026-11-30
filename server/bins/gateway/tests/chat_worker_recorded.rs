@@ -36,7 +36,7 @@ async fn unfurl_reap_tick() -> Result<(), BoxError> {
     let result=async{
   let before=observe(&owner,&hashes,&blob).await?;
   if std::env::var_os("GOFREE_RECORD_CHAT_WORKER").is_some(){record_tick(&db)?;}else{
-   setjoin_gateway::chat_workers::reap(&setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?).await?;
+   setjoin_gateway::chat_workers::reap(&setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?).await?;
   }
   let after=observe(&owner,&hashes,&blob).await?;
   let observation=json!({"before":before,"after":after});
@@ -668,7 +668,7 @@ async fn unfurl_reaper_waits_for_hourly_tick() -> Result<(), BoxError> {
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let reaper = setjoin_gateway::chat_workers::UnfurlReaper::new(
-        setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
     );
     let task = tokio::spawn(reaper.run_until(async move {
         let _ = stopped.await;

@@ -687,7 +687,7 @@ async fn run(case: &str, gate: bool, mutant: Mutant) -> Opt {
             after
         } else {
             let runtime = IdentitySourceRuntime::with_parts(
-                setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
                 Some(st.codec.clone()),
                 decode,
                 15,
@@ -895,7 +895,7 @@ async fn manager_follows_the_catalog() -> Opt {
         // A long poll: only the trigger can wake the manager inside this test.
         let runtime = Arc::new(
             IdentitySourceRuntime::with_parts(
-                setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
                 Some(st.codec.clone()),
                 decode,
                 15,
@@ -1015,7 +1015,7 @@ async fn poll_closes_the_lost_notification_window() -> Opt {
         seed(&st, &list, &dirs, true, None).await?;
         let runtime = Arc::new(
             IdentitySourceRuntime::with_parts(
-                setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
                 Some(st.codec.clone()),
                 decode,
                 15,
@@ -1170,7 +1170,7 @@ async fn bad_catalog_source_does_not_block_boot_and_records_failure() -> Opt {
     let result = async {
         seed(&st, &list, &dirs, true, None).await?;
         let runtime = IdentitySourceRuntime::with_parts(
-            setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 4).map_err(|e| e.0)?,
             Some(st.codec.clone()),
             decode,
             15,

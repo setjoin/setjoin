@@ -131,10 +131,9 @@ async fn replay(corpus: &str) {
         let blobs = Arc::new(auth_blobs::Blobs::default());
         let app_exec =
             setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
-        let mut server = setjoin_smtp::Submission::new(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
-        )
-        .with_app_executor(app_exec);
+        let mut server =
+            setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
+                .with_app_executor(app_exec);
         if case["cert"] == true {
             server = server
                 .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
@@ -346,7 +345,7 @@ async fn unknown_and_disabled_accounts_spend_a_password_hash() {
     let app_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_app_executor(app_exec)
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
@@ -428,7 +427,7 @@ async fn reauth_releases_previous_conn_tracker_slot() {
     let app_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_app_executor(app_exec)
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap()
@@ -554,7 +553,7 @@ async fn auth_plain_parsing_and_mail_from_reset() {
     let app_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_app_executor(app_exec)
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),
@@ -695,7 +694,7 @@ async fn totp_user_refuses_account_password_with_dummy_hash_and_accepts_app_pass
     let app_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let server = Arc::new(
-        setjoin_smtp::Submission::new(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+        setjoin_smtp::Submission::new(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_app_executor(app_exec)
             .with_starttls_files(fixture("server.pem"), fixture("server.p8"))
             .unwrap(),

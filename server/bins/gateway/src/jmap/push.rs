@@ -60,7 +60,7 @@ pub struct WebSocketRoute<K: KeySource + 'static> {
     pub registry: setjoin_jmap::connections::ConnectionRegistry,
     pub production: bool,
     pub allowed_host: String,
-    pub worker: Option<setjoin_pg::workers::WorkerDatabase>,
+    pub worker: Option<setjoin_pg::WorkerPool>,
     pub max_clients: usize,
     pub(super) clients: Arc<AtomicUsize>,
     devices: Arc<super::device_cache::DeviceCache>,

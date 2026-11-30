@@ -1,6 +1,9 @@
 //! Worker scheduling shared by the route families.
 use jiff::{SignedDuration, Timestamp, Zoned};
-use setjoin_pg::workers::{DirectListener, SessionRevocation, SingletonLease, WorkerDatabase};
+use setjoin_pg::{
+    workers::{DirectListener, SessionRevocation, SingletonLease, WorkerDatabase},
+    WorkerPool,
+};
 use std::{
     collections::HashMap,
     future::Future,
@@ -400,14 +403,14 @@ struct DenylistState {
 /// Process-local revocation mirror and registry of stateful sessions. The
 /// snapshot is fetched across tenants using only the worker credential.
 pub struct SessionDenylist {
-    db: WorkerDatabase,
+    db: WorkerPool,
     state: Arc<Mutex<DenylistState>>,
     refresh_gate: tokio::sync::Mutex<()>,
     imap_registry: Mutex<Option<Arc<setjoin_imap::ProtocolSessionRegistry>>>,
 }
 
 impl SessionDenylist {
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(db: WorkerPool) -> Self {
         Self {
             db,
             state: Arc::new(Mutex::new(DenylistState::default())),
@@ -504,7 +507,11 @@ impl SessionDenylist {
     pub async fn refresh_once(&self) -> Result<(), WorkerError> {
         let _guard = self.refresh_gate.lock().await;
         let generation = self.state.lock().expect("denylist lock").generation;
-        let mut rows = self.db.active_session_revocations().await?;
+        let mut rows = self
+            .db
+            .active_session_revocations()
+            .await
+            .map_err(|e| std::io::Error::other(e.message))?;
         if let Some(registry) = self
             .imap_registry
             .lock()

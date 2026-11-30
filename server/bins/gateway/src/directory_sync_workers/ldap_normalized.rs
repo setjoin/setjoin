@@ -3,15 +3,13 @@
 //! `identitysource/pipeline.go`). Reducers own matching, lifecycle and cursor
 //! advancement; this module only stages bounded entries and drains them.
 use super::ldap_engine::{Res, Worker};
-use super::log_warn_ldap as log_warn;
+use super::{log_warn_ldap as log_warn, query_rw};
 use serde_json::{json, Value};
 use setjoin_directory_sync::ldap::client::{normalize_dn, ClientError, LdapUser};
 use setjoin_directory_sync::ldap::{
     build_sync_filter, canonical_address, go_duration, new_uuid, SyncResult,
 };
-use setjoin_pg::workers::WorkerConnection;
-use setjoin_pg::workers::WorkerDatabase;
-use setjoin_pg::Type;
+use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -261,23 +259,24 @@ fn entries(
     Ok((out, records))
 }
 
-async fn lease_acquire(c: &WorkerConnection, s: &Source, instance: &str) -> Res<bool> {
-    let rows = c
-        .query(
-            "SELECT identity_source_lease_acquire($1,$2,$3::text::uuid,$4)",
-            &[
-                (&s.id, Type::INT8),
-                (&s.generation, Type::INT8),
-                (&instance, Type::TEXT),
-                (&LEASE_SECS, Type::INT4),
-            ],
-        )
-        .await?;
+async fn lease_acquire(db: &WorkerPool, s: &Source, instance: &str) -> Res<bool> {
+    let rows = query_rw(
+        db,
+        "SELECT identity_source_lease_acquire($1,$2,$3::text::uuid,$4)",
+        &[
+            (&s.id, Type::INT8),
+            (&s.generation, Type::INT8),
+            (&instance, Type::TEXT),
+            (&LEASE_SECS, Type::INT4),
+        ],
+    )
+    .await?;
     Ok(rows.first().map(|r| r.get::<_, bool>(0)).unwrap_or(false))
 }
 
-async fn lease_release(c: &WorkerConnection, s: &Source, instance: &str) -> Res<()> {
-    c.query(
+async fn lease_release(db: &WorkerPool, s: &Source, instance: &str) -> Res<()> {
+    query_rw(
+        db,
         "SELECT identity_source_lease_release($1,$2,$3::text::uuid)",
         &[
             (&s.id, Type::INT8),
@@ -302,7 +301,7 @@ fn finish_from(raw: &str) -> Res<Finish> {
 }
 
 async fn drain(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     s: &Source,
     batch: &str,
     keys: &[String],
@@ -314,7 +313,7 @@ async fn drain(
     let mut heartbeat = Instant::now();
     for key in keys {
         if heartbeat.elapsed() >= Duration::from_secs(LEASE_SECS as u64 / 3) {
-            match lease_acquire(c, s, instance).await {
+            match lease_acquire(db, s, instance).await {
                 Err(e) => {
                     errors.push(format!("renew identity source lease while applying: {e}"));
                     return (Finish::default(), Some(errors.join("; ")));
@@ -326,33 +325,33 @@ async fn drain(
                 Ok(true) => heartbeat = Instant::now(),
             }
         }
-        match c
-            .query(
-                "SELECT identity_source_entry_apply($1,$2,$3::text::uuid,$4)::text",
-                &[
-                    (&s.id, Type::INT8),
-                    (&s.generation, Type::INT8),
-                    (&batch, Type::TEXT),
-                    (key, Type::TEXT),
-                ],
-            )
-            .await
+        match query_rw(
+            db,
+            "SELECT identity_source_entry_apply($1,$2,$3::text::uuid,$4)::text",
+            &[
+                (&s.id, Type::INT8),
+                (&s.generation, Type::INT8),
+                (&batch, Type::TEXT),
+                (key, Type::TEXT),
+            ],
+        )
+        .await
         {
             Err(e) => {
                 let code = sqlstate(&e);
                 errors.push(e.clone());
-                if let Err(record) = c
-                    .query(
-                        "SELECT identity_source_entry_fail($1,$2,$3::text::uuid,$4,$5)",
-                        &[
-                            (&s.id, Type::INT8),
-                            (&s.generation, Type::INT8),
-                            (&batch, Type::TEXT),
-                            (key, Type::TEXT),
-                            (&code, Type::TEXT),
-                        ],
-                    )
-                    .await
+                if let Err(record) = query_rw(
+                    db,
+                    "SELECT identity_source_entry_fail($1,$2,$3::text::uuid,$4,$5)",
+                    &[
+                        (&s.id, Type::INT8),
+                        (&s.generation, Type::INT8),
+                        (&batch, Type::TEXT),
+                        (key, Type::TEXT),
+                        (&code, Type::TEXT),
+                    ],
+                )
+                .await
                 {
                     errors.push(format!("record connector failure: {record}"));
                     return (Finish::default(), Some(errors.join("; ")));
@@ -376,7 +375,7 @@ async fn drain(
             }
         }
     }
-    match lease_acquire(c, s, instance).await {
+    match lease_acquire(db, s, instance).await {
         Err(e) => {
             errors.push(format!(
                 "renew identity source lease before cursor commit: {e}"
@@ -390,18 +389,18 @@ async fn drain(
         Ok(true) => {}
     }
     let seconds = (start.elapsed().as_secs_f64().round() as i32).max(0);
-    let rows = c
-        .query(
-            "SELECT identity_source_batch_finish($1,$2,$3::text::uuid,$4,$5::text::uuid)::text",
-            &[
-                (&s.id, Type::INT8),
-                (&s.generation, Type::INT8),
-                (&batch, Type::TEXT),
-                (&seconds, Type::INT4),
-                (&instance, Type::TEXT),
-            ],
-        )
-        .await;
+    let rows = query_rw(
+        db,
+        "SELECT identity_source_batch_finish($1,$2,$3::text::uuid,$4,$5::text::uuid)::text",
+        &[
+            (&s.id, Type::INT8),
+            (&s.generation, Type::INT8),
+            (&batch, Type::TEXT),
+            (&seconds, Type::INT4),
+            (&instance, Type::TEXT),
+        ],
+    )
+    .await;
     let finish = match rows {
         Err(e) => {
             errors.push(e);
@@ -440,7 +439,7 @@ async fn drain(
 }
 
 async fn apply_page(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     s: &Source,
     cursor: &str,
     page: &[Entry],
@@ -469,7 +468,7 @@ async fn apply_page(
             .map_err(|e| FetchError::other(format!("entry {i}: {e}")))?;
     }
     let start = Instant::now();
-    if !lease_acquire(c, s, instance)
+    if !lease_acquire(db, s, instance)
         .await
         .map_err(|e| FetchError::other(format!("renew identity source lease: {e}")))?
     {
@@ -484,8 +483,10 @@ async fn apply_page(
                    "payload": serde_json::from_str::<Value>(&e.payload).unwrap_or(Value::Null)})
         })
         .collect();
-    let entries_json = serde_json::to_string(&list).map_err(|e| FetchError::other(e.to_string()))?;
-    c.query(
+    let entries_json =
+        serde_json::to_string(&list).map_err(|e| FetchError::other(e.to_string()))?;
+    query_rw(
+        db,
         "SELECT identity_source_batch_begin($1,$2,$3::text::uuid,$4::text::jsonb,$5::text::jsonb,$6::text::uuid)",
         &[
             (&s.id, Type::INT8),
@@ -499,11 +500,9 @@ async fn apply_page(
     .await
     .map_err(FetchError::other)?;
     let keys: Vec<String> = page.iter().map(|e| e.object_key.clone()).collect();
-    let (finish, error) = drain(c, s, &batch, &keys, page.len(), start, instance).await;
+    let (finish, error) = drain(db, s, &batch, &keys, page.len(), start, instance).await;
     match error {
-        Some(message) if finish.state == "blocked" => {
-            Err(FetchError::recorded_by_reducer(message))
-        }
+        Some(message) if finish.state == "blocked" => Err(FetchError::recorded_by_reducer(message)),
         Some(message) => Err(FetchError::other(message)),
         None => Ok(finish),
     }
@@ -577,22 +576,22 @@ impl FetchError {
 /// Record source-level health failure fenced by `(id, generation)` so source
 /// health surfaces unreachable directories, rejected binds, and blocked cycles (#186).
 pub(crate) async fn record_source_failure(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     source_id: i64,
     generation: i64,
     error_code: &str,
 ) -> Res<()> {
     let code = if error_code.is_empty()
         || error_code.len() > 64
-        || !error_code
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-'))
-    {
+        || !error_code.bytes().all(|b| {
+            b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b':' | b'-')
+        }) {
         "SYNC_FAILED"
     } else {
         error_code
     };
-    c.query(
+    query_rw(
+        db,
         "UPDATE identity_sources \
          SET last_failure_at = statement_timestamp(), \
              last_error_code = $3, \
@@ -701,22 +700,20 @@ pub async fn sync(worker: &Worker, source_key: &str) -> Res<SyncResult> {
 /// frees its lease. A Rust cycle that is dropped never reaches `lease_release`; the stopping loop
 /// calls this instead, or the replacement worker (a new instance) skips its immediate cycle
 /// against the abandoned lease and waits a whole interval (#472).
-pub async fn release_abandoned(db: &WorkerDatabase, instance: &str) -> Res<()> {
-    let c = db.connect().await.map_err(|e| e.to_string())?;
-    let held = c
-        .query(
-            "SELECT source_id,source_generation FROM identity_source_leases WHERE process_instance_id=$1::text::uuid",
-            &[(&instance, Type::TEXT)],
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+pub async fn release_abandoned(db: &WorkerPool, instance: &str) -> Res<()> {
+    let held = query_rw(
+        db,
+        "SELECT source_id,source_generation FROM identity_source_leases WHERE process_instance_id=$1::text::uuid",
+        &[(&instance, Type::TEXT)],
+    )
+    .await?;
     for row in held {
         let source = Source {
             id: row.get(0),
             generation: row.get(1),
             cursor: String::new(),
         };
-        lease_release(&c, &source, instance).await?;
+        lease_release(db, &source, instance).await?;
     }
     Ok(())
 }
@@ -724,7 +721,7 @@ pub async fn release_abandoned(db: &WorkerDatabase, instance: &str) -> Res<()> {
 /// `directorysync.Engine.Sync` for any connector.
 pub async fn sync_with<C: Connector>(
     connector: &C,
-    db: &WorkerDatabase,
+    db: &WorkerPool,
     instance: &str,
     source_key: &str,
 ) -> Res<SyncResult> {
@@ -732,14 +729,13 @@ pub async fn sync_with<C: Connector>(
     let mut result = SyncResult::default();
     connector.preflight()?;
     let label = connector.label();
-    let c = db.connect().await.map_err(|e| e.to_string())?;
-    let rows = c
-        .query(
-            "SELECT id,generation,committed_cursor::text FROM identity_sources WHERE source_key=$1",
-            &[(&source_key, Type::TEXT)],
-        )
-        .await
-        .map_err(|e| format!("load {label} identity source: {e}"))?;
+    let rows = query_rw(
+        db,
+        "SELECT id,generation,committed_cursor::text FROM identity_sources WHERE source_key=$1",
+        &[(&source_key, Type::TEXT)],
+    )
+    .await
+    .map_err(|e| format!("load {label} identity source: {e}"))?;
     let Some(row) = rows.first() else {
         return Err(format!(
             "load {label} identity source: no rows in result set"
@@ -750,7 +746,7 @@ pub async fn sync_with<C: Connector>(
         generation: row.get(1),
         cursor: row.get::<_, Option<String>>(2).unwrap_or_default(),
     };
-    let acquired = lease_acquire(&c, &source, instance)
+    let acquired = lease_acquire(db, &source, instance)
         .await
         .map_err(|e| format!("acquire {label} identity source lease: {e}"))?;
     if !acquired {
@@ -758,11 +754,11 @@ pub async fn sync_with<C: Connector>(
         result.duration = go_duration(started.elapsed());
         return Ok(result);
     }
-    let outcome = run(connector, &c, &source, instance, started, &mut result).await;
+    let outcome = run(connector, db, &source, instance, started, &mut result).await;
     if let Err(ref failure) = outcome {
         if let Some(code) = failure.code {
             if let Err(rec_err) =
-                record_source_failure(&c, source.id, source.generation, code).await
+                record_source_failure(db, source.id, source.generation, code).await
             {
                 log_warn(&format!(
                     "{label} sync: record identity source failure: {rec_err}"
@@ -770,7 +766,7 @@ pub async fn sync_with<C: Connector>(
             }
         }
     }
-    if let Err(e) = lease_release(&c, &source, instance).await {
+    if let Err(e) = lease_release(db, &source, instance).await {
         log_warn(&format!("{label} sync: release identity source lease: {e}"));
     }
     outcome.map(|_| result).map_err(|e| e.message)
@@ -778,7 +774,7 @@ pub async fn sync_with<C: Connector>(
 
 async fn run<C: Connector>(
     connector: &C,
-    c: &WorkerConnection,
+    db: &WorkerPool,
     source: &Source,
     instance: &str,
     started: Instant,
@@ -786,26 +782,25 @@ async fn run<C: Connector>(
 ) -> Result<(), FetchError> {
     let label = connector.label();
     // Drain the one durable open batch before contacting the directory.
-    let resumed = c
-        .query(
-            "SELECT identity_source_batch_resume($1,$2,$3::text::uuid)::text",
-            &[
-                (&source.id, Type::INT8),
-                (&source.generation, Type::INT8),
-                (&instance, Type::TEXT),
-            ],
-        )
-        .await
-        .map_err(|e| {
-            result.errors = 1;
-            FetchError::other(format!(
-                "resume {label} identity source batch: load unfinished identity source batch: {e}"
-            ))
-        })?;
-    let raw: String = resumed.first().map(|r| r.get(0)).unwrap_or_default();
-    let found: Value = serde_json::from_str(&raw).map_err(|e| {
-        FetchError::other(format!("decode unfinished identity source batch: {e}"))
+    let resumed = query_rw(
+        db,
+        "SELECT identity_source_batch_resume($1,$2,$3::text::uuid)::text",
+        &[
+            (&source.id, Type::INT8),
+            (&source.generation, Type::INT8),
+            (&instance, Type::TEXT),
+        ],
+    )
+    .await
+    .map_err(|e| {
+        result.errors = 1;
+        FetchError::other(format!(
+            "resume {label} identity source batch: load unfinished identity source batch: {e}"
+        ))
     })?;
+    let raw: String = resumed.first().map(|r| r.get(0)).unwrap_or_default();
+    let found: Value = serde_json::from_str(&raw)
+        .map_err(|e| FetchError::other(format!("decode unfinished identity source batch: {e}")))?;
     if found["found"].as_bool() == Some(true) {
         let batch = found["batchId"].as_str().unwrap_or("").to_owned();
         if batch.is_empty()
@@ -827,7 +822,7 @@ async fn run<C: Connector>(
             .unwrap_or_default();
         let count = found["entryCount"].as_u64().unwrap_or(0) as usize;
         let (finish, error) =
-            drain(c, source, &batch, &keys, count, Instant::now(), instance).await;
+            drain(db, source, &batch, &keys, count, Instant::now(), instance).await;
         if let Some(e) = error {
             result.errors = 1;
             let message = format!("resume {label} identity source batch: {e}");
@@ -851,7 +846,7 @@ async fn run<C: Connector>(
     result.checked = objects.len() as i64;
     let (staged, quarantines) = entries(&objects, result, label, connector.forbid_duplicates())
         .map_err(FetchError::other)?;
-    record_quarantines(c, source, instance, &quarantines, label)
+    record_quarantines(db, source, instance, &quarantines, label)
         .await
         .inspect_err(|_| result.errors = 1)
         .map_err(FetchError::other)?;
@@ -872,7 +867,7 @@ async fn run<C: Connector>(
                 &before_json
             };
             let page = &staged[start.min(staged.len())..end];
-            let finish = apply_page(c, source, cursor, page, instance)
+            let finish = apply_page(db, source, cursor, page, instance)
                 .await
                 .inspect_err(|_| result.errors = 1)?;
             if pass == passes - 1 {
@@ -896,7 +891,7 @@ async fn run<C: Connector>(
 }
 
 async fn record_quarantines(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     s: &Source,
     instance: &str,
     records: &[Quarantine],
@@ -916,18 +911,18 @@ async fn record_quarantines(
         .map(|r| json!({"objectKey": r.object_key, "subjectDigest": r.digest, "reasonCode": r.reason}))
         .collect();
     let text = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
-    let rows = c
-        .query(
-            "SELECT identity_source_quarantine_record($1,$2,$3::text::uuid,$4::text::jsonb)",
-            &[
-                (&s.id, Type::INT8),
-                (&s.generation, Type::INT8),
-                (&instance, Type::TEXT),
-                (&text, Type::TEXT),
-            ],
-        )
-        .await
-        .map_err(|e| format!("record {label} quarantine accounting: {e}"))?;
+    let rows = query_rw(
+        db,
+        "SELECT identity_source_quarantine_record($1,$2,$3::text::uuid,$4::text::jsonb)",
+        &[
+            (&s.id, Type::INT8),
+            (&s.generation, Type::INT8),
+            (&instance, Type::TEXT),
+            (&text, Type::TEXT),
+        ],
+    )
+    .await
+    .map_err(|e| format!("record {label} quarantine accounting: {e}"))?;
     let recorded: i32 = rows.first().map(|r| r.get(0)).unwrap_or(0);
     if recorded as usize != records.len() {
         return Err(format!(

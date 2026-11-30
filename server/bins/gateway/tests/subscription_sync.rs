@@ -14,7 +14,7 @@ use common::BoxError;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::subscription_sync::SubscriptionSync;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -211,9 +211,11 @@ async fn serve(listener: TcpListener, log: Log) {
                 }
             }
             seen.sort();
-            log.lock()
-                .unwrap()
-                .push(format!("{} :: {}", request.split(' ').next().unwrap_or(""), path) + " :: " + &seen.join(" | "));
+            log.lock().unwrap().push(
+                format!("{} :: {}", request.split(' ').next().unwrap_or(""), path)
+                    + " :: "
+                    + &seen.join(" | "),
+            );
             let r = route(path.split('?').next().unwrap_or("/"));
             let mut out = format!(
                 "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -297,7 +299,9 @@ async fn seed_sub(
 async fn clean(owner: &tokio_postgres::Client) -> Result<(), BoxError> {
     // The due-poll sees every subscription: leave only this test's rows.
     owner
-        .batch_execute("DELETE FROM calendars WHERE id IN (SELECT calendar_id FROM calendar_subscriptions)")
+        .batch_execute(
+            "DELETE FROM calendars WHERE id IN (SELECT calendar_id FROM calendar_subscriptions)",
+        )
         .await?;
     Ok(())
 }
@@ -327,24 +331,85 @@ async fn seed_tick(owner: &tokio_postgres::Client) -> Result<World, BoxError> {
         ("/redir-scheme", false, &[]),
         ("/big", false, &[]),
         ("/exact", false, &[]),
-        ("/update", true, &[("u-keep", "Old title"), ("u-gone", "Going away")]),
+        (
+            "/update",
+            true,
+            &[("u-keep", "Old title"), ("u-gone", "Going away")],
+        ),
         ("/nm", true, &[("nm-1", "Kept")]),
         ("/nul", false, &[("nul-old", "Survives")]),
         ("/bad-etag", false, &[("be-old", "Survives")]),
         ("/no-validators", true, &[]),
     ];
     for (n, (path, validators, events)) in scenarios.iter().enumerate() {
-        let fetched = if n == 0 { NULL.to_owned() } else { format!("now() - interval '{} days'", 100 + n) };
-        subs.push(seed_sub(owner, &account, &format!("c{path}"), &u(path), &fetched, 15, *validators, events).await?);
+        let fetched = if n == 0 {
+            NULL.to_owned()
+        } else {
+            format!("now() - interval '{} days'", 100 + n)
+        };
+        subs.push(
+            seed_sub(
+                owner,
+                &account,
+                &format!("c{path}"),
+                &u(path),
+                &fetched,
+                15,
+                *validators,
+                events,
+            )
+            .await?,
+        );
     }
     // Due by age only (twenty minutes against a fifteen-minute interval); two that are not due.
-    subs.push(seed_sub(owner, &account, "c/due-age", &u("/no-validators?due"), "now() - interval '20 minutes'", 15, false, &[]).await?);
-    subs.push(seed_sub(owner, &account, "c/not-due-recent", &u("/ok"), "now() - interval '1 minute'", 15, false, &[]).await?);
-    subs.push(seed_sub(owner, &account, "c/not-due-long", &u("/ok"), "now() - interval '2 hours'", 1440, false, &[]).await?);
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/due-age",
+            &u("/no-validators?due"),
+            "now() - interval '20 minutes'",
+            15,
+            false,
+            &[],
+        )
+        .await?,
+    );
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/not-due-recent",
+            &u("/ok"),
+            "now() - interval '1 minute'",
+            15,
+            false,
+            &[],
+        )
+        .await?,
+    );
+    subs.push(
+        seed_sub(
+            owner,
+            &account,
+            "c/not-due-long",
+            &u("/ok"),
+            "now() - interval '2 hours'",
+            1440,
+            false,
+            &[],
+        )
+        .await?,
+    );
     Ok(World { account, subs })
 }
 
-async fn observe(owner: &tokio_postgres::Client, world: &World, log: &Log, seeded_at: &str) -> Result<Value, BoxError> {
+async fn observe(
+    owner: &tokio_postgres::Client,
+    world: &World,
+    log: &Log,
+    seeded_at: &str,
+) -> Result<Value, BoxError> {
     let mut subs = Vec::new();
     for s in &world.subs {
         let row = owner
@@ -386,7 +451,9 @@ async fn observe(owner: &tokio_postgres::Client, world: &World, log: &Log, seede
 
 async fn go_run(db: &Db, mode: &str, extra: &[(&str, String)]) -> Result<(), BoxError> {
     use std::io::Write;
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..").canonicalize()?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()?;
     let folder = root.join("test-results/gofree-cal3");
     std::fs::create_dir_all(&folder)?;
     std::fs::write(
@@ -414,7 +481,14 @@ async fn go_run(db: &Db, mode: &str, extra: &[(&str, String)]) -> Result<(), Box
         command.args(["-e", &format!("{k}={v}")]);
     }
     let output = command
-        .args(["-e", "GOMAXPROCS=1", "-e", "GOGC=50", "-e", "GOMEMLIMIT=768MiB"])
+        .args([
+            "-e",
+            "GOMAXPROCS=1",
+            "-e",
+            "GOGC=50",
+            "-e",
+            "GOMEMLIMIT=768MiB",
+        ])
         .args(["-e", "GOCACHE=/src/test-results/gofree-cal3/go-cache"])
         .args([
             "setjoin-ci-linux-tc:local-amd64",
@@ -432,7 +506,12 @@ async fn go_run(db: &Db, mode: &str, extra: &[(&str, String)]) -> Result<(), Box
     if !output.status.success() {
         return Err(format!(
             "frozen Go sync failed: {}",
-            String::from_utf8_lossy(&output.stdout).lines().rev().take(8).collect::<Vec<_>>().join(" | ")
+            String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(" | ")
         )
         .into());
     }
@@ -440,8 +519,9 @@ async fn go_run(db: &Db, mode: &str, extra: &[(&str, String)]) -> Result<(), Box
 }
 
 fn golden_path(case: &str) -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../../tests/conformance/calendar/goldens/worker-subscription-sync-{case}.json"))
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../tests/conformance/calendar/goldens/worker-subscription-sync-{case}.json"
+    ))
 }
 
 fn finish(case: &str, observation: Value, recording: bool) -> Result<(), BoxError> {
@@ -488,7 +568,9 @@ async fn subscription_sync_seed_plus_one_tick() -> Result<(), BoxError> {
         if recording {
             go_run(&db, "tick", &[]).await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?)
+                .tick()
+                .await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
         finish("tick", observation, recording)
@@ -524,7 +606,19 @@ async fn subscription_sync_guarded_client_refuses_loopback() -> Result<(), BoxEr
     .into_iter()
     .enumerate()
     {
-        subs.push(seed_sub(&owner, &account, &format!("g{n}"), &url, NULL, 15, false, &[]).await?);
+        subs.push(
+            seed_sub(
+                &owner,
+                &account,
+                &format!("g{n}"),
+                &url,
+                NULL,
+                15,
+                false,
+                &[],
+            )
+            .await?,
+        );
     }
     let world = World { account, subs };
     let (log, server) = fixture_server().await?;
@@ -534,10 +628,15 @@ async fn subscription_sync_guarded_client_refuses_loopback() -> Result<(), BoxEr
         if recording {
             go_run(&db, "guarded", &[]).await?;
         } else {
-            SubscriptionSync::new(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::new(WorkerPool::from_dsn(&db.dsn, 2)?)
+                .tick()
+                .await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
-        if observation["requests"].as_array().is_some_and(|r| !r.is_empty()) {
+        if observation["requests"]
+            .as_array()
+            .is_some_and(|r| !r.is_empty())
+        {
             return Err("the guarded client reached the loopback fixture".into());
         }
         finish("guarded", observation, recording)
@@ -562,10 +661,33 @@ async fn subscription_sync_kick_fetches_one_subscription_now() -> Result<(), Box
     // The route stamps last_fetch_at on insert; the kicked row carries stale
     // validators that RefreshSubscriptionNow must ignore, and a second due row must
     // be left alone (it is not part of the kick).
-    let kicked = seed_sub(&owner, &account, "kick", &format!("http://localhost:{p}/ok"), "now()", 15, true, &[("stale", "Stale")]).await?;
-    let other = seed_sub(&owner, &account, "other", &format!("http://localhost:{p}/ok2"), NULL, 15, false, &[]).await?;
+    let kicked = seed_sub(
+        &owner,
+        &account,
+        "kick",
+        &format!("http://localhost:{p}/ok"),
+        "now()",
+        15,
+        true,
+        &[("stale", "Stale")],
+    )
+    .await?;
+    let other = seed_sub(
+        &owner,
+        &account,
+        "other",
+        &format!("http://localhost:{p}/ok2"),
+        NULL,
+        15,
+        false,
+        &[],
+    )
+    .await?;
     let (kick_sub, kick_cal, kick_url) = (kicked.sub, kicked.cal, kicked.url.clone());
-    let world = World { account, subs: vec![kicked, other] };
+    let world = World {
+        account,
+        subs: vec![kicked, other],
+    };
     let (log, server) = fixture_server().await?;
     let seeded_at = start(&owner).await?;
     let recording = std::env::var_os("GOFREE_RECORD_SYNC").is_some();
@@ -582,7 +704,7 @@ async fn subscription_sync_kick_fetches_one_subscription_now() -> Result<(), Box
             )
             .await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?)
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?)
                 .refresh_now(kick_sub, kick_cal, kick_url.clone())
                 .await;
         }
@@ -610,7 +732,17 @@ async fn subscription_sync_batch_cap() -> Result<(), BoxError> {
     // Twenty-four due feeds, one age each: one tick claims the twenty oldest.
     for n in 1..=24 {
         subs.push(
-            seed_sub(&owner, &account, &format!("cap{n}"), &format!("http://localhost:{p}/no-validators?cap{n}"), &format!("now() - interval '{n} days'"), 15, false, &[]).await?,
+            seed_sub(
+                &owner,
+                &account,
+                &format!("cap{n}"),
+                &format!("http://localhost:{p}/no-validators?cap{n}"),
+                &format!("now() - interval '{n} days'"),
+                15,
+                false,
+                &[],
+            )
+            .await?,
         );
     }
     let world = World { account, subs };
@@ -621,7 +753,9 @@ async fn subscription_sync_batch_cap() -> Result<(), BoxError> {
         if recording {
             go_run(&db, "tick", &[]).await?;
         } else {
-            SubscriptionSync::unguarded_for_tests(WorkerDatabase::new(&db.dsn)?).tick().await;
+            SubscriptionSync::unguarded_for_tests(WorkerPool::from_dsn(&db.dsn, 2)?)
+                .tick()
+                .await;
         }
         let observation = observe(&owner, &world, &log, &seeded_at).await?;
         finish("cap", observation, recording)

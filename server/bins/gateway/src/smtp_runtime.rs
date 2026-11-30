@@ -316,8 +316,8 @@ pub fn start_with_trust_cache(
         .filter(|v| !v.is_empty())
         .ok_or("DB_DSN is required for SMTP")?;
     let worker_dsn = get("DB_WORKER_DSN");
-    let db = setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, worker_dsn.as_deref())
-        .map_err(|e| e.to_string())?
+    let db = setjoin_pg::WorkerPool::from_dsns(&dsn, worker_dsn.as_deref(), 8)
+        .map_err(|e| e.0)?
         .with_audit_keys(
             get("DB_ENCRYPTION_KEY").unwrap_or_default(),
             get("AUDIT_HMAC_KEY").unwrap_or_default(),
@@ -341,7 +341,8 @@ pub fn start_with_trust_cache(
         Server::new()
             .with_database(db.clone())
             .with_spam_store(Arc::new(
-                setjoin_spam::Store::new(db.clone()).with_stats(setjoin_spam::process_stats()),
+                setjoin_spam::Store::new(Arc::new(setjoin_smtp::SpamModelPool(db.clone())))
+                    .with_stats(setjoin_spam::process_stats()),
             ))
             .with_mail_auth(MailAuth::new(Features::default(), dns.clone()))
             .with_flags(flags.clone())
@@ -557,7 +558,7 @@ mod tests {
     }
     fn hooks() -> Option<crate::webhook::Dispatcher> {
         Some(crate::webhook::Dispatcher::new(
-            setjoin_pg::workers::WorkerDatabase::new("postgres://nobody@127.0.0.1:9/none").unwrap(),
+            setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 2).unwrap(),
             None,
         ))
     }

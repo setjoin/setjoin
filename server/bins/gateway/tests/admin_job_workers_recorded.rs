@@ -17,7 +17,6 @@ use setjoin_conformance::harness::{Db, Listener};
 use setjoin_gateway::admin_job_workers::{
     BulkRoleJobs, EapJobs, IdentityOperations, IdentityTransitions, Rooms,
 };
-use setjoin_pg::workers::WorkerDatabase;
 use std::sync::{Arc, Mutex};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -1045,7 +1044,9 @@ async fn native_tick(
     case: &Case,
     sfu: Option<std::net::SocketAddr>,
 ) -> Result<(), BoxError> {
-    let worker = WorkerDatabase::new(&db.dsn)?.with_audit_keys(String::new(), HMAC.into());
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+        .map_err(|e| e.0)?
+        .with_audit_keys(String::new(), HMAC.into());
     match case.worker {
         "bulk-role-jobs" => {
             let w = BulkRoleJobs { db: worker };
@@ -1235,9 +1236,9 @@ async fn bulk_role_jobs_57014_cancellation_leaves_job_queued() -> Result<(), Box
     };
     let result = async {
         seed(&owner, &case, &ids).await?;
-        let worker = WorkerDatabase::new(&db.dsn)?.with_audit_keys(String::new(), HMAC.into());
-        let c = worker.connect_session().await?;
-        c.query("SET statement_timeout = '200ms'", &[]).await?;
+        let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
+            .map_err(|e| e.0)?
+            .with_audit_keys(String::new(), HMAC.into());
         let locker = owner.transaction().await?;
         locker
             .batch_execute("LOCK TABLE admin_role_groups IN ACCESS EXCLUSIVE MODE")
@@ -1245,7 +1246,7 @@ async fn bulk_role_jobs_57014_cancellation_leaves_job_queued() -> Result<(), Box
 
         let w = BulkRoleJobs { db: worker };
         let err = w
-            .process_once(&c)
+            .process_once_bounded(std::time::Duration::from_millis(200))
             .await
             .expect_err("statement_timeout must return Err");
         assert!(err.contains("57014"), "expected SQLSTATE 57014, got: {err}");
@@ -1265,8 +1266,7 @@ async fn bulk_role_jobs_57014_cancellation_leaves_job_queued() -> Result<(), Box
         );
 
         // Retry after the lock clears must run to completion.
-        c.query("SET statement_timeout = DEFAULT", &[]).await?;
-        assert!(w.process_once(&c).await?, "queued job should retry and run");
+        assert!(w.process_once().await?, "queued job should retry and run");
         let retried_status: String = owner
             .query_one("SELECT status FROM bulk_role_jobs WHERE id=880090", &[])
             .await?

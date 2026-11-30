@@ -18,7 +18,7 @@ use setjoin_gateway::{
     drive_workers::{DriveMaintenance, DrivePreview, PreviewBounds},
     recovery_worker::S3Store,
 };
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::Client;
@@ -574,7 +574,7 @@ async fn run_case(
             "test-access",
             "test-secret",
         )?);
-        let worker_db = WorkerDatabase::new(&db.dsn)?;
+        let worker_pool = WorkerPool::from_dsn(&db.dsn, 2)?;
         if preview {
             let command = case
                 .env
@@ -582,7 +582,7 @@ async fn run_case(
                 .find(|(k, _)| k == "DRIVE_PREVIEW_CMD")
                 .map(|(_, v)| v.clone())
                 .unwrap_or_default();
-            let mut worker = DrivePreview::new(worker_db, store, command);
+            let mut worker = DrivePreview::new(worker_pool, store, command);
             if let Some((source, output)) = case.bounds {
                 worker = worker.with_bounds(PreviewBounds { source, output });
             }
@@ -597,7 +597,7 @@ async fn run_case(
                 worker.tick().await;
             }
         } else {
-            let worker = DriveMaintenance::new(worker_db, store, !case.no_retention);
+            let worker = DriveMaintenance::new(worker_pool, store, !case.no_retention);
             for _ in 0..case.ticks.max(1) {
                 worker.tick().await;
             }

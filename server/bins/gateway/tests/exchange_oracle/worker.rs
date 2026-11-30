@@ -298,9 +298,9 @@ pub async fn run(kind: &str) -> Result<(), BoxError> {
    let task=tick::GoTick{package:"internal/admin",overlay:"exchange_deletion_tick_test.go.txt",test:"TestGoFreeExchangeDeletionTick",file:"gofree_exchange_deletion_tick_test.go",env:vec![("GOFREE_DRAIN_DSN".into(),db.dsn.clone()),("GOFREE_DRAIN_S3".into(),s3.addr.to_string()),("DB_ENCRYPTION_KEY".into(),"22".repeat(32))],docker:vec![]};
    tokio::task::spawn_blocking(move||task.run()).await??;
   }else{
-   let db=setjoin_pg::workers::WorkerDatabase::from_dsns("postgres://invalid:invalid@127.0.0.1:1/invalid",Some(&db.dsn))?.with_audit_keys("22".repeat(32),String::new());
+   let pool=setjoin_pg::WorkerPool::from_dsns("postgres://invalid:invalid@127.0.0.1:1/invalid",Some(&db.dsn),2)?.with_audit_keys("22".repeat(32),String::new());
    let store=std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{}",s3.addr),"mailblobs","test-access","test-secret")?);
-   setjoin_gateway::exchange_deletion::DeletionWorker::new(db,store,std::sync::Arc::new(signer()?)).tick().await;
+   setjoin_gateway::exchange_deletion::DeletionWorker::new(pool,store,std::sync::Arc::new(signer()?)).tick().await;
   }
   let after=observe(&c,&fx,&requests,start).await?;
   let notes=notify.drain(&c).await?.iter().map(|s|serde_json::from_str::<Value>(s)).collect::<Result<Vec<_>,_>>()?;

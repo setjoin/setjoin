@@ -45,9 +45,12 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
         .iter()
         .find(|c| c["name"] == "ftrl-batch-reuse")
         .unwrap();
-    let worker = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap();
     let stats = setjoin_spam::process_stats();
-    let store = Arc::new(setjoin_spam::Store::new(worker.clone()).with_stats(stats));
+    let store = Arc::new(
+        setjoin_spam::Store::new(Arc::new(setjoin_smtp::SpamModelPool(worker.clone())))
+            .with_stats(stats),
+    );
     struct Flags;
     impl setjoin_smtp::submission::Flags for Flags {
         fn enabled(&self, key: &str) -> bool {

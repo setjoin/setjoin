@@ -137,26 +137,7 @@ impl WorkerDatabase {
     }
 
     async fn try_session_lock(&self, key: String) -> Result<Option<SingletonLease>, Error> {
-        let (client, connection) = self.config.connect(NoTls).await?;
-        let driver = tokio::spawn(connection);
-        let rows = client
-            .query_typed(
-                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
-                &[(&key, Type::TEXT)],
-            )
-            .await?;
-        if !rows[0].get::<_, bool>(0) {
-            drop(client);
-            driver.await??;
-            return Ok(None);
-        }
-        Ok(Some(SingletonLease {
-            inner: Arc::new(SingletonConnection {
-                key,
-                client,
-                driver: tokio::sync::Mutex::new(driver),
-            }),
-        }))
+        try_session_lock_config(&self.config, key).await
     }
 
     /// Cross-tenant security reconciliation, on the worker credential only.
@@ -192,6 +173,41 @@ impl WorkerDatabase {
         (&mut driver.task).await??;
         Ok(rows)
     }
+}
+
+pub(crate) async fn try_session_lock_config(
+    config: &tokio_postgres::Config,
+    key: String,
+) -> Result<Option<SingletonLease>, Error> {
+    let (client, connection) = config.connect(NoTls).await?;
+    let driver = tokio::spawn(connection);
+    let rows = client
+        .query_typed(
+            "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+            &[(&key, Type::TEXT)],
+        )
+        .await?;
+    if !rows[0].get::<_, bool>(0) {
+        drop(client);
+        driver.await??;
+        return Ok(None);
+    }
+    Ok(Some(SingletonLease {
+        inner: Arc::new(SingletonConnection {
+            key,
+            client,
+            driver: tokio::sync::Mutex::new(driver),
+        }),
+    }))
+}
+
+#[cfg(feature = "worker-pool")]
+pub(crate) async fn try_session_lock_dsn(
+    dsn: &str,
+    key: String,
+) -> Result<Option<SingletonLease>, Error> {
+    let config: tokio_postgres::Config = dsn.parse()?;
+    try_session_lock_config(&config, key).await
 }
 
 /// Background-only SQL adapter; never constructed from an HTTP auth context.

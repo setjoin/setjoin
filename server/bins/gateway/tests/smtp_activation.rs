@@ -12,7 +12,7 @@ use tokio::{
 
 fn hooks() -> Option<setjoin_gateway::webhook::Dispatcher> {
     Some(setjoin_gateway::webhook::Dispatcher::new(
-        setjoin_pg::workers::WorkerDatabase::new("postgres://nobody@127.0.0.1:9/none").unwrap(),
+        setjoin_pg::WorkerPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap(),
         None,
     ))
 }
@@ -68,8 +68,10 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     let get = move |name: &str| map.get(name).cloned();
     let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let submission = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (inbound_addr, submission_addr) =
-        (inbound.local_addr().unwrap(), submission.local_addr().unwrap());
+    let (inbound_addr, submission_addr) = (
+        inbound.local_addr().unwrap(),
+        submission.local_addr().unwrap(),
+    );
     let runtime = smtp_runtime::start(
         Some(inbound),
         None,
@@ -101,7 +103,10 @@ async fn activated_sockets_are_served_by_the_runtime_on_the_shared_gate() {
     );
     msa.get_mut().write_all(b"EHLO client\r\n").await.unwrap();
     let ehlo = read_reply(&mut msa).await;
-    assert!(ehlo.contains("250-STARTTLS") && !ehlo.contains("AUTH"), "{ehlo}");
+    assert!(
+        ehlo.contains("250-STARTTLS") && !ehlo.contains("AUTH"),
+        "{ehlo}"
+    );
     msa.get_mut()
         .write_all(b"AUTH PLAIN AGE=\r\n")
         .await
@@ -158,10 +163,20 @@ async fn disabled_admin_toggles_close_the_listeners() {
     let get = move |name: &str| map.get(name).cloned();
     let inbound = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let submission = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (a, b) = (inbound.local_addr().unwrap(), submission.local_addr().unwrap());
-    let runtime = smtp_runtime::start(Some(inbound), None, Some(submission), &get, Some(gate), hooks())
-        .unwrap()
-        .expect("sockets were activated");
+    let (a, b) = (
+        inbound.local_addr().unwrap(),
+        submission.local_addr().unwrap(),
+    );
+    let runtime = smtp_runtime::start(
+        Some(inbound),
+        None,
+        Some(submission),
+        &get,
+        Some(gate),
+        hooks(),
+    )
+    .unwrap()
+    .expect("sockets were activated");
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(runtime.run(rx));
     for addr in [a, b] {
@@ -174,5 +189,8 @@ async fn disabled_admin_toggles_close_the_listeners() {
         assert_eq!(read, 0, "a disabled listener must not greet: {line:?}");
     }
     stop.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
 }

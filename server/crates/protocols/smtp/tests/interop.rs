@@ -62,7 +62,7 @@ async fn test_smtp_container_clients() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         ports.push(l.local_addr().unwrap().port());
         let server = setjoin_smtp::Server::new()
-            .with_database(setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap())
+            .with_database(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 8).unwrap())
             .with_mail_auth(setjoin_smtp::mail_auth::MailAuth::new(
                 setjoin_smtp::mail_auth::Features {
                     spf: true,

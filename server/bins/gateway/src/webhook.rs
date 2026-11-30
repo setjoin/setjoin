@@ -18,27 +18,37 @@
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use setjoin_pg::{
-    workers::{WorkerConnection, WorkerDatabase},
-    Type,
-};
+use setjoin_pg::{Type, WorkerPool};
 use setjoin_platform::webhook_secret::{sign, SecretCodec, NOT_CONFIGURED};
 
 /// `wh.LoadSubscriptionSecret`: worker-pool secret loader with lazy plaintext re-seal.
 async fn load_subscription_secret(
-    conn: &WorkerConnection,
+    pool: &WorkerPool,
     codec: Option<&SecretCodec>,
     subscription: i64,
 ) -> Result<String, String> {
     let codec = codec.ok_or_else(|| NOT_CONFIGURED.to_string())?;
-    let rows = conn
+    let mut tx = pool
+        .begin_repeatable_read_only()
+        .await
+        .map_err(|e| format!("webhook: load signing secret: {}", e.message))?;
+    let rows = match tx
         .query(
             "SELECT secret, prev_secret, secret_enc, secret_key_id, prev_secret_enc, prev_secret_key_id \
              FROM webhook_subscriptions WHERE id = $1",
             &[(&subscription, Type::INT8)],
         )
         .await
-        .map_err(|e| format!("webhook: load signing secret: {e}"))?;
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(format!("webhook: load signing secret: {}", e.message));
+        }
+    };
+    tx.commit()
+        .await
+        .map_err(|e| format!("webhook: load signing secret: {}", e.message))?;
     let Some(row) = rows.first() else {
         return Err(format!("webhook: subscription {subscription} not found"));
     };
@@ -81,26 +91,36 @@ async fn load_subscription_secret(
     }
     if let (true, Ok(sealed)) = (seal_ok, sealed) {
         let prev_key: Option<&str> = sealed_prev.as_ref().map(|_| codec.active_key_id());
-        let _ = conn
-            .execute(
-                "UPDATE webhook_subscriptions \
-                    SET secret_enc = $2, secret_key_id = $3, secret = NULL, \
-                        prev_secret_enc = COALESCE(prev_secret_enc, $5), \
-                        prev_secret_key_id = COALESCE(prev_secret_key_id, $7), \
-                        prev_secret = NULL \
-                  WHERE id = $1 AND secret = $4 AND secret_enc IS NULL \
-                    AND prev_secret IS NOT DISTINCT FROM $6",
-                &[
-                    (&subscription, Type::INT8),
-                    (&sealed, Type::BYTEA),
-                    (&codec.active_key_id(), Type::TEXT),
-                    (&secret, Type::TEXT),
-                    (&sealed_prev, Type::BYTEA),
-                    (&prev_legacy, Type::TEXT),
-                    (&prev_key, Type::TEXT),
-                ],
-            )
-            .await;
+        if let Ok(mut tx) = pool.begin_read_write().await {
+            let res = tx
+                .execute(
+                    "UPDATE webhook_subscriptions \
+                        SET secret_enc = $2, secret_key_id = $3, secret = NULL, \
+                            prev_secret_enc = COALESCE(prev_secret_enc, $5), \
+                            prev_secret_key_id = COALESCE(prev_secret_key_id, $7), \
+                            prev_secret = NULL \
+                      WHERE id = $1 AND secret = $4 AND secret_enc IS NULL \
+                        AND prev_secret IS NOT DISTINCT FROM $6",
+                    &[
+                        (&subscription, Type::INT8),
+                        (&sealed, Type::BYTEA),
+                        (&codec.active_key_id(), Type::TEXT),
+                        (&secret, Type::TEXT),
+                        (&sealed_prev, Type::BYTEA),
+                        (&prev_legacy, Type::TEXT),
+                        (&prev_key, Type::TEXT),
+                    ],
+                )
+                .await;
+            match res {
+                Ok(_) => {
+                    let _ = tx.commit().await;
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                }
+            }
+        }
     }
     Ok(secret)
 }
@@ -108,7 +128,6 @@ use std::{
     collections::HashMap,
     future::Future,
     net::SocketAddr,
-    pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -405,13 +424,21 @@ struct Claim {
     url: String,
 }
 
-type Rows<'c> = Pin<Box<dyn Future<Output = Result<Vec<setjoin_pg::Row>, String>> + Send + 'c>>;
-/// Longest the claim turn is held for one connect plus claim query. On expiry the session is
-/// dropped before COMMIT, so the server rolls the claim back.
+/// Longest the claim turn is held for one pool checkout plus claim query. On expiry the
+/// transaction is dropped before COMMIT, so the server rolls the claim back.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Pool timeouts that keep `CLAIM_TIMEOUT` / `SETTLEMENT_TIMEOUT` (5s) governing bounded claims.
+pub fn pool_timeouts() -> setjoin_pg::Timeouts {
+    setjoin_pg::Timeouts {
+        pool_wait: Duration::from_secs(6),
+        create: Duration::from_secs(6),
+        statement: Duration::from_secs(10),
+    }
+}
+
 struct Inner {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     codec: Option<SecretCodec>,
     client: reqwest::Client,
     breakers: Mutex<HashMap<i64, Breaker>>,
@@ -423,7 +450,6 @@ struct Inner {
     claim_turn: tokio::sync::Mutex<()>,
     executor: Mutex<Option<Executor>>,
     stopping: AtomicBool,
-    idle: Mutex<Vec<WorkerConnection>>,
     /// Refuse literal blocked addresses (the dial-time resolver never sees them).
     guard_literals: bool,
 }
@@ -452,7 +478,7 @@ fn uuid_v4() -> String {
 
 impl Dispatcher {
     /// Production dispatcher: SSRF-safe client, no proxy, no redirects.
-    pub fn new(db: WorkerDatabase, codec: Option<SecretCodec>) -> Self {
+    pub fn new(pool: WorkerPool, codec: Option<SecretCodec>) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -461,11 +487,11 @@ impl Dispatcher {
             .timeout(DELIVERY_TIMEOUT)
             .build()
             .expect("webhook client");
-        Self::with_client(db, codec, client, true)
+        Self::with_client(pool, codec, client, true)
     }
 
     /// Test seam: the client may dial loopback receivers (the oracle's fakes).
-    pub fn unguarded_for_tests(db: WorkerDatabase, codec: Option<SecretCodec>) -> Self {
+    pub fn unguarded_for_tests(pool: WorkerPool, codec: Option<SecretCodec>) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -473,18 +499,18 @@ impl Dispatcher {
             .timeout(DELIVERY_TIMEOUT)
             .build()
             .expect("webhook client");
-        Self::with_client(db, codec, client, false)
+        Self::with_client(pool, codec, client, false)
     }
 
     fn with_client(
-        db: WorkerDatabase,
+        pool: WorkerPool,
         codec: Option<SecretCodec>,
         client: reqwest::Client,
         guard_literals: bool,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                db,
+                pool,
                 codec,
                 client,
                 breakers: Mutex::new(HashMap::new()),
@@ -493,45 +519,47 @@ impl Dispatcher {
                 claim_turn: tokio::sync::Mutex::new(()),
                 executor: Mutex::new(None),
                 stopping: AtomicBool::new(false),
-                idle: Mutex::new(Vec::new()),
                 guard_literals,
             }),
         }
     }
 
-    // ---- database access: a small idle list, a failed session is dropped ------------------
-
-    async fn with_rows(
-        &self,
-        run: impl for<'c> FnOnce(&'c WorkerConnection) -> Rows<'c>,
-    ) -> Result<Vec<setjoin_pg::Row>, String> {
-        let cached = self.inner.idle.lock().expect("idle").pop();
-        let conn = match cached {
-            Some(c) => c,
-            None => self.inner.db.connect().await.map_err(|e| e.to_string())?,
-        };
-        let result = run(&conn).await;
-        if result.is_ok() {
-            let mut idle = self.inner.idle.lock().expect("idle");
-            if idle.len() < WORKERS {
-                idle.push(conn);
+    async fn query_ro(&self, sql: &str, params: Vec<Arg>) -> Result<Vec<setjoin_pg::Row>, String> {
+        let mut tx = self
+            .inner
+            .pool
+            .begin_repeatable_read_only()
+            .await
+            .map_err(|e| e.message)?;
+        let refs: Vec<setjoin_pg::Param<'_>> = params.iter().map(Arg::param).collect();
+        let rows = match tx.query(sql, &refs).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
             }
-        }
-        result
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(rows)
     }
 
-    async fn query(
-        &self,
-        sql: &'static str,
-        params: Vec<Arg>,
-    ) -> Result<Vec<setjoin_pg::Row>, String> {
-        self.with_rows(move |c| {
-            Box::pin(async move {
-                let refs: Vec<setjoin_pg::Param<'_>> = params.iter().map(Arg::param).collect();
-                c.query(sql, &refs).await
-            })
-        })
-        .await
+    async fn query(&self, sql: &str, params: Vec<Arg>) -> Result<Vec<setjoin_pg::Row>, String> {
+        let mut tx = self
+            .inner
+            .pool
+            .begin_read_write()
+            .await
+            .map_err(|e| e.message)?;
+        let refs: Vec<setjoin_pg::Param<'_>> = params.iter().map(Arg::param).collect();
+        let rows = match tx.query(sql, &refs).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        Ok(rows)
     }
 
     // ---- executor ---------------------------------------------------------------------------
@@ -649,14 +677,7 @@ impl Dispatcher {
             _ => sql.push_str(" AND scope='organization'"),
         }
         sql.push_str(" ORDER BY id");
-        let rows = self
-            .with_rows(|c| {
-                Box::pin(async move {
-                    let refs: Vec<setjoin_pg::Param<'_>> = params.iter().map(Arg::param).collect();
-                    c.query(&sql, &refs).await
-                })
-            })
-            .await;
+        let rows = self.query_ro(&sql, params).await;
         let rows = match rows {
             Ok(rows) => rows,
             Err(e) => return warn("query failed", e),
@@ -687,16 +708,7 @@ impl Dispatcher {
 
     async fn secret_of(&self, subscription: i64) -> Result<String, String> {
         let codec = self.inner.codec.clone();
-        let cached = self.inner.idle.lock().expect("idle").pop();
-        let conn = match cached {
-            Some(c) => c,
-            None => self.inner.db.connect().await.map_err(|e| e.to_string())?,
-        };
-        let result = load_subscription_secret(&conn, codec.as_ref(), subscription).await;
-        if result.is_ok() {
-            self.inner.idle.lock().expect("idle").push(conn);
-        }
-        result
+        load_subscription_secret(&self.inner.pool, codec.as_ref(), subscription).await
     }
 
     /// Records one pending delivery per matching organization subscription before
@@ -766,28 +778,35 @@ impl Dispatcher {
         // is committed only after its rows are decoded: on timeout the session is dropped before
         // COMMIT and the server rolls the claim back, so no lease or attempt is spent on rows
         // nothing dispatches (with retry disabled such a lease would expire into `exhausted`).
-        let cached = self.inner.idle.lock().expect("idle").pop();
         let worker = self.inner.worker_id.clone();
         let claimed = tokio::time::timeout(CLAIM_TIMEOUT, async move {
-            let conn = match cached {
-                Some(c) => c,
-                None => self.inner.db.connect().await.map_err(|e| e.to_string())?,
-            };
-            conn.batch("BEGIN").await?;
+            let mut tx = self
+                .inner
+                .pool
+                .begin_read_write()
+                .await
+                .map_err(|e| e.message)?;
             let args = [Arg::Text(worker), Arg::I4(reserved), Arg::OptText(filter)];
             let refs: Vec<setjoin_pg::Param<'_>> = args.iter().map(Arg::param).collect();
-            let rows = conn
+            let rows = match tx
                 .query(
                     "SELECT webhook_delivery_claim($1::text::uuid,$2::int,$3::text)::text",
                     &refs,
                 )
-                .await?;
-            Ok::<_, String>((conn, rows))
+                .await
+            {
+                Ok(rows) => rows,
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    return Err(e.message);
+                }
+            };
+            Ok::<_, String>((tx, rows))
         })
         .await
         .unwrap_or_else(|_| Err("claim timed out".to_owned()));
-        // Every early return below drops `conn` with the transaction open: the claim rolls back.
-        let (conn, rows) = match claimed {
+        // Every early return below drops `claim_tx` uncommitted: the server rolls the claim back.
+        let (claim_tx, rows) = match claimed {
             Ok(claimed) => claimed,
             Err(e) => {
                 warn("delivery claim failed", e);
@@ -797,14 +816,19 @@ impl Dispatcher {
         let raw: String = match rows.first().map(|row| row.try_get::<_, String>(0)) {
             Some(Ok(text)) => text,
             Some(Err(e)) => {
+                let _ = claim_tx.rollback().await;
                 warn("delivery claim failed", e);
                 return 0;
             }
-            None => return 0,
+            None => {
+                let _ = claim_tx.rollback().await;
+                return 0;
+            }
         };
         let claims: Vec<Claim> = match serde_json::from_str(&raw) {
             Ok(c) => c,
             Err(e) => {
+                let _ = claim_tx.rollback().await;
                 warn("delivery claim decode failed", e);
                 return 0;
             }
@@ -813,29 +837,24 @@ impl Dispatcher {
         drop(_turn);
         // COMMIT runs after the turn is released and is bounded too, so a stalled database
         // cannot hold `retry_pending` either. It precedes every dispatch and settlement (those
-        // use other sessions and would wait on this transaction's row locks). Only a COMMIT that
-        // succeeded returns the session to the idle list. When its outcome is unknown (timeout
-        // or error) the claim is dispatched anyway: if it committed nothing is lost; if it rolled
-        // back, settlement reports `completed=false` and the row is claimed and sent again
-        // (at-least-once; the stable event id makes the replay a no-op at the subscriber).
-        // Settlement is fenced by worker id, not attempt, so if the rolled-back row is claimed
-        // again by this worker before the first dispatch settles, the first settlement may
-        // record the row's outcome (as with a lease-expiry reclaim); with retry disabled a failed
-        // first send can then leave a delivered row `exhausted`.
-        let committed = tokio::time::timeout(CLAIM_TIMEOUT, conn.batch("COMMIT")).await;
+        // use other sessions and would wait on this transaction's row locks). When its outcome is
+        // unknown (timeout or error) the claim is dispatched anyway: if it committed nothing is
+        // lost; if it rolled back, settlement reports `completed=false` and the row is claimed and
+        // sent again (at-least-once; the stable event id makes the replay a no-op at the
+        // subscriber). Settlement is fenced by worker id, not attempt, so if the rolled-back row
+        // is claimed again by this worker before the first dispatch settles, the first settlement
+        // may record the row's outcome (as with a lease-expiry reclaim); with retry disabled a
+        // failed first send can then leave a delivered row `exhausted`.
+        let committed = tokio::time::timeout(CLAIM_TIMEOUT, claim_tx.commit()).await;
         match committed {
-            Ok(Ok(())) => {
-                let mut idle = self.inner.idle.lock().expect("idle");
-                if idle.len() < WORKERS {
-                    idle.push(conn);
-                }
-            }
+            Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                drop(conn);
-                warn("delivery claim commit outcome unknown, dispatching", e);
+                warn(
+                    "delivery claim commit outcome unknown, dispatching",
+                    &e.message,
+                );
             }
             Err(_) => {
-                drop(conn);
                 warn(
                     "delivery claim commit outcome unknown, dispatching",
                     "timeout",
@@ -1354,8 +1373,17 @@ mod tests {
                 open.push(conn);
             }
         });
-        let db = WorkerDatabase::new(&format!("postgres://u:p@127.0.0.1:{port}/d")).unwrap();
-        let dispatcher = Dispatcher::unguarded_for_tests(db, None);
+        let pool = WorkerPool::from_dsn_with(
+            &format!("postgres://u:p@127.0.0.1:{port}/d"),
+            2,
+            setjoin_pg::Timeouts {
+                pool_wait: Duration::from_secs(10),
+                create: Duration::from_secs(10),
+                statement: Duration::from_secs(10),
+            },
+        )
+        .unwrap();
+        let dispatcher = Dispatcher::unguarded_for_tests(pool, None);
         let started = tokio::time::Instant::now();
         let (first, second) = tokio::join!(
             dispatcher.claim_durable(None),

@@ -91,7 +91,8 @@ fn signature_ok(header: &str, body: &str) -> bool {
 }
 
 #[tokio::test]
-async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> Result<(), BoxError> {
+async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> Result<(), BoxError>
+{
     let Some(db) = Db::for_case("admin6-delivery") else {
         return Ok(());
     };
@@ -123,7 +124,11 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
         .map(|r| r.get(0));
     let seen: Seen = Arc::default();
     let hook = receiver(seen.clone()).await;
-    let subscribe = |path: &'static str, event: &'static str, scope: &'static str, user: Option<i64>, active: bool| {
+    let subscribe = |path: &'static str,
+                     event: &'static str,
+                     scope: &'static str,
+                     user: Option<i64>,
+                     active: bool| {
         let owner = &owner;
         let url = format!("http://{hook}{path}");
         async move {
@@ -153,7 +158,12 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             .with_audit_keys("22".repeat(32), String::new()))
         };
         let dispatcher = setjoin_gateway::webhook::Dispatcher::unguarded_for_tests(
-            setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+            setjoin_pg::WorkerPool::from_dsn_with(
+                &db.dsn,
+                1,
+                setjoin_gateway::webhook::pool_timeouts(),
+            )
+            .map_err(|e| e.0)?,
             Some(setjoin_platform::webhook_secret::SecretCodec::new(
                 b"gofree-delivery-master",
                 setjoin_config_secret::CryptoProfile::Standard,
@@ -313,10 +323,16 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
     }
     .await;
     owner
-        .execute("DELETE FROM webhook_subscriptions WHERE url LIKE $1", &[&format!("http://{hook}/%")])
+        .execute(
+            "DELETE FROM webhook_subscriptions WHERE url LIKE $1",
+            &[&format!("http://{hook}/%")],
+        )
         .await?;
     owner
-        .execute("DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2)", &[&a.user, &peer.user])
+        .execute(
+            "DELETE FROM webhook_publications WHERE subject_user_id IN ($1,$2)",
+            &[&a.user, &peer.user],
+        )
         .await?;
     match outbox_before {
         Some(value) => owner.execute("UPDATE feature_toggles SET enabled=$1 WHERE key='feature.webhook_publication_outbox'", &[&value]).await?,
@@ -324,7 +340,10 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
     };
     owner.execute("UPDATE admin_role_assignments SET expires_at=now()-interval '1 hour' WHERE role_group_id=$1", &[&ROLE]).await?;
     owner
-        .execute("DELETE FROM admin_role_assignments WHERE role_group_id=$1", &[&ROLE])
+        .execute(
+            "DELETE FROM admin_role_assignments WHERE role_group_id=$1",
+            &[&ROLE],
+        )
         .await?;
     owner
         .execute("DELETE FROM admin_role_groups WHERE id=$1", &[&ROLE])

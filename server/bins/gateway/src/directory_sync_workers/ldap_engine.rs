@@ -5,7 +5,7 @@
 //! worker connection, exactly the statements frozen Go issues. Errors follow
 //! Go: an unreadable protection or authority state fails the entry (counted in
 //! `errors`), never degrades to "no protection".
-use super::log_warn_ldap as log_warn;
+use super::{log_warn_ldap as log_warn, query_rw};
 use serde_json::Value;
 use setjoin_directory_sync::ldap::client::{
     normalize_dn, ClientError, ConnClass, ConnError, LdapClient, LdapUser,
@@ -14,8 +14,7 @@ use setjoin_directory_sync::ldap::{
     build_sync_filter, canonical_address, go_duration, go_json, go_json_string, go_quote,
     parse_rfc3339, rfc3339_now, PreviewRow, SyncResult,
 };
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
-use setjoin_pg::Type;
+use setjoin_pg::{Type, WorkerPool};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
@@ -38,7 +37,7 @@ const ATTR_ORDER: [&str; 7] = [
 #[derive(Clone)]
 pub struct Worker {
     pub client: LdapClient,
-    pub db: WorkerDatabase,
+    pub db: WorkerPool,
     pub interval_min: i64,
     pub filter: String,
     /// `Some("legacy:ldap")` when the normalized, generation-fenced path is on.
@@ -74,14 +73,14 @@ fn reserved(email: &str) -> bool {
     .contains(&local)
 }
 
-async fn text_config(c: &WorkerConnection, key: &str) -> Option<String> {
-    let rows = c
-        .query(
-            "SELECT value #>> '{}' FROM system_config WHERE key = $1",
-            &[(&key, Type::TEXT)],
-        )
-        .await
-        .ok()?;
+async fn text_config(db: &WorkerPool, key: &str) -> Option<String> {
+    let rows = query_rw(
+        db,
+        "SELECT value #>> '{}' FROM system_config WHERE key = $1",
+        &[(&key, Type::TEXT)],
+    )
+    .await
+    .ok()?;
     rows.first()?.get::<_, Option<String>>(0)
 }
 
@@ -98,10 +97,6 @@ fn atoi(raw: &str) -> Option<i64> {
 }
 
 impl Worker {
-    pub async fn connect_db(&self) -> Res<WorkerConnection> {
-        self.db.connect().await.map_err(|e| e.to_string())
-    }
-
     /// Go `searchOnly`: bind and search without touching the database.
     async fn search_only(&self, limit: u32) -> Result<Vec<LdapUser>, ConnError> {
         let network = |e: ClientError| ConnError {
@@ -159,32 +154,13 @@ impl Worker {
         let users = self.search_only(0).await?;
         let total = users.len();
         let mut rows = vec![];
-        if let Ok(conn) = self.connect_db().await {
-            for user in users.iter().take(limit) {
-                rows.push(self.preview_row(&conn, user).await);
-            }
-        } else {
-            for user in users.iter().take(limit) {
-                rows.push(PreviewRow {
-                    email: user.email.clone(),
-                    display_name: user.display_name.clone(),
-                    action: if user.email.is_empty() {
-                        "skip"
-                    } else {
-                        "create"
-                    },
-                    reason: if user.email.is_empty() {
-                        "no email attribute".into()
-                    } else {
-                        String::new()
-                    },
-                });
-            }
+        for user in users.iter().take(limit) {
+            rows.push(self.preview_row(user).await);
         }
         Ok((total, rows))
     }
 
-    async fn preview_row(&self, c: &WorkerConnection, u: &LdapUser) -> PreviewRow {
+    async fn preview_row(&self, u: &LdapUser) -> PreviewRow {
         let mut row = PreviewRow {
             email: u.email.clone(),
             display_name: u.display_name.clone(),
@@ -197,14 +173,14 @@ impl Worker {
             return row;
         }
         let canon = canonical_address(&u.email);
-        let existing = c
-            .query(
-                "SELECT id FROM users WHERE email = $1",
-                &[(&canon, Type::TEXT)],
-            )
-            .await
-            .ok()
-            .and_then(|r| r.first().map(|r| r.get::<_, i64>(0)));
+        let existing = query_rw(
+            &self.db,
+            "SELECT id FROM users WHERE email = $1",
+            &[(&canon, Type::TEXT)],
+        )
+        .await
+        .ok()
+        .and_then(|r| r.first().map(|r| r.get::<_, i64>(0)));
         if existing.is_none() {
             row.action = "create";
             return row;
@@ -213,13 +189,13 @@ impl Worker {
             row.action = "disable";
             return row;
         }
-        match c
-            .query(
-                "SELECT fp.field FROM field_policy fp JOIN users u ON u.id = fp.user_id \
-                 WHERE u.email = $1 AND fp.policy = 'local_only'",
-                &[(&canon, Type::TEXT)],
-            )
-            .await
+        match query_rw(
+            &self.db,
+            "SELECT fp.field FROM field_policy fp JOIN users u ON u.id = fp.user_id \
+             WHERE u.email = $1 AND fp.policy = 'local_only'",
+            &[(&canon, Type::TEXT)],
+        )
+        .await
         {
             Err(_) => {
                 row.action = "skip";
@@ -261,16 +237,15 @@ impl Worker {
             log_warn(&format!("LDAP sync: bind failed: {e}"));
             e.to_string()
         })?;
-        let conn = self.connect_db().await?;
-        let cursor = text_config(&conn, "ldap_sync_last_cursor")
+        let cursor = text_config(&self.db, "ldap_sync_last_cursor")
             .await
             .unwrap_or_default();
 
-        let sweep_hours = self.absence_sweep_interval(&conn).await;
+        let sweep_hours = self.absence_sweep_interval().await;
         let mut full = cursor.is_empty();
         let mut sweep_due = full && sweep_hours > 0;
         if !full && sweep_hours > 0 {
-            let last = self.last_absence_sweep(&conn).await;
+            let last = self.last_absence_sweep().await;
             let due = match last {
                 None => true,
                 Some(at) => {
@@ -297,7 +272,7 @@ impl Worker {
             })?;
         let _ = ldap.unbind().await;
         result.checked = users.len() as i64;
-        let auto_depts = text_config(&conn, "ldap_sync_auto_create_depts")
+        let auto_depts = text_config(&self.db, "ldap_sync_auto_create_depts")
             .await
             .as_deref()
             == Some("true");
@@ -305,7 +280,7 @@ impl Worker {
             if user.email.is_empty() {
                 continue;
             }
-            if let Err(e) = self.upsert_user(&conn, user, auto_depts, &mut result).await {
+            if let Err(e) = self.upsert_user(user, auto_depts, &mut result).await {
                 result.errors += 1;
                 log_warn(&format!(
                     "LDAP sync: upsert failed user={} error={e}",
@@ -313,12 +288,12 @@ impl Worker {
                 ));
             }
         }
-        self.resolve_manager_ids(&conn, &users).await;
+        self.resolve_manager_ids(&users).await;
         if sweep_due {
-            if let Err(e) = self.disable_absent_users(&conn, &users, &mut result).await {
+            if let Err(e) = self.disable_absent_users(&users, &mut result).await {
                 result.errors += 1;
                 log_warn(&format!("LDAP sync: absence sweep failed; absent accounts stay enabled and the sweep retries next cycle: {e}"));
-            } else if let Err(e) = self.record_absence_sweep(&conn).await {
+            } else if let Err(e) = self.record_absence_sweep().await {
                 result.errors += 1;
                 log_warn(&format!("LDAP sync: failed to record absence sweep timestamp; the sweep retries next cycle: {e}"));
             }
@@ -331,7 +306,8 @@ impl Worker {
             .to_owned();
         if !max_stamp.is_empty() && result.errors == 0 {
             let quoted = go_quote(&max_stamp);
-            conn.query(
+            query_rw(
+                &self.db,
                 "INSERT INTO system_config (key, value, description) VALUES ('ldap_sync_last_cursor', $1::text::jsonb, 'LDAP modifyTimestamp cursor') \
                  ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
                 &[(&quoted, Type::TEXT)],
@@ -360,23 +336,23 @@ impl Worker {
             result.disabled as i32,
             result.skipped as i32,
         );
-        if let Err(e) = conn
-            .query(
-                "INSERT INTO identity_sync_log (source, users_checked, users_created, users_updated, users_disabled, \
-                 fields_skipped, duration_ms, error, details) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9::text::jsonb)",
-                &[
-                    (&"ldap", Type::TEXT),
-                    (&checked, Type::INT4),
-                    (&created, Type::INT4),
-                    (&updated, Type::INT4),
-                    (&disabled, Type::INT4),
-                    (&skipped, Type::INT4),
-                    (&ms, Type::INT4),
-                    (&summary, Type::TEXT),
-                    (&details, Type::TEXT),
-                ],
-            )
-            .await
+        if let Err(e) = query_rw(
+            &self.db,
+            "INSERT INTO identity_sync_log (source, users_checked, users_created, users_updated, users_disabled, \
+             fields_skipped, duration_ms, error, details) VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''), $9::text::jsonb)",
+            &[
+                (&"ldap", Type::TEXT),
+                (&checked, Type::INT4),
+                (&created, Type::INT4),
+                (&updated, Type::INT4),
+                (&disabled, Type::INT4),
+                (&skipped, Type::INT4),
+                (&ms, Type::INT4),
+                (&summary, Type::TEXT),
+                (&details, Type::TEXT),
+            ],
+        )
+        .await
         {
             log_warn(&format!("LDAP sync: failed to insert sync log: {e}"));
         }
@@ -384,8 +360,8 @@ impl Worker {
         Ok(result)
     }
 
-    async fn absence_sweep_interval(&self, c: &WorkerConnection) -> i64 {
-        let raw = text_config(c, "ldap_sync_absence_sweep_hours")
+    async fn absence_sweep_interval(&self) -> i64 {
+        let raw = text_config(&self.db, "ldap_sync_absence_sweep_hours")
             .await
             .unwrap_or_default();
         match atoi(&raw) {
@@ -394,17 +370,18 @@ impl Worker {
         }
     }
 
-    async fn last_absence_sweep(&self, c: &WorkerConnection) -> Option<std::time::SystemTime> {
-        let raw = text_config(c, "ldap_sync_last_absence_sweep")
+    async fn last_absence_sweep(&self) -> Option<std::time::SystemTime> {
+        let raw = text_config(&self.db, "ldap_sync_last_absence_sweep")
             .await
             .unwrap_or_default();
         let at = chrono_free_rfc3339(raw.trim())?;
         Some(at)
     }
 
-    async fn record_absence_sweep(&self, c: &WorkerConnection) -> Res<()> {
+    async fn record_absence_sweep(&self) -> Res<()> {
         let now = go_quote(&rfc3339_now());
-        c.query(
+        query_rw(
+            &self.db,
             "INSERT INTO system_config (key, value, description) VALUES ('ldap_sync_last_absence_sweep', $1::text::jsonb, \
              'LDAP absent-entry deprovisioning sweep timestamp (RFC3339)') \
              ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
@@ -417,7 +394,6 @@ impl Worker {
 
     async fn upsert_user(
         &self,
-        c: &WorkerConnection,
         u: &LdapUser,
         auto_depts: bool,
         result: &mut SyncResult,
@@ -428,23 +404,23 @@ impl Worker {
         let canon = canonical_address(&u.email);
         let mut dept: Option<i64> = None;
         if auto_depts && !u.department.is_empty() {
-            if let Ok(rows) = c
-                .query(
-                    "INSERT INTO departments (name,path,ldap_ou) VALUES ($1,$1,$1) ON CONFLICT (path) DO UPDATE SET \
-                     name = EXCLUDED.name, ldap_ou = EXCLUDED.ldap_ou RETURNING id",
-                    &[(&u.department, Type::TEXT)],
-                )
-                .await
+            if let Ok(rows) = query_rw(
+                &self.db,
+                "INSERT INTO departments (name,path,ldap_ou) VALUES ($1,$1,$1) ON CONFLICT (path) DO UPDATE SET \
+                 name = EXCLUDED.name, ldap_ou = EXCLUDED.ldap_ou RETURNING id",
+                &[(&u.department, Type::TEXT)],
+            )
+            .await
             {
                 dept = rows.first().map(|r| r.get::<_, i64>(0));
             }
         }
-        let rows = c
-            .query(
-                "SELECT id, sync_source FROM users WHERE lower(email) = $1",
-                &[(&canon, Type::TEXT)],
-            )
-            .await;
+        let rows = query_rw(
+            &self.db,
+            "SELECT id, sync_source FROM users WHERE lower(email) = $1",
+            &[(&canon, Type::TEXT)],
+        )
+        .await;
         // Go treats any scan error (including no row) as "create".
         let found = rows.ok().and_then(|r| {
             r.first()
@@ -463,7 +439,8 @@ impl Worker {
             }
             let enabled = !u.disabled;
             let upn = canonical_address(&u.upn);
-            c.query(
+            query_rw(
+                &self.db,
                 "SELECT provision_account(p_email => $1, p_display_name => $2, p_enabled => $3, p_sync_source => 'ldap', \
                  p_first_name => $4, p_last_name => $5, p_job_title => $6, p_phone => $7, p_department_id => $8, \
                  p_ad_upn => $9, p_krb5_principal => $10)::text",
@@ -489,7 +466,8 @@ impl Worker {
             log_warn(&format!(
                 "LDAP sync: directory entry does not anchor the matched account; skipping email={canon} account_sync_source={sync_source}"
             ));
-            c.query(
+            query_rw(
+                &self.db,
                 "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, 'email', $2, $3, 'ldap')",
                 &[(&existing, Type::INT8), (&canon, Type::TEXT), (&canon, Type::TEXT)],
             )
@@ -498,18 +476,18 @@ impl Worker {
             return Ok(());
         }
         if u.disabled {
-            self.disable_sync_user(c, existing, "directory disabled entry", 0)
+            self.disable_sync_user(existing, "directory disabled entry", 0)
                 .await?;
             result.disabled += 1;
             return Ok(());
         }
-        let overrides = c
-            .query(
-                "SELECT local_overrides::TEXT FROM users WHERE id = $1",
-                &[(&existing, Type::INT8)],
-            )
-            .await
-            .map_err(|e| format!("load local_overrides for user {existing}: {e}"))?;
+        let overrides = query_rw(
+            &self.db,
+            "SELECT local_overrides::TEXT FROM users WHERE id = $1",
+            &[(&existing, Type::INT8)],
+        )
+        .await
+        .map_err(|e| format!("load local_overrides for user {existing}: {e}"))?;
         let mut local_overrides: BTreeMap<String, Value> = BTreeMap::new();
         if let Some(raw) = overrides
             .first()
@@ -527,17 +505,17 @@ impl Worker {
                 }
             }
         }
-        let rows = c
-            .query(
-                "SELECT fp.field FROM field_policy fp WHERE fp.user_id = $1 AND fp.policy = 'local_only'",
-                &[(&existing, Type::INT8)],
-            )
-            .await
-            .map_err(|e| format!("load local-only field policy for user {existing}: {e}"))?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT fp.field FROM field_policy fp WHERE fp.user_id = $1 AND fp.policy = 'local_only'",
+            &[(&existing, Type::INT8)],
+        )
+        .await
+        .map_err(|e| format!("load local-only field policy for user {existing}: {e}"))?;
         let local_only: HashSet<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
         let attrs = sync_attrs(u);
         apply_user_update(
-            c,
+            &self.db,
             existing,
             &attrs,
             &local_only,
@@ -549,15 +527,10 @@ impl Worker {
         .await
     }
 
-    async fn disable_sync_user(
-        &self,
-        c: &WorkerConnection,
-        user: i64,
-        reason: &str,
-        generation: i64,
-    ) -> Res<()> {
+    async fn disable_sync_user(&self, user: i64, reason: &str, generation: i64) -> Res<()> {
         let pinned: Option<i64> = (generation > 0).then_some(generation);
-        c.query(
+        query_rw(
+            &self.db,
             "SELECT ldap_sync_disable_user($1::bigint, $2::text, $3::bigint)::text",
             &[
                 (&user, Type::INT8),
@@ -570,12 +543,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn disable_absent_users(
-        &self,
-        c: &WorkerConnection,
-        users: &[LdapUser],
-        result: &mut SyncResult,
-    ) -> Res<()> {
+    async fn disable_absent_users(&self, users: &[LdapUser], result: &mut SyncResult) -> Res<()> {
         let present_emails: Vec<String> = users
             .iter()
             .filter(|u| !u.email.is_empty())
@@ -586,23 +554,23 @@ impl Worker {
             .filter(|u| !u.immutable_subject.is_empty())
             .map(|u| u.immutable_subject.clone())
             .collect();
-        let rows = c
-            .query(
-                "SELECT id, email FROM users WHERE sync_source = 'ldap' AND enabled AND NOT is_guest_account(id) \
-                 AND lower(email) <> ALL($1::text[]) \
-                 AND NOT EXISTS (SELECT 1 FROM user_identity_links l JOIN identity_sources s ON s.id = l.source_id \
-                   WHERE s.source_key = 'legacy:ldap' AND l.state = 'active' AND l.user_id = users.id \
-                   AND l.external_subject = ANY($2::text[])) \
-                 AND NOT EXISTS (SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
-                   JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = users.id \
-                   AND a.authority_kind = 'source' AND s2.source_key <> 'legacy:ldap')",
-                &[(&present_emails, Type::TEXT_ARRAY), (&present_subjects, Type::TEXT_ARRAY)],
-            )
-            .await
-            .map_err(|e| format!("absence sweep query: {e}"))?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT id, email FROM users WHERE sync_source = 'ldap' AND enabled AND NOT is_guest_account(id) \
+             AND lower(email) <> ALL($1::text[]) \
+             AND NOT EXISTS (SELECT 1 FROM user_identity_links l JOIN identity_sources s ON s.id = l.source_id \
+               WHERE s.source_key = 'legacy:ldap' AND l.state = 'active' AND l.user_id = users.id \
+               AND l.external_subject = ANY($2::text[])) \
+             AND NOT EXISTS (SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
+               JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = users.id \
+               AND a.authority_kind = 'source' AND s2.source_key <> 'legacy:ldap')",
+            &[(&present_emails, Type::TEXT_ARRAY), (&present_subjects, Type::TEXT_ARRAY)],
+        )
+        .await
+        .map_err(|e| format!("absence sweep query: {e}"))?;
         let absentees: Vec<(i64, String)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
         for (id, email) in absentees {
-            self.disable_sync_user(c, id, "absent from full directory enumeration", 0)
+            self.disable_sync_user(id, "absent from full directory enumeration", 0)
                 .await
                 .map_err(|e| format!("absence sweep disable {email:?}: {e}"))?;
             result.disabled += 1;
@@ -610,7 +578,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn resolve_manager_ids(&self, c: &WorkerConnection, users: &[LdapUser]) {
+    async fn resolve_manager_ids(&self, users: &[LdapUser]) {
         let emails: Vec<String> = users
             .iter()
             .filter(|u| !u.email.is_empty())
@@ -625,7 +593,7 @@ impl Worker {
             return;
         }
         let (authorized, subject_to_id) =
-            match self.authorized_manager_targets(c, &emails, &subjects).await {
+            match self.authorized_manager_targets(&emails, &subjects).await {
                 Ok(v) => v,
                 Err(e) => {
                     log_warn(&format!(
@@ -637,12 +605,12 @@ impl Worker {
         if !authorized.is_empty() {
             let mut ids: Vec<i64> = authorized.iter().copied().collect();
             ids.sort_unstable();
-            if let Err(e) = c
-                .query(
-                    "UPDATE users SET manager_id = NULL WHERE id = ANY($1::bigint[])",
-                    &[(&ids, Type::INT8_ARRAY)],
-                )
-                .await
+            if let Err(e) = query_rw(
+                &self.db,
+                "UPDATE users SET manager_id = NULL WHERE id = ANY($1::bigint[])",
+                &[(&ids, Type::INT8_ARRAY)],
+            )
+            .await
             {
                 log_warn(&format!(
                     "LDAP sync: manager pass: failed to clear stale manager_ids: {e}"
@@ -650,15 +618,15 @@ impl Worker {
                 return;
             }
         }
-        let rows = match c
-            .query(
-                "SELECT email, id FROM users WHERE email = ANY($1) AND sync_source = 'ldap' AND NOT is_guest_account(id) \
-                 AND NOT EXISTS (SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
-                   JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = users.id \
-                   AND a.authority_kind = 'source' AND s2.source_key <> 'legacy:ldap')",
-                &[(&emails, Type::TEXT_ARRAY)],
-            )
-            .await
+        let rows = match query_rw(
+            &self.db,
+            "SELECT email, id FROM users WHERE email = ANY($1) AND sync_source = 'ldap' AND NOT is_guest_account(id) \
+             AND NOT EXISTS (SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
+               JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = users.id \
+               AND a.authority_kind = 'source' AND s2.source_key <> 'legacy:ldap')",
+            &[(&emails, Type::TEXT_ARRAY)],
+        )
+        .await
         {
             Ok(rows) => rows,
             Err(e) => {
@@ -703,12 +671,12 @@ impl Worker {
             let Some(manager_id) = dn_to_id.get(&normalize_dn(&u.manager_dn)).copied() else {
                 continue;
             };
-            if let Err(e) = c
-                .query(
-                    "UPDATE users SET manager_id = $1 WHERE id = $2",
-                    &[(&manager_id, Type::INT8), (&self_id, Type::INT8)],
-                )
-                .await
+            if let Err(e) = query_rw(
+                &self.db,
+                "UPDATE users SET manager_id = $1 WHERE id = $2",
+                &[(&manager_id, Type::INT8), (&self_id, Type::INT8)],
+            )
+            .await
             {
                 log_warn(&format!("LDAP sync: failed to update manager_id user_id={self_id} manager_id={manager_id}: {e}"));
             }
@@ -717,36 +685,35 @@ impl Worker {
 
     async fn authorized_manager_targets(
         &self,
-        c: &WorkerConnection,
         emails: &[String],
         subjects: &[String],
     ) -> Res<(HashSet<i64>, HashMap<String, i64>)> {
-        let rows = c
-            .query(
-                "SELECT u.id FROM users u WHERE NOT is_guest_account(u.id) AND ( lower(u.email) = ANY($1::text[]) OR EXISTS ( \
-                 SELECT 1 FROM user_identity_links la JOIN identity_sources sa ON sa.id = la.source_id \
-                 WHERE la.user_id = u.id AND sa.source_key = 'legacy:ldap' AND la.state = 'active' \
-                 AND la.external_subject = ANY($2::text[]) ) ) AND ( ( u.sync_source = 'ldap' AND NOT EXISTS ( \
-                 SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
-                 JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = u.id AND a.authority_kind = 'source' \
-                 AND s2.source_key <> 'legacy:ldap' ) ) OR EXISTS ( SELECT 1 FROM user_identity_links l \
-                 JOIN identity_sources s ON s.id = l.source_id WHERE l.user_id = u.id AND s.source_key = 'legacy:ldap' \
-                 AND s.state = 'active' AND l.state = 'active' AND 'provision' = ANY (l.purposes) ) )",
-                &[(&emails, Type::TEXT_ARRAY), (&subjects, Type::TEXT_ARRAY)],
-            )
-            .await?;
+        let rows = query_rw(
+            &self.db,
+            "SELECT u.id FROM users u WHERE NOT is_guest_account(u.id) AND ( lower(u.email) = ANY($1::text[]) OR EXISTS ( \
+             SELECT 1 FROM user_identity_links la JOIN identity_sources sa ON sa.id = la.source_id \
+             WHERE la.user_id = u.id AND sa.source_key = 'legacy:ldap' AND la.state = 'active' \
+             AND la.external_subject = ANY($2::text[]) ) ) AND ( ( u.sync_source = 'ldap' AND NOT EXISTS ( \
+             SELECT 1 FROM user_lifecycle_authorities a JOIN user_identity_links l2 ON l2.id = a.link_id \
+             JOIN identity_sources s2 ON s2.id = l2.source_id WHERE a.user_id = u.id AND a.authority_kind = 'source' \
+             AND s2.source_key <> 'legacy:ldap' ) ) OR EXISTS ( SELECT 1 FROM user_identity_links l \
+             JOIN identity_sources s ON s.id = l.source_id WHERE l.user_id = u.id AND s.source_key = 'legacy:ldap' \
+             AND s.state = 'active' AND l.state = 'active' AND 'provision' = ANY (l.purposes) ) )",
+            &[(&emails, Type::TEXT_ARRAY), (&subjects, Type::TEXT_ARRAY)],
+        )
+        .await?;
         let authorized: HashSet<i64> = rows.iter().map(|r| r.get::<_, i64>(0)).collect();
         let mut subject_to_id = HashMap::new();
         if !subjects.is_empty() {
-            let rows = c
-                .query(
-                    "SELECT l.external_subject, l.user_id FROM user_identity_links l JOIN identity_sources s ON s.id = l.source_id \
-                     JOIN users u ON u.id = l.user_id WHERE s.source_key = 'legacy:ldap' AND s.state = 'active' \
-                     AND l.state = 'active' AND 'provision' = ANY (l.purposes) AND NOT is_guest_account(u.id) \
-                     AND l.external_subject = ANY($1::text[])",
-                    &[(&subjects, Type::TEXT_ARRAY)],
-                )
-                .await?;
+            let rows = query_rw(
+                &self.db,
+                "SELECT l.external_subject, l.user_id FROM user_identity_links l JOIN identity_sources s ON s.id = l.source_id \
+                 JOIN users u ON u.id = l.user_id WHERE s.source_key = 'legacy:ldap' AND s.state = 'active' \
+                 AND l.state = 'active' AND 'provision' = ANY (l.purposes) AND NOT is_guest_account(u.id) \
+                 AND l.external_subject = ANY($1::text[])",
+                &[(&subjects, Type::TEXT_ARRAY)],
+            )
+            .await?;
             for row in rows {
                 subject_to_id.insert(row.get::<_, String>(0), row.get::<_, i64>(1));
             }
@@ -780,7 +747,7 @@ pub fn sync_attrs(u: &LdapUser) -> BTreeMap<&'static str, String> {
 /// Go `ldaputil.ApplyUserUpdate` for the LDAP engine (no extra sets).
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_user_update(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     existing: i64,
     attrs: &BTreeMap<&'static str, String>,
     local_only: &HashSet<String>,
@@ -799,7 +766,7 @@ pub async fn apply_user_update(
         }
         if local_only.contains(col) {
             if col == ALWAYS_LOCAL_ONLY {
-                audit_suppressed_principal_write(c, existing, val, source).await?;
+                audit_suppressed_principal_write(db, existing, val, source).await?;
             }
             result.skipped += 1;
             continue;
@@ -807,7 +774,8 @@ pub async fn apply_user_update(
         if local_overrides.get(col).is_some_and(|v| !v.is_null()) {
             let remote = go_json_string(val);
             let local = go_json(&local_overrides[col]);
-            c.query(
+            query_rw(
+                db,
                 "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source) VALUES ($1, $2, $3, $4, $5)",
                 &[(&existing, Type::INT8), (&col, Type::TEXT), (&local, Type::TEXT), (&remote, Type::TEXT), (&source, Type::TEXT)],
             )
@@ -845,30 +813,31 @@ pub async fn apply_user_update(
         params.push((d, Type::INT8));
     }
     params.push((&existing, Type::INT8));
-    c.query(&sql, &params).await?;
+    query_rw(db, &sql, &params).await?;
     result.updated += 1;
     Ok(())
 }
 
 async fn audit_suppressed_principal_write(
-    c: &WorkerConnection,
+    db: &WorkerPool,
     user: i64,
     directory: &str,
     source: &str,
 ) -> Res<()> {
-    let rows = c
-        .query(
-            "SELECT krb5_principal FROM users WHERE id = $1",
-            &[(&user, Type::INT8)],
-        )
-        .await
-        .map_err(|e| format!("read stored krb5_principal for user {user}: {e}"))?;
+    let rows = query_rw(
+        db,
+        "SELECT krb5_principal FROM users WHERE id = $1",
+        &[(&user, Type::INT8)],
+    )
+    .await
+    .map_err(|e| format!("read stored krb5_principal for user {user}: {e}"))?;
     let stored: Option<String> = rows.first().and_then(|r| r.get::<_, Option<String>>(0));
     if stored.as_deref() != Some(directory) {
         log_warn(&format!(
             "directory sync suppressed krb5_principal overwrite user_id={user} source={source}"
         ));
-        c.query(
+        query_rw(
+            db,
             "INSERT INTO sync_conflicts (user_id, field, local_value, remote_value, source, resolution) VALUES ($1, $2, $3, $4, $5, 'kept_local')",
             &[(&user, Type::INT8), (&ALWAYS_LOCAL_ONLY, Type::TEXT), (&stored, Type::TEXT), (&directory, Type::TEXT), (&source, Type::TEXT)],
         )

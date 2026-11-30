@@ -1099,7 +1099,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         let migration_runner=if matches!(action,"migration-start"|"migration-resume"|"migration-cancel"|"migration-pause"|"migration-upload"|"migration-test-imap") && !recording {
             Some(setjoin_gateway::migration::Runner {
                 orchestrator:setjoin_gateway::migration_runner::Orchestrator::new(setjoin_gateway::migration_runner::Config {
-                    db:setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?.with_audit_keys("22".repeat(32),String::new()),
+                    db:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?.with_audit_keys("22".repeat(32),String::new()),
                     store:std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?),
                     root:"22".repeat(32),dialer,dispatcher:None,
                 }),

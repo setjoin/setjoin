@@ -803,12 +803,12 @@ fn empty(c: &RequestContext, id: String) -> Response<Body> {
 /// settlement by `SearchEdiscoveryConsumer` (#558).
 #[derive(Clone)]
 pub struct SearchJobs {
-    database: setjoin_pg::workers::WorkerDatabase,
+    database: setjoin_pg::WorkerPool,
     slots: Arc<tokio::sync::Semaphore>,
     tier2_work_queue: Option<setjoin_workqueue::WorkQueue>,
 }
 impl SearchJobs {
-    pub fn new(database: setjoin_pg::workers::WorkerDatabase, maximum: usize) -> Self {
+    pub fn new(database: setjoin_pg::WorkerPool, maximum: usize) -> Self {
         Self {
             database,
             slots: Arc::new(tokio::sync::Semaphore::new(maximum.max(1))),
@@ -855,21 +855,29 @@ impl SearchJobs {
 }
 
 /// Worker-credential eDiscovery search execution (moved out of `setjoin-compliance`
-/// so domain crates never touch `WorkerDatabase`).
+/// so domain crates never touch `WorkerPool`).
 async fn execute_search_job(
-    database: &setjoin_pg::workers::WorkerDatabase,
+    database: &setjoin_pg::WorkerPool,
     actor: i64,
     id: i64,
 ) -> Result<(), String> {
     use setjoin_pg::Type;
     let result = async {
-        let c = database.connect().await.map_err(|e| e.to_string())?;
-        let rows = c
+        let mut tx = database.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "UPDATE ediscovery_searches SET status='running',started_at=now() WHERE id=$1 AND created_by=$2 RETURNING query::text",
                 &[(&id, Type::INT8), (&actor, Type::INT8)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         let text = rows
             .first()
             .and_then(|r| r.try_get::<_, String>(0).ok())
@@ -936,27 +944,45 @@ async fn execute_search_job(
             };
             (predicate, values)
         };
-        c.query(
-            "SELECT rust_compliance_search_complete($1,$2,$3,$4)",
-            &[
-                (&actor, Type::INT8),
-                (&id, Type::INT8),
-                (&predicate, Type::TEXT),
-                (&values, Type::TEXT_ARRAY),
-            ],
-        )
-        .await?;
+        let mut tx = database
+            .begin_read_write_bounded(std::time::Duration::from_secs(600))
+            .await
+            .map_err(|e| e.message)?;
+        if let Err(e) = tx
+            .query(
+                "SELECT rust_compliance_search_complete($1,$2,$3,$4)",
+                &[
+                    (&actor, Type::INT8),
+                    (&id, Type::INT8),
+                    (&predicate, Type::TEXT),
+                    (&values, Type::TEXT_ARRAY),
+                ],
+            )
+            .await
+        {
+            let _ = tx.rollback().await;
+            return Err(e.message);
+        }
+        tx.commit().await.map_err(|e| e.message)?;
         Ok::<_, String>(())
     }
     .await;
     if result.is_err() {
-        if let Ok(c) = database.connect().await {
-            let _ = c
+        if let Ok(mut tx) = database.begin_read_write().await {
+            match tx
                 .execute(
                     "UPDATE ediscovery_searches SET status='failed',completed_at=now() WHERE id=$1 AND created_by=$2",
                     &[(&id, Type::INT8), (&actor, Type::INT8)],
                 )
-                .await;
+                .await
+            {
+                Ok(_) => {
+                    let _ = tx.commit().await;
+                }
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                }
+            }
         }
     }
     result

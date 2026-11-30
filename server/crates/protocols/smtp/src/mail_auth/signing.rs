@@ -24,7 +24,7 @@ use mail_auth::{
     AuthenticatedMessage, AuthenticationResults, DmarcOutput, DmarcResult, Error, Parameters,
     SpfOutput, SpfResult,
 };
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 
 /// Headers a DKIM signature covers. Absent names are over-signed so none can be
 /// added in transit.
@@ -126,30 +126,30 @@ impl Loaded {
 }
 /// First active key of `domain`, newest first (R1: the domain is the server-derived
 /// sender/author domain, resolved on the explicit worker credential).
-pub async fn load_signer(db: &WorkerDatabase, domain: &str) -> Option<Loaded> {
+pub async fn load_signer(db: &WorkerPool, domain: &str) -> Option<Loaded> {
     if domain.is_empty() {
         return None;
     }
-    let conn = db.connect_session().await.ok()?;
     if crate::mutants::on("dkim-sign-legacy-columns") {
         // Frozen Go queried columns the active schema lacks, so it never signed.
-        conn.query(
+        crate::worker_query(
+            db,
             "SELECT private_key FROM domain_signing_keys WHERE domain=$1 AND enabled=TRUE LIMIT 1",
             &[(&domain, Type::TEXT)],
         )
         .await
         .ok()?;
     }
-    let rows = conn
-        .query(
-            "SELECT k.selector,k.algorithm,k.private_key_pem FROM domain_signing_keys k \
-             JOIN domains d ON d.id=k.domain_id \
-             WHERE lower(d.name)=lower($1) AND k.active \
-             ORDER BY k.created_at DESC,k.id DESC LIMIT 1",
-            &[(&domain, Type::TEXT)],
-        )
-        .await
-        .ok()?;
+    let rows = crate::worker_query(
+        db,
+        "SELECT k.selector,k.algorithm,k.private_key_pem FROM domain_signing_keys k \
+         JOIN domains d ON d.id=k.domain_id \
+         WHERE lower(d.name)=lower($1) AND k.active \
+         ORDER BY k.created_at DESC,k.id DESC LIMIT 1",
+        &[(&domain, Type::TEXT)],
+    )
+    .await
+    .ok()?;
     let row = rows.first()?;
     Loaded::new(
         domain,
@@ -196,7 +196,7 @@ fn dmarc_result(value: &str) -> DmarcResult {
 /// seal already says `cv=fail`, or the chain is malformed), or a sealing error.
 pub(crate) async fn seal_inbound(
     dns: &dyn Dns,
-    db: &WorkerDatabase,
+    db: &WorkerPool,
     raw: &[u8],
     inputs: &ArcInputs<'_>,
 ) -> Option<Vec<u8>> {
@@ -284,7 +284,7 @@ pub(crate) async fn seal_inbound(
 /// `noreply-forward@<primary>` with the original, possibly spoofed, `From`
 /// untouched) and only when the `From` header's domain equals the signing domain.
 pub async fn sign_outbound(
-    db: &WorkerDatabase,
+    db: &WorkerPool,
     envelope: &str,
     raw: &[u8],
     forwarded: bool,

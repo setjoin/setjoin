@@ -9,7 +9,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, harness::Db};
 use setjoin_gateway::{recovery_worker::S3Store, spam_trainer::SpamTrainer};
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool;
 use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
@@ -293,7 +293,7 @@ async fn advance(db: &Db, peer: &Peer, name: &str, recording: bool) -> Result<()
     } else {
         let store = S3Store::new(&peer.endpoint, "mail", "test-access", "test-secret")?
             .with_region("us-east-1".into());
-        let mut trainer = SpamTrainer::new(WorkerDatabase::new(&db.dsn)?, Some(store));
+        let mut trainer = SpamTrainer::new(WorkerPool::from_dsn(&db.dsn, 2)?, Some(store));
         for p in &payloads {
             trainer.on_notification(p);
         }

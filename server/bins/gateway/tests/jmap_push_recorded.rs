@@ -441,7 +441,7 @@ async fn run_with_mutant(case: &str, mutant: bool) -> Result<(), BoxError> {
         let (drain_stop_tx, drain_stop_rx) = tokio::sync::oneshot::channel::<()>();
         let drain_task = if case.starts_with("write-repeat") && !recording {
             let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(
-                setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
+                setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?,
             );
             Some(tokio::spawn(async move {
                 worker

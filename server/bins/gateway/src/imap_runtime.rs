@@ -85,9 +85,8 @@ pub fn start(
         .ok_or("DB_DSN is required for IMAP")?;
     let pool: usize = number(get, "IMAP_DB_POOL", 16)?;
     let registry = Arc::new(setjoin_imap::ProtocolSessionRegistry::default());
-    let worker =
-        setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, get("DB_WORKER_DSN").as_deref())
-            .map_err(|e| e.to_string())?;
+    let worker = setjoin_pg::WorkerPool::from_dsns(&dsn, get("DB_WORKER_DSN").as_deref(), 4)
+        .map_err(|e| e.0)?;
     let revocations = Arc::new(crate::workers::SessionDenylist::new(worker));
     revocations.attach_imap(registry.clone());
     let direct = get("DB_DIRECT_DSN")

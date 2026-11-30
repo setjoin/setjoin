@@ -6,8 +6,8 @@
 use super::{fake_upstream, full, BoxError};
 use serde_json::{json, Value};
 use setjoin_config_secret::{seal_column, CryptoProfile};
-use setjoin_gateway::webhook::Dispatcher;
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_gateway::webhook::{pool_timeouts, Dispatcher};
+use setjoin_pg::WorkerPool;
 use setjoin_platform::webhook_secret::SecretCodec;
 use std::sync::{Arc, Mutex};
 
@@ -18,7 +18,7 @@ pub type Seen = Arc<Mutex<Vec<Value>>>;
 /// The Rust dispatcher with the loopback-capable client (the receiver is on loopback).
 pub fn unguarded(dsn: &str) -> Result<Dispatcher, BoxError> {
     Ok(Dispatcher::unguarded_for_tests(
-        WorkerDatabase::new(dsn)?,
+        WorkerPool::from_dsn_with(dsn, 8, pool_timeouts())?,
         Some(SecretCodec::new(MASTER.as_bytes(), CryptoProfile::Standard)),
     ))
 }

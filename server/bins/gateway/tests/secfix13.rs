@@ -293,7 +293,8 @@ fn orchestrator(
     use setjoin_gateway::migration_runner::{Config as RunnerConfig, Orchestrator};
     Ok(setjoin_gateway::migration::Runner {
         orchestrator: Orchestrator::new(RunnerConfig {
-            db: setjoin_pg::workers::WorkerDatabase::new(&w.dsn)?
+            db: setjoin_pg::WorkerPool::from_dsn(&w.dsn, 4)
+                .map_err(|e| e.0)?
                 .with_audit_keys("22".repeat(32), String::new()),
             store: Arc::new(setjoin_gateway::recovery_worker::S3Store::new(
                 "http://127.0.0.1:1",

@@ -230,14 +230,18 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         return Ok(());
     };
     let c = db.connect().await?;
-    // Non-acquiring probe: read pg_locks instead of pg_try_advisory_lock. Taking the lock, even
-    // briefly, makes the gateway's single startup attempt refuse to start. A bigint advisory key
-    // is classid = high 32 bits, objid = low 32 bits (both unsigned oid), objsubid = 1.
+    // Verify ScheduleRunner registers the requested tasks in public.worker_schedules
+    // (rather than holding legacy per-task session advisory locks or Go's scheduler lock).
     let probe = "WITH k AS (SELECT hashtextextended($1, 0) AS h) \
         SELECT EXISTS (SELECT 1 FROM pg_locks, k \
         WHERE locktype = 'advisory' AND objsubid = 1 AND granted AND pid <> pg_backend_pid() \
         AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
         AND classid = ((k.h >> 32) & 4294967295)::oid AND objid = (k.h & 4294967295)::oid)";
+    c.execute(
+        "DELETE FROM public.worker_schedules WHERE task_name IN ('chat-purge-expired', 'chat-chain-anchor')",
+        &[],
+    )
+    .await?;
     let mut child = gateway(
         &db,
         "cron:chat-chain-anchor,cron:chat-purge-expired",
@@ -250,19 +254,24 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
         stderr_pipe.read_to_end(&mut bytes)?;
         Ok::<_, std::io::Error>(bytes)
     });
-    // The gateway takes the per-task locks one after the other, so wait for both.
     let mut held = false;
     let mut anchor_held = false;
-    for _ in 0..600 {
+    for _ in 0..100 {
         if child.try_wait()?.is_some() {
             break;
         }
         for (task, flag) in [
-            ("cron-task:chat-purge-expired", &mut held),
-            ("cron-task:chat-chain-anchor", &mut anchor_held),
+            ("chat-purge-expired", &mut held),
+            ("chat-chain-anchor", &mut anchor_held),
         ] {
             if !*flag {
-                *flag = c.query_one(probe, &[&task]).await?.get::<_, bool>(0);
+                *flag = c
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM public.worker_schedules WHERE task_name = $1)",
+                        &[&task],
+                    )
+                    .await?
+                    .get::<_, bool>(0);
             }
         }
         if held && anchor_held {
@@ -272,6 +281,10 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
     }
     let go_lock_free: bool = !c
         .query_one(probe, &[&"cron:scheduler-single-flight"])
+        .await?
+        .get::<_, bool>(0);
+    let legacy_purge_lock_free: bool = !c
+        .query_one(probe, &[&"cron-task:chat-purge-expired"])
         .await?
         .get::<_, bool>(0);
     let exited_before_shutdown = child.try_wait()?.is_some();
@@ -285,11 +298,11 @@ async fn executable_holds_only_the_per_task_locks_once_go_is_off() -> Result<(),
     let stderr = String::from_utf8_lossy(&stderr);
     assert!(
         held && anchor_held,
-        "both per-task locks held by Rust (purge={held}, anchor={anchor_held}, gateway {status}, exited before shutdown={exited_before_shutdown})\ngateway stderr:\n{stderr}"
+        "both schedules registered by ScheduleRunner (purge={held}, anchor={anchor_held}, gateway {status}, exited before shutdown={exited_before_shutdown})\ngateway stderr:\n{stderr}"
     );
     assert!(
-        go_lock_free,
-        "Rust never takes Go's scheduler lock (gateway {status}, exited before shutdown={exited_before_shutdown})\ngateway stderr:\n{stderr}"
+        go_lock_free && legacy_purge_lock_free,
+        "Rust takes neither Go's scheduler lock nor legacy session advisory locks (gateway {status})\ngateway stderr:\n{stderr}"
     );
     Ok(())
 }

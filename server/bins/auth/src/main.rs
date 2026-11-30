@@ -56,7 +56,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         rls_report,
         setjoin_pg::rls_preflight::EnforcementMode::FailClosedReleaseNPlus1,
     ));
-    if let Err(error)=setjoin_identity::rp::reseal(&config.dsn,config.secret.as_bytes(),config.profile).await{
+    if let Err(error) =
+        setjoin_identity::rp::reseal(&config.dsn, config.secret.as_bytes(), config.profile).await
+    {
         eprintln!("OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}");
     }
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
@@ -110,10 +112,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // worker/DB DSN is available so standalone setjoin-auth never strands
     // session_revoke / identity_link notifications when workers are stopped.
     let (drain_stop_tx, drain_stop_rx) = tokio::sync::oneshot::channel::<()>();
-    let drain_task =
-        setjoin_pg::workers::WorkerDatabase::from_dsns(&drain_dsn, drain_worker_dsn.as_deref())
-            .ok()
-            .map(|db| tokio::spawn(run_auth_notify_drain(db, drain_stop_rx)));
+    let drain_task = setjoin_pg::WorkerPool::from_dsns(&drain_dsn, drain_worker_dsn.as_deref(), 4)
+        .ok()
+        .map(|pool| tokio::spawn(run_auth_notify_drain(pool, drain_stop_rx)));
     setjoin_auth::serve_until(server, listener, tls, async move {
         #[cfg(unix)]
         {
@@ -147,7 +148,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 async fn run_auth_notify_drain(
-    db: setjoin_pg::workers::WorkerDatabase,
+    pool: setjoin_pg::WorkerPool,
     mut stop: tokio::sync::oneshot::Receiver<()>,
 ) {
     const DRAIN_SQL: &str = "WITH batch AS (
@@ -161,7 +162,6 @@ async fn run_auth_notify_drain(
     )
     SELECT (SELECT count(*) FROM batch)::bigint, (SELECT count(*) FROM emitted)::bigint";
     const BATCH: i64 = 500;
-    let mut conn: Option<setjoin_pg::workers::WorkerConnection> = None;
     let mut ticks = tokio::time::interval(std::time::Duration::from_millis(50));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -171,24 +171,21 @@ async fn run_auth_notify_drain(
             _ = ticks.tick() => {}
         }
         loop {
-            let active = match conn.as_ref() {
-                Some(c) => c,
-                None => {
-                    let connected = tokio::select! {
-                        biased;
-                        _ = &mut stop => return,
-                        res = db.connect() => res,
-                    };
-                    match connected {
-                        Ok(c) => conn.insert(c),
-                        Err(_) => break,
-                    }
-                }
+            let mut tx = tokio::select! {
+                biased;
+                _ = &mut stop => return,
+                res = pool.begin_read_write() => match res {
+                    Ok(tx) => tx,
+                    Err(_) => break,
+                },
             };
             let queried = tokio::select! {
                 biased;
-                _ = &mut stop => return,
-                res = active.query(DRAIN_SQL, &[(&BATCH, setjoin_pg::Type::INT8)]) => res,
+                _ = &mut stop => {
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                res = tx.query(DRAIN_SQL, &[(&BATCH, setjoin_pg::Type::INT8)]) => res,
             };
             match queried {
                 Ok(rows) => {
@@ -196,12 +193,12 @@ async fn run_auth_notify_drain(
                         .first()
                         .and_then(|r| r.try_get::<_, i64>(0).ok())
                         .unwrap_or(0);
-                    if deleted < BATCH {
+                    if tx.commit().await.is_err() || deleted < BATCH {
                         break;
                     }
                 }
                 Err(_) => {
-                    conn = None;
+                    let _ = tx.rollback().await;
                     break;
                 }
             }

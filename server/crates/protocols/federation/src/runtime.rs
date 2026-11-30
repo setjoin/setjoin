@@ -7,7 +7,7 @@ use crate::{
     service::{Config, Service},
     trust::Identity,
 };
-use setjoin_pg::workers::{DirectListener, WorkerDatabase};
+use setjoin_pg::workers::DirectListener;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -29,10 +29,10 @@ fn listed(get: &dyn Fn(&str) -> Option<String>, key: &str, name: &str) -> bool {
         .split(',')
         .any(|s| s.trim() == name)
 }
-fn database(get: &dyn Fn(&str) -> Option<String>) -> Result<WorkerDatabase, String> {
+fn database(get: &dyn Fn(&str) -> Option<String>) -> Result<setjoin_pg::WorkerPool, String> {
     let request = value(get, "DB_DSN").ok_or("DB_DSN is required for federation")?;
-    WorkerDatabase::from_dsns(&request, value(get, "DB_WORKER_DSN").as_deref())
-        .map_err(|e| format!("federation database: {e}"))
+    setjoin_pg::WorkerPool::from_dsns(&request, value(get, "DB_WORKER_DSN").as_deref(), 8)
+        .map_err(|e| format!("federation database: {}", e.0))
 }
 
 /// The reaper stays independent of all peering configuration and product toggles.

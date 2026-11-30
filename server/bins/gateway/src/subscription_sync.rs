@@ -10,8 +10,7 @@
 use crate::calendar::SubscriptionKick;
 use crate::ics;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use setjoin_pg::workers::{WorkerConnection, WorkerDatabase};
-use setjoin_pg::Type;
+use setjoin_pg::{Type, WorkerPool, WorkerTx};
 use std::{
     future::Future,
     net::{IpAddr, SocketAddr},
@@ -80,14 +79,14 @@ impl FetchError {
 }
 
 pub struct SubscriptionSync {
-    db: WorkerDatabase,
+    pool: WorkerPool,
     client: reqwest::Client,
     guard_literal_ips: bool,
 }
 
 impl SubscriptionSync {
     /// The production worker: dial-time guard on, no proxy (Go's transport has none).
-    pub fn new(db: WorkerDatabase) -> Self {
+    pub fn new(pool: WorkerPool) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -97,7 +96,7 @@ impl SubscriptionSync {
             .build()
             .expect("subscription fetch client");
         Self {
-            db,
+            pool,
             client,
             guard_literal_ips: true,
         }
@@ -105,7 +104,7 @@ impl SubscriptionSync {
 
     /// Test seam matching the Go tests' unguarded-dial client (loopback fixtures):
     /// redirects are still handed back to the worker's own loop.
-    pub fn unguarded_for_tests(db: WorkerDatabase) -> Self {
+    pub fn unguarded_for_tests(pool: WorkerPool) -> Self {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -113,7 +112,7 @@ impl SubscriptionSync {
             .build()
             .expect("subscription fetch client");
         Self {
-            db,
+            pool,
             client,
             guard_literal_ips: false,
         }
@@ -134,8 +133,8 @@ impl SubscriptionSync {
     }
 
     async fn claim_due(&self) -> Result<Vec<Due>, String> {
-        let c = self.db.connect().await.map_err(|e| e.to_string())?;
-        let rows = c
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+        let rows = match tx
             .query(
                 "WITH due AS (
                     SELECT id FROM calendar_subscriptions
@@ -152,7 +151,15 @@ impl SubscriptionSync {
                  RETURNING s.id, s.calendar_id, s.url, COALESCE(s.etag, ''), COALESCE(s.last_modified, '')",
                 &[(&BATCH, Type::INT8)],
             )
-            .await?;
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e.message);
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
         Ok(rows
             .iter()
             .map(|r| Due {
@@ -260,11 +267,10 @@ impl SubscriptionSync {
             }
         };
         let (etag, last_modified) = (text(etag)?, text(last_modified)?);
-        let c = self.db.connect_session().await.map_err(|e| e.to_string())?;
-        c.query("BEGIN", &[]).await?;
+        let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
         let result = self
             .apply_in_tx(
-                &c,
+                &mut tx,
                 id,
                 calendar,
                 json,
@@ -275,9 +281,9 @@ impl SubscriptionSync {
             )
             .await;
         match result {
-            Ok(()) => c.query("COMMIT", &[]).await.map(|_| ()),
+            Ok(()) => tx.commit().await.map_err(|e| e.message),
             Err(e) => {
-                let _ = c.query("ROLLBACK", &[]).await;
+                let _ = tx.rollback().await;
                 Err(e)
             }
         }
@@ -286,7 +292,7 @@ impl SubscriptionSync {
     #[allow(clippy::too_many_arguments)]
     async fn apply_in_tx(
         &self,
-        c: &WorkerConnection,
+        tx: &mut WorkerTx,
         id: i64,
         calendar: i64,
         json: &str,
@@ -295,7 +301,7 @@ impl SubscriptionSync {
         etag: &str,
         last_modified: &str,
     ) -> Result<(), String> {
-        c.query(
+        tx.query(
             "SELECT calendar_subscription_refresh($1, $2, $3::jsonb)",
             &[
                 (&id, Type::INT8),
@@ -303,8 +309,9 @@ impl SubscriptionSync {
                 (&json, Type::TEXT),
             ],
         )
-        .await?;
-        c.query(
+        .await
+        .map_err(|e| e.message)?;
+        tx.query(
             "UPDATE calendar_subscriptions
                 SET last_status = $2, last_error = NULLIF($3, ''),
                     etag = NULLIF($4, ''), last_modified = NULLIF($5, '')
@@ -317,24 +324,33 @@ impl SubscriptionSync {
                 (&last_modified, Type::TEXT),
             ],
         )
-        .await?;
+        .await
+        .map_err(|e| e.message)?;
         Ok(())
     }
 
     async fn record_status(&self, id: i64, status: &str, message: &str) {
         let result = async {
-            let c = self.db.connect().await.map_err(|e| e.to_string())?;
-            c.query(
-                "UPDATE calendar_subscriptions
-                    SET last_status = $2, last_error = NULLIF($3, '')
-                  WHERE id = $1",
-                &[
-                    (&id, Type::INT8),
-                    (&status, Type::TEXT),
-                    (&message, Type::TEXT),
-                ],
-            )
-            .await
+            let mut tx = self.pool.begin_read_write().await.map_err(|e| e.message)?;
+            let res = tx
+                .query(
+                    "UPDATE calendar_subscriptions
+                        SET last_status = $2, last_error = NULLIF($3, '')
+                      WHERE id = $1",
+                    &[
+                        (&id, Type::INT8),
+                        (&status, Type::TEXT),
+                        (&message, Type::TEXT),
+                    ],
+                )
+                .await;
+            match res {
+                Ok(_) => tx.commit().await.map_err(|e| e.message),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e.message)
+                }
+            }
         }
         .await;
         if let Err(e) = result {

@@ -13,27 +13,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCAN_ROOT="${WORKER_SUPERVISOR_SCAN_ROOT:-$ROOT/server}"
 
-# Frozen per-file occurrence ceilings for legacy pre-Wave-2.2 files calling
-# `WorkerDatabase::from_dsns` (relative to server/). Shrinking counts or
-# removing files is allowed; exceeding any ceiling or adding a new file fails CI.
-ALLOWLIST=(
-  "bins/auth/src/main.rs:1"
-  "bins/auth/src/revocations.rs:1"
-  "bins/gateway/src/imap_runtime.rs:1"
-  "bins/gateway/src/runtime/mod.rs:2"
-  "bins/gateway/src/runtime/routes.rs:4"
-  "bins/gateway/src/runtime/workers.rs:24"
-  "bins/gateway/src/smtp_outbound.rs:1"
-  "bins/gateway/src/smtp_runtime.rs:1"
-  "bins/gateway/src/telemetry.rs:1"
-  "bins/setjoind/src/lib.rs:2"
-  "crates/backup/src/worker.rs:1"
-  "crates/protocols/federation/src/runtime.rs:1"
-  "crates/threat/src/lib.rs:1"
-)
+# Ratchet is now 0 across server/bins and server/crates (#676); keep empty so
+# any new `WorkerDatabase::from_dsns` call site fails CI immediately.
+ALLOWLIST=()
 
 max_allowed_for() {
   local rel="$1" entry path cap
+  [[ "${#ALLOWLIST[@]}" -eq 0 ]] && return 1
   for entry in "${ALLOWLIST[@]}"; do
     path="${entry%%:*}"
     cap="${entry##*:}"
@@ -120,7 +106,8 @@ EOF
   fi
   rm -f "$tmp/bins/gateway/src/rogue_worker.rs"
 
-  # (c) Two calls on a SINGLE line in an allowlisted file (ceiling 1) must fail.
+  # (c) Two calls on a SINGLE line in a synthetic allowlisted file (ceiling 1) must fail.
+  ALLOWLIST=("bins/gateway/src/telemetry.rs:1")
   cat >"$tmp/bins/gateway/src/telemetry.rs" <<'EOF'
 fn two_on_one_line() { let _ = (WorkerDatabase::from_dsns("postgres://x", None), WorkerDatabase::from_dsns("postgres://y", None)); }
 EOF

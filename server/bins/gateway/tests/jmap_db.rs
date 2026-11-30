@@ -151,7 +151,7 @@ async fn env_with_denylist(
     let sessions = if component_only {
         None
     } else {
-        let worker_db = setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap();
+        let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap();
         let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(
             exec.clone(),
             jwks,
@@ -190,7 +190,7 @@ async fn worker_cache_gates_the_actual_jmap_http_route() -> Result<(), BoxError>
     };
     let _serial = SERIAL.lock().await;
     let worker = Arc::new(setjoin_gateway::workers::SessionDenylist::new(
-        setjoin_pg::workers::WorkerDatabase::new(&db.dsn).unwrap(),
+        setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap(),
     ));
     let e = env_with_denylist(&db, Some(worker.clone())).await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -811,7 +811,11 @@ db_case!(guest_claim_and_guest_satellite_both_defer_to_go, |e| {
         .await
         .unwrap();
     let (status, _, hit) = e.post(&member, &body).await;
-    assert_eq!((status, hit), (404, false), "guest satellite denied natively");
+    assert_eq!(
+        (status, hit),
+        (404, false),
+        "guest satellite denied natively"
+    );
 });
 
 db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
@@ -898,7 +902,11 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         .body(full(body.clone()))
         .unwrap();
     let resp = common::send(gateway, req).await;
-    assert_eq!(resp.status(), 401, "Basic refused natively (non-dav-alternative-credential-401)");
+    assert_eq!(
+        resp.status(),
+        401,
+        "Basic refused natively (non-dav-alternative-credential-401)"
+    );
     assert_eq!(
         resp.headers()
             .get("www-authenticate")
@@ -906,7 +914,10 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         Some(r#"Negotiate, Bearer realm="mailserver""#),
         "Basic challenge header"
     );
-    assert!(captured.lock().await.is_empty(), "Basic must not forward to Go");
+    assert!(
+        captured.lock().await.is_empty(),
+        "Basic must not forward to Go"
+    );
     assert!(!e.is_read(e.a.inbox_only).await);
 });
 
@@ -1001,11 +1012,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
             }),
             "{name}: Go effects"
         );
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            0,
-            "{name} upstream count"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{name} upstream count");
         assert_eq!(
             response.status().as_u16(),
             golden["status"].as_u64().unwrap() as u16,
@@ -1600,48 +1607,68 @@ db_case!(
 // #252/#261: empty `ids: []` returns zero items (not all); Email/recover and
 // Email/purge write mailbox_audit_log rows; Identity/get honors ids/properties/
 // accountId and microsecond state; Identity/changes validates accountId/args.
-db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
-    let token = e.token(e.a.user, |_| {});
-    let mb = e.a.mailbox;
-    let foreign_mb = e.b.mailbox;
+db_case!(
+    wave3a_empty_ids_recover_purge_audit_and_identity_selectors,
+    |e| {
+        let token = e.token(e.a.user, |_| {});
+        let mb = e.a.mailbox;
+        let foreign_mb = e.b.mailbox;
 
-    // 1. Email/get, Mailbox/get, Thread/get with ids: [] return empty lists.
-    let empty_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[
+        // 1. Email/get, Mailbox/get, Thread/get with ids: [] return empty lists.
+        let empty_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[
             ["Email/get",{{"accountId":"{mb}","ids":[]}},"e0"],
             ["Mailbox/get",{{"accountId":"{mb}","ids":[]}},"m0"],
             ["Thread/get",{{"accountId":"{mb}","ids":[]}},"t0"],
             ["Thread/get",{{"accountId":"{mb}"}},"t_all"]
         ]}}"#
-    );
-    let (status, body, hit) = e.post(&token, &empty_req).await;
-    assert_eq!((status, hit), (200, false));
-    let doc: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(doc["methodResponses"][0][1]["list"], json!([]), "Email/get ids=[]");
-    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]), "Mailbox/get ids=[]");
-    assert_eq!(doc["methodResponses"][2][1]["list"], json!([]), "Thread/get ids=[]");
-    assert_eq!(doc["methodResponses"][3][0], "Thread/get", "Thread/get omitted ids succeeds");
-    assert!(
-        !doc["methodResponses"][3][1]["list"].as_array().unwrap().is_empty(),
-        "Thread/get omitted ids returns non-empty threads"
-    );
+        );
+        let (status, body, hit) = e.post(&token, &empty_req).await;
+        assert_eq!((status, hit), (200, false));
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            doc["methodResponses"][0][1]["list"],
+            json!([]),
+            "Email/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][1][1]["list"],
+            json!([]),
+            "Mailbox/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][2][1]["list"],
+            json!([]),
+            "Thread/get ids=[]"
+        );
+        assert_eq!(
+            doc["methodResponses"][3][0], "Thread/get",
+            "Thread/get omitted ids succeeds"
+        );
+        assert!(
+            !doc["methodResponses"][3][1]["list"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "Thread/get omitted ids returns non-empty threads"
+        );
 
-    // 2. Email/recover and Email/purge emit mailbox_audit_log rows with details.operation.
-    e.owner
+        // 2. Email/recover and Email/purge emit mailbox_audit_log rows with details.operation.
+        e.owner
         .query_typed(
             "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
             &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
         )
         .await
         .unwrap();
-    let rec_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/recover",{{"accountId":"{mb}","ids":["{}"]}},"r0"]]}}"#,
-        e.a.inbox_only
-    );
-    let (status, body, hit) = e.post(&token, &rec_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let (action, has_op): (String, bool) = {
-        let row = e
+        let rec_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/recover",{{"accountId":"{mb}","ids":["{}"]}},"r0"]]}}"#,
+            e.a.inbox_only
+        );
+        let (status, body, hit) = e.post(&token, &rec_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let (action, has_op): (String, bool) = {
+            let row = e
             .owner
             .query_one(
                 "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
@@ -1649,25 +1676,25 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
             )
             .await
             .unwrap();
-        (row.get(0), row.get(1))
-    };
-    assert_eq!((action.as_str(), has_op), ("email_recover", true));
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((action.as_str(), has_op), ("email_recover", true));
 
-    e.owner
+        e.owner
         .query_typed(
             "UPDATE messages SET is_deleted = TRUE, deleted_at = now() WHERE id = $1 AND mailbox_id = $2",
             &[(&e.a.inbox_only, Type::INT8), (&mb, Type::INT8)],
         )
         .await
         .unwrap();
-    let purge_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/purge",{{"accountId":"{mb}","ids":["{}"]}},"p0"]]}}"#,
-        e.a.inbox_only
-    );
-    let (status, body, hit) = e.post(&token, &purge_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let (action, has_op): (String, bool) = {
-        let row = e
+        let purge_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:mail"],"methodCalls":[["Email/purge",{{"accountId":"{mb}","ids":["{}"]}},"p0"]]}}"#,
+            e.a.inbox_only
+        );
+        let (status, body, hit) = e.post(&token, &purge_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let (action, has_op): (String, bool) = {
+            let row = e
             .owner
             .query_one(
                 "SELECT action, (details ? 'operation') FROM mailbox_audit_log WHERE mailbox_id = $1 ORDER BY id DESC LIMIT 1",
@@ -1675,60 +1702,74 @@ db_case!(wave3a_empty_ids_recover_purge_audit_and_identity_selectors, |e| {
             )
             .await
             .unwrap();
-        (row.get(0), row.get(1))
-    };
-    assert_eq!((action.as_str(), has_op), ("email_purge", true));
+            (row.get(0), row.get(1))
+        };
+        assert_eq!((action.as_str(), has_op), ("email_purge", true));
 
-    // 3. Identity/get honors ids, properties, accountId, and microsecond state.
-    let id_req = format!(
-        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[
+        // 3. Identity/get honors ids, properties, accountId, and microsecond state.
+        let id_req = format!(
+            r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[
             ["Identity/get",{{"accountId":"{mb}","properties":["email"]}},"i0"],
             ["Identity/get",{{"accountId":"{mb}","ids":["missing-id"]}},"i1"],
             ["Identity/get",{{"accountId":"{foreign_mb}"}},"i2"],
             ["Identity/changes",{{"accountId":"{foreign_mb}","sinceState":"0"}},"ic0"],
             ["Identity/changes",{{"accountId":"{mb}","sinceState":123}},"ic1"]
         ]}}"#
-    );
-    let (status, body, hit) = e.post(&token, &id_req).await;
-    assert_eq!((status, hit), (200, false), "{body}");
-    let doc: Value = serde_json::from_str(&body).unwrap();
-    let id_item = &doc["methodResponses"][0][1]["list"][0];
-    let mut keys: Vec<_> = id_item.as_object().unwrap().keys().cloned().collect();
-    keys.sort();
-    assert_eq!(keys, vec!["email", "id"], "Identity/get properties projection");
-    let state1 = doc["methodResponses"][0][1]["state"].as_str().unwrap().to_owned();
-    assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
-    assert_eq!(doc["methodResponses"][1][1]["notFound"], json!(["missing-id"]));
-    assert_eq!(doc["methodResponses"][2][0], "error");
-    assert_eq!(
-        doc["methodResponses"][2][1]["type"],
-        "urn:ietf:params:jmap:error:accountNotFound"
-    );
-    assert_eq!(doc["methodResponses"][3][0], "error");
-    assert_eq!(
-        doc["methodResponses"][3][1]["type"],
-        "urn:ietf:params:jmap:error:accountNotFound"
-    );
-    assert_eq!(doc["methodResponses"][4][0], "error");
-    assert_eq!(
-        doc["methodResponses"][4][1]["type"],
-        "urn:ietf:params:jmap:error:invalidArguments"
-    );
+        );
+        let (status, body, hit) = e.post(&token, &id_req).await;
+        assert_eq!((status, hit), (200, false), "{body}");
+        let doc: Value = serde_json::from_str(&body).unwrap();
+        let id_item = &doc["methodResponses"][0][1]["list"][0];
+        let mut keys: Vec<_> = id_item.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec!["email", "id"],
+            "Identity/get properties projection"
+        );
+        let state1 = doc["methodResponses"][0][1]["state"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(doc["methodResponses"][1][1]["list"], json!([]));
+        assert_eq!(
+            doc["methodResponses"][1][1]["notFound"],
+            json!(["missing-id"])
+        );
+        assert_eq!(doc["methodResponses"][2][0], "error");
+        assert_eq!(
+            doc["methodResponses"][2][1]["type"],
+            "urn:ietf:params:jmap:error:accountNotFound"
+        );
+        assert_eq!(doc["methodResponses"][3][0], "error");
+        assert_eq!(
+            doc["methodResponses"][3][1]["type"],
+            "urn:ietf:params:jmap:error:accountNotFound"
+        );
+        assert_eq!(doc["methodResponses"][4][0], "error");
+        assert_eq!(
+            doc["methodResponses"][4][1]["type"],
+            "urn:ietf:params:jmap:error:invalidArguments"
+        );
 
-    // Sub-second updated_at bump changes Identity state (microsecond resolution).
-    e.owner
+        // Sub-second updated_at bump changes Identity state (microsecond resolution).
+        e.owner
         .query_typed(
             "UPDATE users SET updated_at = updated_at + interval '10 milliseconds' WHERE id = $1",
             &[(&e.a.user, Type::INT8)],
         )
         .await
         .unwrap();
-    let id_req2 = format!(
-        r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{{"accountId":"{mb}"}},"i3"]]}}"#
-    );
-    let (status, body, _) = e.post(&token, &id_req2).await;
-    assert_eq!(status, 200);
-    let doc2: Value = serde_json::from_str(&body).unwrap();
-    let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
-    assert_ne!(state1, state2, "Identity state advances within the same second");
-});
+        let id_req2 = format!(
+            r#"{{"using":["urn:ietf:params:jmap:submission"],"methodCalls":[["Identity/get",{{"accountId":"{mb}"}},"i3"]]}}"#
+        );
+        let (status, body, _) = e.post(&token, &id_req2).await;
+        assert_eq!(status, 200);
+        let doc2: Value = serde_json::from_str(&body).unwrap();
+        let state2 = doc2["methodResponses"][0][1]["state"].as_str().unwrap();
+        assert_ne!(
+            state1, state2,
+            "Identity state advances within the same second"
+        );
+    }
+);
