@@ -348,7 +348,7 @@ async fn deploy_remote_fence_persists_mailboxless_admin_user_id() -> Result<(), 
             ("test-access".into(), "test-secret".into()),
         );
         let route = PlatformUpdatesRoute::new(exec, keys(), ISSUER.into())
-            .with_deploy(common::patient_exec(&db.dsn, 4)?, deploy)
+            .with_deploy(common::patient_worker(&db.dsn, 4)?, deploy)
             .await;
 
         let bearer = format!("Bearer {}", token(admin, json!({"admin": true})));
@@ -483,8 +483,9 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
     let mut created_rule: Option<i64> = None;
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(&db.dsn, 4)?;
-        let route = RulesRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
+        let worker = common::patient_worker(&db.dsn, 4)?;
+        let route = RulesRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: keys(),
@@ -623,7 +624,7 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
 
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(&db.dsn, 4)?;
+        let worker = common::patient_worker(&db.dsn, 4)?;
         let store = Arc::new(S3Store::new(
             &format!("http://{s3_addr}"),
             "mailblobs",
@@ -1072,32 +1073,41 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
 
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(&db.dsn, 4)?;
+        let worker = common::patient_worker(&db.dsn, 4)?;
         let store = Arc::new(S3Store::new(
             &format!("http://{s3_addr}"),
             "mailblobs",
             "test-access",
             "test-secret",
         )?);
-        let drive = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
-            exec: __tx_app,
-            worker: __tx_worker,
-            store: Some(store),
-            keys: keys(),
-            issuer: ISSUER.into(),
-        } };
-        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
-            services: Some(Arc::new(JmapServices::new(
-                worker.clone(),
-                "mail.test".into(),
-                10 << 20,
-            ))),
-            exec: __tx_app,
-            worker: Some(worker),
-            keys: keys(),
-            issuer: ISSUER.into(),
-            denylist: None,
-        } }));
+        let drive = {
+            let __tx_app = exec.clone();
+            let __tx_worker = worker.clone();
+            DriveRoute {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                exec: __tx_app,
+                worker: __tx_worker,
+                store: Some(store),
+                keys: keys(),
+                issuer: ISSUER.into(),
+            }
+        };
+        let jmap = JmapRoute(Arc::new({
+            let __tx_app = exec.clone();
+            JmapCommands {
+                tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
+                services: Some(Arc::new(JmapServices::new(
+                    worker.clone(),
+                    "mail.test".into(),
+                    10 << 20,
+                ))),
+                exec: __tx_app,
+                worker: Some(worker),
+                keys: keys(),
+                issuer: ISSUER.into(),
+                denylist: None,
+            }
+        }));
         let guest_bearer = format!("Bearer {}", token(guest, json!({"acct": "guest"})));
 
         // Defense-in-depth WITHOUT SessionAdmission:
@@ -1232,7 +1242,7 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
 
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let worker = common::patient_exec(&db.dsn, 4)?;
+        let worker = common::patient_worker(&db.dsn, 4)?;
         let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),

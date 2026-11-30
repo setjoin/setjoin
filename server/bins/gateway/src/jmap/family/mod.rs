@@ -477,7 +477,7 @@ mod tests {
 
     use serde_json::json;
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-    use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+    use setjoin_pg::{AppPool, MailboxAuthContext};
 
     use super::*;
 
@@ -608,8 +608,8 @@ mod tests {
             run: run_set,
             ..TESTS[0]
         };
-        let exec = ScopedExecutor::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1)
-            .expect("lazy pool");
+        let exec =
+            AppPool::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1).expect("lazy pool");
         let auth = MailboxAuthContext::from_authenticated_session(
             ActorId::new(1).expect("actor"),
             MailboxId::new(2).expect("mailbox"),
@@ -692,8 +692,8 @@ mod tests {
             );
         }
 
-        let exec = ScopedExecutor::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1)
-            .expect("lazy pool");
+        let exec =
+            AppPool::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1).expect("lazy pool");
         let auth = MailboxAuthContext::from_authenticated_session(
             ActorId::new(1).expect("actor"),
             MailboxId::new(2).expect("mailbox"),

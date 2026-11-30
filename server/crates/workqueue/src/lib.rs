@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
-use setjoin_pg::{MailboxTx, ReadWrite, Row, ScopedExecutor, StatementFailure, Type, UserTx};
+use setjoin_pg::{AppPool, MailboxTx, ReadWrite, Row, StatementFailure, Type, UserTx};
 
 #[cfg(feature = "operator")]
 pub mod operator;
@@ -344,9 +344,9 @@ pub async fn enqueue_app_in_user_tx(
 }
 
 /// Collect scalar queue counts via `public.work_queue_stats()`.
-pub async fn collect_stats(exec: &ScopedExecutor) -> Result<WorkQueueStats, WorkQueueError> {
-    let rows = exec
-        .read(
+pub async fn collect_stats(pool: &AppPool) -> Result<WorkQueueStats, WorkQueueError> {
+    let rows = pool
+        .run_public_read_pipelined(
             "SELECT pending, leased, dead_letters, oldest_due_age_secs FROM public.work_queue_stats()",
             &[],
         )

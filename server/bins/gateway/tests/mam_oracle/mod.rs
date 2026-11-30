@@ -10,7 +10,6 @@ use setjoin_gateway::{
     devices::DevicesRoute, Body, BoxFuture, Config, Gateway, Intercept, RequestContext, RouteTable,
     TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 pub mod expected;
@@ -273,11 +272,11 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             let (dsn,task)=commit_wire::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn),cut).await;
             wire=Some(CutTask(task)); dsn
         } else { db.app.as_deref().unwrap_or(&db.dsn).to_owned() };
-        let exec = ScopedExecutor::from_dsn_with(&request_dsn, if cut.is_some() {1}else{4}, timeouts)
+        let exec = setjoin_pg::AppPool::from_dsn_with(&request_dsn, if cut.is_some() {1}else{4}, timeouts)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: { let __tx_worker = exec.clone(); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+            inner: { let __tx_worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts).map_err(|e| e.0)?.with_audit_keys("22".repeat(32), String::new()); DevicesRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 worker: __tx_worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),

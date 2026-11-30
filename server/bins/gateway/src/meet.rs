@@ -9,7 +9,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type, WorkerPool};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ mod b;
 mod c;
 
 pub struct MeetRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     pub keys: Arc<K>,
     pub issuer: String,
     /// Go's `meet.Config`: LiveKit key pair and URL, egress and ASR presence.
@@ -34,21 +34,17 @@ pub struct MeetRoute<K: KeySource + 'static> {
     /// Go's per-process checkpoint refresh budget (never authority).
     throttle: Arc<b::Throttle>,
     /// The cross-tenant worker credential (BYPASSRLS) for the admin registry
-    /// read; defaults to the request executor until the native-RLS flip.
-    worker: ScopedExecutor,
+    /// read, when configured.
+    worker: Option<WorkerPool>,
     tx_factory: TxFactory,
 }
 
 impl<K: KeySource + 'static> MeetRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String, livekit: LiveKit) -> Self {
-        let app_pool = exec.try_app_pool().expect("MeetRoute requires AppPool");
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match exec.try_worker_pool() {
-            Some(wp) => TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups),
-            None => TxFactory::with_group_resolver(app_pool, groups),
-        };
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String, livekit: LiveKit) -> Self {
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory = TxFactory::with_group_resolver(exec.clone(), groups);
         Self {
-            worker: exec.clone(),
+            worker: None,
             exec,
             keys,
             issuer,
@@ -71,13 +67,11 @@ impl<K: KeySource + 'static> MeetRoute<K> {
     }
 
     /// Serve the admin recordings registry from the worker credential.
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
-        if let Some(wp) = worker.try_worker_pool() {
-            let app_pool = self.tx_factory.app_pool().clone();
-            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-            self.tx_factory = TxFactory::with_admin_pool(app_pool, wp.admin_pool(), groups);
-        }
-        self.worker = worker;
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        let app_pool = self.tx_factory.app_pool().clone();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        self.tx_factory = TxFactory::with_admin_pool(app_pool, worker.admin_pool(), groups);
+        self.worker = Some(worker);
         self
     }
 }
@@ -335,7 +329,10 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             match kind {
                 Kind::Webhook => return webhook(&exec, &livekit, r, &c, id).await,
                 Kind::PublicCreate | Kind::PublicPoll => {
-                    return public(&exec, &factory, &livekit, &mints, kind, r, &c, id, &language).await
+                    return public(
+                        &exec, &factory, &livekit, &mints, kind, r, &c, id, &language,
+                    )
+                    .await
                 }
                 _ => {}
             }
@@ -375,10 +372,9 @@ impl<K: KeySource + 'static> Intercept for MeetRoute<K> {
             )
             .await;
             if !matches!(entitled, Ok(Ok(true))) {
-                let actor = user.user();
                 let _ = tokio::time::timeout(
                     setjoin_authz::precheck_timeout(),
-                    exec.audit_app_blocked(actor, "meet", &client_ip),
+                    factory.audit_app_blocked(&user, "meet", &client_ip),
                 )
                 .await;
                 let detail = "Access to this application is not permitted for your account.";
@@ -1208,7 +1204,7 @@ impl Authed<'_> {
 /// anything that cannot be a fact for one of our rooms answers 200 so LiveKit
 /// does not retry it forever.
 async fn webhook(
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     livekit: &LiveKit,
     mut r: Request<Body>,
     c: &RequestContext,
@@ -1244,7 +1240,7 @@ async fn webhook(
             return ok(c, id);
         };
         return match exec
-            .read(
+            .run_autocommit_query(
                 setjoin_meet::sql::RECORDING_EVENT.sql,
                 &[
                     (&room, Type::TEXT),
@@ -1269,7 +1265,7 @@ async fn webhook(
         return ok(c, id);
     };
     match exec
-        .read(
+        .run_autocommit_query(
             setjoin_meet::sql::PARTICIPANT_EVENT.sql,
             &[
                 (&room, Type::TEXT),
@@ -1288,7 +1284,7 @@ async fn webhook(
 /// SECURITY DEFINER reducers self-scope by slug and secret.
 #[allow(clippy::too_many_arguments)]
 async fn public(
-    exec: &ScopedExecutor,
+    exec: &AppPool,
     factory: &TxFactory,
     livekit: &LiveKit,
     mints: &MintFence,
@@ -1340,7 +1336,7 @@ async fn public(
             return plain(400, "invalid JSON", c, id);
         };
         return match exec
-            .read(
+            .run_autocommit_query(
                 setjoin_meet::sql::PUBLIC_CREATE.sql,
                 &[(&slug, Type::TEXT), (&name, Type::TEXT)],
             )
@@ -1364,7 +1360,7 @@ async fn public(
         .unwrap_or("")
         .to_owned();
     let out = match exec
-        .read(
+        .run_autocommit_query(
             setjoin_meet::sql::PUBLIC_POLL.sql,
             &[
                 (&slug, Type::TEXT),

@@ -69,7 +69,7 @@ async fn inbound_model_gauges_reach_the_admin_dashboard_and_release_on_quit() {
     let smtp_task = tokio::spawn(smtp.serve(listener, rx));
     let route = MailSecurityRoute::new(
         common::patient_exec(db.app.as_deref().unwrap(), 2).unwrap(),
-        common::patient_exec(&db.dsn, 2).unwrap(),
+        common::patient_worker(&db.dsn, 2).unwrap(),
         Arc::new(common::recovery_keys()),
         "mailserver".into(),
     );

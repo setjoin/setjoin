@@ -3,11 +3,98 @@
 //! bounded LRU prepared statement caching, and PgBouncer-safe `CancelRequest`
 //! drop semantics.
 
-use crate::executor::{ConfigError, Timeouts};
 use deadpool::managed::{self, Metrics, Object, Pool, RecycleError, RecycleResult};
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use tokio::sync::Semaphore;
 use tokio_postgres::{types::Type, Client, Config, NoTls, Statement};
+
+/// Error building a pool from a DSN.
+#[derive(Debug)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// How long the pool waits on a stalled database. Every
+/// bound fails closed: the caller gets an error (a read) or a rejection (a
+/// command before BEGIN), never a hang.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeouts {
+    /// Waiting for a free pooled connection.
+    pub pool_wait: Duration,
+    /// Opening a new connection (TCP connect, startup and authentication)
+    /// and the liveness check before a pooled one is reused.
+    pub create: Duration,
+    /// One read: `SET LOCAL statement_timeout` inside the scoped read's
+    /// transaction (sent by the pool itself, never caller SQL) plus a
+    /// client-side deadline that cancels the statement and discards the
+    /// connection.
+    pub statement: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            pool_wait: Duration::from_secs(1),
+            create: Duration::from_secs(2),
+            statement: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Environment override for [`Timeouts::resolved`], in milliseconds (1..=120000): every
+/// bound becomes the larger of its default and this value. For test harnesses on a
+/// CPU-starved host; unset, production keeps [`Timeouts::default`].
+pub const DEADLINE_ENV: &str = "SETJOIN_PG_DEADLINE_MS";
+
+impl Timeouts {
+    /// [`Timeouts::default`] widened by [`DEADLINE_ENV`] when it holds a sane value.
+    /// Read once per process. A longer bound only waits longer before failing closed.
+    pub fn resolved() -> Self {
+        static RESOLVED: std::sync::OnceLock<Timeouts> = std::sync::OnceLock::new();
+        *RESOLVED.get_or_init(|| Self::widened(std::env::var(DEADLINE_ENV).ok().as_deref()))
+    }
+
+    fn widened(value: Option<&str>) -> Self {
+        let base = Self::default();
+        let Some(ms) = value
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| (1..=120_000).contains(ms))
+        else {
+            return base;
+        };
+        let wide = Duration::from_millis(ms);
+        Self {
+            pool_wait: base.pool_wait.max(wide),
+            create: base.create.max(wide),
+            statement: base.statement.max(wide),
+        }
+    }
+}
+
+#[cfg(test)]
+mod deadline_env_tests {
+    use super::*;
+
+    #[test]
+    fn default_unless_a_sane_override_is_given() {
+        let d = Timeouts::default();
+        for v in [None, Some(""), Some("x"), Some("0"), Some("120001")] {
+            assert_eq!(Timeouts::widened(v), d);
+        }
+        let w = Timeouts::widened(Some(" 30000 "));
+        assert_eq!(w.pool_wait, Duration::from_secs(30));
+        assert_eq!(w.create, Duration::from_secs(30));
+        assert_eq!(w.statement, Duration::from_secs(30));
+        // Never narrower than the default.
+        assert_eq!(Timeouts::widened(Some("1")), d);
+    }
+}
 
 /// Default per-connection prepared statement LRU capacity when `OptIn` mode is
 /// enabled and `max_prepared_statements - 16 >= 128`.
@@ -342,7 +429,7 @@ impl managed::Manager for SetjoinManager {
     }
 }
 
-/// Internal managed pool shared by `AppPool`, `WorkerPool`, and `ScopedExecutor`.
+/// Internal managed pool shared by `AppPool`, `WorkerPool`, and `AdminWorkerPool`.
 #[derive(Clone)]
 pub(crate) struct SetjoinPool {
     pool: Pool<SetjoinManager>,
@@ -473,37 +560,6 @@ pub(crate) fn quarantine_managed_object(
         return;
     };
     let cancel_token = wrapper.client.cancel_token();
-    handle.spawn(async move {
-        let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(NoTls)).await;
-        drop(wrapper);
-        drop(permit);
-    });
-}
-
-/// Same PgBouncer-safe `CancelRequest` quarantine helper for legacy
-/// `deadpool_postgres::Object` pools wrapped via `ScopedExecutor::new`.
-pub(crate) fn quarantine_legacy_object(
-    object: deadpool_postgres::Object,
-    captured_handle: Option<&tokio::runtime::Handle>,
-    cancel_sem: &Arc<Semaphore>,
-) {
-    let wrapper = deadpool_postgres::Object::take(object);
-    if wrapper.is_closed() {
-        drop(wrapper);
-        return;
-    }
-    let handle = tokio::runtime::Handle::try_current()
-        .ok()
-        .or_else(|| captured_handle.cloned());
-    let Some(handle) = handle else {
-        drop(wrapper);
-        return;
-    };
-    let Ok(permit) = Arc::clone(cancel_sem).try_acquire_owned() else {
-        drop(wrapper);
-        return;
-    };
-    let cancel_token = wrapper.cancel_token();
     handle.spawn(async move {
         let _ = tokio::time::timeout(CANCEL_TIMEOUT, cancel_token.cancel_query(NoTls)).await;
         drop(wrapper);

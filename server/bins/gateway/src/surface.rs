@@ -10,7 +10,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Method, Request, Response, StatusCode};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use setjoin_static::{downloads, health::HealthGate, metrics, openapi, wellknown};
 use std::sync::Arc;
 
@@ -76,8 +76,8 @@ impl SurfaceConfig {
 }
 
 pub struct SurfaceRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: Option<ScopedExecutor>,
+    pub exec: AppPool,
+    pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
     pub config: Arc<SurfaceConfig>,
@@ -469,18 +469,29 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                     }
                 };
                 if !allowed {
-                    let Ok(actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id()) else {
+                    let Ok(_actor_id) = setjoin_contracts::ids::ActorId::new(actor.user_id())
+                    else {
                         return Err(ReplyRejection::Response(crate::deny::unauthorized(
                             r.headers(),
                             c,
                         )));
                     };
-                    let target = decoded();
-                    let before=serde_json::json!({"actor":actor.email(),"target":target,"missingPermission":"system.config"}).to_string();
-                    let _ = self
-                        .exec
-                        .audit_console_denied(actor_id, &before, &target)
+                    if let (Some(operation), Ok(user_principal)) = (
+                        crate::jmap::random(),
+                        self.tx_factory
+                            .mint_user_from_authorized(&auth, &c.identity.client_ip.to_string())
+                            .await,
+                    ) {
+                        let target = decoded();
+                        let _ = setjoin_platform::console_denied(
+                            &self.tx_factory,
+                            &user_principal,
+                            &target,
+                            "system.config",
+                            operation,
+                        )
                         .await;
+                    }
                     return Ok(problem_status(403, "Forbidden", "Forbidden"));
                 }
                 if kind == Kind::FullYaml {
@@ -578,40 +589,36 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
                 if !cfg.metrics.admits(authorization) {
                     Reply::new(401, None, "no-store", Bytes::new())
                 } else {
-                    let (identity, work_queue) =
-                        match self.worker.as_ref().unwrap_or(&self.exec).try_worker_pool() {
-                            Some(pool) => match pool.begin_repeatable_read_only().await {
-                                Ok(mut tx) => {
-                                    let identity = match tx
-                                        .query_contract(&setjoin_static::sql::METRICS_IDENTITY, &[])
-                                        .await
-                                    {
-                                        Ok(rows) => metrics::decode_identity(&rows),
-                                        Err(_) => metrics::Identity::default(),
-                                    };
-                                    let work_queue = match tx
-                                        .query_contract(
-                                            &setjoin_static::sql::METRICS_WORK_QUEUE,
-                                            &[],
-                                        )
-                                        .await
-                                    {
-                                        Ok(rows) => metrics::decode_work_queue(&rows),
-                                        Err(_) => metrics::WorkQueueMetrics::default(),
-                                    };
-                                    let _ = tx.rollback().await;
-                                    (identity, work_queue)
-                                }
-                                Err(_) => (
-                                    metrics::Identity::default(),
-                                    metrics::WorkQueueMetrics::default(),
-                                ),
-                            },
-                            None => (
+                    let (identity, work_queue) = match self.worker.as_ref() {
+                        Some(pool) => match pool.begin_repeatable_read_only().await {
+                            Ok(mut tx) => {
+                                let identity = match tx
+                                    .query_contract(&setjoin_static::sql::METRICS_IDENTITY, &[])
+                                    .await
+                                {
+                                    Ok(rows) => metrics::decode_identity(&rows),
+                                    Err(_) => metrics::Identity::default(),
+                                };
+                                let work_queue = match tx
+                                    .query_contract(&setjoin_static::sql::METRICS_WORK_QUEUE, &[])
+                                    .await
+                                {
+                                    Ok(rows) => metrics::decode_work_queue(&rows),
+                                    Err(_) => metrics::WorkQueueMetrics::default(),
+                                };
+                                let _ = tx.rollback().await;
+                                (identity, work_queue)
+                            }
+                            Err(_) => (
                                 metrics::Identity::default(),
                                 metrics::WorkQueueMetrics::default(),
                             ),
-                        };
+                        },
+                        None => (
+                            metrics::Identity::default(),
+                            metrics::WorkQueueMetrics::default(),
+                        ),
+                    };
                     Reply::new(
                         200,
                         Some("text/plain; version=0.0.4"),
@@ -784,11 +791,9 @@ mod tests {
         assert_eq!(cfg.setjoin.login_field, "upn");
         assert_eq!(cfg.setjoin.login_domain_hint, "corp.test");
 
-        let explicit_mode = crate::configuration::Settings::parse(
-            "network:\n  mode: airgap\n",
-            &BTreeMap::new(),
-        )
-        .unwrap();
+        let explicit_mode =
+            crate::configuration::Settings::parse("network:\n  mode: airgap\n", &BTreeMap::new())
+                .unwrap();
         cfg.apply_settings(&explicit_mode);
         assert_eq!(
             cfg.network_mode, "airgap",

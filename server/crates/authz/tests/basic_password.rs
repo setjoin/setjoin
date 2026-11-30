@@ -59,7 +59,6 @@ async fn shared_password_check_follows_go_and_the_explicit_policy() {
     // verification MUST run on the worker/BYPASSRLS credential (`DB_WORKER_DSN`),
     // never on `setjoin_app` (which fails closed with Verdict::Refused).
     let worker_dsn = std::env::var("DB_WORKER_DSN").unwrap_or_else(|_| db.dsn.clone());
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, 2).unwrap();
     let app_pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
     let worker_pool = setjoin_pg::AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
     let tx = setjoin_authz::principals::TxFactory::with_admin_pool(
@@ -203,7 +202,14 @@ async fn shared_password_check_follows_go_and_the_explicit_policy() {
 
         // 14. The self-heal CAS loses to a concurrent rotation.
         let current: String = c.query_one("SELECT password_hash FROM users WHERE id=$1", &[&user]).await.unwrap().get(0);
-        exec.upgrade_legacy_protocol_password(user, &email, "stale-hash", &bcrypt_hash(PASSWORD, 4)).await.unwrap();
+        basic::upgrade_legacy_password(
+            &app_pool,
+            setjoin_contracts::ids::ActorId::new(user).unwrap(),
+            &email,
+            "stale-hash",
+            &bcrypt_hash(PASSWORD, 4),
+        )
+        .await;
         let after: String = c.query_one("SELECT password_hash FROM users WHERE id=$1", &[&user]).await.unwrap().get(0);
         assert_eq!(after, current);
 

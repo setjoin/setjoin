@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use setjoin_authz::auth_authority::AuthAuthority;
 use setjoin_boot::Subsystems;
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -283,7 +283,7 @@ pub async fn run_with_options(
     let configuration_exec = std::env::var("DB_DSN")
         .ok()
         .filter(|s| !s.is_empty())
-        .map(|dsn| ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0))
+        .map(|dsn| AppPool::from_dsn(&dsn, 2).map_err(|e| e.0))
         .transpose()?;
     configuration
         .refresh_proxies(configuration_exec.as_ref())
@@ -507,7 +507,7 @@ pub async fn run_with_options(
     );
     let search_caps = if subsystems.http || subsystems.workers {
         match configuration_exec.as_ref() {
-            Some(exec) => setjoin_search::probe_pg_capabilities_exec(exec)
+            Some(pool) => setjoin_search::probe_pg_capabilities_pool(pool)
                 .await
                 .unwrap_or_default(),
             None => setjoin_search::PgSearchCapabilities::default(),
@@ -642,58 +642,38 @@ pub async fn run_with_options(
         match facade_dsn.and_then(|dsn| setjoin_pg::AppPool::from_dsn(&dsn, 4).ok()) {
             Some(pool) => {
                 // Verify AppPool connectivity and non-bypass RLS posture at boot.
-                let boot_ok = match setjoin_contracts::ids::ActorId::new(1) {
-                    Ok(probe_actor) => {
-                        let probe_principal = setjoin_pg::mint::user(
-                            probe_actor,
-                            setjoin_contracts::ids::Generation(1),
-                        );
-                        match pool.begin_user_read(&probe_principal).await {
-                            Ok(mut tx) => {
-                                let res = tx
-                                    .query(
-                                        "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
-                                           FROM pg_catalog.pg_roles r WHERE r.rolname = current_user",
-                                        &[],
-                                    )
-                                    .await;
-                                let _ = tx.finish().await;
-                                match res {
-                                    Ok(rows) => {
-                                        let non_bypass: bool = rows
-                                            .first()
-                                            .and_then(|r| r.try_get(0).ok())
-                                            .unwrap_or(false);
-                                        if !non_bypass {
-                                            let role: String = rows
-                                                .first()
-                                                .and_then(|r| r.try_get(1).ok())
-                                                .unwrap_or_else(|| "unknown".to_owned());
-                                            eprintln!(
-                                                "setjoin-gateway: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
-                                            );
-                                            false
-                                        } else {
-                                            true
-                                        }
-                                    }
-                                    Err(err) => {
-                                        eprintln!(
-                                            "setjoin-gateway: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
-                                        );
-                                        false
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!(
-                                    "setjoin-gateway: Tier-2 search facade AppPool boot connect failed ({err:?}); disabling facade"
-                                );
-                                false
-                            }
+                let boot_ok = match pool
+                    .run_public_read_pipelined(
+                        "SELECT (NOT r.rolsuper AND NOT r.rolbypassrls), current_user::text \
+                           FROM pg_catalog.pg_roles r WHERE r.rolname = current_user",
+                        &[],
+                    )
+                    .await
+                {
+                    Ok(rows) => {
+                        let non_bypass: bool = rows
+                            .first()
+                            .and_then(|r| r.try_get(0).ok())
+                            .unwrap_or(false);
+                        if !non_bypass {
+                            let role: String = rows
+                                .first()
+                                .and_then(|r| r.try_get(1).ok())
+                                .unwrap_or_else(|| "unknown".to_owned());
+                            eprintln!(
+                                "setjoin-gateway: Tier-2 search facade AppPool role '{role}' holds SUPERUSER/BYPASSRLS (configure DB_APP_DSN with a NOBYPASSRLS role); disabling Tier-2 facade and deferring to canonical Tier-1 PG"
+                            );
+                            false
+                        } else {
+                            true
                         }
                     }
-                    Err(_) => false,
+                    Err(err) => {
+                        eprintln!(
+                            "setjoin-gateway: Tier-2 search facade AppPool posture probe failed ({err:?}); disabling facade"
+                        );
+                        false
+                    }
                 };
                 if boot_ok {
                     Some(Arc::new(crate::search_facade::GatewaySearchFacade::new(

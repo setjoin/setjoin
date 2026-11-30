@@ -25,7 +25,7 @@ use setjoin_conformance::{
     fixture,
     harness::{BoxError, Db},
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 
 const SECRET: &[u8] = b"admit-db-test-secret-32-bytes-long!";
 const ISSUER: &str = "mailserver";
@@ -51,7 +51,7 @@ fn db(case: &str) -> Option<Db> {
 
 struct Ctx {
     db: Db,
-    exec: ScopedExecutor,
+    pool: AppPool,
     case: String,
     registry: Option<String>,
     revoked: std::sync::Mutex<Vec<String>>,
@@ -377,10 +377,10 @@ where
     // `Db::for_case` prints the counted `CONFORMANCE-SKIP (reason=no-db case=…)` marker
     // when no DSN is set and panics under REQUIRE_DB, so this return is never silent.
     let Some(db) = db(case) else { return };
-    let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("executor");
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("app pool");
     let mut ctx = Ctx {
         db,
-        exec,
+        pool,
         case: case.to_owned(),
         registry: None,
         revoked: Default::default(),
@@ -474,7 +474,7 @@ async fn run(
     path: &str,
     scope: Scope,
 ) -> Result<Authorized, Refusal> {
-    admit(&ctx.exec, keys, ISSUER, headers, "GET", path, scope).await
+    admit(&ctx.pool, keys, ISSUER, headers, "GET", path, scope).await
 }
 
 #[track_caller]
@@ -575,14 +575,16 @@ async fn member_scope_names_every_live_state() {
         let att_token = |uid: i64| {
             use hmac::{Hmac, Mac};
             use sha2::Sha256;
-            let mut extract = Hmac::<Sha256>::new_from_slice(b"mailserver-mail-attachment-token-v1")
-                .expect("hmac");
+            let mut extract =
+                Hmac::<Sha256>::new_from_slice(b"mailserver-mail-attachment-token-v1")
+                    .expect("hmac");
             extract.update(SECRET);
             let prk = extract.finalize().into_bytes();
             let mut expand = Hmac::<Sha256>::new_from_slice(&prk).expect("hmac");
             expand.update(&[1]);
             let key = expand.finalize().into_bytes();
-            let header = B64.encode(br#"{"alg":"HS256","kid":"mailserver-mail-attachment-1","typ":"JWT"}"#);
+            let header =
+                B64.encode(br#"{"alg":"HS256","kid":"mailserver-mail-attachment-1","typ":"JWT"}"#);
             let payload = B64.encode(
                 json!({
                     "uid": uid,
@@ -605,7 +607,7 @@ async fn member_scope_names_every_live_state() {
             bearer_token(&format!("{input}.{sig}"))
         };
         assert_eq!(
-            setjoin_authz::admit_attachment(&ctx.exec, &att_token(nobody), ISSUER, &[SECRET])
+            setjoin_authz::admit_attachment(&ctx.pool, &att_token(nobody), ISSUER, &[SECRET])
                 .await
                 .err(),
             Some(Refusal::NoPrimaryMailbox),
@@ -613,7 +615,7 @@ async fn member_scope_names_every_live_state() {
         );
         assert_eq!(
             setjoin_authz::admit_attachment(
-                &ctx.exec,
+                &ctx.pool,
                 &att_token(suspended.user),
                 ISSUER,
                 &[SECRET]

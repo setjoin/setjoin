@@ -9,7 +9,6 @@ use setjoin_gateway::{
     recovery_worker::S3Store,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -102,14 +101,14 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
    common::go_oracle::start_named_with_env(&db,endpoint,"gofree-authzgates-attachment",&[("JWT_MAIL_ATTACHMENT_SECRET","rotated-attachment-secret-for-recording".into()),("JWT_MAIL_ATTACHMENT_PREVIOUS_SECRET","blobs1-test-jwt-secret-for-recording".into())]).await?
  }else{common::go_oracle::start(&db,endpoint).await?};let recording=oracle.is_some();
  let shared_store=Arc::new(S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?);
- let route=AttachmentRoute(Arc::new(AttachmentCommands{exec:ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,issuer:"mailserver".into(),secret:if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},previous_secret:(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()),store:shared_store.clone()}));
+ let route=AttachmentRoute(Arc::new(AttachmentCommands{exec:setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?,issuer:"mailserver".into(),secret:if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},previous_secret:(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()),store:shared_store.clone()}));
  let mut inv:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;let entry=inv["routes"].as_array_mut().unwrap().iter_mut().find(|r|r["path"]=="/mail-attachment/{sha256}").unwrap();entry["state"]=json!("ON");entry["upstream"]=json!("local-rust");
- let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,Arc::new(common::recovery_keys()),"mailserver".into())
+ let runtime=setjoin_gateway::runtime_access::RuntimeAccess::new(setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,Arc::new(common::recovery_keys()),"mailserver".into())
     .with_attachment_secrets(if case=="gate-allow-previous"{b"rotated-attachment-secret-for-recording".to_vec()}else{b"blobs1-test-jwt-secret-for-recording".to_vec()},(case=="gate-allow-previous").then(||b"blobs1-test-jwt-secret-for-recording".to_vec()))
-    .with_workers(ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?)
+    .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?)
     .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
  let table=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route)).with_runtime(runtime)} else if skip_gate {RouteTable::proxy_all().with(route)} else {RouteTable::proxy_all().with(route).with_runtime(runtime)};
- let table=if recording {table}else{table.with(setjoin_gateway::blobs::BlobRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; setjoin_gateway::blobs::BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+ let table=if recording {table}else{table.with(setjoin_gateway::blobs::BlobRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; setjoin_gateway::blobs::BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
    exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:shared_store,
  } })))};
  let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inv.to_string())?;

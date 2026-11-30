@@ -515,7 +515,7 @@ async fn run_inner(route: &str, case: &str, mutant: bool) -> Result<(), BoxError
  let mut foreign_listener=db.listen(&format!("chat:{}",foreign.user)).await?;
  let mut sync_listener=db.listen("sync").await?;
  let before=if writes{Some(snapshot(&owner,channel,message,reply,account.user,foreign.user,route).await?)}else{None};
- let adapter={ let __tx_app = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:if route=="image"{Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))}else{None}} };
+ let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),store:if route=="image"{Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?))}else{None}} };
  let table=if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
  let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
 
@@ -1299,13 +1299,20 @@ async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), 
                 }
             }
         }
-        let adapter = { let __tx_app = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
-                .map_err(|e| e.0)?; setjoin_gateway::chat_b::ChatBRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
-            exec: __tx_app,
-            keys: std::sync::Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            store: None,
-        } };
+        let adapter = {
+            let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
+                .map_err(|e| e.0)?;
+            setjoin_gateway::chat_b::ChatBRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &__tx_app,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
+                exec: __tx_app,
+                keys: std::sync::Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                store: None,
+            }
+        };
         let gateway = Gateway::new(
             Config {
                 upstream: Some(format!("http://{endpoint}").parse()?),

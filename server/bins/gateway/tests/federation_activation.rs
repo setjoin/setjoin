@@ -410,7 +410,8 @@ async fn admitted_http_typing_crosses_native_peer_once_and_denies_foreign_users(
         runtime.service.clone(),
     ));
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-    let adapter = setjoin_gateway::chat_channels::ChannelRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
+    let adapter = setjoin_gateway::chat_channels::ChannelRoute {
+        tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         unfurl: None,
         exec,
         keys: Arc::new(common::recovery_keys()),

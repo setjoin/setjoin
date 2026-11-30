@@ -320,7 +320,13 @@ pub fn plan(action: &str, kind: &str, fx: &Fx) -> Plan {
         method: if kind == "head" { "HEAD" } else { method },
         pattern,
         path,
-        body: if kind=="top-array"{"[]".into()}else if kind=="top-scalar"{"true".into()}else if kind=="wrong-version"{"{\"registryVersion\":\"bad\"}".into()}else if kind == "malformed-body" {
+        body: if kind == "top-array" {
+            "[]".into()
+        } else if kind == "top-scalar" {
+            "true".into()
+        } else if kind == "wrong-version" {
+            "{\"registryVersion\":\"bad\"}".into()
+        } else if kind == "malformed-body" {
             "{\"domainId\":?}".into()
         } else if kind == "empty-body" {
             String::new()

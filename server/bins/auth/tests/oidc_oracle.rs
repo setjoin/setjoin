@@ -23,8 +23,7 @@ async fn public(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
     let server = auth_server(
         Arc::new(
             AuthServer::load(
-                setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                    .unwrap(),
+                setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                 cfg,
             )
             .await?,
@@ -516,28 +515,113 @@ token_case!(token_malformed_form, "malformed-form");
 token_case!(token_invalid_basic, "invalid-basic");
 
 #[test]
-fn recorded_go_tokens_verify_with_the_unchanged_op_key(){
- use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD as B64};use sha2::{Digest,Sha256};
- let fixture:Value=serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json")).unwrap()).unwrap();assert_eq!(fixture["go_source"],SOURCE);
- let key=setjoin_identity::oidc::SigningKey::load(corpus().join("op-private.pem").to_str().unwrap(),corpus().join("op-public.pem").to_str().unwrap()).unwrap();
- let access=fixture["access"].as_str().unwrap();let id=fixture["id"].as_str().unwrap();let ac=key.verify(access).unwrap();let ic=key.verify(id).unwrap();
- for c in [&ac,&ic]{assert_eq!(c["iss"],fixture["issuer"]);assert_eq!(c["aud"],json!([grants::CLIENT]));assert!(c["sub"].as_str().unwrap().parse::<i64>().unwrap()>0);assert!((299..=301).contains(&(c["exp"].as_i64().unwrap()-c["iat"].as_i64().unwrap())));}
- assert_eq!(ic["sub"],ac["sub"]);assert_eq!(ic["at_hash"],B64.encode(&Sha256::digest(access.as_bytes())[..16]));
- let first_party:Value=serde_json::from_str(include_str!("../../../tests/conformance/identity-login/keys.json")).unwrap();let legacy=setjoin_authz::legacy_jwt::LegacyKeys::new(first_party["secret"].as_str().unwrap().as_bytes(),&["authserver-hmac-1"],None).unwrap();
- assert!(setjoin_identity::session::Session::verify(access,None,&legacy,"mailserver").is_none());assert!(setjoin_identity::session::Session::verify(id,None,&legacy,"mailserver").is_none());
+fn recorded_go_tokens_verify_with_the_unchanged_op_key() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+    use sha2::{Digest, Sha256};
+    let fixture: Value =
+        serde_json::from_slice(&std::fs::read(corpus().join("interop-go-tokens.json")).unwrap())
+            .unwrap();
+    assert_eq!(fixture["go_source"], SOURCE);
+    let key = setjoin_identity::oidc::SigningKey::load(
+        corpus().join("op-private.pem").to_str().unwrap(),
+        corpus().join("op-public.pem").to_str().unwrap(),
+    )
+    .unwrap();
+    let access = fixture["access"].as_str().unwrap();
+    let id = fixture["id"].as_str().unwrap();
+    let ac = key.verify(access).unwrap();
+    let ic = key.verify(id).unwrap();
+    for c in [&ac, &ic] {
+        assert_eq!(c["iss"], fixture["issuer"]);
+        assert_eq!(c["aud"], json!([grants::CLIENT]));
+        assert!(c["sub"].as_str().unwrap().parse::<i64>().unwrap() > 0);
+        assert!((299..=301).contains(&(c["exp"].as_i64().unwrap() - c["iat"].as_i64().unwrap())));
+    }
+    assert_eq!(ic["sub"], ac["sub"]);
+    assert_eq!(
+        ic["at_hash"],
+        B64.encode(&Sha256::digest(access.as_bytes())[..16])
+    );
+    let first_party: Value = serde_json::from_str(include_str!(
+        "../../../tests/conformance/identity-login/keys.json"
+    ))
+    .unwrap();
+    let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
+        first_party["secret"].as_str().unwrap().as_bytes(),
+        &["authserver-hmac-1"],
+        None,
+    )
+    .unwrap();
+    assert!(
+        setjoin_identity::session::Session::verify(access, None, &legacy, "mailserver").is_none()
+    );
+    assert!(setjoin_identity::session::Session::verify(id, None, &legacy, "mailserver").is_none());
 }
 
 #[tokio::test]
-async fn bundled_inventory_serves_op_with_go_upstreams_unset(){
- let _serial=SERIAL.lock().await;let mut env=grants::Env::start(false).await.unwrap();
- let front=gateway_mode(env.auth.addr,None,true,None).await;let original=std::mem::replace(&mut env.gw,front);original.close().await;
- let result=async{
-  let issued=tokens::fresh(&env).await?;
-  for path in ["/.well-known/openid-configuration","/.well-known/oauth-authorization-server","/keys"]{let r=request(env.gw.addr,"GET",path,String::new(),&[]).await?;if r.0!=200{return Err(format!("bundled public path {path}: {} {}",r.0,r.2).into());}}
-  let r=request(env.gw.addr,"GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",issued.access))]).await?;if r.0!=200{return Err("bundled userinfo failed".into());}
-  for path in ["/oauth","/oauth/unknown","/authorize/unknown"]{if request(env.gw.addr,"GET",path,String::new(),&[]).await?.0!=404{return Err(format!("bundled namespace {path} failed").into());}}
-  let r=request(env.gw.addr,"POST","/revoke",format!("client_id={}&token={}",grants::CLIENT,issued.access),&[("content-type","application/x-www-form-urlencoded")]).await?;if r.0!=200{return Err("bundled revocation failed".into());}
-  let r=request(env.gw.addr,"GET","/userinfo",String::new(),&[("authorization",&format!("Bearer {}",issued.access))]).await?;if r.0!=403{return Err("revoked OP token remained usable".into());}
-  Ok::<(),Err>(())
- }.await;env.close().await.unwrap();result.unwrap();
+async fn bundled_inventory_serves_op_with_go_upstreams_unset() {
+    let _serial = SERIAL.lock().await;
+    let mut env = grants::Env::start(false).await.unwrap();
+    let front = gateway_mode(env.auth.addr, None, true, None).await;
+    let original = std::mem::replace(&mut env.gw, front);
+    original.close().await;
+    let result = async {
+        let issued = tokens::fresh(&env).await?;
+        for path in [
+            "/.well-known/openid-configuration",
+            "/.well-known/oauth-authorization-server",
+            "/keys",
+        ] {
+            let r = request(env.gw.addr, "GET", path, String::new(), &[]).await?;
+            if r.0 != 200 {
+                return Err(format!("bundled public path {path}: {} {}", r.0, r.2).into());
+            }
+        }
+        let r = request(
+            env.gw.addr,
+            "GET",
+            "/userinfo",
+            String::new(),
+            &[("authorization", &format!("Bearer {}", issued.access))],
+        )
+        .await?;
+        if r.0 != 200 {
+            return Err("bundled userinfo failed".into());
+        }
+        for path in ["/oauth", "/oauth/unknown", "/authorize/unknown"] {
+            if request(env.gw.addr, "GET", path, String::new(), &[])
+                .await?
+                .0
+                != 404
+            {
+                return Err(format!("bundled namespace {path} failed").into());
+            }
+        }
+        let r = request(
+            env.gw.addr,
+            "POST",
+            "/revoke",
+            format!("client_id={}&token={}", grants::CLIENT, issued.access),
+            &[("content-type", "application/x-www-form-urlencoded")],
+        )
+        .await?;
+        if r.0 != 200 {
+            return Err("bundled revocation failed".into());
+        }
+        let r = request(
+            env.gw.addr,
+            "GET",
+            "/userinfo",
+            String::new(),
+            &[("authorization", &format!("Bearer {}", issued.access))],
+        )
+        .await?;
+        if r.0 != 403 {
+            return Err("revoked OP token remained usable".into());
+        }
+        Ok::<(), Err>(())
+    }
+    .await;
+    env.close().await.unwrap();
+    result.unwrap();
 }

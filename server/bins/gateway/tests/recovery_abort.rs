@@ -7,7 +7,6 @@ use setjoin_gateway::{
     recovery::{RecoveryCommands, RecoveryRoute},
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::{Arc, Mutex};
 
 #[tokio::test]
@@ -123,7 +122,7 @@ async fn run_case(case: &str, status_mutant: bool) -> Result<(), common::BoxErro
         }).await;
         let oracle = common::go_oracle::start(&db,endpoint).await?;
         let recording = oracle.is_some();
-        let route = RecoveryRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let route = RecoveryRoute(Arc::new({ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?; RecoveryCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             exec: __tx_app,
             worker_exec: __tx_worker,
             keys: common::recovery_keys(), issuer: "mailserver".into(), denylist: None, control_plane_ready: true,

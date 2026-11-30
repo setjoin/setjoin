@@ -592,16 +592,12 @@ fn begin_sql_with_idle_timeout_appends_local_guc() {
 #[test]
 fn try_app_pool_shares_effect_semaphore_budget() {
     use std::sync::Arc;
-    let exec = crate::ScopedExecutor::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 2)
+    let pool_a = crate::AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 2)
         .expect("lazy pool creation must not connect eagerly");
-    let pool_a = exec.try_app_pool().expect("fast pool yields AppPool");
-    let pool_b = exec
-        .clone()
-        .try_app_pool()
-        .expect("cloned executor yields AppPool");
+    let pool_b = pool_a.clone();
     assert!(
         Arc::ptr_eq(pool_a.effect_sem(), pool_b.effect_sem()),
-        "all derived AppPools from one ScopedExecutor must share one effect_sem"
+        "cloned AppPools must share one effect_sem"
     );
     let before = pool_b.effect_sem().available_permits();
     let _permit = pool_a.effect_sem().try_acquire().expect("permit available");
@@ -628,9 +624,8 @@ async fn run_mailbox_audited_read_contract_rejects_mailbox_read_write() {
         audit: SqlAuditPosture::Standard,
     };
 
-    let exec = crate::ScopedExecutor::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1)
-        .expect("lazy pool");
-    let pool = exec.try_app_pool().expect("AppPool");
+    let pool =
+        crate::AppPool::from_dsn("postgres://mail@127.0.0.1:1/nonexistent", 1).expect("lazy pool");
     let actor = ActorId::new(10).unwrap();
     let mb = MailboxId::new(20).unwrap();
     let verified = crate::mint::mailbox(actor, mb, Generation(1));

@@ -3,7 +3,7 @@ use super::{body_bytes, full, send, BoxError};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{approvals::ApprovalsRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use std::sync::Arc;
 
 pub async fn policies_list() -> Result<(), BoxError> {
@@ -117,8 +117,8 @@ pub async fn policies_probe(action: &str, kind: &str, mutant: bool) -> Result<()
         let endpoint = super::fake_upstream(|_| async { hyper::Response::new(full("")) }).await;
         let oracle = super::go_oracle::start_named(&db, endpoint, None, "gofree-appr1-http").await?;
         let recording = oracle.is_some();
-        let exec = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32), String::new());
-        let worker_exec = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+        let exec = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32), String::new());
+        let worker_exec = WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
         let tx_factory = super::tx_factory(&exec, Some(&worker_exec));
         let route = ApprovalsRoute { exec, worker_exec, keys: Arc::new(super::recovery_keys()), issuer:"mailserver".into(), secret:b"blobs1-test-jwt-secret-for-recording".to_vec(), tx_factory };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

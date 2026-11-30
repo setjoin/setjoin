@@ -1,8 +1,8 @@
 //! Core Drive HTTP translation. User identity is sealed by shared admission.
 use super::*;
 pub struct CoreRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,

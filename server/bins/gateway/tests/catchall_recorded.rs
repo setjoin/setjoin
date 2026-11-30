@@ -544,7 +544,7 @@ async fn observe(
         ));
     }
     let go = common::go_oracle::start_named_with_env(db, s3, "gofree-catchall", &extra).await?;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(dsn, 2).map_err(|e| e.0)?;
+    let exec = setjoin_pg::AppPool::from_dsn(dsn, 2).map_err(|e| e.0)?;
     let mut catchall = setjoin_gateway::catchall::CatchallRoute::new().with_auth(
         exec,
         Arc::new(common::recovery_keys()),
@@ -696,7 +696,8 @@ async fn observe(
         // goldens immutable and assert the fixed redirect prefix and SPA fallback cache policy.
         match c.name {
             "mux_inner_slash" => {
-                expected["observation"]["response"]["headers"]["location"] = json!("/api/chat/?q=2");
+                expected["observation"]["response"]["headers"]["location"] =
+                    json!("/api/chat/?q=2");
                 expected["observation"]["response"]["body"] =
                     json!("<a href=\"/api/chat/?q=2\">Temporary Redirect</a>.\n\n");
             }
@@ -953,11 +954,8 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
         v
     };
     let result = std::panic::AssertUnwindSafe(async {
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(
-            db.app.as_deref().unwrap_or(&db.dsn),
-            2,
-        )
-        .map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+            .map_err(|e| e.0)?;
         let mut catchall = setjoin_gateway::catchall::CatchallRoute::new().with_auth(
             exec,
             Arc::new(common::recovery_keys()),
@@ -996,15 +994,60 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
             common::recovery_token_with(no_mb_user, json!({"email": &no_mb_email}))
         );
         for (label, path, auth, want_status) in [
-            ("basic chat", "/api/chat/phantom", "Basic Zm9vOmJhcg==", 401u16),
-            ("negotiate drive", "/api/drive/phantom", "Negotiate YII=", 401),
-            ("invalid jwt meet", "/api/meet/phantom/path", "Bearer not-a-jwt", 401),
-            ("drive scp on drive", "/api/drive/phantom", drive_tok.as_str(), 404),
-            ("drive scp on chat", "/api/chat/phantom", drive_tok.as_str(), 401),
-            ("drive scp on meet", "/api/meet/phantom/path", drive_tok.as_str(), 401),
-            ("valid act on chat", "/api/chat/phantom", act_tok.as_str(), 404),
-            ("bad act=0 on chat", "/api/chat/phantom", bad_act_tok.as_str(), 401),
-            ("no-mailbox on chat", "/api/chat/phantom", no_mb_tok.as_str(), 404),
+            (
+                "basic chat",
+                "/api/chat/phantom",
+                "Basic Zm9vOmJhcg==",
+                401u16,
+            ),
+            (
+                "negotiate drive",
+                "/api/drive/phantom",
+                "Negotiate YII=",
+                401,
+            ),
+            (
+                "invalid jwt meet",
+                "/api/meet/phantom/path",
+                "Bearer not-a-jwt",
+                401,
+            ),
+            (
+                "drive scp on drive",
+                "/api/drive/phantom",
+                drive_tok.as_str(),
+                404,
+            ),
+            (
+                "drive scp on chat",
+                "/api/chat/phantom",
+                drive_tok.as_str(),
+                401,
+            ),
+            (
+                "drive scp on meet",
+                "/api/meet/phantom/path",
+                drive_tok.as_str(),
+                401,
+            ),
+            (
+                "valid act on chat",
+                "/api/chat/phantom",
+                act_tok.as_str(),
+                404,
+            ),
+            (
+                "bad act=0 on chat",
+                "/api/chat/phantom",
+                bad_act_tok.as_str(),
+                401,
+            ),
+            (
+                "no-mailbox on chat",
+                "/api/chat/phantom",
+                no_mb_tok.as_str(),
+                404,
+            ),
         ] {
             let resp = common::send(
                 addr,
@@ -1023,10 +1066,15 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
                 String::from_utf8_lossy(&body)
             );
         }
-        let metrics = common::send(addr, Request::get("/_gateway/metrics").body(common::full(""))?).await;
+        let metrics = common::send(
+            addr,
+            Request::get("/_gateway/metrics").body(common::full(""))?,
+        )
+        .await;
         let text = String::from_utf8(common::body_bytes(metrics).await.to_vec())?;
         assert!(
-            text.lines().any(|l| l == "setjoin_gateway_proxied_to_go_total 0"),
+            text.lines()
+                .any(|l| l == "setjoin_gateway_proxied_to_go_total 0"),
             "{text}"
         );
         let _ = stop.send(());
@@ -1039,7 +1087,10 @@ async fn catchall_answers_credentials_natively_without_go() -> Result<(), BoxErr
         match old {
             Some(v) => {
                 let _ = owner
-                    .execute("UPDATE feature_toggles SET enabled=$2 WHERE key=$1", &[&key, &v])
+                    .execute(
+                        "UPDATE feature_toggles SET enabled=$2 WHERE key=$1",
+                        &[&key, &v],
+                    )
                     .await;
             }
             None => {

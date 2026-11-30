@@ -354,7 +354,7 @@ class FamilyIsolation(unittest.TestCase):
                 '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../../crates/pg", '
-                'features = ["mint", "worker-pool"] }\n'
+                'features = ["worker-pool"] }\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
@@ -366,6 +366,48 @@ class FamilyIsolation(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_binaries_cannot_enable_setjoin_pg_mint_feature(self):
+        for pkg_dir, pkg_name in (
+            ("bins/gateway", "setjoin-gateway"),
+            ("bins/auth", "setjoin-auth"),
+            ("bins/setjoind", "setjoind"),
+        ):
+            with (
+                self.subTest(pkg=pkg_name),
+                tempfile.TemporaryDirectory(prefix="gofree-t1-bin-mint-") as tmp,
+            ):
+                root = pathlib.Path(tmp)
+                pg = root / "crates/pg"
+                (pg / "src").mkdir(parents=True)
+                (pg / "src/lib.rs").write_text("")
+                (pg / "Cargo.toml").write_text(
+                    '[package]\nname = "setjoin-pg"\nversion = "0.1.0"\n'
+                    "[features]\nmint = []\nworker-pool = []\n"
+                )
+                bin_crate = root / pkg_dir
+                (bin_crate / "src").mkdir(parents=True)
+                (bin_crate / "src/lib.rs").write_text("")
+                (bin_crate / "Cargo.toml").write_text(
+                    f'[package]\nname = "{pkg_name}"\nversion = "0.1.0"\n'
+                    "[dependencies]\n"
+                    'setjoin-pg = { path = "../../crates/pg", '
+                    'features = ["mint", "worker-pool"] }\n'
+                )
+                (root / "Cargo.toml").write_text(
+                    '[workspace]\nresolver = "2"\n'
+                    f'members = ["crates/pg", "{pkg_dir}"]\n'
+                )
+                result = subprocess.run(
+                    ["python3", str(GUARD), str(root)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    f'forbidden setjoin-pg feature "mint" in {pkg_name}',
+                    result.stderr,
+                )
 
     def test_domain_source_bans_mint_pools_and_new_legacy_entrypoints(self):
         cases = [

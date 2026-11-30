@@ -43,11 +43,11 @@ fn routes(
 ) -> Result<(RouteTable, setjoin_jmap::connections::ConnectionRegistry), BoxError> {
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
-        let __tx_worker = Some(common::patient_exec(&db.dsn, 4)?);
+        let __tx_worker = Some(common::patient_worker(&db.dsn, 4)?);
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(setjoin_gateway::jmap::JmapServices::new(
-                common::patient_exec(&db.dsn, 4)?,
+                common::patient_worker(&db.dsn, 4)?,
                 "localhost".into(),
                 52428800,
             ))),

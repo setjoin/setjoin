@@ -10,15 +10,15 @@ use crate::platform::{segment, segment_path};
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::{jobs as jobs_db, storage as storage_db};
 use std::sync::Arc;
 
 pub struct PlatformJobsRoute<K: KeySource + 'static> {
     /// Request pool (the verified actor's scoped executor).
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// Cross-tenant worker pool (Go's `workerPool`), used by the queue reducers.
-    pub worker: ScopedExecutor,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub storage: Option<Arc<crate::platform_storage::Runtime>>,

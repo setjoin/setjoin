@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 const CORPUS: &str = "meet/goldens/rtc-unconfigured";
 
-fn table(exec: setjoin_pg::ScopedExecutor, website: Website) -> RouteTable {
+fn table(exec: setjoin_pg::AppPool, website: Website) -> RouteTable {
     let keys = Arc::new(common::recovery_keys());
     let mut catchall =
         CatchallRoute::new().with_auth(exec.clone(), keys.clone(), "mailserver".into());
@@ -70,7 +70,7 @@ async fn without_a_fallback_unconfigured_rtc_answers_404_natively() -> Result<()
         async { hyper::Response::new(common::full("go")) }
     })
     .await;
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(
+    let exec = setjoin_pg::AppPool::from_dsn(
         "host=127.0.0.1 port=1 user=none dbname=none connect_timeout=1",
         1,
     )

@@ -1,7 +1,7 @@
 //! Token-bearing guest delivery. Credentials live only in memory and MIME storage.
 use crate::recovery_worker::ObjectStore;
 use setjoin_guests::Prepared;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::WorkerPool;
 
 pub fn credential() -> Option<(String, String)> {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -15,7 +15,7 @@ pub fn credential() -> Option<(String, String)> {
     ))
 }
 pub async fn send(
-    worker: &ScopedExecutor,
+    worker: &WorkerPool,
     store: Option<&dyn ObjectStore>,
     invite: &Prepared,
     token: &str,
@@ -91,10 +91,7 @@ pub async fn send(
     let Some(operation) = crate::jmap::random() else {
         return false;
     };
-    let Some(pool) = worker.try_worker_pool() else {
-        return false;
-    };
-    let Ok(mut tx) = pool.begin_read_write().await else {
+    let Ok(mut tx) = worker.begin_read_write().await else {
         return false;
     };
     let op_hex = setjoin_pg::operation_hex(setjoin_contracts::ids::OperationId(operation));

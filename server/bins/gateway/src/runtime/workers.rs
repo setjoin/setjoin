@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::workers::SessionDenylist;
-use setjoin_pg::{ScopedExecutor, WorkerPool};
+use setjoin_pg::WorkerPool;
 
 pub(super) fn listed(var: &str, name: &str) -> bool {
     std::env::var(var)
@@ -943,7 +943,7 @@ pub(super) async fn migration_runner(
     if recovered > 0 {
         eprintln!("migration recovery: marked {recovered} stuck jobs as failed");
     }
-    let worker = ScopedExecutor::from_dsn(worker_dsn.as_deref().unwrap_or(&request), 4)
+    let worker = WorkerPool::from_dsn(worker_dsn.as_deref().unwrap_or(&request), 4)
         .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
         .with_audit_keys(keys.0, keys.1);
     Ok(Some(crate::migration::Runner {

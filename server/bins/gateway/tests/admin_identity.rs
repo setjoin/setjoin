@@ -336,7 +336,8 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
     let result = async {
         let exec =
             common::patient_exec(&proxied_dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
+        let route = AdminIdentityRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
             exec,
             worker: None,
             keys: Arc::new(common::recovery_keys()),
@@ -496,8 +497,9 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         let exec =
             common::patient_exec(exec_dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         let worker =
-            common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
+            common::patient_worker(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
+        let route = AdminIdentityRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
             exec,
             worker: Some(worker),
             keys: Arc::new(common::recovery_keys()),
@@ -526,8 +528,7 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         )
         .await;
         assert_eq!(resp.status().as_u16(), 200);
-        let body: serde_json::Value =
-            serde_json::from_slice(&common::body_bytes(resp).await)?;
+        let body: serde_json::Value = serde_json::from_slice(&common::body_bytes(resp).await)?;
         assert_eq!(body["sessions"][0]["id"], "w2b155-sess");
 
         // 2. Domain-scoped admin reading foreign-domain user's sessions -> 404 (not 403, not 200)
@@ -568,7 +569,11 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
             assert_eq!(resp.status().as_u16(), 200);
             let list: Vec<serde_json::Value> =
                 serde_json::from_slice(&common::body_bytes(resp).await)?;
-            assert_eq!(list.len(), 1, "q={q} must match only literal row, got {list:?}");
+            assert_eq!(
+                list.len(),
+                1,
+                "q={q} must match only literal row, got {list:?}"
+            );
             assert_eq!(list[0]["id"], target_own.user);
         }
 
@@ -607,10 +612,16 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
             let task = tokio::spawn(async move {
                 const MARKER: &[u8] = b"sending_sent_today";
                 loop {
-                    let Ok((client, _)) = listener.accept().await else { break };
+                    let Ok((client, _)) = listener.accept().await else {
+                        break;
+                    };
                     let host = host.clone();
                     tokio::spawn(async move {
-                        let Ok(server) = tokio::net::TcpStream::connect((host.as_str(), port)).await else { return };
+                        let Ok(server) =
+                            tokio::net::TcpStream::connect((host.as_str(), port)).await
+                        else {
+                            return;
+                        };
                         let (mut cr, mut cw) = client.into_split();
                         let (mut sr, mut sw) = server.into_split();
                         let c2s = async {
@@ -635,7 +646,9 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
                                 }
                             }
                         };
-                        let s2c = async { let _ = tokio::io::copy(&mut sr, &mut cw).await; };
+                        let s2c = async {
+                            let _ = tokio::io::copy(&mut sr, &mut cw).await;
+                        };
                         tokio::select! { _ = c2s => {} _ = s2c => {} }
                     });
                 }
@@ -647,7 +660,11 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         let gw_cut = common::gateway(
             upstream,
             "",
-            RouteTable::proxy_all().with(AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec_cut, &None::<setjoin_pg::ScopedExecutor>),
+            RouteTable::proxy_all().with(AdminIdentityRoute {
+                tx_factory: crate::common::tx_factory_with(
+                    &exec_cut,
+                    &None::<setjoin_pg::WorkerPool>,
+                ),
                 exec: exec_cut,
                 worker: None,
                 keys: Arc::new(common::recovery_keys()),
@@ -665,7 +682,11 @@ async fn wave2b_155_sessions_quota_and_like_escape() -> Result<(), common::BoxEr
         )
         .await;
         proxy_task.abort();
-        assert_eq!(resp.status().as_u16(), 500, "DB error on GetQuota must map to 500, not 404");
+        assert_eq!(
+            resp.status().as_u16(),
+            500,
+            "DB error on GetQuota must map to 500, not 404"
+        );
 
         Ok::<_, common::BoxError>(())
     }

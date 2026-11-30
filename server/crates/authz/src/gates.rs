@@ -2,7 +2,7 @@
 //! credential Go's request pool uses (`DB_DSN`, `setjoin_app`), so their
 //! answers are the ones Go sees.
 
-use setjoin_pg::{AppPool, ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 
 use super::token::Session;
 
@@ -10,15 +10,15 @@ use super::token::Session;
 /// installed by the gateway before adapter admission (#405). An absent row
 /// is OFF, exactly as `toggle.FeatureFlags.Resolve` resolves it; any read
 /// error or a missing/invalid registry state row is OFF too.
-pub async fn route_enabled(exec: &ScopedExecutor, flag: &str) -> bool {
-    admission_allowed(exec, Some(flag)).await
+pub async fn route_enabled(pool: &AppPool, flag: &str) -> bool {
+    admission_allowed(pool, Some(flag)).await
 }
 
 /// Shared security gates for a route that has no Go feature toggle.
-pub(crate) async fn admission_allowed(exec: &ScopedExecutor, flag: Option<&str>) -> bool {
+pub(crate) async fn admission_allowed(pool: &AppPool, flag: Option<&str>) -> bool {
     let keys: Vec<String> = flag.into_iter().map(str::to_owned).collect();
-    let Ok(rows) = exec
-        .read(
+    let Ok(rows) = pool
+        .run_public_read_pipelined(
             "SELECT s.mode::text, ft.key, ft.enabled \
                FROM feature_toggle_registry_state s \
                LEFT JOIN feature_toggles ft ON ft.key = ANY($1::text[]) \
@@ -242,58 +242,7 @@ fn finish_caller(step: CallerFirstStep, st_rows: &[setjoin_pg::Row]) -> Caller {
 /// (`mailbox_lifecycle_access_allowed`) and the pre-dispatch
 /// `sessionState`. The mailbox comes from the verified `uid`, never from the
 /// request.
-pub(crate) async fn caller(exec: &ScopedExecutor, s: &Session) -> Caller {
-    let iat = s.issued_at as f64;
-    let Ok(actor) = setjoin_contracts::ids::ActorId::new(s.user_id) else {
-        return Caller::Unavailable;
-    };
-    let Ok(rows) = exec
-        .read_user_scoped(
-            actor,
-            CALLER_FIRST_SQL,
-            &[
-                (&s.user_id, Type::INT8),
-                (&iat, Type::FLOAT8),
-                (&s.jti, Type::TEXT),
-                (&s.family, Type::TEXT),
-            ],
-        )
-        .await
-    else {
-        return Caller::Unavailable;
-    };
-    let step = parse_caller_first_rows(s, &rows);
-    let (mailbox, mb_scope) = match step {
-        CallerFirstStep::Done(c) => return c,
-        CallerFirstStep::NeedMailboxStates {
-            actor_id,
-            mb_id,
-            mailbox,
-            ..
-        } => (
-            mailbox,
-            setjoin_pg::MailboxAuthContext::from_authenticated_session(
-                actor_id,
-                mb_id,
-                setjoin_contracts::ids::Generation(1),
-            ),
-        ),
-    };
-    let Ok(st_rows) = exec
-        .read_scoped(
-            &mb_scope,
-            CALLER_MAILBOX_STATES_SQL,
-            &[(&mailbox, Type::INT8)],
-        )
-        .await
-    else {
-        return Caller::Unavailable;
-    };
-    finish_caller(step, &st_rows)
-}
-
-/// Same as [`caller`], executed on [`AppPool`] without `ScopedExecutor`.
-pub(crate) async fn caller_with_pool(pool: &AppPool, s: &Session) -> Caller {
+pub(crate) async fn caller(pool: &AppPool, s: &Session) -> Caller {
     let iat = s.issued_at as f64;
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(s.user_id) else {
         return Caller::Unavailable;
@@ -343,9 +292,9 @@ pub(crate) async fn caller_with_pool(pool: &AppPool, s: &Session) -> Caller {
 /// Active actor roles, using `shared/permissions.ResolveAuthority`'s live
 /// assignment predicate. Never resolve a role from a token or request field.
 /// Read errors defer the request rather than manufacturing empty authority.
-pub(crate) async fn roles(exec: &ScopedExecutor, user: i64) -> Option<Vec<i64>> {
-    let rows = exec
-        .read(
+pub(crate) async fn roles(pool: &AppPool, user: i64) -> Option<Vec<i64>> {
+    let rows = pool
+        .run_public_read_pipelined(
             "SELECT ra.role_group_id FROM admin_role_assignments ra \
              JOIN admin_role_groups rg ON rg.id = ra.role_group_id \
              WHERE ra.user_id = $1 \

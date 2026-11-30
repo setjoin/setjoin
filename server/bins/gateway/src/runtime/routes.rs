@@ -11,7 +11,7 @@ use crate::workers::SessionDenylist;
 use crate::RouteTable;
 use setjoin_authz::auth_authority::{AuthAuthority, AuthKeySource};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AppPool, ListenHub, WorkerPool};
 
 pub struct RouteDeps {
     pub configuration: Arc<crate::configuration::Runtime>,
@@ -75,7 +75,7 @@ pub async fn build(
     let pool = env("GATEWAY_DB_POOL")
         .map_or(Ok(8), |v| v.parse::<usize>())
         .map_err(|e| format!("GATEWAY_DB_POOL: {e}"))?;
-    let exec = ScopedExecutor::from_dsn(&dsn, pool)
+    let exec = AppPool::from_dsn(&dsn, pool)
         .map_err(|e| format!("DB_DSN: {}", e.0))?
         .with_audit_keys(
             env("DB_ENCRYPTION_KEY").unwrap_or_default(),
@@ -188,7 +188,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     website: Option<Arc<setjoin_static::website::Website>>,
     dsn: String,
     pool: usize,
-    exec: ScopedExecutor,
+    exec: AppPool,
     keys: Arc<K>,
 ) -> Result<(RouteTable, Option<EdgeLimit>), String> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -218,13 +218,10 @@ async fn build_with_keys<K: KeySource + 'static>(
     let enc_key = env("DB_ENCRYPTION_KEY").unwrap_or_default();
     let hmac_key = env("AUDIT_HMAC_KEY").unwrap_or_default();
     let compliance_worker_dsn = env("DB_WORKER_DSN").unwrap_or_else(|| dsn.clone());
-    let worker_exec = ScopedExecutor::from_dsn(&compliance_worker_dsn, pool)
-        .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-        .with_audit_keys(enc_key.clone(), hmac_key.clone());
     let shared_worker_pool = match worker_pool {
         Some(wp) => wp,
         None => {
-            let mut wp = setjoin_pg::WorkerPool::from_dsn(&compliance_worker_dsn, pool)
+            let mut wp = WorkerPool::from_dsn(&compliance_worker_dsn, pool)
                 .map_err(|e| format!("DB_WORKER_DSN: {e}"))?;
             if !enc_key.is_empty() || !hmac_key.is_empty() {
                 wp = wp.with_audit_keys(enc_key.clone(), hmac_key.clone());
@@ -232,12 +229,11 @@ async fn build_with_keys<K: KeySource + 'static>(
             wp
         }
     };
+    let worker_exec = shared_worker_pool.clone();
     let tx_factory = match tx_factory {
         Some(tx) => tx,
         None => {
-            let app_pool = exec
-                .try_app_pool()
-                .ok_or_else(|| "DB_DSN: AppPool unavailable".to_owned())?;
+            let app_pool = exec.clone();
             let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
             setjoin_authz::principals::TxFactory::with_admin_pool(
                 app_pool,
@@ -290,11 +286,7 @@ async fn build_with_keys<K: KeySource + 'static>(
     let runtime =
         crate::runtime_access::RuntimeAccess::new(exec.clone(), keys.clone(), issuer.clone())
             .with_attachment_secrets(attachment_secret, attachment_previous_secret)
-            .with_workers(
-                compliance.worker.clone(),
-                setjoin_pg::WorkerPool::from_dsns(&dsn, env("DB_WORKER_DSN").as_deref(), 4)
-                    .map_err(|e| e.0)?,
-            )
+            .with_workers(shared_worker_pool.clone())
             .with_sessions(denylist.clone())
             .with_direct(
                 env("DB_DIRECT_DSN")
@@ -873,12 +865,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         registry: push.registry.clone(),
     };
     let mut table = table
-        .with_admission(
-            compliance.worker.clone(),
-            keys.clone(),
-            issuer.clone(),
-            denylist,
-        )
+        .with_admission(assist_exec.clone(), keys.clone(), issuer.clone(), denylist)
         .with(event_source)
         .with(push)
         .with(presence)

@@ -16,8 +16,9 @@ use std::time::Instant;
 
 use regex::Regex;
 use serde_json::value::RawValue;
+use setjoin_authz::principals::PrincipalError;
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_contracts::ids::{Digest, Generation, MailboxId, OperationId};
+use setjoin_contracts::ids::{Digest, MailboxId, OperationId};
 use setjoin_pg::{
     operation_hex, CommandOutcome, MailboxAuthContext, MailboxTx, Param, ReadWrite, ReceiptCommand,
     Rejection, Row, StatementFailure, Type,
@@ -25,7 +26,7 @@ use setjoin_pg::{
 use sha2::{Digest as _, Sha256};
 
 use super::{Cx, Scope, CALENDAR_A3_METHODS, WORKER_METHODS};
-use crate::jmap::family::{reducer_error, MethodError};
+use crate::jmap::family::{reducer_error, Gate, MethodError};
 use crate::jmap::imip::Imip;
 
 /// `read_sql!`'s tail: the seam-bound actor guard.
@@ -218,16 +219,19 @@ async fn scoped_rows(
     params: &[Param<'_>],
 ) -> Result<Vec<Row>, MethodError> {
     let project = projection(cx.method.name);
-    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
-    let principal = setjoin_pg::mint::mailbox(
-        scope.auth.actor(),
-        scope.auth.mailbox(),
-        scope.auth.authority().generation,
-    );
+    let tx_factory = cx.tx_factory().map_err(|failure| project(&failure))?;
+    let principal = scope.principal().map_err(|failure| project(&failure))?;
+    let cap = principal.require_read().map_err(|_| {
+        MethodError::new(
+            "forbidden",
+            "insufficient delegate permission for this method",
+        )
+    })?;
     let actor = scope.auth.actor().get();
     let mut bindings: Vec<Param<'_>> = vec![(&scope.mailbox, Type::INT8), (&actor, Type::INT8)];
     bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
-    pool.run_mailbox_read_pipelined(&principal, sql, &bindings)
+    tx_factory
+        .run_mailbox_read_pipelined(&cap, sql, &bindings)
         .await
         .map_err(|failure| project(&failure))
 }
@@ -269,16 +273,18 @@ async fn scoped_write(
     params: &[Param<'_>],
 ) -> Result<String, MethodError> {
     let project = projection(cx.method.name);
-    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
+    let tx_factory = cx.tx_factory().map_err(|failure| project(&failure))?;
+    let principal = scope.principal().map_err(|failure| project(&failure))?;
+    let forbidden = || {
+        MethodError::new(
+            "forbidden",
+            "insufficient delegate permission for this method",
+        )
+    };
     let Ok(operation) = crate::jmap::random_bytes() else {
         return Err(MethodError::server_fail());
     };
     let envelope = envelope(cx, scope, operation);
-    let principal = setjoin_pg::mint::mailbox(
-        scope.auth.actor(),
-        scope.auth.mailbox(),
-        scope.auth.authority().generation,
-    );
     let mailbox = scope.auth.mailbox_optional().map_or(0, |m| m.get());
     let actor = scope.auth.actor().get();
     let op_hex = operation_hex(envelope.operation);
@@ -288,20 +294,56 @@ async fn scoped_write(
         (&op_hex, Type::TEXT),
     ];
     bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
-    let outcome = pool
-        .run_mailbox_write_pipelined(
-            &envelope,
-            &principal,
-            Instant::now() + crate::jmap::COMMAND_DEADLINE,
-            sql,
-            &bindings,
-            Some(ReceiptCommand {
-                family: "jmap",
-                command,
-            }),
-            |rows| first_text(&rows),
-        )
-        .await;
+    let deadline = Instant::now() + crate::jmap::COMMAND_DEADLINE;
+    let receipt = Some(ReceiptCommand {
+        family: "jmap",
+        command,
+    });
+    let outcome = match cx.method.gate {
+        Gate::Submit | Gate::Collaborate => {
+            let cap = principal.require_submit().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_submit_pipelined(
+                    &cap,
+                    &envelope,
+                    deadline,
+                    sql,
+                    &bindings,
+                    receipt,
+                    |rows| first_text(&rows),
+                )
+                .await
+        }
+        Gate::Personal => {
+            principal.require_owner().map_err(|_| forbidden())?;
+            let cap = principal.require_mutate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_write_pipelined(
+                    &cap,
+                    &envelope,
+                    deadline,
+                    sql,
+                    &bindings,
+                    receipt,
+                    |rows| first_text(&rows),
+                )
+                .await
+        }
+        Gate::Mutate | Gate::Read => {
+            let cap = principal.require_mutate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_write_pipelined(
+                    &cap,
+                    &envelope,
+                    deadline,
+                    sql,
+                    &bindings,
+                    receipt,
+                    |rows| first_text(&rows),
+                )
+                .await
+        }
+    };
     settle(outcome, project)
 }
 
@@ -387,75 +429,92 @@ pub(crate) async fn set_batch(
         return Ok("{}".to_owned());
     }
     let project = projection(cx.method.name);
-    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
+    let tx_factory = cx.tx_factory().map_err(|failure| project(&failure))?;
+    let principal = scope.principal().map_err(|failure| project(&failure))?;
+    let forbidden = || {
+        MethodError::new(
+            "forbidden",
+            "insufficient delegate permission for this method",
+        )
+    };
     let Ok(operation) = crate::jmap::random_bytes() else {
         return Err(MethodError::server_fail());
     };
     let envelope = envelope(cx, scope, operation);
-    let principal = setjoin_pg::mint::mailbox(
-        scope.auth.actor(),
-        scope.auth.mailbox(),
-        scope.auth.authority().generation,
-    );
     let mailbox = scope.mailbox;
     let actor = scope.auth.actor().get();
-    let outcome = pool
-        .run_mailbox_effect_write(
-            ReceiptCommand {
-                family: "jmap",
-                command,
-            },
-            &envelope,
-            &principal,
-            Instant::now() + crate::jmap::COMMAND_DEADLINE,
-            async move |tx: &mut MailboxTx<ReadWrite>| {
-                let mut parts = Vec::new();
-                if let Some(create) = &create {
-                    parts.push(
-                        phase(
-                            tx,
-                            sql.create,
-                            &[
-                                (&mailbox, Type::INT8),
-                                (&actor, Type::INT8),
-                                (create, Type::TEXT),
-                            ],
-                        )
-                        .await?,
-                    );
-                }
-                if let Some(update) = &update {
-                    parts.push(
-                        phase(
-                            tx,
-                            sql.update,
-                            &[
-                                (&mailbox, Type::INT8),
-                                (&actor, Type::INT8),
-                                (update, Type::TEXT),
-                            ],
-                        )
-                        .await?,
-                    );
-                }
-                if let Some(ids) = &ids {
-                    parts.push(
-                        phase(
-                            tx,
-                            sql.destroy,
-                            &[
-                                (&mailbox, Type::INT8),
-                                (&actor, Type::INT8),
-                                (ids, Type::INT8_ARRAY),
-                            ],
-                        )
-                        .await?,
-                    );
-                }
-                Ok(parts)
-            },
-        )
-        .await;
+    let deadline = Instant::now() + crate::jmap::COMMAND_DEADLINE;
+    let receipt = ReceiptCommand {
+        family: "jmap",
+        command,
+    };
+    let body = async move |tx: &mut MailboxTx<ReadWrite>| {
+        let mut parts = Vec::new();
+        if let Some(create) = &create {
+            parts.push(
+                phase(
+                    tx,
+                    sql.create,
+                    &[
+                        (&mailbox, Type::INT8),
+                        (&actor, Type::INT8),
+                        (create, Type::TEXT),
+                    ],
+                )
+                .await?,
+            );
+        }
+        if let Some(update) = &update {
+            parts.push(
+                phase(
+                    tx,
+                    sql.update,
+                    &[
+                        (&mailbox, Type::INT8),
+                        (&actor, Type::INT8),
+                        (update, Type::TEXT),
+                    ],
+                )
+                .await?,
+            );
+        }
+        if let Some(ids) = &ids {
+            parts.push(
+                phase(
+                    tx,
+                    sql.destroy,
+                    &[
+                        (&mailbox, Type::INT8),
+                        (&actor, Type::INT8),
+                        (ids, Type::INT8_ARRAY),
+                    ],
+                )
+                .await?,
+            );
+        }
+        Ok(parts)
+    };
+    let outcome = match cx.method.gate {
+        Gate::Submit | Gate::Collaborate => {
+            let cap = principal.require_submit().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_submit_effect_write(&cap, receipt, &envelope, deadline, body)
+                .await
+        }
+        Gate::Personal => {
+            principal.require_owner().map_err(|_| forbidden())?;
+            let cap = principal.require_mutate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_effect_write(&cap, receipt, &envelope, deadline, body)
+                .await
+        }
+        Gate::Mutate | Gate::Read => {
+            let cap = principal.require_mutate().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_effect_write(&cap, receipt, &envelope, deadline, body)
+                .await
+        }
+    };
     let parts = settle(outcome, projection(cx.method.name))?;
     let mut merged: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
     for part in &parts {
@@ -606,9 +665,12 @@ pub(crate) async fn rsvp_on_behalf(
         return Err(refuse(cx, "rsvp on behalf"));
     }
     let missing = || MethodError::new("notFound", "manager mailbox not found");
-    let pool = cx.app_pool().map_err(|_| missing())?;
-    let user_principal = setjoin_pg::mint::user(cx.primary.actor(), Generation(1));
-    let rows = pool
+    let tx_factory = cx.tx_factory().map_err(|_| missing())?;
+    let user_principal = tx_factory
+        .mint_capability_user(cx.primary.actor(), "", "")
+        .await
+        .map_err(|_| missing())?;
+    let rows = tx_factory
         .run_user_read_pipelined(
             &user_principal,
             DELEGATE_MAILBOX,
@@ -626,41 +688,56 @@ pub(crate) async fn rsvp_on_behalf(
         .first()
         .and_then(|row| row.try_get::<_, i64>(0).ok())
         .ok_or_else(missing)?;
-    let allowed = pool
-        .run_autocommit_query(
-            "SELECT mailbox_lifecycle_access_allowed($1)",
-            &[(&manager, Type::INT8)],
-        )
+    let mb_id = MailboxId::new(manager).map_err(|_| missing())?;
+    let principal = tx_factory
+        .mint_capability_mailbox(cx.primary.actor(), mb_id, "", "")
         .await
-        .ok()
-        .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, bool>(0).ok()));
-    if allowed != Some(true) {
-        return Err(MethodError::new(
-            "forbidden",
-            "mailbox access is suspended or detached",
-        ));
-    }
-    let scope = Scope {
-        mailbox: manager,
-        auth: MailboxAuthContext::from_authenticated_session(
-            cx.primary.actor(),
-            MailboxId::new(manager).map_err(|_| missing())?,
-            crate::jmap::REQUEST_AUTHORITY_GENERATION,
-        ),
-        delegated: true,
+        .map_err(|err| match err {
+            PrincipalError::MailboxBlocked => {
+                MethodError::new("forbidden", "mailbox access is suspended or detached")
+            }
+            _ => missing(),
+        })?;
+    let cap = principal.require_manage_calendar().map_err(|_| missing())?;
+    let Ok(operation) = crate::jmap::random_bytes() else {
+        return Err(MethodError::server_fail());
     };
-    scoped_write(
-        cx,
-        &scope,
-        "calendar_event.rsvp_on_behalf",
-        DELEGATE_RSVP,
-        &[
-            (&event, Type::INT8),
-            (&manager_email, Type::TEXT),
-            (&status, Type::TEXT),
-        ],
-    )
-    .await
+    let envelope = CommandEnvelope {
+        operation: OperationId(operation),
+        authority: MailboxAuthContext::from_authenticated_session(
+            principal.actor(),
+            principal.mailbox(),
+            crate::jmap::REQUEST_AUTHORITY_GENERATION,
+        )
+        .authority(),
+        binding: setjoin_db::lifecycle::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(cx.args.as_bytes()).into()),
+        command: (),
+    };
+    let actor = principal.actor().get();
+    let op_hex = operation_hex(envelope.operation);
+    let outcome = tx_factory
+        .run_calendar_write_pipelined(
+            &cap,
+            &envelope,
+            Instant::now() + crate::jmap::COMMAND_DEADLINE,
+            DELEGATE_RSVP,
+            &[
+                (&manager, Type::INT8),
+                (&actor, Type::INT8),
+                (&op_hex, Type::TEXT),
+                (&event, Type::INT8),
+                (&manager_email, Type::TEXT),
+                (&status, Type::TEXT),
+            ],
+            Some(ReceiptCommand {
+                family: "jmap",
+                command: "calendar_event.rsvp_on_behalf",
+            }),
+            |rows| first_text(&rows),
+        )
+        .await;
+    settle(outcome, projection(cx.method.name))
 }
 
 /// iMIP egress for the running method's verified caller. The egress rules
@@ -685,12 +762,12 @@ pub(crate) fn send_imip(cx: &Cx<'_>, mail: Imip) {
         crate::jmap::imip::dropped(cx.method.name, &mail.message_id, "no object store");
         return;
     };
-    let Ok(pool) = cx.app_pool() else {
-        crate::jmap::imip::dropped(cx.method.name, &mail.message_id, "no app pool");
+    let Ok(tx_factory) = cx.tx_factory() else {
+        crate::jmap::imip::dropped(cx.method.name, &mail.message_id, "no tx factory");
         return;
     };
     crate::jmap::imip::spawn(
-        pool,
+        tx_factory.clone(),
         store,
         cx.primary.actor(),
         cx.user,
@@ -1062,9 +1139,16 @@ pub(super) async fn read_unchecked(
     scope: &Scope,
     sql: &'static str,
 ) -> Result<String, MethodError> {
-    let rows = cx
-        .exec
-        .read_scoped(&scope.auth, sql, &[])
+    let tx = cx
+        .tx_factory()
+        .map_err(|failure| reducer_error::project(&failure))?;
+    let cap = scope
+        .principal()
+        .map_err(|failure| reducer_error::project(&failure))?
+        .require_read()
+        .map_err(|_| MethodError::new("forbidden", "mailbox mail-read grant required"))?;
+    let rows = tx
+        .run_mailbox_read_pipelined(&cap, sql, &[])
         .await
         .map_err(|failure| reducer_error::project(&failure))?;
     first_text(&rows).map_err(|failure| reducer_error::project(&failure))
@@ -1075,7 +1159,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-    use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+    use setjoin_pg::{AppPool, MailboxAuthContext};
 
     use super::*;
     use crate::jmap::family::{always, Gate, Method, Reply};
@@ -1425,14 +1509,15 @@ mod tests {
     /// well-formed one passes it and only then fails on the closed port.
     #[tokio::test]
     async fn the_seam_refuses_before_touching_the_database() {
-        let exec = ScopedExecutor::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1)
-            .expect("lazy pool");
+        let exec =
+            AppPool::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1).expect("lazy pool");
         let auth = probe_auth();
         let cx = Cx::new(&exec, None, &auth, 1, 2, &PROBE, "{}");
         let scope = Scope {
             mailbox: 2,
             auth: probe_auth(),
             delegated: false,
+            principal: None,
         };
         let ids: Option<Vec<i64>> = None;
         let start = refusals();
@@ -1646,8 +1731,8 @@ mod tests {
     /// next one is dropped and named, before any store or database use.
     #[tokio::test]
     async fn egress_is_bounded_per_request() {
-        let exec = ScopedExecutor::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1)
-            .expect("lazy pool");
+        let exec =
+            AppPool::from_dsn("host=127.0.0.1 port=1 user=x dbname=x", 1).expect("lazy pool");
         let auth = probe_auth();
         let cx = Cx::new(&exec, None, &auth, 1, 2, &IMIP_PROBE, "{}");
         let mail = || Imip {
@@ -1677,7 +1762,7 @@ mod db {
     use setjoin_conformance::fixture::{self, Account};
     use setjoin_conformance::harness::Db;
     use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
-    use setjoin_pg::{MailboxAuthContext, ScopedExecutor};
+    use setjoin_pg::{AppPool, MailboxAuthContext};
     use tokio_postgres::Client;
 
     use super::super::literals;
@@ -3218,8 +3303,9 @@ mod db {
     }
 
     async fn scoped_query_cases(db: &Db, owner: &Client, a: &Account, f: &Account) {
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let dsn = db.app.as_deref().unwrap_or(&db.dsn);
+        let exec = AppPool::from_dsn(dsn, 2).expect("app pool");
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         let primary = MailboxAuthContext::from_authenticated_session(
             ActorId::new(a.user).expect("actor"),
             MailboxId::new(a.mailbox).expect("mailbox"),
@@ -3245,7 +3331,8 @@ mod db {
                 },
             ),
         ] {
-            let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, method, "{}");
+            let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, method, "{}")
+                .with_tx_factory(&tx_factory);
             let own = resolve(&cx, &a.mailbox.to_string())
                 .await
                 .expect("own scope");
@@ -3267,7 +3354,8 @@ mod db {
         revoke(owner, f).await;
 
         // QuickStep/apply: the lookup and the reducer stay in the scope mailbox.
-        let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, &APPLY_PROBE, "{}");
+        let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, &APPLY_PROBE, "{}")
+            .with_tx_factory(&tx_factory);
         let scope = resolve(&cx, &a.mailbox.to_string())
             .await
             .expect("own scope");
@@ -3327,14 +3415,16 @@ mod db {
     }
 
     async fn rsvp_cases(db: &Db, owner: &Client, a: &Account, f: &Account) {
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).expect("executor");
+        let dsn = db.app.as_deref().unwrap_or(&db.dsn);
+        let exec = AppPool::from_dsn(dsn, 2).expect("app pool");
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
         let primary = MailboxAuthContext::from_authenticated_session(
             ActorId::new(a.user).expect("actor"),
             MailboxId::new(a.mailbox).expect("mailbox"),
             Generation(1),
         );
-        let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, &RSVP_PROBE, "{}");
+        let cx = Cx::new(&exec, None, &primary, a.user, a.mailbox, &RSVP_PROBE, "{}")
+            .with_tx_factory(&tx_factory);
         let manager = email(owner, f.mailbox).await;
         let own = email(owner, a.mailbox).await;
         let missing = MethodError::new("notFound", "manager mailbox not found");

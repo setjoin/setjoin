@@ -24,7 +24,7 @@ use setjoin_gateway::{
     recovery_worker::ObjectStore,
     Config, Gateway, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -56,9 +56,24 @@ fn admin_token(user: i64) -> String {
     )
 }
 
-fn make_exec(dsn: &str) -> Result<ScopedExecutor, BoxError> {
+fn make_exec(dsn: &str) -> Result<AppPool, BoxError> {
     let patient = std::time::Duration::from_secs(30);
-    ScopedExecutor::from_dsn_with(
+    setjoin_pg::AppPool::from_dsn_with(
+        dsn,
+        4,
+        setjoin_pg::Timeouts {
+            pool_wait: patient,
+            create: patient,
+            statement: patient,
+        },
+    )
+    .map(|e| e.with_audit_keys("22".repeat(32), String::new()))
+    .map_err(|e| e.0.into())
+}
+
+fn make_worker(dsn: &str) -> Result<setjoin_pg::WorkerPool, BoxError> {
+    let patient = std::time::Duration::from_secs(30);
+    setjoin_pg::WorkerPool::from_dsn_with(
         dsn,
         4,
         setjoin_pg::Timeouts {
@@ -292,7 +307,7 @@ async fn pause_exits_cleanly_and_allows_resume_cancel_and_terminal_retry_returns
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
+        let worker = make_worker(&db.dsn)?;
         let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
             worker: __tx_worker,
@@ -556,7 +571,7 @@ async fn multi_target_bulk_start_creates_concurrent_target_owned_jobs() -> Resul
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
+        let worker = make_worker(&db.dsn)?;
         let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
             worker: __tx_worker,
@@ -1052,7 +1067,7 @@ async fn immediate_back_to_back_pause_and_resume_completes_without_stranding(
             dispatcher: None,
         });
         let exec = make_exec(db.app.as_deref().unwrap_or(&db.dsn))?;
-        let worker = make_exec(&db.dsn)?;
+        let worker = make_worker(&db.dsn)?;
         let route = { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
             worker: __tx_worker,

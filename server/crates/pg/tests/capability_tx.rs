@@ -20,9 +20,8 @@ use setjoin_contracts::{
 };
 use setjoin_db::lifecycle::accepted_contract;
 use setjoin_pg::{
-    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, MailboxAuthContext,
-    PgBouncerAttestation, PlanCacheHint, PreparedStatementMode, ReceiptCommand, Rejection,
-    ScopedExecutor, ScopedTx, Timeouts, Type, WorkerPool,
+    mint, operation_hex, AppPool, AuditEvent, CommandOutcome, PgBouncerAttestation, PlanCacheHint,
+    PreparedStatementMode, ReceiptCommand, Rejection, Timeouts, Type, WorkerPool,
 };
 use std::{
     net::SocketAddr,
@@ -70,7 +69,7 @@ fn app_dsn(owner: &str) -> String {
 }
 
 fn worker_dsn(owner: &str) -> String {
-    // Match WorkerDatabase::from_dsns & tests/sql-contracts: never strip a
+    // Match worker pool credential policy & tests/sql-contracts: never strip a
     // SCRAM-SHA-256 password to forge setjoin_worker when DB_WORKER_DSN is unset.
     explicit_worker_dsn().unwrap_or_else(|| owner.to_owned())
 }
@@ -1459,35 +1458,6 @@ async fn stale_socket_retry_on_2rtt_write_and_read_only_avoids_spurious_unknown(
         proxy.dropped_on_c2s(),
         drops_before + 1,
         "2-RTT write attempt 0 must hit half-open drop on BEGIN"
-    );
-    assert_eq!(proxy.connections(), conns_before + 1);
-
-    // 3) Legacy ScopedExecutor::run 2-RTT stale-socket retry (NO spurious Unknown!):
-    let legacy = ScopedExecutor::from_dsn(&proxied_dsn, 1).unwrap();
-    let auth = MailboxAuthContext::from_authenticated_session(
-        ActorId::new(fx.user_a).unwrap(),
-        MailboxId::new(fx.mailbox_a).unwrap(),
-        Generation(1),
-    );
-    let _ = legacy.read("SELECT 1::int4", &[]).await.unwrap();
-    let conns_before = proxy.connections();
-    let drops_before = proxy.dropped_on_c2s();
-    proxy.arm_drop_on_next_c2s();
-    let env2 = make_envelope(auth.authority());
-    let out2 = legacy
-        .run(&env2, &auth, deadline(), async |tx: &mut ScopedTx| {
-            let r = tx.query("SELECT 13::int4", &[]).await?;
-            Ok::<_, setjoin_pg::StatementFailure>(r[0].get::<_, i32>(0))
-        })
-        .await;
-    assert!(
-        matches!(out2, CommandOutcome::Committed(13)),
-        "legacy ScopedExecutor::run must retry stale socket on BEGIN: {out2:?}"
-    );
-    assert_eq!(
-        proxy.dropped_on_c2s(),
-        drops_before + 1,
-        "legacy ScopedExecutor::run attempt 0 must hit half-open drop on BEGIN"
     );
     assert_eq!(proxy.connections(), conns_before + 1);
 

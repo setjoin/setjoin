@@ -4,9 +4,9 @@
 //! the root mux answers natively (`404 page not found` without a website, #357).
 //! The global kill switch and the inventory rollback hand the unchanged request
 //! to Go; an unverified credential still proxies natively to Go's SFU.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 #[path = "common/meet_fixture.rs"]
 mod meet_fixture;
 use common::BoxError;
@@ -72,10 +72,16 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
     let seen = sfu_hits.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let sfu_addr = listener.local_addr()?;
-    assert_ne!(sfu_addr.port(), 7880, "test requires a non-default SFU port");
+    assert_ne!(
+        sfu_addr.port(),
+        7880,
+        "test requires a non-default SFU port"
+    );
     let sfu = tokio::spawn(async move {
         loop {
-            let Ok((stream, _)) = listener.accept().await else { return };
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
             let seen = seen.clone();
             tokio::spawn(async move {
                 let svc = hyper::service::service_fn(move |_req| {
@@ -83,7 +89,10 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
                     async move {
                         seen.fetch_add(1, Ordering::SeqCst);
                         Ok::<_, std::convert::Infallible>(
-                            Response::builder().status(200).body(common::full("custom-sfu")).unwrap(),
+                            Response::builder()
+                                .status(200)
+                                .body(common::full("custom-sfu"))
+                                .unwrap(),
                         )
                     }
                 });
@@ -115,11 +124,17 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
         ("DB_WORKER_DSN", db.worker_dsn().to_owned()),
         ("DB_DIRECT_DSN", db.direct.clone()),
         ("DB_ENCRYPTION_KEY", "22".repeat(32)),
-        ("AUTHSERVER_JWKS_URL", format!("http://{jwks}/.well-known/jwks.json")),
+        (
+            "AUTHSERVER_JWKS_URL",
+            format!("http://{jwks}/.well-known/jwks.json"),
+        ),
         ("CORE_RATE_LIMIT", "100000".into()),
         ("ADMIN_RATE_LIMIT", "100000".into()),
         ("LIVEKIT_API_KEY", "meet5-key".into()),
-        ("LIVEKIT_API_SECRET", "meet5-secret-meet5-secret-meet5-secret".into()),
+        (
+            "LIVEKIT_API_SECRET",
+            "meet5-secret-meet5-secret-meet5-secret".into(),
+        ),
         ("LIVEKIT_URL", format!("ws://{sfu_addr}")),
     ] {
         command.env(key, value);
@@ -157,7 +172,11 @@ async fn executable_proxies_rtc_to_configured_livekit_url_port() -> Result<(), B
     sfu.abort();
     let _ = sfu.await;
     if status != 200 || body.as_ref() != b"custom-sfu" {
-        return Err(format!("expected 200 custom-sfu, got {status} {}", String::from_utf8_lossy(&body)).into());
+        return Err(format!(
+            "expected 200 custom-sfu, got {status} {}",
+            String::from_utf8_lossy(&body)
+        )
+        .into());
     }
     if sfu_hits.load(Ordering::SeqCst) != 1 {
         return Err("expected configured LIVEKIT_URL SFU to receive 1 request".into());
@@ -205,7 +224,10 @@ impl GuestCleanup {
         self.domain = Some(domain);
         let mut active_user = 0;
         let mut inactive_user = 0;
-        for (slot, status) in [(&mut active_user, "active"), (&mut inactive_user, "expired")] {
+        for (slot, status) in [
+            (&mut active_user, "active"),
+            (&mut inactive_user, "expired"),
+        ] {
             let row = owner
                 .query_one(
                     "INSERT INTO users(username,domain_id,email,display_name,password_hash) VALUES('meet5-guest-'||gen_random_uuid()::text,(SELECT id FROM domains WHERE name='guest.invalid'),'meet5-guest-'||gen_random_uuid()::text||'@example.test','meet5 guest','x') RETURNING id, email",
@@ -261,7 +283,13 @@ impl GuestCleanup {
     }
 }
 
-type Probe = (&'static str, &'static str, Vec<(&'static str, String)>, u16, Option<&'static str>);
+type Probe = (
+    &'static str,
+    &'static str,
+    Vec<(&'static str, String)>,
+    u16,
+    Option<&'static str>,
+);
 
 fn guest_probes(active_user: i64, inactive_user: i64) -> Vec<Probe> {
     let active_auth = format!("Bearer {}", common::recovery_token(active_user));
@@ -351,7 +379,10 @@ fn guest_probes(active_user: i64, inactive_user: i64) -> Vec<Probe> {
     ]
 }
 
-async fn run_probes(address: std::net::SocketAddr, probes: &[Probe]) -> Result<(usize, usize), BoxError> {
+async fn run_probes(
+    address: std::net::SocketAddr,
+    probes: &[Probe],
+) -> Result<(usize, usize), BoxError> {
     let mut count = 0;
     let mut expected_sfu = 0;
     for (method, uri, headers, want, text) in probes {
@@ -370,7 +401,11 @@ async fn run_probes(address: std::net::SocketAddr, probes: &[Probe]) -> Result<(
             None => String::from_utf8_lossy(&body).contains("Unauthorized"),
         };
         if status != *want || !body_ok {
-            return Err(format!("{method} {uri}: {status} {}", String::from_utf8_lossy(&body)).into());
+            return Err(format!(
+                "{method} {uri}: {status} {}",
+                String::from_utf8_lossy(&body)
+            )
+            .into());
         }
         if *want == 200 {
             expected_sfu += 1;
@@ -403,7 +438,10 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             let go_seen = go_seen.clone();
             async move {
                 go_seen.fetch_add(1, Ordering::SeqCst);
-                Response::builder().status(218).body(common::full("from go")).unwrap()
+                Response::builder()
+                    .status(218)
+                    .body(common::full("from go"))
+                    .unwrap()
             }
         })
         .await;
@@ -413,7 +451,9 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
         let sfu_addr = sfu_listener.local_addr()?;
         let _sfu = AbortOnDrop(tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = sfu_listener.accept().await else { return };
+                let Ok((stream, _)) = sfu_listener.accept().await else {
+                    return;
+                };
                 let sfu_seen = sfu_seen.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |_req| {
@@ -421,7 +461,10 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
                         async move {
                             sfu_seen.fetch_add(1, Ordering::SeqCst);
                             Ok::<_, std::convert::Infallible>(
-                                Response::builder().status(200).body(common::full("success")).unwrap(),
+                                Response::builder()
+                                    .status(200)
+                                    .body(common::full("success"))
+                                    .unwrap(),
                             )
                         }
                     });
@@ -432,7 +475,7 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             }
         }));
         let patient = Duration::from_secs(30);
-        let exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let exec = setjoin_pg::AppPool::from_dsn_with(
             db.app.as_deref().unwrap_or(&db.dsn),
             2,
             setjoin_pg::Timeouts {
@@ -474,7 +517,11 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             .body(common::full(""))?;
         let unclean_resp = common::send(address, unclean_req).await;
         if unclean_resp.status().as_u16() != 307 {
-            return Err(format!("expected 307 before guest check, got {}", unclean_resp.status()).into());
+            return Err(format!(
+                "expected 307 before guest check, got {}",
+                unclean_resp.status()
+            )
+            .into());
         }
         owner
             .execute(
@@ -495,9 +542,13 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
         let off_status = off_resp.status().as_u16();
         let off_body = common::body_bytes(off_resp).await;
         if off_status != 404 || off_body.as_ref() != b"404 page not found\n" {
-            return Err(format!("program-OFF guest: {off_status} {}", String::from_utf8_lossy(&off_body)).into());
+            return Err(format!(
+                "program-OFF guest: {off_status} {}",
+                String::from_utf8_lossy(&off_body)
+            )
+            .into());
         }
-        let broken_exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let broken_exec = setjoin_pg::AppPool::from_dsn_with(
             "postgres://setjoin:x@127.0.0.1:1/x",
             1,
             setjoin_pg::Timeouts {
@@ -536,7 +587,11 @@ async fn standalone_rtc_route_enforces_guest_belt_natively() -> Result<(), BoxEr
             .body(common::full(""))?;
         let unavail_resp = common::send(broken_addr, unavail_req).await;
         if unavail_resp.status().as_u16() != 503 {
-            return Err(format!("expected 503 when DB unavailable, got {}", unavail_resp.status()).into());
+            return Err(format!(
+                "expected 503 when DB unavailable, got {}",
+                unavail_resp.status()
+            )
+            .into());
         }
         if go_hits.load(Ordering::SeqCst) != 0 {
             return Err("expected zero Go hits".into());

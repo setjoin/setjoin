@@ -8,7 +8,7 @@ use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
 use serde::de::{MapAccess, Visitor};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use setjoin_platform::terms::{self, Document, Done};
 use std::sync::Arc;
 
@@ -83,10 +83,10 @@ impl Env<'_> {
 }
 
 pub struct PlatformTermsRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The cross-tenant credential for the organization-wide counters (`DB_WORKER_DSN`);
     /// the request pool serves when none is installed.
-    pub worker: Option<ScopedExecutor>,
+    pub worker: Option<WorkerPool>,
     pub local_domain: String,
     pub resolver: setjoin_platform::dns::Resolver,
     /// Object storage for the brand logo.
@@ -97,19 +97,10 @@ pub struct PlatformTermsRoute<K: KeySource + 'static> {
 }
 
 impl<K: KeySource + 'static> PlatformTermsRoute<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec
-            .try_app_pool()
-            .expect("PlatformTermsRoute requires AppPool");
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-        let tx_factory = match exec.try_worker_pool() {
-            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            ),
-            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
-        };
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(exec.clone()));
+        let tx_factory =
+            setjoin_authz::principals::TxFactory::with_group_resolver(exec.clone(), groups);
         Self {
             exec,
             worker: None,
@@ -124,10 +115,7 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
             tx_factory,
         }
     }
-    pub fn with_tx_factory(
-        mut self,
-        tx_factory: setjoin_authz::principals::TxFactory,
-    ) -> Self {
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
         self.tx_factory = tx_factory;
         self
     }
@@ -140,16 +128,14 @@ impl<K: KeySource + 'static> PlatformTermsRoute<K> {
         self.store = Some(store);
         self
     }
-    pub fn with_worker(mut self, worker: ScopedExecutor) -> Self {
-        if let Some(wp) = worker.try_worker_pool() {
-            let app_pool = self.tx_factory.app_pool().clone();
-            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
-            self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
-                app_pool,
-                wp.admin_pool(),
-                groups,
-            );
-        }
+    pub fn with_worker(mut self, worker: WorkerPool) -> Self {
+        let app_pool = self.tx_factory.app_pool().clone();
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+            app_pool,
+            worker.admin_pool(),
+            groups,
+        );
         self.worker = Some(worker);
         self
     }
@@ -319,15 +305,16 @@ pub(crate) fn pinned_score(pattern: &str, path: &str) -> bool {
 /// `{"initialized":true}` when a user appeared or that count failed, else
 /// `{"initialized":false}`.
 async fn setup_status(
-    worker: &ScopedExecutor,
+    worker: Option<&WorkerPool>,
+    exec: &AppPool,
     r: &Request<Body>,
     c: &RequestContext,
 ) -> Response<Body> {
-    if user_count(worker).await != Some(0) {
+    if user_count(worker, exec).await != Some(0) {
         return crate::catchall::not_found(r, c);
     }
     // `SetupStatus`: a failed count reads as initialized (fail closed), as does any user.
-    let initialized = user_count(worker).await != Some(0);
+    let initialized = user_count(worker, exec).await != Some(0);
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
@@ -341,11 +328,18 @@ async fn setup_status(
 }
 
 /// `SELECT COUNT(*) FROM users`; `None` when the query fails.
-async fn user_count(worker: &ScopedExecutor) -> Option<i64> {
-    worker
-        .read("SELECT COUNT(*) FROM users", &[])
-        .await
-        .ok()
+async fn user_count(worker: Option<&WorkerPool>, exec: &AppPool) -> Option<i64> {
+    let rows = match worker {
+        Some(wp) => {
+            wp.run_read_only_pipelined(None, None, "SELECT COUNT(*) FROM users", &[])
+                .await
+        }
+        None => {
+            exec.run_public_read_pipelined("SELECT COUNT(*) FROM users", &[])
+                .await
+        }
+    };
+    rows.ok()
         .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>(0).ok()))
 }
 
@@ -409,7 +403,7 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
-        let worker = self.worker.clone().unwrap_or_else(|| exec.clone());
+        let worker = self.worker.clone();
         let local_domain = self.local_domain.clone();
         let resolver = self.resolver.clone();
         let store = self.store.clone();
@@ -417,7 +411,7 @@ impl<K: KeySource + 'static> Intercept for PlatformTermsRoute<K> {
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
             if what == Action::SetupStatus {
-                return setup_status(&worker, &r, &c).await;
+                return setup_status(worker.as_ref(), &exec, &r, &c).await;
             }
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;

@@ -96,9 +96,13 @@ impl GatewayHarness {
     async fn start(db: &Db) -> Result<Self, BoxError> {
         let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
         let exec = common::patient_exec(app_dsn, 8)?;
-        let worker = common::patient_exec(&db.dsn, 8)?;
-        let hub = SyncWakeupHub::from_direct_dsn(&db.direct, exec.clone(), worker.clone())
-            .ok_or("failed to initialize SyncWakeupHub")?;
+        let worker = common::patient_worker(&db.dsn, 8)?;
+        let hub = SyncWakeupHub::from_direct_dsn(
+            &db.direct,
+            setjoin_authz::principals::TxFactory::new(exec.clone()),
+            Some(worker.clone()),
+        )
+        .ok_or("failed to initialize SyncWakeupHub")?;
         assert!(
             hub.wait_ready(Duration::from_secs(5)).await,
             "SyncWakeupHub did not become ready within 5s"
@@ -1413,14 +1417,14 @@ async fn two_replica_ha_fanout_over_pg_listen() -> Result<(), BoxError> {
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let hub_a = SyncWakeupHub::from_direct_dsn(
         &db.direct,
-        common::patient_exec(app_dsn, 4)?,
-        common::patient_exec(&db.dsn, 4)?,
+        setjoin_authz::principals::TxFactory::new(common::patient_exec(app_dsn, 4)?),
+        Some(common::patient_worker(&db.dsn, 4)?),
     )
     .ok_or("hub_a failed")?;
     let hub_b = SyncWakeupHub::from_direct_dsn(
         &db.direct,
-        common::patient_exec(app_dsn, 4)?,
-        common::patient_exec(&db.dsn, 4)?,
+        setjoin_authz::principals::TxFactory::new(common::patient_exec(app_dsn, 4)?),
+        Some(common::patient_worker(&db.dsn, 4)?),
     )
     .ok_or("hub_b failed")?;
     assert!(hub_a.wait_ready(Duration::from_secs(5)).await);
@@ -1761,7 +1765,7 @@ async fn sync_hub_none_ws_and_sse_fallback_stay_open() -> Result<(), BoxError> {
 
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let exec = common::patient_exec(app_dsn, 4)?;
-    let worker = common::patient_exec(&db.dsn, 4)?;
+    let worker = common::patient_worker(&db.dsn, 4)?;
     let commands = Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: None,

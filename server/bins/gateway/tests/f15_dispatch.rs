@@ -44,20 +44,24 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
         })
         .await;
         let s3 = common::fake_upstream(|_| async { Response::new(common::full("")) }).await;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
-        let config = { let __tx_worker = exec.clone(); setjoin_gateway::f15::F15Config { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
-            worker: __tx_worker,
-            exec,
-            keys: Arc::new(common::recovery_keys()),
-            issuer: "mailserver".into(),
-            store: Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(
-                &format!("http://{s3}"),
-                "mailblobs",
-                "test-access",
-                "test-secret",
-            )?)),
-        } };
+        let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.0)?;
+        let config = {
+            setjoin_gateway::f15::F15Config {
+                tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
+                exec,
+                keys: Arc::new(common::recovery_keys()),
+                issuer: "mailserver".into(),
+                store: Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(
+                    &format!("http://{s3}"),
+                    "mailblobs",
+                    "test-access",
+                    "test-secret",
+                )?)),
+            }
+        };
         let table = RouteTable::proxy_all().with(setjoin_gateway::f15::F15Route::new(config));
         let gateway = Gateway::new(
             Config {

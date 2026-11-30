@@ -127,7 +127,7 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
  }}).await;
  let oracle=office_go::start(&db,s3).await?;let recording=oracle.is_some();io.lock().unwrap().clear();
  let command_dsn=if mutation==Some("tenant"){let(dsn,schema)=office_fixture::mutant_dsn(&c,&db,"tenant").await?;owned_schema=Some(schema);dsn}else{db.app.as_deref().unwrap_or(&db.dsn).to_owned()};
- let adapter=setjoin_gateway::office::OfficeRoute::new(setjoin_pg::ScopedExecutor::from_dsn(&command_dsn,4).map_err(|e|e.0)?,Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)));
+ let adapter=setjoin_gateway::office::OfficeRoute::new(setjoin_pg::AppPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?,Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)));
  let adapter=if let Some(provider)=&provider{adapter.with_proof(setjoin_gateway::office_provider::ProofVerifier::with_address(office_provider::address(provider)?))}else{adapter};
  let table=if recording{RouteTable::proxy_all()}else if mutation==Some("status"){RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
  let mut inventory:Value=serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F15"{r["state"]="ON".into();r["upstream"]="local-rust".into();}}

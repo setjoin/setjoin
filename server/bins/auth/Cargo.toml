@@ -22,7 +22,7 @@ setjoin-schema = { path = "../../crates/schema" }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
 setjoin-authz = { path = "../../crates/authz" }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-config-secret = { path = "../../crates/config-secret" }
 uuid = { version = "=1.29.0", features = ["v4"] }
 bytes = "=1.12.1"

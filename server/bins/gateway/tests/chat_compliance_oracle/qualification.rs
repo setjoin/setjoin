@@ -61,8 +61,8 @@ pub async fn commit_check(
     for (i, value) in bytes.iter_mut().enumerate() {
         *value = u8::from_str_radix(&operation[i * 2..i * 2 + 2], 16)?;
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1).map_err(|e| e.0)?;
     let mut headers = hyper::HeaderMap::new();
     headers.insert("authorization", format!("Bearer {}", token(actor)).parse()?);
     let keys = std::sync::Arc::new(common::recovery_keys());
@@ -74,17 +74,22 @@ pub async fn commit_check(
     } else {
         "chat.oversight"
     };
-    let result = setjoin_pg::lookup_command(
-        &exec,
-        &verified.context().database_scope(),
-        setjoin_contracts::ids::OperationId(bytes),
-        setjoin_pg::ReceiptCommand {
-            family: "F04",
-            command,
-        },
-    )
-    .await
-    .map_err(|e| format!("receipt lookup failed: {e:?}"))?;
+    let factory = setjoin_authz::principals::TxFactory::new(exec.clone());
+    let user_principal = factory
+        .mint_user_from_authorized(&verified, "127.0.0.1")
+        .await
+        .map_err(|e| format!("mint user principal failed: {e:?}"))?;
+    let result = factory
+        .lookup_user_command(
+            &user_principal,
+            setjoin_contracts::ids::OperationId(bytes),
+            setjoin_pg::ReceiptCommand {
+                family: "F04",
+                command,
+            },
+        )
+        .await
+        .map_err(|e| format!("receipt lookup failed: {e:?}"))?;
     let wanted = if committed {
         setjoin_pg::OperationLookup::Committed
     } else {
@@ -146,7 +151,7 @@ pub async fn kill_switch() -> Result<(), BoxError> {
   let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;let mut routes=Vec::new();
   for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F04" && row["slice"]=="chat-compliance"{routes.push((row["method"].as_str().unwrap().to_owned(),format!("/api{}?sentinel=%FF&caseId=970001",row["path"].as_str().unwrap().replace("{id}","961001"))));row["state"]=json!(if off{"OFF"}else{"ON"});row["upstream"]=json!(if off{"go-mail"}else{"local-rust"});}}
   if routes.len()!=13{return Err("switch route coverage changed".into());}
-  let adapter={ let __tx_app = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,1).map_err(|e|e.0)?; setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,database:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e|e.0)?,store:None,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
+  let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,1).map_err(|e|e.0)?; setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,database:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e|e.0)?,store:None,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
   let gateway=Gateway::new(Config{upstream:Some(format!("http://{upstream}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
   if off {
    if gateway.with_inventory(&inventory.to_string()).is_ok(){return Err("OFF/go-mail F04 chat-compliance inventory should have been rejected".into());}

@@ -277,7 +277,13 @@ async fn touch_app_password(app: &AppPool, actor: ActorId, token_hash: &str) {
         .await;
 }
 
-async fn upgrade_legacy_password(app: &AppPool, actor: ActorId, email: &str, old: &str, new: &str) {
+pub async fn upgrade_legacy_password(
+    app: &AppPool,
+    actor: ActorId,
+    email: &str,
+    old: &str,
+    new: &str,
+) {
     let user = actor.get();
     let verified = setjoin_pg::mint::user(actor, Generation(1));
     let op = next_internal_op_id(user);

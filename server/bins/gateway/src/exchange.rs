@@ -5,14 +5,13 @@ mod input;
 use hyper::{Method, Request, Response};
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
-use setjoin_pg::{CommandOutcome, Rejection};
+use setjoin_pg::{AppPool, CommandOutcome, Rejection, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct ExchangeRoute<K: KeySource + 'static> {
-    pub exec: ScopedExecutor,
-    pub worker: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker: WorkerPool,
     pub keys: Arc<K>,
     pub issuer: String,
     pub artifacts: Artifacts,

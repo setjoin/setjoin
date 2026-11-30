@@ -87,7 +87,7 @@ impl World {
         fixture::remove(&self.owner, &self.a).await?;
         Ok(())
     }
-    fn exec(&self) -> Result<setjoin_pg::ScopedExecutor, BoxError> {
+    fn exec(&self) -> Result<setjoin_pg::AppPool, BoxError> {
         Ok(common::patient_exec(&self.app_dsn, 4)?.with_audit_keys("22".repeat(32), String::new()))
     }
     /// The real front door with only the self-service route mounted.
@@ -98,7 +98,7 @@ impl World {
     ) -> Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>), BoxError> {
         let route = {
             let __tx_app = self.exec()?;
-            let __tx_worker = common::patient_exec(&self.dsn, 4)?;
+            let __tx_worker = common::patient_worker(&self.dsn, 4)?;
             IdentitySelfServiceRoute {
                 tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
                 exec: __tx_app,
@@ -311,7 +311,7 @@ fn orchestrator(
             dialer,
             dispatcher: None,
         }),
-        worker: common::patient_exec(&w.dsn, 4)?.with_audit_keys("22".repeat(32), String::new()),
+        worker: common::patient_worker(&w.dsn, 4)?.with_audit_keys("22".repeat(32), String::new()),
     })
 }
 

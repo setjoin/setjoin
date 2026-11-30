@@ -12,7 +12,7 @@ async fn existing_go_legacy_rsa_key_keeps_working() {
         let mut cfg=flows::config()?;
         cfg.saml_cert_file=corpus().join("legacy-sp-cert.pem").display().to_string();
         cfg.saml_key_file=corpus().join("legacy-sp-key.pem").display().to_string();
-        let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).map_err(|e|e.0)?;
+        let exec=setjoin_pg::AppPool::from_dsn(&std::env::var("DB_APP_DSN")?,4).map_err(|e|e.0)?;
         let auth=auth_server(Arc::new(AuthServer::load(exec,cfg).await?),false).await;let gw=gateway(auth.addr,None).await;
         let response=request(if env.recording{env.gw.addr}else{gw.addr},"GET","/auth/saml/idfed3/login",String::new(),&[]).await;
         let session=request(if env.recording{env.gw.addr}else{gw.addr},"GET","/auth/saml/idfed3/login",String::new(),&[("cookie",&format!("token={}",include_str!("../../../tests/conformance/identity-saml/legacy-session.jwt").trim()))]).await;

@@ -55,9 +55,7 @@ pub fn wanted(action: &str, label: &str) -> Option<u16> {
         ("view", "unknown" | "unknown-escaped") => Some(404),
         ("view", "bad-since" | "bad-utf8" | "huge-offset") => Some(500),
         ("view", _) | ("ip-list", _) => Some(200),
-        ("ip-create", l) if l.starts_with("success") || l == "repeat" || l == "scoped" => {
-            Some(201)
-        }
+        ("ip-create", l) if l.starts_with("success") || l == "repeat" || l == "scoped" => Some(201),
         ("ip-create", "bad-expires" | "empty-expires") => Some(500),
         ("ip-create", _) => Some(400),
         ("ip-delete", "missing" | "empty" | "repeat") => Some(404),
@@ -106,7 +104,10 @@ pub async fn seed(
     // Rule ids are masked wherever `/{id}` appears in a path; keep them well clear of the small
     // numbers a CIDR prefix length or an octet could spell.
     owner
-        .execute("SELECT setval('ip_rules_id_seq', $1)", &[&(2_000_000 + a.user * 10)])
+        .execute(
+            "SELECT setval('ip_rules_id_seq', $1)",
+            &[&(2_000_000 + a.user * 10)],
+        )
         .await?;
     let mut names: Vec<(&'static str, i64, String)> = vec![];
     let mut vars = std::collections::BTreeMap::new();
@@ -114,12 +115,60 @@ pub async fn seed(
     if variant != "empty" {
         // Distinct outcomes, addresses and counts keep every sort deterministic.
         let attempts: [(&str, &str, &str, &str, Option<&str>, Option<&str>, &str); 6] = [
-            ("203.0.113.7", "alice@x.test", "imap", "failure", Some("bad password"), Some("US"), "now() - interval '12 days' - interval '1 second'"),
-            ("203.0.113.8", "bob@x.test", "smtp", "success", None, None, "now() - interval '12 days' - interval '2 seconds'"),
-            ("2001:db8::1", "carol<&>@x.test", "http", "lockout", Some("too many <tries>"), Some("DE"), "now() - interval '12 days' - interval '3 seconds'"),
-            ("198.51.100.9", "=cmd|' /C calc'!A0", "http", "threat_blocked", Some("=formula"), Some("CN"), "now() - interval '12 days' - interval '4 seconds'"),
-            ("192.0.2.44", "\u{e9}milie@x.test", "http", "rate_limited", Some(""), Some("FR"), "now() - interval '2 hours'"),
-            ("192.0.2.45", "dave@x.test", "pop3", "geo_blocked", Some("blocked, \"quoted\""), Some("RU"), "now() - interval '10 days'"),
+            (
+                "203.0.113.7",
+                "alice@x.test",
+                "imap",
+                "failure",
+                Some("bad password"),
+                Some("US"),
+                "now() - interval '12 days' - interval '1 second'",
+            ),
+            (
+                "203.0.113.8",
+                "bob@x.test",
+                "smtp",
+                "success",
+                None,
+                None,
+                "now() - interval '12 days' - interval '2 seconds'",
+            ),
+            (
+                "2001:db8::1",
+                "carol<&>@x.test",
+                "http",
+                "lockout",
+                Some("too many <tries>"),
+                Some("DE"),
+                "now() - interval '12 days' - interval '3 seconds'",
+            ),
+            (
+                "198.51.100.9",
+                "=cmd|' /C calc'!A0",
+                "http",
+                "threat_blocked",
+                Some("=formula"),
+                Some("CN"),
+                "now() - interval '12 days' - interval '4 seconds'",
+            ),
+            (
+                "192.0.2.44",
+                "\u{e9}milie@x.test",
+                "http",
+                "rate_limited",
+                Some(""),
+                Some("FR"),
+                "now() - interval '2 hours'",
+            ),
+            (
+                "192.0.2.45",
+                "dave@x.test",
+                "pop3",
+                "geo_blocked",
+                Some("blocked, \"quoted\""),
+                Some("RU"),
+                "now() - interval '10 days'",
+            ),
         ];
         for (ip, user, protocol, outcome, reason, geo, at) in attempts {
             owner
@@ -130,11 +179,41 @@ pub async fn seed(
                 .await?;
         }
         let lockouts: [(&str, i32, &str, i32, &str); 5] = [
-            ("ip:203.0.113.7", 5, "2026-10-05T10:00:00Z", 2, "2026-10-01T10:00:05Z"),
-            ("user:alice@x.test", 3, "2026-10-04T10:00:00Z", 1, "2026-10-01T10:00:04Z"),
-            ("user:=SUM(A1)", 8, "2026-10-06T10:00:00.25Z", 3, "2026-10-01T10:00:03.5Z"),
-            ("ip:2001:db8::7", 1, "2026-10-03T10:00:00Z", 0, "2026-10-01T10:00:02Z"),
-            ("user:bob<&>", 2, "2026-10-02T10:00:00Z", 0, "2026-10-01T10:00:01Z"),
+            (
+                "ip:203.0.113.7",
+                5,
+                "2026-10-05T10:00:00Z",
+                2,
+                "2026-10-01T10:00:05Z",
+            ),
+            (
+                "user:alice@x.test",
+                3,
+                "2026-10-04T10:00:00Z",
+                1,
+                "2026-10-01T10:00:04Z",
+            ),
+            (
+                "user:=SUM(A1)",
+                8,
+                "2026-10-06T10:00:00.25Z",
+                3,
+                "2026-10-01T10:00:03.5Z",
+            ),
+            (
+                "ip:2001:db8::7",
+                1,
+                "2026-10-03T10:00:00Z",
+                0,
+                "2026-10-01T10:00:02Z",
+            ),
+            (
+                "user:bob<&>",
+                2,
+                "2026-10-02T10:00:00Z",
+                0,
+                "2026-10-01T10:00:01Z",
+            ),
         ];
         for (key, failed, until, level, updated) in lockouts {
             owner
@@ -148,7 +227,11 @@ pub async fn seed(
             ("192.0.2.0/24", "spamhaus-drop", "2026-10-01T10:00:04Z"),
             ("198.51.100.0/24", "dshield", "2026-10-01T10:00:03Z"),
             ("203.0.113.0/25", "=feed(evil)", "2026-10-01T10:00:02.125Z"),
-            ("2001:db8:1::/48", "tor \u{fc}nicode", "2026-10-01T10:00:01Z"),
+            (
+                "2001:db8:1::/48",
+                "tor \u{fc}nicode",
+                "2026-10-01T10:00:01Z",
+            ),
         ];
         for (cidr, source, added) in feeds {
             owner
@@ -159,11 +242,31 @@ pub async fn seed(
                 .await?;
         }
         let rates: [(&str, i32, &str, Option<&str>); 5] = [
-            ("ip:203.0.113.7", 40, "2026-10-01T10:00:05Z", Some("2026-10-01T10:05:05Z")),
+            (
+                "ip:203.0.113.7",
+                40,
+                "2026-10-01T10:00:05Z",
+                Some("2026-10-01T10:05:05Z"),
+            ),
             ("login:alice", 5, "2026-10-01T10:00:04Z", None),
-            ("api:key-1", 120, "2026-10-01T10:00:03.5Z", Some("2026-10-01T11:00:03Z")),
-            ("ip:198.51.100.9", 7, "2026-10-01T10:00:02Z", Some("2026-10-01T10:30:02Z")),
-            ("@weird,key", 1, "2026-10-01T10:00:01Z", Some("2026-10-01T10:10:01Z")),
+            (
+                "api:key-1",
+                120,
+                "2026-10-01T10:00:03.5Z",
+                Some("2026-10-01T11:00:03Z"),
+            ),
+            (
+                "ip:198.51.100.9",
+                7,
+                "2026-10-01T10:00:02Z",
+                Some("2026-10-01T10:30:02Z"),
+            ),
+            (
+                "@weird,key",
+                1,
+                "2026-10-01T10:00:01Z",
+                Some("2026-10-01T10:10:01Z"),
+            ),
         ];
         for (key, count, start, blocked) in rates {
             owner
@@ -174,10 +277,38 @@ pub async fn seed(
                 .await?;
         }
         let rules: [(&str, &str, &str, Option<&str>, &str, Option<i64>); 4] = [
-            ("10.0.0.0/8", "block", "internal <net> & co", None, "2026-10-01T10:00:04Z", Some(a.user)),
-            ("198.51.100.0/24", "allow", "partner", Some("2026-12-31T00:00:00Z"), "2026-10-01T10:00:03Z", Some(b.user)),
-            ("2001:db8::/32", "block", "v6 range", None, "2026-10-01T10:00:02Z", None),
-            ("203.0.113.9/32", "block", "\u{e9} unicode", Some("2026-10-02T00:00:00Z"), "2026-10-01T10:00:01Z", Some(a.user)),
+            (
+                "10.0.0.0/8",
+                "block",
+                "internal <net> & co",
+                None,
+                "2026-10-01T10:00:04Z",
+                Some(a.user),
+            ),
+            (
+                "198.51.100.0/24",
+                "allow",
+                "partner",
+                Some("2026-12-31T00:00:00Z"),
+                "2026-10-01T10:00:03Z",
+                Some(b.user),
+            ),
+            (
+                "2001:db8::/32",
+                "block",
+                "v6 range",
+                None,
+                "2026-10-01T10:00:02Z",
+                None,
+            ),
+            (
+                "203.0.113.9/32",
+                "block",
+                "\u{e9} unicode",
+                Some("2026-10-02T00:00:00Z"),
+                "2026-10-01T10:00:01Z",
+                Some(a.user),
+            ),
         ];
         for (n, (cidr, act, description, expires, created, by)) in rules.into_iter().enumerate() {
             let id: i64 = owner
@@ -410,14 +541,20 @@ pub async fn snapshot(
 /// The shared masks, then this slice's: the scoped admin's domain id inside the audited denial
 /// text, and the day stamp of a CSV download's file name.
 pub fn mask_text(text: &str, scoped_domain: &str) -> String {
-    let mut out = text.replace(&format!("domain={scoped_domain})"), "domain=<other-domain>)");
+    let mut out = text.replace(
+        &format!("domain={scoped_domain})"),
+        "domain=<other-domain>)",
+    );
     // A rule id the shared masks cannot see: percent-encoded `+id` in a path, and the id in
     // Go's 404 text.
     for (head, tail, label) in [("%2B", "", "<id>"), ("ip_rule ", " not found", "<id>")] {
         let mut rest = out.as_str();
         let mut done = String::new();
         while let Some(at) = rest.find(head) {
-            let digits = rest[at + head.len()..].bytes().take_while(u8::is_ascii_digit).count();
+            let digits = rest[at + head.len()..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
             let end = at + head.len() + digits;
             if digits > 0 && rest[end..].starts_with(tail) {
                 done.push_str(&rest[..at + head.len()]);
@@ -430,10 +567,17 @@ pub fn mask_text(text: &str, scoped_domain: &str) -> String {
         done.push_str(rest);
         out = done;
     }
-    for key in ["threat-attempts-", "threat-lockouts-", "threat-feed-blocks-", "threat-rate-counters-"] {
+    for key in [
+        "threat-attempts-",
+        "threat-lockouts-",
+        "threat-feed-blocks-",
+        "threat-rate-counters-",
+    ] {
         while let Some(at) = out.find(key).filter(|at| {
             let digits = &out[at + key.len()..];
-            digits.len() >= 12 && digits.as_bytes()[..8].iter().all(u8::is_ascii_digit) && digits[8..].starts_with(".csv")
+            digits.len() >= 12
+                && digits.as_bytes()[..8].iter().all(u8::is_ascii_digit)
+                && digits[8..].starts_with(".csv")
         }) {
             let start = at + key.len();
             out.replace_range(start..start + 8, "<date>");

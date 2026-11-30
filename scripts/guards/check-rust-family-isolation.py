@@ -20,9 +20,6 @@ except ModuleNotFoundError:
 # Authorized crates that may enable privileged `setjoin-pg` Cargo features.
 MINT_FEATURE_ALLOWLIST = {
     "setjoin-authz",
-    "setjoin-gateway",
-    "setjoin-auth",
-    "setjoind",
     "setjoin-pg",
 }
 WORKER_POOL_FEATURE_ALLOWLIST = {

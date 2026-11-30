@@ -6,7 +6,6 @@ use hyper::{Request, Response};
 use serde_json::{json, Value};
 use setjoin_conformance::{fixture, golden, harness::Db};
 use setjoin_gateway::{compliance::ComplianceRoute, Config, Gateway, RouteTable, TrustedProxies};
-use setjoin_pg::ScopedExecutor;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -165,8 +164,8 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
             let (dsn,task)=common::commit::commit_cut_proxy(if matches!(action,"create"|"close"){&request_dsn}else{&worker_dsn},cut).await;
             if matches!(action,"create"|"close"){request_dsn=dsn;}else{worker_dsn=dsn;}commit_wire=Some(task);
         }
-        let exec=ScopedExecutor::from_dsn_with(&request_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
-        let worker=ScopedExecutor::from_dsn_with(&worker_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+        let exec=setjoin_pg::AppPool::from_dsn_with(&request_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
+        let worker=setjoin_pg::WorkerPool::from_dsn_with(&worker_dsn,1,setjoin_pg::Timeouts{pool_wait:patient,create:patient,statement:patient}).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
         let jobs = setjoin_gateway::compliance::SearchJobs::new(
             setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?,
             2,
@@ -584,7 +583,7 @@ pub async fn forwarding() -> Result<(), BoxError> {
         .await;
         let patient = std::time::Duration::from_secs(30);
         let make = |dsn: &str| {
-            ScopedExecutor::from_dsn_with(
+            setjoin_pg::AppPool::from_dsn_with(
                 dsn,
                 2,
                 setjoin_pg::Timeouts {
@@ -605,7 +604,7 @@ pub async fn forwarding() -> Result<(), BoxError> {
             )?
             .with_request_timeout(std::time::Duration::from_millis(500)),
         );
-        let adapter = { let __tx_app = make(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = make(&db.dsn)?; ComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        let adapter = { let __tx_app = make(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: std::time::Duration::from_secs(30), create: std::time::Duration::from_secs(30), statement: std::time::Duration::from_secs(30) }).map(|e| e.with_audit_keys("22".repeat(32), String::new())).map_err(|e| e.0)?; ComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             store: Some(store),
             worm: None,
             exec: __tx_app,
@@ -953,10 +952,10 @@ pub async fn kill_switch() -> Result<(), BoxError> {
             }
         })
         .await;
-        let exec =
-            ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1).map_err(|e| e.0)?;
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 1)
+            .map_err(|e| e.0)?;
         let adapter = {
-            let __tx_worker = ScopedExecutor::from_dsn(&db.dsn, 1).map_err(|e| e.0)?;
+            let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 1).map_err(|e| e.0)?;
             ComplianceRoute {
                 tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
                 exec,

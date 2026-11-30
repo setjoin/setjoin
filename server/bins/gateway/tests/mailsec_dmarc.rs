@@ -123,7 +123,7 @@ async fn live_counts_todays_active_record_dmarc_result_window() -> Result<(), co
             .await?;
         let route = MailSecurityRoute::new(
             common::patient_exec(db.app_dsn(), 2)?,
-            common::patient_exec(db.worker_dsn(), 2)?,
+            common::patient_worker(db.worker_dsn(), 2)?,
             Arc::new(common::recovery_keys()),
             "mailserver".into(),
         );

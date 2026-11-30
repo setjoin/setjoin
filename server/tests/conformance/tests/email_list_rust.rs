@@ -8,7 +8,7 @@ use setjoin_conformance::email_list::{self, ListEmails, ListQuery, Page};
 use setjoin_conformance::harness::{BoxError, Db};
 use setjoin_contracts::ids::ActorId;
 use setjoin_jmap::{query_email_list, EmailListQuery, Focus, TxFactory};
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 use tokio_postgres::types::Type;
 use tokio_postgres::Client;
 
@@ -19,9 +19,9 @@ pub struct RustRead {
 impl RustRead {
     pub fn new(db: &Db) -> Self {
         let dsn = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = ScopedExecutor::from_dsn(dsn, 2).expect("read pool");
+        let pool = AppPool::from_dsn(dsn, 2).expect("read pool");
         Self {
-            tx: TxFactory::new(exec.try_app_pool().expect("app pool")),
+            tx: TxFactory::new(pool),
         }
     }
 }

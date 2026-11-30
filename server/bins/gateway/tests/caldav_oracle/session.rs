@@ -206,8 +206,7 @@ pub async fn drive(
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
         .canonicalize()?;
-    let file =
-        root.join("server/tests/conformance/caldav/goldens/python-client-sessions.json");
+    let file = root.join("server/tests/conformance/caldav/goldens/python-client-sessions.json");
     let expected = if recording {
         None
     } else {

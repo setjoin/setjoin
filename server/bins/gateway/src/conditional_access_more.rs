@@ -11,7 +11,7 @@ use serde_json::value::RawValue;
 use setjoin_authz::principals::{AdminPermissionProof, TxFactory};
 use setjoin_conditional_access as ca;
 use setjoin_conditional_access::policies::{project, project_rejection, Projected};
-use setjoin_pg::{CommandOutcome, ScopedExecutor};
+use setjoin_pg::{AppPool, CommandOutcome, WorkerPool};
 use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -148,8 +148,8 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<More> {
 
 /// What a handler needs from the front door.
 pub(crate) struct Ctx<'a> {
-    pub exec: &'a ScopedExecutor,
-    pub worker: &'a ScopedExecutor,
+    pub exec: &'a AppPool,
+    pub worker: Option<&'a WorkerPool>,
     pub factory: &'a TxFactory,
     pub admin: &'a AdminPermissionProof,
     pub c: &'a RequestContext,
@@ -907,7 +907,7 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
     };
     let mut c = Context::default();
     if let Some(id) = b.from_signin {
-        let rows=x.exec.read("SELECT user_id,host(source_ip),protocol,client_type,country FROM ca_signin_log WHERE id=$1",&[(&id,Type::INT8)]).await;
+        let rows=x.exec.run_public_read_pipelined("SELECT user_id,host(source_ip),protocol,client_type,country FROM ca_signin_log WHERE id=$1",&[(&id,Type::INT8)]).await;
         let Ok(rows) = rows else {
             return x.bare(400, "from_signin: row not found or invalid");
         };
@@ -929,11 +929,26 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
         (c.group_ids, c.role_group_ids) = store::resolve_scope(pool, c.user_id)
             .await
             .unwrap_or_default();
-        let Ok(rows) = x
-            .worker
-            .read("SELECT is_guest_account($1)", &[(&c.user_id, Type::INT8)])
-            .await
-        else {
+        let rows = match x.worker {
+            Some(wp) => {
+                wp.run_read_only_pipelined(
+                    None,
+                    None,
+                    "SELECT is_guest_account($1)",
+                    &[(&c.user_id, Type::INT8)],
+                )
+                .await
+            }
+            None => {
+                x.exec
+                    .run_public_read_pipelined(
+                        "SELECT is_guest_account($1)",
+                        &[(&c.user_id, Type::INT8)],
+                    )
+                    .await
+            }
+        };
+        let Ok(rows) = rows else {
             return x.database();
         };
         c.is_guest = rows

@@ -11,7 +11,6 @@ use setjoin_gateway::{
     conditional_access::ConditionalAccessRoute, Body, BoxFuture, Config, Gateway, Intercept,
     RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
 struct Probe {
@@ -965,14 +964,14 @@ async fn run_inner(
         let go = shared.or(own.as_ref());
         let recording = go.is_some();
         let app = db.app.as_deref().unwrap_or(&db.dsn);
-        let exec = ScopedExecutor::from_dsn(app, 4)
+        let exec = setjoin_pg::AppPool::from_dsn(app, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = ScopedExecutor::from_dsn(&db.dsn, 4)
+        let worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let runtime = setjoin_gateway::runtime_access::RuntimeAccess::new(exec.clone(),Arc::new(common::recovery_keys()),"mailserver".into())
-            .with_workers(worker.clone(), setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
+            .with_workers(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
             .with_direct(db.direct.clone())
             .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
         let adapter = Probe {

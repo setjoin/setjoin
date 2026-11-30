@@ -1,7 +1,7 @@
 //! Process-local TZID catalog keyed by (calendar, TZID): a TZID stored in one calendar never
 //! serves another (owner-approved security fix 2026-11-05, #512; frozen Go keyed by TZID alone).
 use super::stored_timezone;
-use setjoin_pg::{workers::DirectListener, ScopedExecutor};
+use setjoin_pg::{workers::DirectListener, AppPool};
 use std::{
     collections::HashMap,
     sync::{
@@ -27,14 +27,14 @@ fn key(calendar: i64, tzid: &str) -> (i64, String) {
     (calendar, tzid.to_owned())
 }
 impl Timezones {
-    pub async fn warm(exec: &ScopedExecutor) -> Arc<Self> {
+    pub async fn warm(exec: &AppPool) -> Arc<Self> {
         let cache = Arc::new(Self::default());
         cache.reload(exec).await;
         cache
     }
-    async fn reload(&self, exec: &ScopedExecutor) {
+    async fn reload(&self, exec: &AppPool) {
         let rows = exec
-            .read(setjoin_calendar::sql::DAV_TIMEZONE_CATALOG.sql, &[])
+            .run_public_read_pipelined(setjoin_calendar::sql::DAV_TIMEZONE_CATALOG.sql, &[])
             .await
             .map(|r| setjoin_calendar::dav::decode_timezone_catalog(&r))
             .unwrap_or_default();
@@ -88,7 +88,7 @@ impl Timezones {
     pub fn listening(&self) -> bool {
         self.listening.load(Ordering::SeqCst)
     }
-    pub fn start(self: &Arc<Self>, exec: ScopedExecutor, direct: String) {
+    pub fn start(self: &Arc<Self>, exec: AppPool, direct: String) {
         let mut task = self.task.lock().expect("timezone task");
         if task.is_some() {
             return;
@@ -129,7 +129,7 @@ impl Timezones {
             }
         }));
     }
-    pub fn start_with_hub(self: &Arc<Self>, exec: ScopedExecutor, hub: setjoin_pg::ListenHub) {
+    pub fn start_with_hub(self: &Arc<Self>, exec: AppPool, hub: setjoin_pg::ListenHub) {
         let mut task = self.task.lock().expect("timezone task");
         if task.is_some() {
             return;

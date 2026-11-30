@@ -7,7 +7,7 @@ use http_body_util::BodyExt;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
 use setjoin_authz::token::KeySource;
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AppPool, WorkerPool};
 use sha2::{Digest as _, Sha256};
 
 use crate::routes::{BoxFuture, Intercept, RequestContext};
@@ -18,9 +18,9 @@ const FEATURE: &str = "feature.client_recovery_ingest";
 /// Dependencies of the staged read. `control_plane_ready` is true only when
 /// the caller has established Go's storage, continuity and flag prerequisites.
 pub struct RecoveryCommands<K: KeySource> {
-    pub exec: ScopedExecutor,
+    pub exec: AppPool,
     /// The reducer is executable by the worker credential, not the app pool.
-    pub worker_exec: ScopedExecutor,
+    pub worker_exec: WorkerPool,
     pub keys: K,
     pub issuer: String,
     pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
@@ -121,7 +121,7 @@ impl<K: KeySource> RecoveryCommands<K> {
             if !denylist.loaded() {
                 let cae = tokio::time::timeout(
                     setjoin_authz::precheck_timeout(),
-                    self.exec.read(
+                    self.exec.run_public_read_pipelined(
                         "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.cae_runtime'),false)",
                         &[],
                     ),
@@ -173,15 +173,7 @@ impl<K: KeySource> RecoveryCommands<K> {
         contract: &'static setjoin_pg::SqlContract,
         values: &[&(dyn setjoin_pg::ToSql + Sync)],
     ) -> Result<Vec<setjoin_pg::Row>, setjoin_pg::StatementFailure> {
-        let wp =
-            self.worker_exec
-                .try_worker_pool()
-                .ok_or_else(|| setjoin_pg::StatementFailure {
-                    hint: None,
-                    sqlstate: None,
-                    message: "worker pool unavailable".into(),
-                })?;
-        let mut tx = wp.begin_repeatable_read_only().await?;
+        let mut tx = self.worker_exec.begin_repeatable_read_only().await?;
         let rows = tx.query_contract(contract, values).await;
         let _ = tx.rollback().await;
         rows
@@ -325,11 +317,9 @@ impl<K: KeySource> RecoveryCommands<K> {
         {
             return failed();
         }
-        let Some(worker_pool) = self.worker_exec.try_worker_pool() else {
-            return failed();
-        };
         let staging_opt = Some(staging_key.as_str());
-        let Ok(react_rows) = worker_pool
+        let Ok(react_rows) = self
+            .worker_exec
             .run_autocommit_query(
                 "SELECT public.blob_gc_reactivate_v2($1, $2)::text",
                 &[
@@ -372,7 +362,8 @@ impl<K: KeySource> RecoveryCommands<K> {
         )
         .await;
         if !was_purging {
-            let still_fenced = worker_pool
+            let still_fenced = self
+                .worker_exec
                 .run_autocommit_query(
                     "SELECT EXISTS ( \
                         SELECT 1 FROM public.work_items \

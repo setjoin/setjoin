@@ -411,7 +411,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let recording = go.is_some();
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
             .with_audit_keys("22".repeat(32), String::new());
-        let worker = common::patient_exec(&worker_dsn, 4)?
+        let worker = common::patient_worker(&worker_dsn, 4)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
             inner: AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },

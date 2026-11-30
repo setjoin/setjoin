@@ -14,7 +14,7 @@ use setjoin_conditional_access::policy::{
     eval::{text, Context, Engine},
     store,
 };
-use setjoin_pg::{workers::DirectListener, ScopedExecutor, Type, WorkerPool};
+use setjoin_pg::{workers::DirectListener, AppPool, Type, WorkerPool};
 use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::{watch, Mutex};
 
@@ -83,8 +83,7 @@ impl<T: RuntimeGate + ?Sized> RuntimeGate for Arc<T> {
     }
 }
 pub struct RuntimeAccess<K: KeySource + 'static> {
-    exec: ScopedExecutor,
-    worker: Option<ScopedExecutor>,
+    exec: AppPool,
     worker_db: Option<WorkerPool>,
     keys: Arc<K>,
     issuer: String,
@@ -104,16 +103,14 @@ pub struct RuntimeAccess<K: KeySource + 'static> {
     limited_web_hook: LimitedWebHook,
 }
 impl<K: KeySource + 'static> RuntimeAccess<K> {
-    pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        let app_pool = exec.try_app_pool().expect("RuntimeAccess requires AppPool");
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String) -> Self {
         Self {
-            engine: Arc::new(Engine::new(app_pool)),
+            engine: Arc::new(Engine::new(exec.clone())),
             exec,
             keys,
             issuer,
             attachment_secret: Vec::new(),
             attachment_previous_secret: None,
-            worker: None,
             worker_db: None,
             devices: Default::default(),
             sessions: None,
@@ -138,17 +135,12 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         self.limited_web_hook = hook;
         self
     }
-    pub fn with_workers(mut self, exec: ScopedExecutor, db: WorkerPool) -> Self {
+    pub fn with_workers(mut self, db: WorkerPool) -> Self {
         self.sessions = Some(Arc::new(crate::workers::SessionDenylist::new(db.clone())));
         self.own_sessions = true;
         if let Some(dev) = self.device.take() {
-            if let Some(wp) = exec.try_worker_pool() {
-                self.device = Some(dev.with_worker(wp.admin_pool()));
-            } else {
-                self.device = Some(dev);
-            }
+            self.device = Some(dev.with_worker(db.admin_pool()));
         }
-        self.worker = Some(exec);
         self.worker_db = Some(db);
         self
     }
@@ -177,12 +169,8 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         master: Vec<u8>,
         profile: setjoin_config_secret::CryptoProfile,
     ) -> Self {
-        let app_pool = self
-            .exec
-            .try_app_pool()
-            .expect("RuntimeAccess requires AppPool");
-        let mut dev = DeviceResolver::new(app_pool, master, profile);
-        if let Some(wp) = self.worker.as_ref().and_then(|w| w.try_worker_pool()) {
+        let mut dev = DeviceResolver::new(self.exec.clone(), master, profile);
+        if let Some(wp) = &self.worker_db {
             dev = dev.with_worker(wp.admin_pool());
         }
         self.device = Some(dev);
@@ -207,7 +195,7 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         .map(str::to_owned)
         .collect();
         self.exec
-            .read(
+            .run_public_read_pipelined(
                 "SELECT key,enabled FROM feature_toggles WHERE key=ANY($1::text[])",
                 &[(&keys, Type::TEXT_ARRAY)],
             )
@@ -229,7 +217,7 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         // The live guest/credential belt still belongs to #406; this is a member proof.
         let guests = match self
             .exec
-            .read(
+            .run_public_read_pipelined(
                 "SELECT count(*)::int8 FROM guest_account_status($1)",
                 &[(&proof.user_id(), Type::INT8)],
             )
@@ -266,11 +254,7 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         }
         let mut device_binding: Option<setjoin_authz::device::Binding> = None;
         if on("feature.conditional_access") && on("feature.device_lockdown") {
-            let bg = if let Some(pool) = self.exec.try_app_pool() {
-                store::break_glass(&pool).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
+            let bg = store::break_glass(&self.exec).await.unwrap_or_default();
             if !bg.is_empty() && !bg.contains(&proof.user_id()) {
                 let binding = self.resolve_device_binding(r, &proof).await;
                 let approved = binding.bound && binding.enroll_state == "approved";
@@ -412,9 +396,11 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         match result.decision.as_str() {
             "block" => {
                 if result.remediation == "terms" && result.terms_id != 0 {
-                    if let Some(worker) = &self.worker {
+                    if let Some(worker) = &self.worker_db {
                         let rows = worker
-                            .read(
+                            .run_read_only_pipelined(
+                                None,
+                                None,
                                 "SELECT EXISTS(SELECT 1 FROM terms_of_use t LEFT JOIN terms_of_use_acceptance a ON a.tou_id=t.id AND a.user_id=$1 AND a.version=t.version WHERE t.id=$2 AND t.enabled AND a.user_id IS NULL)",
                                 &[(&proof.user_id(), Type::INT8), (&result.terms_id, Type::INT8)],
                             )

@@ -1,6 +1,6 @@
 //! Go's process-local 5 s device denylist. Global reads use only the explicitly
 //! supplied worker credential; the request pool is used only for the toggle.
-use setjoin_pg::{ScopedExecutor, WorkerPool};
+use setjoin_pg::{AppPool, WorkerPool};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -9,14 +9,14 @@ pub struct DeviceCache(Mutex<Option<(Instant, HashSet<Vec<u8>>)>>);
 impl DeviceCache {
     pub async fn revoked(
         &self,
-        exec: &ScopedExecutor,
+        exec: &AppPool,
         worker: Option<&WorkerPool>,
         fingerprint: &str,
     ) -> bool {
         if fingerprint.is_empty() {
             return false;
         }
-        if !exec.read("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.device_trust_enforcement'),false)",&[]).await.is_ok_and(|r|r[0].get::<_,bool>(0)) {return false}
+        if !exec.run_public_read_pipelined("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.device_trust_enforcement'),false)",&[]).await.is_ok_and(|r|r[0].get::<_,bool>(0)) {return false}
         self.revoked_enabled(worker, fingerprint).await
     }
 

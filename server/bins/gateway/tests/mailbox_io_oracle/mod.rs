@@ -12,7 +12,6 @@ use setjoin_gateway::{
     mailbox_io::MailboxIoRoute, recovery_worker::S3Store, Body, BoxFuture, Config, Gateway,
     Intercept, RequestContext, RouteTable, TrustedProxies,
 };
-use setjoin_pg::ScopedExecutor;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
@@ -253,10 +252,11 @@ async fn exercise(
         create: patient,
         statement: patient,
     };
-    let exec = ScopedExecutor::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
-        .map_err(|e| e.0)?
-        .with_audit_keys("22".repeat(32), String::new());
-    let worker = ScopedExecutor::from_dsn_with(&db.dsn, 4, timeouts)
+    let exec =
+        setjoin_pg::AppPool::from_dsn_with(db.app.as_deref().unwrap_or(&db.dsn), 4, timeouts)
+            .map_err(|e| e.0)?
+            .with_audit_keys("22".repeat(32), String::new());
+    let worker = setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, timeouts)
         .map_err(|e| e.0)?
         .with_audit_keys("22".repeat(32), String::new());
     let store = S3Store::new(
@@ -266,7 +266,8 @@ async fn exercise(
         "test-secret",
     )?;
     let adapter = Probe {
-        inner: MailboxIoRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
+        inner: MailboxIoRoute {
+            tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             store: Arc::new(store),

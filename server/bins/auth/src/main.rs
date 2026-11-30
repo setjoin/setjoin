@@ -23,8 +23,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             config.audit_hmac_key.clone(),
         );
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&config.dsn, 25)
-        .map_err(|_| "open auth request pool")?;
     let version: i32 = app_pool
         .run_public_read_pipelined(
             "SELECT COALESCE(MAX(version),0)::int4 FROM schema_migrations",
@@ -104,7 +102,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(app_pool, worker, config.threat.clone(), geo).await?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker, config.threat.clone(), geo).await?;
     let _watchers = setjoin_threat::Watchers::start(
         gate.clone(),
         &config.direct_dsn,
@@ -123,7 +122,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let drain_dsn = config.dsn.clone();
     let drain_worker_dsn = config.worker_dsn.clone();
     let server = Arc::new(
-        AuthServer::load(exec, config)
+        AuthServer::load(app_pool, config)
             .await?
             .with_gate(gate)
             .with_boot_posture(boot_posture),

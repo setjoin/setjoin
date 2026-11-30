@@ -50,7 +50,7 @@ async fn removal(cut: commit::CommitCut) {
     let (dsn, task) = commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn), cut).await;
     let mut wire = Wire(task);
     let server = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 1).unwrap(),
+        setjoin_pg::AppPool::from_dsn(&dsn, 1).unwrap(),
         Config::for_secret(f["secret"].as_str().unwrap().into()),
     )
     .await
@@ -80,7 +80,7 @@ async fn removal(cut: commit::CommitCut) {
         .unwrap()
         .unwrap();
     let lookup_exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
     let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
         f["secret"].as_str().unwrap().as_bytes(),
         &["authserver-hmac-1"],
@@ -94,7 +94,7 @@ async fn removal(cut: commit::CommitCut) {
             .unwrap()
             .as_bytes(),
     );
-    let lookup_db = setjoin_pg::AuthDb::from_executors(lookup_exec.clone(), lookup_exec.clone());
+    let lookup_db = setjoin_pg::AuthDb::app_only(lookup_exec.clone());
     let found = setjoin_identity::totp::lookup_operation(
         &lookup_db,
         &proof,
@@ -120,7 +120,7 @@ async fn removal(cut: commit::CommitCut) {
     .await
     .unwrap());
     let clean = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
         Config::for_secret(f["secret"].as_str().unwrap().into()),
     )
     .await

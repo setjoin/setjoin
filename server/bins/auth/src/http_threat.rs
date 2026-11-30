@@ -84,11 +84,13 @@ impl Staged {
     }
 
     /// Request headers, for preflight session/header forwarding before admission.
+    #[allow(dead_code)]
     pub(super) fn headers(&self) -> &hyper::HeaderMap {
         &self.parts.headers
     }
 
     /// The whole original request, for a preflight forward before any admission effect.
+    #[allow(dead_code)]
     pub(super) fn into_request(self) -> Request<Body> {
         match self.stage {
             Stage::Pass(input) => Request::from_parts(self.parts, input),
@@ -578,7 +580,7 @@ mod tests {
         use http_body_util::BodyExt;
         use std::time::Duration;
 
-        let exec = setjoin_pg::ScopedExecutor::from_dsn_with(
+        let pool = setjoin_pg::AppPool::from_dsn_with(
             "host=127.0.0.1 port=1 user=gate dbname=gate",
             1,
             setjoin_pg::Timeouts {
@@ -588,7 +590,7 @@ mod tests {
             },
         )
         .unwrap();
-        let server = crate::AuthServer::new(exec);
+        let server = crate::AuthServer::new(pool);
         let response = tokio::time::timeout(
             Duration::from_secs(5),
             server.http_ip_rules("198.51.100.7", "test-agent", ""),

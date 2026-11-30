@@ -1,13 +1,13 @@
 //! Native exact-blob bearer route. Every continuation rechecks live authority.
 use crate::{recovery_worker::S3Store, Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type, WorkerPool};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 pub struct AttachmentCommands {
-    pub exec: ScopedExecutor,
-    pub worker_exec: ScopedExecutor,
+    pub exec: AppPool,
+    pub worker_exec: WorkerPool,
     pub issuer: String,
     pub secret: Vec<u8>,
     pub previous_secret: Option<Vec<u8>>,
@@ -112,7 +112,7 @@ impl AttachmentCommands {
         }
         let platform = device["platform"].as_str().unwrap_or("");
         let family = a.claims["fam"].as_str().unwrap_or("");
-        let Ok(rows)=self.worker_exec.read("SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'),false) AND COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.connectivity_aware_sync'),false), EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
+        let Ok(rows)=self.worker_exec.run_read_only_pipelined(None, None, "SELECT COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.offline_mail'),false) AND COALESCE((SELECT enabled FROM feature_toggles WHERE key='feature.connectivity_aware_sync'),false), EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND jti=$3) OR (scope='family' AND family_id=$4 AND $4<>''))), (SELECT id FROM user_devices WHERE user_id=$1 AND fingerprint_hash=sha256($5::bytea) AND platform=$6 AND NOT wipe_requested ORDER BY id LIMIT 1)",&[(&user,Type::INT8),(&(origin_iat as f64),Type::FLOAT8),(&origin,Type::TEXT),(&family,Type::TEXT),(&fingerprint_bytes,Type::BYTEA),(&platform,Type::TEXT)]).await else {
             return problem(503, "service unavailable");
         };
         let Some(row) = rows.first() else {
@@ -131,7 +131,9 @@ impl AttachmentCommands {
         }
         let Some((raw, policy)) = self
             .worker_exec
-            .read(
+            .run_read_only_pipelined(
+                None,
+                None,
                 "SELECT offline_effective_policy_snapshot($1,$2)::text",
                 &[(&mailbox, Type::INT8), (&device_id, Type::INT8)],
             )
@@ -165,24 +167,17 @@ impl AttachmentCommands {
         } else {
             0
         };
-        let meta = match self.worker_exec.try_worker_pool() {
-            Some(wp) => match wp.begin_repeatable_read_only().await {
-                Ok(mut tx) => {
-                    let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user, &delegated];
-                    let res = tx
-                        .query_contract(&setjoin_blobs::sql::ATTACHMENT_METADATA, params)
-                        .await
-                        .map(|rows| setjoin_blobs::decode_attachment_metadata(&rows));
-                    let _ = tx.rollback().await;
-                    res
-                }
-                Err(e) => Err(e),
-            },
-            None => Err(setjoin_pg::StatementFailure {
-                hint: None,
-                sqlstate: None,
-                message: "worker pool unavailable".into(),
-            }),
+        let meta = match self.worker_exec.begin_repeatable_read_only().await {
+            Ok(mut tx) => {
+                let params: &[&(dyn setjoin_pg::ToSql + Sync)] = &[&hash, &user, &delegated];
+                let res = tx
+                    .query_contract(&setjoin_blobs::sql::ATTACHMENT_METADATA, params)
+                    .await
+                    .map(|rows| setjoin_blobs::decode_attachment_metadata(&rows));
+                let _ = tx.rollback().await;
+                res
+            }
+            Err(e) => Err(e),
         };
         let Ok(Some((size, content_type))) = meta else {
             return problem(404, "Not Found");
