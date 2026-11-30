@@ -38,6 +38,10 @@ pub struct RouteDeps {
     pub search_work_queue: Option<setjoin_workqueue::WorkQueue>,
     /// Effective HTTP listen address for loopback self-calls such as inbound message trace (#248).
     pub http_listen_addr: Option<String>,
+    /// Long-lived capability transaction factory (prepared for `setjoind` injection).
+    pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
+    /// Long-lived cross-tenant worker pool (prepared for `setjoind` / supervisor injection).
+    pub worker_pool: Option<setjoin_pg::WorkerPool>,
 }
 
 /// Build the HTTP route table and shared edge rate limiter.
@@ -209,6 +213,8 @@ async fn build_with_keys<K: KeySource + 'static>(
         search_facade,
         search_work_queue,
         http_listen_addr,
+        tx_factory: _,
+        worker_pool: _,
     } = deps;
     let issuer = env("JWT_ISSUER").unwrap_or_else(|| "mailserver".into());
     eprintln!(

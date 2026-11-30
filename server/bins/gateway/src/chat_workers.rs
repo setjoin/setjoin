@@ -18,6 +18,25 @@ pub async fn reap(db: &WorkerDatabase) -> Result<(), Error> {
     Ok(())
 }
 
+/// Supervised [`setjoin_pg::WorkerPool`] form of [`reap`] for `ScheduleRunner`.
+pub async fn reap_pool(pool: &setjoin_pg::WorkerPool) -> Result<(), String> {
+    let mut tx = pool
+        .begin_read_write_bounded(Duration::from_secs(60))
+        .await
+        .map_err(|e| e.message)?;
+    if let Err(err) = tx
+        .query(
+            "DELETE FROM chat_link_previews WHERE fetched_at < now() - interval '14 days' RETURNING url_hash",
+            &[],
+        )
+        .await
+    {
+        let _ = tx.rollback().await;
+        return Err(err.message);
+    }
+    tx.commit().await.map_err(|e| e.message)
+}
+
 /// Frozen Go's `chat-chain-anchor` cron callback (02:40): exactly its one
 /// reducer statement, on the worker credential. Inert until
 /// `feature.chat_compliance` is ON, as the reducer itself decides.

@@ -15,9 +15,9 @@ use std::time::{Duration, Instant};
 
 /// Rust-only retention sweep for `public.rust_operation_receipts` (#473).
 pub const PRUNE_RECEIPTS_TASK: &str = "prune-rust-operation-receipts";
-const PRUNE_RECEIPTS_BATCH_SIZE: i32 = 5_000;
-const PRUNE_RECEIPTS_MAX_BATCHES: usize = 20;
-const PRUNE_RECEIPTS_BUDGET: Duration = Duration::from_secs(20);
+pub const PRUNE_RECEIPTS_BATCH_SIZE: i32 = 5_000;
+pub const PRUNE_RECEIPTS_MAX_BATCHES: usize = 20;
+pub const PRUNE_RECEIPTS_BUDGET: Duration = Duration::from_secs(20);
 const PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which credential a task runs on. Per `scripts/provision-roles.sql`,
@@ -114,9 +114,75 @@ pub async fn drain_rust_operation_receipts(
         conn.batch("COMMIT").await?;
         total = total.saturating_add(u64::try_from(deleted).unwrap_or(0));
         batches += 1;
-        if deleted < i64::from(batch_size)
-            || batches >= max_batches
-            || started.elapsed() >= budget
+        if deleted < i64::from(batch_size) || batches >= max_batches || started.elapsed() >= budget
+        {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Drain expired `public.rust_operation_receipts` rows in bounded per-batch
+/// transactions over [`setjoin_pg::WorkerPool`] (`ScheduleRunner` callback).
+/// Preserves the exact 20x5000 multi-batch loop semantics with per-batch
+/// `SET LOCAL statement_timeout` bounded to remaining budget (`1..=10_000` ms).
+pub async fn drain_rust_operation_receipts_pool(
+    pool: &setjoin_pg::WorkerPool,
+    batch_size: i32,
+    max_batches: usize,
+    budget: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<u64, String> {
+    let started = Instant::now();
+    let mut total: u64 = 0;
+    let mut batches: usize = 0;
+    loop {
+        let elapsed = started.elapsed();
+        if cancel.is_cancelled() || batches >= max_batches || elapsed >= budget {
+            break;
+        }
+        let remaining = budget.saturating_sub(elapsed);
+        let batch_timeout = remaining.min(PRUNE_RECEIPTS_MAX_BATCH_TIMEOUT);
+        let mut tx = pool
+            .begin_read_write_bounded(batch_timeout)
+            .await
+            .map_err(|e| match e.sqlstate {
+                Some(code) => format!("{code}: {}", e.message),
+                None => e.message,
+            })?;
+        let rows = match tx
+            .query(
+                "SELECT public.prune_rust_operation_receipts($1)",
+                &[(&batch_size, setjoin_pg::Type::INT4)],
+            )
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(match err.sqlstate {
+                    Some(code) => format!("{code}: {}", err.message),
+                    None => err.message,
+                });
+            }
+        };
+        let deleted: i64 = match rows.first() {
+            Some(row) => match row.try_get(0) {
+                Ok(v) => v,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err.to_string());
+                }
+            },
+            None => {
+                let _ = tx.rollback().await;
+                return Err("prune_rust_operation_receipts returned no rows".to_owned());
+            }
+        };
+        tx.commit().await.map_err(|e| e.message)?;
+        total = total.saturating_add(u64::try_from(deleted).unwrap_or(0));
+        batches += 1;
+        if deleted < i64::from(batch_size) || batches >= max_batches || started.elapsed() >= budget
         {
             break;
         }

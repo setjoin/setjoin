@@ -59,6 +59,10 @@ pub struct RuntimeOptions {
     /// Run fail-closed `WorkerSupervisor::boot` `BYPASSRLS` check BEFORE `READY=1`
     /// whenever `subsystems.workers` is active with a database DSN (#549).
     pub require_worker_bypassrls: bool,
+    /// Optional long-lived capability `TxFactory` injected by `setjoind`.
+    pub tx_factory: Option<setjoin_authz::principals::TxFactory>,
+    /// Optional long-lived `WorkerPool` injected by `setjoind`.
+    pub worker_pool: Option<setjoin_pg::WorkerPool>,
 }
 
 impl RuntimeOptions {
@@ -97,6 +101,8 @@ impl RuntimeOptions {
             enable_work_queue: false,
             use_schedule_leases: schedule_leases,
             require_worker_bypassrls: schedule_leases || workers::blob_cleanup_enabled(),
+            tx_factory: None,
+            worker_pool: None,
         }
     }
 }
@@ -371,16 +377,27 @@ pub async fn run_with_options(
     } else {
         None
     };
-    let recovery = if subsystems.workers {
+    let recovery = if subsystems.workers && !options.use_schedule_leases {
         workers::recovery_worker()?
     } else {
         None
     };
-    let chat_reaper = if subsystems.workers {
+    let recovery_cleanup_store = if subsystems.workers
+        && options.use_schedule_leases
+        && workers::listed("RUST_WORKERS_ON", crate::recovery_worker::NAME)
+    {
+        Some(Arc::new(crate::recovery_worker::S3Store::from_env()?))
+    } else {
+        None
+    };
+    let chat_reaper = if subsystems.workers && !options.use_schedule_leases {
         workers::chat_reaper()?
     } else {
         None
     };
+    let chat_unfurl_reap_supervised = subsystems.workers
+        && options.use_schedule_leases
+        && workers::listed("RUST_WORKERS_ON", "chat-unfurl-reap");
     let booking_expiry = if subsystems.workers {
         workers::booking_expiry()?
     } else {
@@ -534,6 +551,8 @@ pub async fn run_with_options(
             || options.use_schedule_leases
             || work_queue.is_some()
             || promote_store.is_some()
+            || recovery_cleanup_store.is_some()
+            || chat_unfurl_reap_supervised
             || push_drain.is_some()
             || tier2_search_enabled
             || admin_jobs
@@ -560,7 +579,8 @@ pub async fn run_with_options(
                     std::env::var("AUDIT_HMAC_KEY").unwrap_or_default(),
                 )
                 .with_listen_hub(options.listen_hub.clone())
-                .with_drain_timeout(sup_drain);
+                .with_drain_timeout(sup_drain)
+                .with_worker_pool(options.worker_pool.clone());
             Some(crate::supervisor::WorkerSupervisor::boot(sup_cfg).await?)
         } else {
             None
@@ -719,11 +739,13 @@ pub async fn run_with_options(
     if let Some(sup) = supervisor.as_mut() {
         let mut wq_consumer_spawned = false;
         let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-        let scheduled_tasks = build_supervised_schedule_tasks(
+        let scheduled_tasks = build_supervised_schedule_tasks_with_extras(
             options.use_schedule_leases,
             &configured_workers,
             work_queue.is_some(),
             blob_cleanup_store.clone(),
+            recovery_cleanup_store,
+            chat_unfurl_reap_supervised,
         )?;
         if !scheduled_tasks.is_empty() {
             let runner = crate::supervisor::schedule::ScheduleRunner::new(
@@ -961,6 +983,11 @@ pub async fn run_with_options(
                 search_facade: search_facade.clone(),
                 search_work_queue,
                 http_listen_addr: Some(http_listen_addr),
+                tx_factory: options.tx_factory.clone(),
+                worker_pool: supervisor
+                    .as_ref()
+                    .map(|sup| sup.ctx().pool.clone())
+                    .or_else(|| options.worker_pool.clone()),
             },
         )
         .await?;
@@ -1217,7 +1244,9 @@ pub async fn run_with_options(
     if subsystems.workers {
         let stop = root_stop.clone();
         let hub = hub_opt.clone();
-        let direct = std::env::var("DB_DIRECT_DSN").ok().filter(|s| !s.is_empty());
+        let direct = std::env::var("DB_DIRECT_DSN")
+            .ok()
+            .filter(|s| !s.is_empty());
         bg_tasks.spawn(async move {
             crate::mdm_notify::run_until(hub, direct, stop.cancelled_owned()).await;
             ("mdm-notify", Ok(()))
@@ -1812,6 +1841,31 @@ pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 
     work_queue_active: bool,
     blob_cleanup_store: Option<Arc<S>>,
 ) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
+    build_supervised_schedule_tasks_with_extras::<S, S>(
+        use_schedule_leases,
+        configured_workers,
+        work_queue_active,
+        blob_cleanup_store,
+        None,
+        false,
+    )
+}
+
+/// Extended [`build_supervised_schedule_tasks`] registering all remaining
+/// `CronScheduler` tasks (`prune-rust-operation-receipts` auto-registration &
+/// batched drain, `chat-unfurl-reap`, and `mail-recovery-cleanup`) under
+/// `WorkerPool` and `SKIP LOCKED` schedule leases.
+pub fn build_supervised_schedule_tasks_with_extras<
+    S: crate::recovery_worker::ObjectStore + 'static,
+    R: crate::recovery_worker::ObjectStore + 'static,
+>(
+    use_schedule_leases: bool,
+    configured_workers: &str,
+    work_queue_active: bool,
+    blob_cleanup_store: Option<Arc<S>>,
+    recovery_cleanup_store: Option<Arc<R>>,
+    chat_unfurl_reap: bool,
+) -> Result<Vec<crate::supervisor::schedule::ScheduledTask>, String> {
     let mut scheduled_tasks = Vec::new();
     if use_schedule_leases {
         let requested: Vec<&str> = configured_workers
@@ -1820,38 +1874,26 @@ pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 
             .filter_map(|name| name.strip_prefix("cron:"))
             .filter(|name| !(work_queue_active && *name == "dispatch-scheduled-actions"))
             .collect();
-        for name in requested {
-            let Some((spec_str, timeout_secs)) = crate::workers::go_task_spec(name) else {
-                return Err(format!("cron:{name} has no Rust implementation yet"));
-            };
-            let Some(sql) = crate::cron_catalog::statement(name) else {
-                return Err(format!("cron:{name} has no Rust implementation yet"));
-            };
-            let cred = match crate::cron_catalog::credential(name)
-                .unwrap_or(crate::cron_catalog::Credential::Worker)
-            {
-                crate::cron_catalog::Credential::Worker => {
-                    setjoin_workqueue::ScheduleCredential::Worker
-                }
-                crate::cron_catalog::Credential::Owner => {
-                    setjoin_workqueue::ScheduleCredential::Owner
-                }
-            };
-            scheduled_tasks.push(crate::supervisor::schedule::ScheduledTask {
-                spec: setjoin_workqueue::ScheduleSpec {
-                    task_name: name.to_owned(),
-                    schedule_spec: spec_str,
-                    timeout_secs: timeout_secs.clamp(1, 600) as i32,
-                    schedule_tz: "UTC".to_owned(),
-                    credential: cred,
-                },
-                handler: crate::supervisor::schedule::ScheduleHandler::Sql {
-                    sql,
-                    credential: cred,
-                },
-            });
+        let mut has_prune_receipts = false;
+        for name in &requested {
+            if *name == crate::cron_catalog::PRUNE_RECEIPTS_TASK {
+                has_prune_receipts = true;
+            }
+            scheduled_tasks.push(crate::supervisor::schedule::scheduled_task_for_cron(
+                name, "UTC",
+            )?);
+        }
+        if !requested.is_empty() && !has_prune_receipts {
+            scheduled_tasks.push(crate::supervisor::schedule::scheduled_task_for_cron(
+                crate::cron_catalog::PRUNE_RECEIPTS_TASK,
+                "UTC",
+            )?);
         }
         scheduled_tasks.extend(crate::supervisor::schedule::wave2_maintenance_tasks("UTC"));
+        if chat_unfurl_reap {
+            scheduled_tasks
+                .push(crate::supervisor::schedule::chat_unfurl_reap_scheduled_task("UTC"));
+        }
     }
     if let Some(gc_store) = blob_cleanup_store {
         let handler: crate::supervisor::schedule::ScheduleCallback =
@@ -1874,6 +1916,10 @@ pub fn build_supervised_schedule_tasks<S: crate::recovery_worker::ObjectStore + 
                 safe_to_release: false,
             },
         });
+    }
+    if let Some(rec_store) = recovery_cleanup_store {
+        scheduled_tasks
+            .push(crate::supervisor::schedule::recovery_cleanup_scheduled_task(rec_store, "UTC"));
     }
     Ok(scheduled_tasks)
 }
