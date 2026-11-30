@@ -58,9 +58,9 @@
 	} from '$lib/onboarding/host';
 
 	// ── Stores ──
-	// InboxStore owns the inbox's ~23 reactive vars + the list/view/push
-	// coordination (loadEmails, selectView/selectTag, buildThreads, the
-	// Email/Mailbox WS subscription + debounce).
+	// InboxStore owns the inbox's ~23 reactive vars + the list/view
+	// coordination (loadEmails, selectView/selectTag, buildThreads) and the
+	// SyncCoordinator wakeup/reconnect hooks.
 	// EmailActionStore owns the ~13 reading-pane / message-list JMAP mutations
 	// behind a typed dispatch()→Snapshot seam. The page keeps only the toast/undo
 	// copy + the compose hand-offs + the DOM glue.
@@ -1144,10 +1144,9 @@
 			// Deep link restore on initial load
 			restoreDeepLink();
 
-			// The store owns the Email/Mailbox push subscription + 300ms debounce;
-			// the page wires its deep-link restore as the post-reload hook.
+			// SyncCoordinator + createInboxSyncAdapter own the Email/Mailbox wakeup
+			// subscription + 300ms debounce; wire deep-link restore as the post-reload hook.
 			store.onAfterPushReload = restoreDeepLink;
-			store.subscribeToChanges();
 		} catch (e) {
 			store.error = parseError(e).message;
 		}

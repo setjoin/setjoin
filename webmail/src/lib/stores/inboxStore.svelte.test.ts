@@ -57,6 +57,8 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 }));
 
 import { InboxStore } from './inboxStore.svelte';
+import { SyncCoordinator } from '$lib/sync/core/coordinator.js';
+import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
 
 // ── Fixtures ──
 function mb(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
@@ -401,54 +403,112 @@ describe('InboxStore — derived reactivity', () => {
 	});
 });
 
-describe('InboxStore.subscribeToChanges', () => {
-	it('registers an Email/Mailbox listener and debounces a reload on an Email change', async () => {
+describe('InboxStore — SyncCoordinator integration', () => {
+	it('does not expose legacy subscribeToChanges and routes debounced Email/Mailbox wakeups through SyncCoordinator', async () => {
 		vi.useFakeTimers();
 		emailQuery.mockResolvedValue({ ids: [], total: 0, position: 0 });
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 
-		s.subscribeToChanges();
-		expect(subscribe).toHaveBeenCalledOnce();
-		const [types, handler] = subscribe.mock.calls[0] as [string[], (c: Record<string, unknown>) => void];
-		expect(types).toEqual(['Email', 'Mailbox']);
+		expect('subscribeToChanges' in s).toBe(false);
+		expect(subscribe).not.toHaveBeenCalled();
+
+		const coord = new SyncCoordinator();
+		const unregister = coord.register(createInboxSyncAdapter({ store: s, mailboxScopeId: 'primary' }));
 
 		const before = emailQuery.mock.calls.length;
-		handler({ Email: '1' });
-		handler({ Email: '2' });
-		// debounced — not yet called
+		// Non-mail wakeups are ignored without triggering a reload.
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Calendar'], changed: { Calendar: '9' } });
+		await vi.advanceTimersByTimeAsync(300);
+		expect(emailQuery.mock.calls.length).toBe(before);
+
+		// Burst of Email/Mailbox wakeups within 300ms coalesces into one reload.
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 2, dataTypes: ['Email'], changed: { Email: '1' } });
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 3, dataTypes: ['Email'], changed: { Email: '2' } });
 		expect(emailQuery.mock.calls.length).toBe(before);
 		await vi.advanceTimersByTimeAsync(300);
-		// exactly one reload despite two events
+		await coord.flush();
 		expect(emailQuery.mock.calls.length).toBe(before + 1);
+
+		unregister();
+		coord.dispose();
 	});
 
-	it('ignores own-mail pushes in shared context and runs the post-reload hook otherwise', async () => {
+	it('ignores own-mail wakeups in shared context and runs onAfterPushReload in personal context', async () => {
 		vi.useFakeTimers();
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 		s.accountOverride = 'shared-1';
 		s.onAfterPushReload = vi.fn();
-		s.subscribeToChanges();
-		const handler = subscribe.mock.calls[0][1] as (changes: Record<string, unknown>) => void;
-		handler({ Email: '1' });
+
+		const coord = new SyncCoordinator();
+		const unregister = coord.register(createInboxSyncAdapter({ store: s, mailboxScopeId: 'primary', isSharedMailbox: false }));
+
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Email'], changed: { Email: '1' } });
 		await vi.advanceTimersByTimeAsync(300);
+		await coord.flush();
 		expect(emailQuery).not.toHaveBeenCalled();
+		expect(s.onAfterPushReload).not.toHaveBeenCalled();
+
 		s.accountOverride = null;
-		handler({ Mailbox: '2' });
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 2, dataTypes: ['Mailbox'], changed: { Mailbox: '2' } });
 		await vi.advanceTimersByTimeAsync(300);
-		await Promise.resolve();
+		await coord.flush();
 		expect(emailQuery).toHaveBeenCalledOnce();
 		expect(s.onAfterPushReload).toHaveBeenCalledOnce();
+
+		unregister();
+		coord.dispose();
 	});
 
-	it('teardown() clears the debounce timer and calls the unsubscribe', () => {
-		const unsub = vi.fn();
-		subscribe.mockReturnValue(unsub);
+	it('teardown() aborts in-flight loads and unregistering SyncCoordinator cancels pending debounce', async () => {
+		vi.useFakeTimers();
 		const s = new InboxStore();
-		s.subscribeToChanges();
+		s.mailboxes = MAILBOXES;
+
+		const coord = new SyncCoordinator();
+		const unregister = coord.register(createInboxSyncAdapter({ store: s, mailboxScopeId: 'primary' }));
+
+		coord.handleWakeup({ scopeKind: 'mailbox', scopeId: 'primary', seq: 1, dataTypes: ['Email'], changed: { Email: '1' } });
+		unregister();
+		await vi.advanceTimersByTimeAsync(300);
+		expect(emailQuery).not.toHaveBeenCalled();
+
+		let capturedSignal: AbortSignal | undefined;
+		emailQuery.mockImplementationOnce((_f, _s, _l, _p, signal) => {
+			capturedSignal = signal as AbortSignal;
+			return new Promise(() => {});
+		});
+		void s.loadEmails();
+		expect(capturedSignal?.aborted).toBe(false);
 		s.teardown();
-		expect(unsub).toHaveBeenCalledOnce();
+		expect(capturedSignal?.aborted).toBe(true);
+
+		coord.dispose();
+	});
+
+	it('purges shared-mailbox in-memory state on SyncCoordinator scope_revoked', async () => {
+		const s = new InboxStore();
+		s.accountOverride = 'shared-42';
+		s.mailboxes = MAILBOXES;
+		s.emails = [em('e1', { threadId: 't1' })];
+		s.selectedEmail = s.emails[0];
+		s.threadEmails = [s.emails[0]];
+		s.buildThreads();
+
+		const coord = new SyncCoordinator();
+		coord.register(createInboxSyncAdapter({ store: s, mailboxScopeId: 'shared-42', isSharedMailbox: true }));
+
+		await coord.handleScopeRevoked({ scopeKind: 'mailbox', scopeId: 'shared-42', reason: 'grant_revoked' });
+
+		expect(s.accessRevoked).toBe(true);
+		expect(s.emails).toEqual([]);
+		expect(s.threads.size).toBe(0);
+		expect(s.selectedEmail).toBeNull();
+		expect(s.threadEmails).toEqual([]);
+		expect(s.mailboxes).toEqual([]);
+
+		coord.dispose();
 	});
 });
 
