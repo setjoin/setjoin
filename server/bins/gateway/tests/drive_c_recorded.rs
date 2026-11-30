@@ -1277,14 +1277,14 @@ async fn execute(
     ledger("Plan gofree-drive4 Go oracle container for one recorded case")?;
     let oracle = common::go_oracle::start_named(db, endpoint, None, "gofree-drive4").await?;
     let recording = oracle.is_some();
-    let adapter = setjoin_gateway::drive::DriveRoute {
-        exec: patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?
-            .with_audit_keys("22".repeat(32), String::new()),
-        worker: patient_exec(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new()),
+    let adapter = { let __tx_app = patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 2)?
+            .with_audit_keys("22".repeat(32), String::new()); let __tx_worker = patient_exec(&db.dsn, 2)?.with_audit_keys("22".repeat(32), String::new()); setjoin_gateway::drive::DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+        exec: __tx_app,
+        worker: __tx_worker,
         store: None,
         keys: std::sync::Arc::new(common::recovery_keys()),
         issuer: "mailserver".into(),
-    };
+    } };
     let routes = if recording {
         RouteTable::proxy_all()
     } else if mutant {

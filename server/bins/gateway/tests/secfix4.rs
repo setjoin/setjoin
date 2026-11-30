@@ -170,11 +170,7 @@ async fn world(case: &str) -> Result<Option<World>, BoxError> {
 
 impl World {
     fn factory(&self) -> Result<TxFactory, BoxError> {
-        setjoin_gateway::policy_composition::tx_factory_from_executors(
-            &self.exec,
-            Some(&self.worker),
-        )
-        .ok_or_else(|| BoxError::from("tx_factory unavailable"))
+        Ok(common::tx_factory(&self.exec, Some(&self.worker)))
     }
     async fn user(&self, auth: &setjoin_authz::Authorized) -> Result<UserPrincipal, BoxError> {
         self.factory()?

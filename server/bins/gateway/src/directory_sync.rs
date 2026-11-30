@@ -22,6 +22,7 @@ pub struct DirectorySyncRoute<K: KeySource + 'static> {
     /// AD runtime (#381): present when Rust owns the four AD runtime routes and
     /// the `ad-sync` worker; without it they return 503 "service unavailable".
     pub ad: Option<Arc<crate::directory_sync_workers::AdRuntime>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -134,7 +135,12 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let worker = self.worker.clone();
         let ldap_runtime = self.ldap.clone();
         let ad_runtime = self.ad.clone();
@@ -151,11 +157,6 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return fail(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return fail(500, "database error", &c, &id);

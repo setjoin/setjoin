@@ -58,8 +58,11 @@ impl<K: KeySource + 'static> Admission for SessionAdmission<K> {
                     let view = bridge
                         .as_ref()
                         .map(|b| b as &dyn setjoin_authz::policy_gate::DenylistView);
+                    let Some(pool) = guest.try_app_pool() else {
+                        return Some(problem(&headers, &identity, 503, "service unavailable"));
+                    };
                     if let Err(denial) = setjoin_authz::policy_gate::check_session_revocation(
-                        &guest, view, user, jti, family, iat,
+                        &pool, view, user, jti, family, iat,
                     )
                     .await
                     {

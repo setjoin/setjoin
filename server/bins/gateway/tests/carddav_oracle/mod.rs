@@ -224,7 +224,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             let operation=setjoin_contracts::ids::OperationId(raw);
             let (_,task)=commit_wire.take().ok_or("cut proxy missing")?;
             if tokio::time::timeout(std::time::Duration::from_secs(30),task).await???!=cut{return Err("wrong COMMIT barrier".into());}
-            let fresh=common::patient_exec(app,1)?;let fresh_tx=setjoin_gateway::policy_composition::tx_factory_from_executors(&fresh,None).ok_or("fresh tx factory unavailable")?;let keys=std::sync::Arc::new(common::recovery_keys());
+            let fresh=common::patient_exec(app,1)?;let fresh_tx=crate::common::tx_factory(&fresh,None);let keys=std::sync::Arc::new(common::recovery_keys());
             use setjoin_calendar::carddav::OutcomeKind;
             let kind=match route{"put"=>OutcomeKind::Create,"put-update"=>OutcomeKind::Update,"delete"=>OutcomeKind::Delete,_=>OutcomeKind::GalSync};
             for (user,expected) in [(a.user,cut==common::commit::CommitCut::AfterCommit),(b.user,false)]{

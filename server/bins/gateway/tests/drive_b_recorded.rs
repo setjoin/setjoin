@@ -1652,12 +1652,12 @@ async fn run_variant(
         let recording = oracle.is_some();
         if std::env::var_os("GOFREE_COVERAGE_PROBE").is_some(){assert!(recording,"covered Go recheck must have a Go oracle");println!("GO-ORACLE: {route} {case} {}",oracle.as_ref().unwrap().address);}
         io.lock().unwrap().clear();
-        let adapter = setjoin_gateway::drive::DriveRoute {
-            exec:patient_exec(&request_dsn,2)?.with_audit_keys("22".repeat(32),String::new()),
-            worker:patient_exec(&db.dsn,2)?.with_audit_keys("22".repeat(32),String::new()),
+        let adapter = { let __tx_app = patient_exec(&request_dsn,2)?.with_audit_keys("22".repeat(32),String::new()); let __tx_worker = patient_exec(&db.dsn,2)?.with_audit_keys("22".repeat(32),String::new()); setjoin_gateway::drive::DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             store:Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)),
             keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()
-        };
+        } };
         let routes=if recording {RouteTable::proxy_all()} else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
         let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let gateway=gateway;

@@ -23,6 +23,7 @@ pub struct PlatformWebhooksRoute<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub codec: SecretCodec,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,7 +153,12 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let worker = self.worker.clone();
         let codec = self.codec.clone();
         Box::pin(async move {
@@ -168,11 +174,6 @@ impl<K: KeySource + 'static> Intercept for PlatformWebhooksRoute<K> {
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
             let worker_exec = worker.as_ref().unwrap_or(&exec);
-            let Some(factory) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(worker_exec))
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(500, "database error", &c, &id);

@@ -128,11 +128,10 @@ async fn rig(db: &setjoin_conformance::harness::Db) -> Rig {
     let gate = Arc::new(Gate::default());
     let hooks = Arc::new(Hooks::default());
     let server = Server::new(
-        executor(db),
+        common::tx_factory(db),
         ThreatPolicy::Enforced(gate.clone()),
         WebhookPolicy::Wired(hooks.clone()),
-    )
-    .with_auth_db(worker_executor(db));
+    );
     assert!(server.threat_enforced());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

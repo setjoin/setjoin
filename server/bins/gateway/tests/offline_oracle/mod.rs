@@ -311,14 +311,14 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .map_err(|e| e.0)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: OfflineRoute {
-                worker: ScopedExecutor::from_dsn_with(&effective_worker_dsn, if cut.is_some() && device_admin_write {1} else {4}, timeouts)
+            inner: { let __tx_worker = ScopedExecutor::from_dsn_with(&effective_worker_dsn, if cut.is_some() && device_admin_write {1} else {4}, timeouts)
                     .map_err(|e| e.0)?
-                    .with_audit_keys("22".repeat(32), String::new()),
+                    .with_audit_keys("22".repeat(32), String::new()); OfflineRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
+                worker: __tx_worker,
                 exec,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
-            },
+            } },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

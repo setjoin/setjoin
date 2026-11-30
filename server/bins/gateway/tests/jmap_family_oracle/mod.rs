@@ -691,14 +691,14 @@ async fn verify_rust_journal_inner(
         ring::signature::Ed25519KeyPair::from_seed_unchecked(&CONTINUITY_SEED)
             .map_err(|_| "continuity key")?,
     )));
-    let commands = Arc::new(JmapCommands {
+    let commands = Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?; let __tx_worker = Some(common::patient_exec(&db.dsn, 1)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
         services: Some(Arc::new(services)),
-        worker: Some(common::patient_exec(&db.dsn, 1)?),
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
+        worker: __tx_worker,
+        exec: __tx_app,
         keys: common::recovery_keys(),
         issuer: "mailserver".into(),
         denylist: None,
-    });
+    } });
     let routes = RouteTable::proxy_all()
         .with(JmapRoute(commands.clone()))
         .with(WebSocketRoute::new(commands, db.direct.clone()));
@@ -865,14 +865,14 @@ async fn observe(
         } else {
             db.app.as_deref().unwrap_or(&db.dsn)
         };
-        let commands = Arc::new(JmapCommands {
+        let commands = Arc::new({ let __tx_app = common::patient_exec(exec_dsn, 4)?; let __tx_worker = Some(common::patient_exec(&db.dsn, 1)?); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(services)),
-            worker: Some(common::patient_exec(&db.dsn, 1)?),
-            exec: common::patient_exec(exec_dsn, 4)?,
+            worker: __tx_worker,
+            exec: __tx_app,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
             denylist: None,
-        });
+        } });
         let table = if mutation == Mutation::Status {
             RouteTable::proxy_all().with(StatusMutant(JmapRoute(commands.clone())))
         } else {

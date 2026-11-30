@@ -18,11 +18,28 @@ pub struct AuthAdminRoute<K: KeySource + 'static> {
     pub exec: ScopedExecutor,
     pub keys: Arc<K>,
     pub issuer: String,
+    tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> AuthAdminRoute<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
-        Self { exec, keys, issuer }
+        let app_pool = exec
+            .try_app_pool()
+            .expect("AuthAdminRoute requires AppPool");
+        let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
+        Self {
+            exec,
+            keys,
+            issuer,
+            tx_factory,
+        }
+    }
+    pub fn with_tx_factory(
+        mut self,
+        tx_factory: setjoin_authz::principals::TxFactory,
+    ) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
 }
 
@@ -95,7 +112,12 @@ impl<K: KeySource + 'static> Intercept for AuthAdminRoute<K> {
     }
 
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         Box::pin(async move {
             if is_bare(r.uri().path()) {
                 let location = redirect_location(&r);
@@ -114,10 +136,6 @@ impl<K: KeySource + 'static> Intercept for AuthAdminRoute<K> {
                 return bare(503, "service unavailable", &c, "");
             };
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), operation);
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return bare(503, "service unavailable", &c, &id);
-            };
             let ip = c.identity.client_ip.to_string();
             let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &ip).await else {
                 return bare(503, "service unavailable", &c, &id);

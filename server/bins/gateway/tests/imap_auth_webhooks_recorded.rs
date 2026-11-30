@@ -138,17 +138,25 @@ async fn imap_auth_webhooks() -> Result<(), BoxError> {
                 }
                 .run_with(&[("internal/webhook", "gofree_unguarded_export.go", "webhook_unguarded_export.go.txt")])?;
             } else {
-                let executor =
-                    setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                        .map_err(|e| e.0)?;
-                let auth_executor =
-                    setjoin_pg::ScopedExecutor::from_dsn(db.worker_dsn(), 4).map_err(|e| e.0)?;
+                let app_pool = setjoin_pg::AppPool::from_dsn(
+                    db.app.as_deref().unwrap_or(&db.dsn),
+                    4,
+                )
+                .map_err(|e| e.to_string())?;
+                let worker_pool = setjoin_pg::WorkerPool::from_dsn(db.worker_dsn(), 4)
+                    .map_err(|e| e.to_string())?;
+                let groups =
+                    std::sync::Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                let tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
+                    app_pool,
+                    worker_pool.admin_pool(),
+                    groups,
+                );
                 let server = Server::new(
-                    executor,
+                    tx_factory,
                     ThreatPolicy::Unwired,
                     WebhookPolicy::Wired(Arc::new(AuthEvents(dispatcher.clone()))),
-                )
-                .with_auth_db(auth_executor);
+                );
                 assert!(server.webhooks_wired());
                 play(server, session).await?;
             }

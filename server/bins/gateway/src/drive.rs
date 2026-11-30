@@ -15,6 +15,7 @@ pub struct DriveRoute<K: KeySource + 'static> {
     pub store: Option<Arc<crate::recovery_worker::S3Store>>,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -70,9 +71,10 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
         );
         let language = locale(r.headers());
         let store = self.store.clone();
+        let factory = self.tx_factory.clone();
         Box::pin(async move {
             if b::matches(&r) {
-                let mut response = b::handle(r, c, exec, worker, keys, issuer, store).await;
+                let mut response = b::handle(r, c, exec, worker, factory, keys, issuer, store).await;
                 if response.headers().contains_key("content-language") {
                     response.headers_mut().insert(
                         "content-language",
@@ -82,7 +84,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 return response;
             }
             if acl::matches(&r) {
-                let mut response = acl::handle(r, c, exec, worker, keys, issuer).await;
+                let mut response = acl::handle(r, c, exec, worker, factory, keys, issuer).await;
                 if response.headers().contains_key("content-language") {
                     response.headers_mut().insert(
                         "content-language",
@@ -106,11 +108,6 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     return problem(503, "service unavailable", None, &c, id);
                 }
                 let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), random);
-                let Some(factory) =
-                    crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
-                else {
-                    return problem(503, "service unavailable", None, &c, id);
-                };
                 let client_ip = c.identity.client_ip.to_string();
                 let Ok(user_principal) = factory.mint_user_from_authorized(&auth, &client_ip).await
                 else {

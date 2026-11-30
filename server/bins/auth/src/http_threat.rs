@@ -397,8 +397,8 @@ impl AuthServer {
         let fp = setjoin_threat::stored_fingerprint(agent, ip);
         // Zero rows affected is a suppressed row; a database error is not counted.
         if let Ok(0) = self
-            .exec
-            .protocol_statement_count(
+            .app_pool
+            .run_autocommit_count(
                 setjoin_threat::REFUSAL_INSERT,
                 &[
                     (&ip, Type::TEXT),
@@ -426,7 +426,7 @@ impl AuthServer {
         agent: &str,
         username: &str,
     ) -> Option<Response<Body>> {
-        let reason = match setjoin_threat::ip_rule_blocked(&self.exec, ip).await {
+        let reason = match setjoin_threat::ip_rule_blocked(&self.app_pool, ip).await {
             Ok(false) => return None,
             Ok(true) => "ip_blocked",
             Err(()) => {

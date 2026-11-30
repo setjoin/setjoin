@@ -7,7 +7,7 @@ publish.workspace = true
 autotests = false
 
 [dependencies]
-setjoin-pg = { path = "../pg" }
+setjoin-pg = { path = "../pg", features = ["worker-pool"] }
 setjoin-authz = { path = "../authz" }
 setjoin-contracts = { path = "../contracts" }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "time", "sync", "net"] }

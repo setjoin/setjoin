@@ -11,7 +11,7 @@ use setjoin_conformance::{
     fixture,
     harness::{BoxError, Db},
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::{AdminWorkerPool, AppPool};
 use sha2::{Digest, Sha256};
 #[tokio::test]
 async fn device_proof_binds_the_body_and_consumes_nonce_once() -> Result<(), BoxError> {
@@ -34,10 +34,9 @@ async fn device_proof_binds_the_body_and_consumes_nonce_once() -> Result<(), Box
     let proof = Proof::verify(&token, "mailserver", 1_800_000_000.0, &keys, false)
         .await
         .unwrap();
-    let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
     let resolver = DeviceResolver::new(
-        exec,
+        pool,
         b"authzgates-test-master-secret-32".to_vec(),
         CryptoProfile::Standard,
     );
@@ -149,15 +148,14 @@ async fn foreign_device_request_does_not_burn_the_owners_nonce() -> Result<(), B
         }
     };
     let (pa, pb) = (proof_for(a.user).await, proof_for(b.user).await);
-    let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
     let worker_dsn = std::env::var("DB_WORKER_DSN")
         .ok()
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| db.dsn.clone());
-    let worker = ScopedExecutor::from_dsn(&worker_dsn, 2).map_err(|e| e.0)?;
+    let worker = AdminWorkerPool::from_dsn(&worker_dsn, 2).map_err(|e| e.0)?;
     let resolver = DeviceResolver::new(
-        exec,
+        pool,
         b"authzgates-test-master-secret-32".to_vec(),
         CryptoProfile::Standard,
     )
@@ -244,9 +242,9 @@ async fn legacy_plaintext_secret_is_resealed_under_app_rls() -> Result<(), BoxEr
         .app
         .as_deref()
         .ok_or("DB_APP_DSN is required for the app-RLS case")?;
-    let exec = ScopedExecutor::from_dsn(app, 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(app, 2).map_err(|e| e.0)?;
     let resolver = DeviceResolver::new(
-        exec,
+        pool,
         b"authzgates-test-master-secret-32".to_vec(),
         CryptoProfile::Standard,
     );
@@ -322,10 +320,9 @@ async fn resolve_for_user_binds_owned_device_and_rejects_foreign_invalid_and_mis
         )
         .await?
         .get(0);
-    let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
     let resolver = DeviceResolver::new(
-        exec,
+        pool,
         b"authzgates-test-master-secret-32".to_vec(),
         CryptoProfile::Standard,
     );

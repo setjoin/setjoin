@@ -23,6 +23,7 @@ pub struct ApprovalsRoute<K: KeySource + 'static> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub secret: Vec<u8>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
     fn requires_session(&self, r: &Request<Body>) -> bool {
@@ -59,16 +60,8 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
         let issuer = self.issuer.clone();
         let secret = self.secret.clone();
         let worker_exec = self.worker_exec.clone();
+        let tx = self.tx_factory.clone();
         Box::pin(async move {
-            let Some(tx) =
-                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker_exec))
-            else {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                return crate::mailboxes::bare(500, "database unavailable", &c, &id);
-            };
             let client_ip = c.identity.client_ip.to_string();
             if let Some(token) = email_target(r.uri().path()) {
                 let now = std::time::SystemTime::now()

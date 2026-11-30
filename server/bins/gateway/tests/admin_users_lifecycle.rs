@@ -215,7 +215,7 @@ async fn wave7c_177_nul_password_csv_canonical_and_app_password_db_error(
         setjoin_pg::workers::WorkerDatabase::new(&db.dsn)?,
         None,
     );
-    let routes = RouteTable::proxy_all().with(AdminUsersLifecycleRoute {
+    let routes = RouteTable::proxy_all().with(AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,
         keys: Arc::new(common::recovery_keys()),

@@ -201,7 +201,7 @@ async fn empty_master_fails_closed() {
         .checkin(&payload, "gofree341-empty-master", SECRET)
         .into_parts();
     let resolver = setjoin_authz::device::DeviceResolver::new(
-        case.exec.clone(),
+        case.exec.try_app_pool().unwrap(),
         Vec::new(),
         setjoin_config_secret::CryptoProfile::Standard,
     );

@@ -4,10 +4,10 @@
 /// `Some(true)` when the row is enabled, `Some(false)` when it is absent or
 /// off, `None` on a read error or an unusable registry state so callers fail
 /// closed.
-pub async fn toggle_state(exec: &setjoin_pg::ScopedExecutor, key: &str) -> Option<bool> {
+pub async fn toggle_state(pool: &setjoin_pg::AppPool, key: &str) -> Option<bool> {
     let rows = tokio::time::timeout(
         super::PRECHECK_TIMEOUT,
-        exec.read(
+        pool.run_autocommit_query(
             "SELECT s.mode::text, ft.enabled FROM feature_toggle_registry_state s \
              LEFT JOIN feature_toggles ft ON ft.key = $1 WHERE s.singleton",
             &[(&key, setjoin_pg::Type::TEXT)],

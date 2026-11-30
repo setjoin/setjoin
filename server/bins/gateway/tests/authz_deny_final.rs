@@ -484,7 +484,7 @@ async fn rule_template_apply_allows_mailboxless_admin_with_null_mailbox() -> Res
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let worker = common::patient_exec(&db.dsn, 4)?;
-        let route = RulesRoute {
+        let route = RulesRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: keys(),
@@ -636,14 +636,14 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         services.attachment_signer = Some(Arc::new(
             AttachmentSigner::from_master(SECRET).expect("attachment signer"),
         ));
-        let jmap = JmapRoute(Arc::new(JmapCommands {
+        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(services)),
-            exec: exec.clone(),
-            worker: Some(worker.clone()),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: keys(),
             issuer: ISSUER.into(),
             denylist: None,
-        }));
+        } }));
         let bearer = format!("Bearer {}", token(nomb, json!({})));
 
         // 1. GET /.well-known/jmap -> 500 about:blank "internal error"
@@ -810,12 +810,12 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         assert_eq!(bytes.as_ref(), b"404 page not found\n");
 
         // 9. Offline wipe-ack, Calendar booking/free-busy/subscriptions, Rules create/apply
-        let offline = OfflineRoute {
-            exec: exec.clone(),
-            worker: worker.clone(),
+        let offline = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); OfflineRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: keys(),
             issuer: ISSUER.into(),
-        };
+        } };
         let (status, _, bytes) = invoke(
             &offline,
             "POST",
@@ -827,16 +827,16 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         assert_eq!(status, 404, "wipe-ack: {}", String::from_utf8_lossy(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("mailbox not found"));
 
-        let calendar = CalendarRoute {
-            exec: exec.clone(),
-            worker: worker.clone(),
+        let calendar = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); CalendarRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             queue: None,
             keys: keys(),
             issuer: ISSUER.into(),
             store: None,
             public_base: "https://mail.test".into(),
             kick: None,
-        };
+        } };
         let (status, _, bytes) =
             invoke(&calendar, "GET", "/api/booking/pages", Some(&bearer), "").await;
         assert_eq!(status, 404, "booking pages: {}", String::from_utf8_lossy(&bytes));
@@ -872,12 +872,12 @@ async fn mailboxless_jmap_http_messages_and_handlers_match_go() -> Result<(), Bo
         assert_eq!(status, 404, "subscriptions: {}", String::from_utf8_lossy(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("mailbox not found"));
 
-        let rules = RulesRoute {
-            exec: exec.clone(),
-            worker: worker.clone(),
+        let rules = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); RulesRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: keys(),
             issuer: ISSUER.into(),
-        };
+        } };
         let (status, _, bytes) = invoke(
             &rules,
             "POST",
@@ -1079,25 +1079,25 @@ async fn drive_b_guest_defense_in_depth_and_malformed_act() -> Result<(), BoxErr
             "test-access",
             "test-secret",
         )?);
-        let drive = DriveRoute {
-            exec: exec.clone(),
-            worker: worker.clone(),
+        let drive = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); DriveRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             store: Some(store),
             keys: keys(),
             issuer: ISSUER.into(),
-        };
-        let jmap = JmapRoute(Arc::new(JmapCommands {
+        } };
+        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),
                 "mail.test".into(),
                 10 << 20,
             ))),
-            exec: exec.clone(),
+            exec: __tx_app,
             worker: Some(worker),
             keys: keys(),
             issuer: ISSUER.into(),
             denylist: None,
-        }));
+        } }));
         let guest_bearer = format!("Bearer {}", token(guest, json!({"acct": "guest"})));
 
         // Defense-in-depth WITHOUT SessionAdmission:
@@ -1233,24 +1233,24 @@ async fn impersonation_suspended_and_alternative_credential_native_answers() -> 
     let outcome = std::panic::AssertUnwindSafe(async {
         let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
         let worker = common::patient_exec(&db.dsn, 4)?;
-        let jmap = JmapRoute(Arc::new(JmapCommands {
+        let jmap = JmapRoute(Arc::new({ let __tx_app = exec.clone(); let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
             services: Some(Arc::new(JmapServices::new(
                 worker.clone(),
                 "mail.test".into(),
                 10 << 20,
             ))),
-            exec: exec.clone(),
-            worker: Some(worker.clone()),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: keys(),
             issuer: ISSUER.into(),
             denylist: None,
-        }));
-        let rules = RulesRoute {
-            exec: exec.clone(),
-            worker: worker.clone(),
+        } }));
+        let rules = { let __tx_app = exec.clone(); let __tx_worker = worker.clone(); RulesRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: keys(),
             issuer: ISSUER.into(),
-        };
+        } };
 
         // 1. Positive `act` impersonation JWT is admitted natively like Go.
         let imp_bearer = format!("Bearer {}", token(member.user, json!({"act": 42})));

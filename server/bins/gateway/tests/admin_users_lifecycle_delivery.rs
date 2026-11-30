@@ -159,16 +159,16 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
                 setjoin_config_secret::CryptoProfile::Standard,
             )),
         );
-        let route = AdminUsersLifecycleRoute {
-            exec: mk(db.app.as_deref().unwrap_or(&db.dsn))?,
-            worker: mk(&db.dsn)?,
+        let route = { let __tx_app = mk(db.app.as_deref().unwrap_or(&db.dsn))?; let __tx_worker = mk(&db.dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+            exec: __tx_app,
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             authserver_url: String::new(),
             internal_key: String::new(),
             authority: None,
             dispatcher: dispatcher.clone(),
-        };
+        } };
         let go_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = go_calls.clone();
         let go = common::fake_upstream(move |_| {

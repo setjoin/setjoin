@@ -17,10 +17,10 @@ use std::time::Instant;
 use regex::Regex;
 use serde_json::value::RawValue;
 use setjoin_contracts::command::CommandEnvelope;
-use setjoin_contracts::ids::{Digest, MailboxId, OperationId};
+use setjoin_contracts::ids::{Digest, Generation, MailboxId, OperationId};
 use setjoin_pg::{
-    run_receipted_command, run_receipted_effect, CommandOutcome, MailboxAuthContext, Param,
-    ReceiptCommand, Rejection, Row, ScopedTx, StatementFailure, Type,
+    operation_hex, CommandOutcome, MailboxAuthContext, MailboxTx, Param, ReadWrite, ReceiptCommand,
+    Rejection, Row, StatementFailure, Type,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -218,10 +218,16 @@ async fn scoped_rows(
     params: &[Param<'_>],
 ) -> Result<Vec<Row>, MethodError> {
     let project = projection(cx.method.name);
+    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
+    let principal = setjoin_pg::mint::mailbox(
+        scope.auth.actor(),
+        scope.auth.mailbox(),
+        scope.auth.authority().generation,
+    );
     let actor = scope.auth.actor().get();
     let mut bindings: Vec<Param<'_>> = vec![(&scope.mailbox, Type::INT8), (&actor, Type::INT8)];
     bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
-    crate::policy_composition::mailbox_read(cx.exec, &scope.auth, sql, &bindings)
+    pool.run_mailbox_read_pipelined(&principal, sql, &bindings)
         .await
         .map_err(|failure| project(&failure))
 }
@@ -254,7 +260,7 @@ pub(crate) async fn write(
     scoped_write(cx, scope, command, sql, params).await
 }
 
-/// One receipted scoped statement with the executor's `$1`, `$2` and `$3`.
+/// One receipted scoped statement with the seam's `$1`, `$2` and `$3`.
 async fn scoped_write(
     cx: &Cx<'_>,
     scope: &Scope,
@@ -262,25 +268,41 @@ async fn scoped_write(
     sql: &'static str,
     params: &[Param<'_>],
 ) -> Result<String, MethodError> {
+    let project = projection(cx.method.name);
+    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
     let Ok(operation) = crate::jmap::random_bytes() else {
         return Err(MethodError::server_fail());
     };
     let envelope = envelope(cx, scope, operation);
-    let outcome = run_receipted_command(
-        cx.exec,
-        ReceiptCommand {
-            family: "jmap",
-            command,
-        },
-        &envelope,
-        &scope.auth,
-        Instant::now() + crate::jmap::COMMAND_DEADLINE,
-        sql,
-        params,
-        first_text,
-    )
-    .await;
-    settle(outcome, projection(cx.method.name))
+    let principal = setjoin_pg::mint::mailbox(
+        scope.auth.actor(),
+        scope.auth.mailbox(),
+        scope.auth.authority().generation,
+    );
+    let mailbox = scope.auth.mailbox_optional().map_or(0, |m| m.get());
+    let actor = scope.auth.actor().get();
+    let op_hex = operation_hex(envelope.operation);
+    let mut bindings: Vec<Param<'_>> = vec![
+        (&mailbox, Type::INT8),
+        (&actor, Type::INT8),
+        (&op_hex, Type::TEXT),
+    ];
+    bindings.extend(params.iter().map(|(value, ty)| (*value, ty.clone())));
+    let outcome = pool
+        .run_mailbox_write_pipelined(
+            &envelope,
+            &principal,
+            Instant::now() + crate::jmap::COMMAND_DEADLINE,
+            sql,
+            &bindings,
+            Some(ReceiptCommand {
+                family: "jmap",
+                command,
+            }),
+            |rows| first_text(&rows),
+        )
+        .await;
+    settle(outcome, project)
 }
 
 /// One scoped reducer statement; made only by `read_sql!`/`write_sql!` from a
@@ -325,7 +347,7 @@ fn is_object(raw: &str) -> bool {
 }
 
 async fn phase(
-    tx: &mut ScopedTx,
+    tx: &mut MailboxTx<ReadWrite>,
     sql: &str,
     params: &[Param<'_>],
 ) -> Result<String, StatementFailure> {
@@ -364,69 +386,76 @@ pub(crate) async fn set_batch(
     if create.is_none() && update.is_none() && ids.is_none() {
         return Ok("{}".to_owned());
     }
+    let project = projection(cx.method.name);
+    let pool = cx.app_pool().map_err(|failure| project(&failure))?;
     let Ok(operation) = crate::jmap::random_bytes() else {
         return Err(MethodError::server_fail());
     };
     let envelope = envelope(cx, scope, operation);
+    let principal = setjoin_pg::mint::mailbox(
+        scope.auth.actor(),
+        scope.auth.mailbox(),
+        scope.auth.authority().generation,
+    );
     let mailbox = scope.mailbox;
     let actor = scope.auth.actor().get();
-    let outcome = run_receipted_effect(
-        cx.exec,
-        ReceiptCommand {
-            family: "jmap",
-            command,
-        },
-        &envelope,
-        &scope.auth,
-        Instant::now() + crate::jmap::COMMAND_DEADLINE,
-        async move |tx: &mut ScopedTx| {
-            let mut parts = Vec::new();
-            if let Some(create) = &create {
-                parts.push(
-                    phase(
-                        tx,
-                        sql.create,
-                        &[
-                            (&mailbox, Type::INT8),
-                            (&actor, Type::INT8),
-                            (create, Type::TEXT),
-                        ],
-                    )
-                    .await?,
-                );
-            }
-            if let Some(update) = &update {
-                parts.push(
-                    phase(
-                        tx,
-                        sql.update,
-                        &[
-                            (&mailbox, Type::INT8),
-                            (&actor, Type::INT8),
-                            (update, Type::TEXT),
-                        ],
-                    )
-                    .await?,
-                );
-            }
-            if let Some(ids) = &ids {
-                parts.push(
-                    phase(
-                        tx,
-                        sql.destroy,
-                        &[
-                            (&mailbox, Type::INT8),
-                            (&actor, Type::INT8),
-                            (ids, Type::INT8_ARRAY),
-                        ],
-                    )
-                    .await?,
-                );
-            }
-            Ok(parts)
-        },
-    )
-    .await;
+    let outcome = pool
+        .run_mailbox_effect_write(
+            ReceiptCommand {
+                family: "jmap",
+                command,
+            },
+            &envelope,
+            &principal,
+            Instant::now() + crate::jmap::COMMAND_DEADLINE,
+            async move |tx: &mut MailboxTx<ReadWrite>| {
+                let mut parts = Vec::new();
+                if let Some(create) = &create {
+                    parts.push(
+                        phase(
+                            tx,
+                            sql.create,
+                            &[
+                                (&mailbox, Type::INT8),
+                                (&actor, Type::INT8),
+                                (create, Type::TEXT),
+                            ],
+                        )
+                        .await?,
+                    );
+                }
+                if let Some(update) = &update {
+                    parts.push(
+                        phase(
+                            tx,
+                            sql.update,
+                            &[
+                                (&mailbox, Type::INT8),
+                                (&actor, Type::INT8),
+                                (update, Type::TEXT),
+                            ],
+                        )
+                        .await?,
+                    );
+                }
+                if let Some(ids) = &ids {
+                    parts.push(
+                        phase(
+                            tx,
+                            sql.destroy,
+                            &[
+                                (&mailbox, Type::INT8),
+                                (&actor, Type::INT8),
+                                (ids, Type::INT8_ARRAY),
+                            ],
+                        )
+                        .await?,
+                    );
+                }
+                Ok(parts)
+            },
+        )
+        .await;
     let parts = settle(outcome, projection(cx.method.name))?;
     let mut merged: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
     for part in &parts {
@@ -577,27 +606,28 @@ pub(crate) async fn rsvp_on_behalf(
         return Err(refuse(cx, "rsvp on behalf"));
     }
     let missing = || MethodError::new("notFound", "manager mailbox not found");
-    let rows = crate::policy_composition::user_read(
-        cx.exec,
-        cx.primary.actor(),
-        DELEGATE_MAILBOX,
-        &[(&cx.user, Type::INT8), (&manager_email, Type::TEXT)],
-    )
-    .await
-    .map_err(|error| {
-        eprintln!(
-            "setjoin-gateway: jmap CalendarEvent/rsvp manager lookup failed: sqlstate={}",
-            error.sqlstate.as_deref().unwrap_or("none")
-        );
-        missing()
-    })?;
+    let pool = cx.app_pool().map_err(|_| missing())?;
+    let user_principal = setjoin_pg::mint::user(cx.primary.actor(), Generation(1));
+    let rows = pool
+        .run_user_read_pipelined(
+            &user_principal,
+            DELEGATE_MAILBOX,
+            &[(&cx.user, Type::INT8), (&manager_email, Type::TEXT)],
+        )
+        .await
+        .map_err(|error| {
+            eprintln!(
+                "setjoin-gateway: jmap CalendarEvent/rsvp manager lookup failed: sqlstate={}",
+                error.sqlstate.as_deref().unwrap_or("none")
+            );
+            missing()
+        })?;
     let manager = rows
         .first()
         .and_then(|row| row.try_get::<_, i64>(0).ok())
         .ok_or_else(missing)?;
-    let allowed = cx
-        .exec
-        .read(
+    let allowed = pool
+        .run_autocommit_query(
             "SELECT mailbox_lifecycle_access_allowed($1)",
             &[(&manager, Type::INT8)],
         )
@@ -655,8 +685,12 @@ pub(crate) fn send_imip(cx: &Cx<'_>, mail: Imip) {
         crate::jmap::imip::dropped(cx.method.name, &mail.message_id, "no object store");
         return;
     };
+    let Ok(pool) = cx.app_pool() else {
+        crate::jmap::imip::dropped(cx.method.name, &mail.message_id, "no app pool");
+        return;
+    };
     crate::jmap::imip::spawn(
-        cx.exec.clone(),
+        pool,
         store,
         cx.primary.actor(),
         cx.user,

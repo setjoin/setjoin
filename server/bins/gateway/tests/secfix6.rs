@@ -272,7 +272,7 @@ async fn subscription_cap_counts_under_the_rls_bound_credential() -> Result<(), 
         }
         let app = db.app.as_deref().ok_or("DB_APP_DSN is required for the RLS case")?;
         let exec = common::patient_exec(app, 4)?;
-        let tx = setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, None).ok_or("tx factory unavailable")?;
+        let tx = common::tx_factory(&exec, None);
         let authorized = actor(&common::patient_exec(&db.dsn, 2)?, a.user).await?;
         let user = tx.mint_user_from_authorized(&authorized, "127.0.0.1").await.map_err(|e| format!("{e:?}"))?;
         let counted = setjoin_calendar::subscription_count(&tx, &user).await.map_err(|e| e.message)?;
@@ -343,8 +343,7 @@ async fn update_devices_are_confined_to_the_callers_reach() -> Result<(), BoxErr
             .get(0);
         owner.execute("INSERT INTO admin_role_assignments(user_id,role_group_id,granted_by) VALUES($1,$2,$1)", &[&scoped.user, &role]).await?;
         let exec = common::patient_exec(&db.dsn, 4)?;
-        let factory = setjoin_gateway::policy_composition::tx_factory_from_executors(&exec, Some(&exec))
-            .ok_or("tx factory")?;
+        let factory = common::tx_factory(&exec, Some(&exec));
         let token = common::recovery_token_with(scoped.user, json!({"admin": true}));
         let mut headers = hyper::HeaderMap::new();
         headers.insert("authorization", format!("Bearer {token}").parse()?);

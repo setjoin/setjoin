@@ -20,7 +20,7 @@ use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, Protoc
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
-use setjoin_pg::{AppPool, ScopedExecutor};
+use setjoin_pg::AppPool;
 use setjoin_search::{
     execute_overfetch_page, probe_pg_capabilities_client, reauthorize_chat_candidates,
     reauthorize_drive_candidates, reauthorize_mail_candidates, tier1_chat_candidates,
@@ -603,12 +603,11 @@ async fn live_db_two_tier_security_isolation_xinchuang_and_pg_dump_exclusion() {
     const JWT_SECRET: &[u8] = b"search-two-tier-test-hs256-key-32b!";
     const ISSUER: &str = "https://auth.search556.test";
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("AppPool as setjoin_app");
-    let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("ScopedExecutor as setjoin_app");
     let factory = TxFactory::new(app_pool);
     let keys = Arc::new(TestKeys(
         LegacyKeys::new(JWT_SECRET, &["hs256-test"], None).expect("legacy keys"),
     ));
-    let gate = PolicyGate::new(app_exec, keys, ISSUER).with_tx_factory(factory.clone());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, ISSUER);
     let now_s = Timestamp::now().as_second();
     let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256","typ":"JWT","kid":"hs256-test"}"#);
     let payload = URL_SAFE_NO_PAD.encode(

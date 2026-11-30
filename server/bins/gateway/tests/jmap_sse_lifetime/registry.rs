@@ -22,13 +22,20 @@ fn inventory() -> Result<String, BoxError> {
     Ok(d.to_string())
 }
 fn service(db: &Db) -> Result<WebSocketRoute<setjoin_gateway::jmap::jwks::Jwks>, BoxError> {
-    let commands = Arc::new(JmapCommands {
-        services: None,
-        exec: common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?,
-        worker: None,
-        keys: common::recovery_keys(),
-        issuer: "mailserver".into(),
-        denylist: None,
+    let commands = Arc::new({
+        let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;
+        JmapCommands {
+            tx_factory: crate::common::tx_factory_with(
+                &__tx_app,
+                &None::<setjoin_pg::ScopedExecutor>,
+            ),
+            services: None,
+            exec: __tx_app,
+            worker: None,
+            keys: common::recovery_keys(),
+            issuer: "mailserver".into(),
+            denylist: None,
+        }
     });
     Ok(WebSocketRoute::new(commands, db.direct.clone()))
 }
@@ -212,7 +219,9 @@ pub async fn legacy() -> Result<(), BoxError> {
             let response = common::send(
                 address,
                 Request::builder()
-                    .uri(format!("http://{address}/jmap/eventsource?closeafter=state"))
+                    .uri(format!(
+                        "http://{address}/jmap/eventsource?closeafter=state"
+                    ))
                     .header("authorization", format!("Bearer {legacy}"))
                     .header(
                         "cookie",
@@ -224,7 +233,9 @@ pub async fn legacy() -> Result<(), BoxError> {
             let status = response.status();
             let body = response.into_body().collect().await?.to_bytes();
             if status != 401 || body.as_ref() != b"invalid token\n" {
-                return Err(format!("forged legacy Bearer was not refused natively: {status}").into());
+                return Err(
+                    format!("forged legacy Bearer was not refused natively: {status}").into(),
+                );
             }
             // An unused legacy cookie cannot redirect an ordinary verified Bearer stream.
             let response = common::send(

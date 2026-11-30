@@ -83,7 +83,7 @@ async fn first_party_tokens_survive_the_rp_process_swap() {
         }
         let vector:Value=serde_json::from_slice(&std::fs::read(path)?)?;
         let exec=setjoin_pg::ScopedExecutor::from_dsn(&std::env::var("DB_APP_DSN")?,4).unwrap();
-        let keys=setjoin_authz::signing_keys::KeySet::load(&exec,fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+        let keys=setjoin_authz::signing_keys::KeySet::load(&exec.try_app_pool().unwrap(),fixture()["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
         for kind in ["access","refresh"]{
             use base64::Engine;
             let token=vector[kind].as_str().ok_or("missing Go swap artifact")?;

@@ -1110,7 +1110,7 @@ async fn run_backup_verify(kind: &str, mutant: bool) -> Result<(), Err> {
     let key_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
-        &key_exec,
+        &key_exec.try_app_pool().unwrap(),
         keys["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -1653,7 +1653,7 @@ async fn run_push_status(kind: &str, mutant: bool) -> Result<(), Err> {
     let key_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
-        &key_exec,
+        &key_exec.try_app_pool().unwrap(),
         keys["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -2325,7 +2325,7 @@ async fn run_push_login(kind: &str, mutant: bool) -> Result<(), Err> {
     let signature_exec =
         setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
-        &signature_exec,
+        &signature_exec.try_app_pool().unwrap(),
         keys["secret"].as_str().unwrap().as_bytes(),
         setjoin_config_secret::CryptoProfile::Standard,
     )
@@ -2723,7 +2723,7 @@ async fn run_recovery(kind: &str, verify: bool, mutant: bool) -> Result<(), Err>
   }
   let issued=if let Ok(mut value)=serde_json::from_str::<Value>(&raw){
     if let Some(token)=value["reset_token"].as_str(){
-      let signature_keys=setjoin_authz::signing_keys::KeySet::load(&setjoin_pg::ScopedExecutor::from_dsn(&db.dsn,2).unwrap(),keys["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
+      let signature_keys=setjoin_authz::signing_keys::KeySet::load(&setjoin_pg::AppPool::from_dsn(&db.dsn,2).unwrap(),keys["secret"].as_str().unwrap().as_bytes(),setjoin_config_secret::CryptoProfile::Standard).await?;
       let claims=signature_keys.validate(token,"mailserver",std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs_f64()).ok_or("invalid reset signature")?;
       assert_eq!(claims["uid"],a.user);assert_eq!(claims["email"],actor_email);assert_eq!(claims["typ"],"password_reset");assert_eq!(claims["sub"],a.user.to_string());
       assert_eq!(claims["exp"].as_i64().unwrap()-claims["iat"].as_i64().unwrap(),300);

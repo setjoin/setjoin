@@ -186,6 +186,7 @@ pub struct JmapCommands<K: KeySource = jwks::Jwks> {
     pub issuer: String,
     /// Optional process-local worker mirror; absence retains per-request DB admission.
     pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// The route-table entry; cheap to clone.
@@ -360,11 +361,7 @@ enum Buffered {
 
 impl<K: KeySource> JmapCommands<K> {
     pub(super) fn tx_factory(&self) -> Option<setjoin_authz::principals::TxFactory> {
-        let worker = self
-            .worker
-            .as_ref()
-            .or_else(|| self.services.as_ref().map(|s| &s.worker));
-        crate::policy_composition::tx_factory_from_executors(&self.exec, worker)
+        Some(self.tx_factory.clone())
     }
 
     async fn serve(&self, req: Request<Body>, ctx: RequestContext) -> Response<Body> {
@@ -746,7 +743,8 @@ impl<K: KeySource> JmapCommands<K> {
                     request.method,
                     &request.args,
                 )
-                .with_email(email);
+                .with_email(email)
+                .with_tx_factory(&self.tx_factory);
                 let (m, json) = family::serve_call(&cx).await;
                 return (m.into(), json);
             }
@@ -1246,7 +1244,8 @@ impl<K: KeySource> JmapCommands<K> {
                 let Ok(mutate_cap) = resolved.principal.require_mutate() else {
                     return ("error".into(), ws_request::server_fail());
                 };
-                let Some(enabled) = gates::toggle_state(&self.exec, gates::NUDGES_FLAG).await
+                let Some(enabled) =
+                    gates::toggle_state(self.tx_factory.app_pool(), gates::NUDGES_FLAG).await
                 else {
                     return ("error".into(), ws_request::server_fail());
                 };
@@ -1318,7 +1317,8 @@ impl<K: KeySource> JmapCommands<K> {
                     return ("error".into(), ws_request::server_fail());
                 };
                 if request.which == Paged::Nudges {
-                    let Some(enabled) = gates::toggle_state(&self.exec, gates::NUDGES_FLAG).await
+                    let Some(enabled) =
+                        gates::toggle_state(self.tx_factory.app_pool(), gates::NUDGES_FLAG).await
                     else {
                         return ("error".into(), ws_request::server_fail());
                     };
@@ -1761,10 +1761,10 @@ pub(super) async fn download_allowed(
 }
 
 /// Read-only push state tokens for WS/SSE via capability-gated [`setjoin_authz::principals::TxFactory`].
-pub(super) async fn push_tokens(exec: &ScopedExecutor, scope: &MailboxAuthContext) -> [String; 6] {
-    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, None) else {
-        return std::array::from_fn(|_| "unavailable".to_owned());
-    };
+pub(super) async fn push_tokens(
+    tx: &setjoin_authz::principals::TxFactory,
+    scope: &MailboxAuthContext,
+) -> [String; 6] {
     let Ok(mb) = tx
         .mint_capability_primary_mailbox(scope.actor(), "", "")
         .await
@@ -1774,7 +1774,7 @@ pub(super) async fn push_tokens(exec: &ScopedExecutor, scope: &MailboxAuthContex
     let Ok(read_cap) = mb.require_read() else {
         return std::array::from_fn(|_| "unavailable".to_owned());
     };
-    setjoin_jmap::push_state::tokens(&tx, &read_cap).await
+    setjoin_jmap::push_state::tokens(tx, &read_cap).await
 }
 
 #[cfg(test)]
