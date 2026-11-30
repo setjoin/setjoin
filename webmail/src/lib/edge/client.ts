@@ -357,3 +357,10 @@ export function createEdgeClient(options: EdgeClientOptions = {}): Client<paths>
 
 /** Shared default typed edge client with standard browser auth redirects. */
 export const edgeClient: Client<paths> = createEdgeClient();
+
+/** Shared admin edge client preset matching {@link adminFetch} defaults. */
+export const adminEdgeClient: Client<paths> = createEdgeClient({
+	cache: 'no-store',
+	loginRedirect: '/login',
+	forbiddenMessage: 'Admin access required'
+});

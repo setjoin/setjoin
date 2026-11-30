@@ -36,8 +36,9 @@ EXCLUDED_PROTOCOL_PREFIXES = ("/jmap", "/dav", "/caldav", "/carddav", "/.well-kn
 GATEWAY_LIVENESS_OPERATIONS = frozenset({"GET /healthz", "GET /_gateway/healthz"})
 HTTP_METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
 
+EDGE_CLIENT_PRESETS = ("edgeClient", "adminEdgeClient")
 EDGE_CLIENT_IMPORT_RE = re.compile(
-    r"import\s*\{[^}]*\b(edgeClient|createEdgeClient)\b[^}]*\}\s*from\s*['\"]\$lib/edge/client['\"]"
+    r"import\s*\{[^}]*\b(edgeClient|adminEdgeClient|createEdgeClient)\b[^}]*\}\s*from\s*['\"]\$lib/edge/client['\"]"
 )
 CREATE_EDGE_CLIENT_DECL_RE = re.compile(
     r"\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*createEdgeClient\s*\("
@@ -154,8 +155,9 @@ def scan_webmail_bindings(
             # Only count `.GET`/`.POST`/etc. calls made on verified `$lib/edge/client` instances.
             client_names: set[str] = set()
             if EDGE_CLIENT_IMPORT_RE.search(text):
-                if re.search(r"\bedgeClient\b", text):
-                    client_names.add("edgeClient")
+                for preset in EDGE_CLIENT_PRESETS:
+                    if re.search(rf"\b{re.escape(preset)}\b", text):
+                        client_names.add(preset)
                 for decl in CREATE_EDGE_CLIENT_DECL_RE.finditer(text):
                     client_names.add(decl.group(1))
             if client_names:

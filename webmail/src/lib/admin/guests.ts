@@ -1,5 +1,4 @@
-import { problemDetail } from '$lib/errors';
-import { createEdgeClient, toEdgeProblemError } from '$lib/edge/client';
+import { adminEdgeClient, toEdgeProblemError } from '$lib/edge/client';
 
 export type GuestApp = 'mail' | 'calendar' | 'contacts' | 'tasks' | 'chat' | 'drive' | 'meet';
 export type GuestStatus = 'invited' | 'active' | 'disabled' | 'expired';
@@ -119,13 +118,6 @@ export interface GuestTransferResult {
 	driveSpacesTransferred: number;
 }
 
-const guestsEdge = createEdgeClient({
-	cache: 'no-store',
-	loginRedirect: '/login',
-	forbiddenMessage: 'Admin access required',
-	onError: problemDetail
-});
-
 function handleInviteMutationResult(
 	data: (GuestInviteMutationResult & { invitedEmail?: string }) | undefined,
 	error: unknown,
@@ -145,7 +137,7 @@ function handleInviteMutationResult(
 }
 
 export async function listGuests(): Promise<GuestSummary[]> {
-	const { data, error, response } = await guestsEdge.GET('/api/admin/guests');
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/guests');
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response);
 	}
@@ -153,7 +145,7 @@ export async function listGuests(): Promise<GuestSummary[]> {
 }
 
 export async function getGuest(id: number): Promise<GuestDetail> {
-	const { data, error, response } = await guestsEdge.GET('/api/admin/guests/{id}', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/guests/{id}', {
 		params: { path: { id } }
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -163,7 +155,7 @@ export async function getGuest(id: number): Promise<GuestDetail> {
 }
 
 export async function listGuestProfiles(): Promise<GuestProfile[]> {
-	const { data, error, response } = await guestsEdge.GET('/api/admin/guest-profiles');
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/guest-profiles');
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response);
 	}
@@ -171,7 +163,7 @@ export async function listGuestProfiles(): Promise<GuestProfile[]> {
 }
 
 export async function listGuestProfileDomains(): Promise<GuestProfileDomain[]> {
-	const { data, error, response } = await guestsEdge.GET('/api/admin/guest-profile-domains');
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/guest-profile-domains');
 	if (!response.ok || error !== undefined || data === undefined) {
 		throw toEdgeProblemError(error, response);
 	}
@@ -179,7 +171,7 @@ export async function listGuestProfileDomains(): Promise<GuestProfileDomain[]> {
 }
 
 export async function createGuestProfile(input: GuestProfileInput): Promise<GuestProfile> {
-	const { data, error, response } = await guestsEdge.POST('/api/admin/guest-profiles', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/guest-profiles', {
 		body: input
 	});
 	if (!response.ok || error !== undefined || data === undefined) {
@@ -189,7 +181,7 @@ export async function createGuestProfile(input: GuestProfileInput): Promise<Gues
 }
 
 export async function updateGuestProfile(id: number, input: GuestProfileInput): Promise<GuestProfile> {
-	const { data, error, response } = await guestsEdge.PUT('/api/admin/guest-profiles/{id}', {
+	const { data, error, response } = await adminEdgeClient.PUT('/api/admin/guest-profiles/{id}', {
 		params: { path: { id } },
 		body: input
 	});
@@ -200,7 +192,7 @@ export async function updateGuestProfile(id: number, input: GuestProfileInput): 
 }
 
 export async function deleteGuestProfile(id: number): Promise<void> {
-	const { error, response } = await guestsEdge.DELETE('/api/admin/guest-profiles/{id}', {
+	const { error, response } = await adminEdgeClient.DELETE('/api/admin/guest-profiles/{id}', {
 		params: { path: { id } }
 	});
 	if (!response.ok || error !== undefined) {
@@ -209,7 +201,7 @@ export async function deleteGuestProfile(id: number): Promise<void> {
 }
 
 export async function assignGuestProfile(guestId: number, profileId: number | null): Promise<void> {
-	const { error, response } = await guestsEdge.PUT('/api/admin/guests/{id}/profile', {
+	const { error, response } = await adminEdgeClient.PUT('/api/admin/guests/{id}/profile', {
 		params: { path: { id: guestId } },
 		body: { profileId }
 	});
@@ -219,7 +211,7 @@ export async function assignGuestProfile(guestId: number, profileId: number | nu
 }
 
 export async function disableGuest(id: number): Promise<void> {
-	const { error, response } = await guestsEdge.POST('/api/admin/guests/{id}/disable', {
+	const { error, response } = await adminEdgeClient.POST('/api/admin/guests/{id}/disable', {
 		params: { path: { id } }
 	});
 	if (!response.ok || error !== undefined) {
@@ -228,7 +220,7 @@ export async function disableGuest(id: number): Promise<void> {
 }
 
 export async function enableGuest(id: number): Promise<void> {
-	const { error, response } = await guestsEdge.POST('/api/admin/guests/{id}/enable', {
+	const { error, response } = await adminEdgeClient.POST('/api/admin/guests/{id}/enable', {
 		params: { path: { id } }
 	});
 	if (!response.ok || error !== undefined) {
@@ -237,7 +229,7 @@ export async function enableGuest(id: number): Promise<void> {
 }
 
 export async function extendGuest(id: number, expiresAt: string): Promise<void> {
-	const { error, response } = await guestsEdge.POST('/api/admin/guests/{id}/extend', {
+	const { error, response } = await adminEdgeClient.POST('/api/admin/guests/{id}/extend', {
 		params: { path: { id } },
 		body: { expiresAt }
 	});
@@ -248,7 +240,7 @@ export async function extendGuest(id: number, expiresAt: string): Promise<void> 
 
 export async function listGuestSponsorOptions(id: number, q = ''): Promise<GuestSponsorOption[]> {
 	const trimmed = q.trim();
-	const { data, error, response } = await guestsEdge.GET('/api/admin/guests/{id}/sponsor-options', {
+	const { data, error, response } = await adminEdgeClient.GET('/api/admin/guests/{id}/sponsor-options', {
 		params: {
 			path: { id },
 			query: trimmed ? { q: trimmed } : undefined
@@ -261,7 +253,7 @@ export async function listGuestSponsorOptions(id: number, q = ''): Promise<Guest
 }
 
 export async function transferGuest(id: number, sponsorUserId: number): Promise<GuestTransferResult> {
-	const { data, error, response } = await guestsEdge.POST('/api/admin/guests/{id}/transfer', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/guests/{id}/transfer', {
 		params: { path: { id } },
 		body: { sponsorUserId }
 	});
@@ -272,14 +264,14 @@ export async function transferGuest(id: number, sponsorUserId: number): Promise<
 }
 
 export async function inviteGuest(input: GuestInviteInput): Promise<GuestInviteMutationResult & { invitedEmail?: string }> {
-	const { data, error, response } = await guestsEdge.POST('/api/admin/guests', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/guests', {
 		body: input
 	});
 	return handleInviteMutationResult(data, error, response);
 }
 
 export async function reinviteGuest(id: number, expiresAt?: string): Promise<GuestInviteMutationResult> {
-	const { data, error, response } = await guestsEdge.POST('/api/admin/guests/{id}/reinvite', {
+	const { data, error, response } = await adminEdgeClient.POST('/api/admin/guests/{id}/reinvite', {
 		params: { path: { id } },
 		body: expiresAt ? { expiresAt } : {}
 	});
@@ -287,7 +279,7 @@ export async function reinviteGuest(id: number, expiresAt?: string): Promise<Gue
 }
 
 export async function revokeGuestInvite(id: number, expectedInviteId: string): Promise<void> {
-	const { error, response } = await guestsEdge.DELETE('/api/admin/guests/{userId}/invite', {
+	const { error, response } = await adminEdgeClient.DELETE('/api/admin/guests/{userId}/invite', {
 		params: { path: { userId: id } },
 		body: { expectedInviteId }
 	});

@@ -10,7 +10,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { get } from 'svelte/store';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { httpRequest, HttpBodyTransportError } from '$lib/http';
+import { httpRequest, HttpBodyTransportError, ProblemError, problemFetch } from '$lib/http';
 import { peekDpopKey, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
 
 vi.mock('$lib/auth/dpop', () => ({
@@ -623,5 +623,153 @@ describe('httpRequest abort identity', () => {
 			caught = e;
 		}
 		expect((caught as Error).name).not.toBe('AbortError');
+	});
+});
+
+describe('httpRequest and problemFetch native ProblemError propagation', () => {
+	beforeEach(() => {
+		vi.mocked(peekDpopKey).mockReset();
+		vi.mocked(recoverAccessTokenForProofs).mockReset();
+		vi.mocked(accessTokenForProofs).mockReset();
+		vi.mocked(peekDpopKey).mockResolvedValue(null);
+		vi.mocked(accessTokenForProofs).mockReturnValue(null);
+	});
+
+	it('ProblemError stamps name = "ProblemError" and preserves RFC 9457 fields and extensions', () => {
+		const err = new ProblemError({
+			status: 423,
+			code: 'BZ149',
+			detail: 'File is locked',
+			extensions: { holderId: 42 }
+		});
+		expect(err).toBeInstanceOf(Error);
+		expect(err).toBeInstanceOf(ProblemError);
+		expect(err.name).toBe('ProblemError');
+		expect(err.message).toBe('File is locked');
+		expect(err.status).toBe(423);
+		expect(err.code).toBe('BZ149');
+		expect(err.detail).toBe('File is locked');
+		expect(err.extensions).toEqual({ holderId: 42 });
+	});
+
+	it('httpRequest preserves a ProblemError returned or thrown by onError natively across DPoP recovery', async () => {
+		const sign = vi.fn().mockResolvedValue('proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: { kty: 'EC' } as JsonWebKey, sign });
+		vi.mocked(accessTokenForProofs)
+			.mockReturnValueOnce(null)
+			.mockReturnValueOnce('recovered-tok');
+		vi.mocked(recoverAccessTokenForProofs).mockResolvedValueOnce('recovered-tok');
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn()
+				.mockResolvedValueOnce(
+					new Response(
+						JSON.stringify({ code: 'dpop_admission', detail: 'Token binding verification failed.' }),
+						{ status: 401, headers: { 'content-type': 'application/problem+json' } }
+					)
+				)
+				.mockResolvedValueOnce(
+					new Response(
+						JSON.stringify({ code: 'BZ149', detail: 'Locked by peer', holderId: 7 }),
+						{ status: 423, headers: { 'content-type': 'application/problem+json' } }
+					)
+				)
+		);
+
+		let caught: unknown;
+		try {
+			await httpRequest('/api/drive/files/1/lock', {
+				method: 'PUT',
+				onError: () =>
+					new ProblemError({
+						status: 423,
+						code: 'BZ149',
+						detail: 'Locked by peer',
+						extensions: { holderId: 7 }
+					})
+			});
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(caught).toBeInstanceOf(ProblemError);
+		const problem = caught as ProblemError;
+		expect(problem.name).toBe('ProblemError');
+		expect(problem.status).toBe(423);
+		expect(problem.code).toBe('BZ149');
+		expect(problem.detail).toBe('Locked by peer');
+		expect(problem.extensions).toEqual({ holderId: 7 });
+		expect(recoverAccessTokenForProofs).toHaveBeenCalledTimes(1);
+	});
+
+	it('httpRequest preserves a ProblemError thrown directly inside onError', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ code: 'reauth_required', detail: 'Step-up needed' }), {
+					status: 403,
+					headers: { 'content-type': 'application/problem+json' }
+				})
+			)
+		);
+
+		let caught: unknown;
+		try {
+			await httpRequest('/auth/totp/setup', {
+				onError: () => {
+					throw new ProblemError({
+						status: 403,
+						code: 'reauth_required',
+						detail: 'Step-up needed'
+					});
+				}
+			});
+		} catch (err) {
+			caught = err;
+		}
+
+		expect(caught).toBeInstanceOf(ProblemError);
+		expect((caught as ProblemError).code).toBe('reauth_required');
+		expect((caught as ProblemError).message).toBe('Step-up needed');
+	});
+
+	it('problemFetch throws native ProblemError across fetch, fetchVoid, and fetchResponse without JSON-string tunneling', async () => {
+		const api = problemFetch('/api/meet');
+		const problemResponse = () =>
+			new Response(
+				JSON.stringify({
+					type: 'https://setjoin.com/errors/locked',
+					title: 'Locked',
+					status: 423,
+					detail: 'Meeting locked',
+					code: 'BZ186',
+					holderId: 99
+				}),
+				{ status: 423, headers: { 'content-type': 'application/problem+json' } }
+			);
+
+		vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => problemResponse()));
+
+		for (const call of [
+			() => api.fetch('/5/join', { method: 'POST' }),
+			() => api.fetchVoid('/5/lock', { method: 'POST' }),
+			() => api.fetchResponse('/5/export', { method: 'GET' })
+		]) {
+			let caught: unknown;
+			try {
+				await call();
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught).toBeInstanceOf(ProblemError);
+			const problem = caught as ProblemError;
+			expect(problem.name).toBe('ProblemError');
+			expect(problem.status).toBe(423);
+			expect(problem.code).toBe('BZ186');
+			expect(problem.detail).toBe('Meeting locked');
+			expect(problem.message).toBe('Meeting locked');
+			expect(problem.extensions).toEqual({ holderId: 99 });
+		}
 	});
 });
