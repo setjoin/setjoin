@@ -105,8 +105,9 @@ pub struct RuntimeAccess<K: KeySource + 'static> {
 }
 impl<K: KeySource + 'static> RuntimeAccess<K> {
     pub fn new(exec: ScopedExecutor, keys: Arc<K>, issuer: String) -> Self {
+        let app_pool = exec.try_app_pool().expect("RuntimeAccess requires AppPool");
         Self {
-            engine: Arc::new(Engine::new(exec.clone())),
+            engine: Arc::new(Engine::new(app_pool)),
             exec,
             keys,
             issuer,
@@ -141,7 +142,11 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         self.sessions = Some(Arc::new(crate::workers::SessionDenylist::new(db.clone())));
         self.own_sessions = true;
         if let Some(dev) = self.device.take() {
-            self.device = Some(dev.with_worker(exec.clone()));
+            if let Some(wp) = exec.try_worker_pool() {
+                self.device = Some(dev.with_worker(wp.admin_pool()));
+            } else {
+                self.device = Some(dev);
+            }
         }
         self.worker = Some(exec);
         self.worker_db = Some(db);
@@ -172,9 +177,13 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         master: Vec<u8>,
         profile: setjoin_config_secret::CryptoProfile,
     ) -> Self {
-        let mut dev = DeviceResolver::new(self.exec.clone(), master, profile);
-        if let Some(worker) = &self.worker {
-            dev = dev.with_worker(worker.clone());
+        let app_pool = self
+            .exec
+            .try_app_pool()
+            .expect("RuntimeAccess requires AppPool");
+        let mut dev = DeviceResolver::new(app_pool, master, profile);
+        if let Some(wp) = self.worker.as_ref().and_then(|w| w.try_worker_pool()) {
+            dev = dev.with_worker(wp.admin_pool());
         }
         self.device = Some(dev);
         self
@@ -257,7 +266,11 @@ impl<K: KeySource + 'static> RuntimeAccess<K> {
         }
         let mut device_binding: Option<setjoin_authz::device::Binding> = None;
         if on("feature.conditional_access") && on("feature.device_lockdown") {
-            let bg = store::break_glass(&self.exec).await.unwrap_or_default();
+            let bg = if let Some(pool) = self.exec.try_app_pool() {
+                store::break_glass(&pool).await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if !bg.is_empty() && !bg.contains(&proof.user_id()) {
                 let binding = self.resolve_device_binding(r, &proof).await;
                 let approved = binding.bound && binding.enroll_state == "approved";

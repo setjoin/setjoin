@@ -65,15 +65,15 @@ where
     let worker = common::patient_exec(&db.dsn, 2)?;
     let keys = Arc::new(common::recovery_keys());
 
-    let jmap_route = JmapRoute(Arc::new(JmapCommands {
+    let jmap_route = JmapRoute(Arc::new({ let __tx_app = exec.clone(); JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::ScopedExecutor>),
         services: None,
         worker: None,
         denylist: None,
-        exec: exec.clone(),
+        exec: __tx_app,
         keys: keys.clone(),
         issuer: "mailserver".into(),
-    }));
-    let cal_route = CalendarRoute {
+    } }));
+    let cal_route = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,
         queue: None,

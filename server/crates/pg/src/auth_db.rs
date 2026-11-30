@@ -816,6 +816,44 @@ impl AuthDb {
         }
     }
 
+    /// Run a locked `BEGIN READ WRITE` read-then-prove-then-write protocol
+    /// transaction (`SqlScope::WorkerBypass`) on the worker pool (#675).
+    pub async fn run_protocol_proof_tx_contract<T, P, D>(
+        &self,
+        initial_contract: &'static SqlContract,
+        initial_params: &[Param<'_>],
+        prove: P,
+        decode: D,
+    ) -> Result<T, StatementFailure>
+    where
+        P: FnOnce(&[Row]) -> Result<ProvenContract, StatementFailure>,
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        validate_params(initial_contract, initial_params)?;
+        if initial_contract.scope != SqlScope::WorkerBypass {
+            return Err(StatementFailure::refused_owned(format!(
+                "contract '{}' scope {} requires WorkerBypass for protocol transactions",
+                initial_contract.id,
+                initial_contract.scope.as_str(),
+            )));
+        }
+        match &self.backend {
+            AuthDbBackend::Executors { .. } => Err(StatementFailure::refused(
+                "run_protocol_proof_tx_contract requires AuthDb::from_pools",
+            )),
+            AuthDbBackend::Pools { worker, .. } => {
+                worker
+                    .run_protocol_proof_tx(
+                        initial_contract.sql,
+                        initial_params,
+                        |rows| prove(rows)?.into_statement(SqlScope::WorkerBypass),
+                        decode,
+                    )
+                    .await
+            }
+        }
+    }
+
     /// Look up an anonymous protocol operation receipt on the worker pool.
     pub async fn lookup_protocol_operation(
         &self,

@@ -21,6 +21,7 @@ pub struct ContactsRoute<K: KeySource + 'static> {
     pub exec: ScopedExecutor,
     pub keys: Arc<K>,
     pub issuer: String,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 /// Go's `maxUploadBytes`.
@@ -450,6 +451,7 @@ impl<K: KeySource + 'static> ContactsRoute<K> {
             exec: self.exec.clone(),
             keys: self.keys.clone(),
             issuer: self.issuer.clone(),
+            tx_factory: self.tx_factory.clone(),
         }
     }
 
@@ -882,15 +884,7 @@ impl<K: KeySource + 'static> Intercept for ContactsRoute<K> {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
             };
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(&this.exec, None)
-            else {
-                let id = crate::jmap::reply::request_id(
-                    r.headers().get("x-request-id"),
-                    crate::jmap::random().unwrap_or([0; 16]),
-                );
-                let out = Out { c: &c, id };
-                return out.bare(500, "database unavailable");
-            };
+            let tx = this.tx_factory.clone();
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
                 let id = crate::jmap::reply::request_id(

@@ -3,7 +3,7 @@ use setjoin_conformance::{
     fixture,
     harness::{BoxError, Db},
 };
-use setjoin_pg::ScopedExecutor;
+use setjoin_pg::AppPool;
 
 #[tokio::test]
 async fn uncached_policy_snapshot_observes_committed_changes() -> Result<(), BoxError> {
@@ -12,14 +12,13 @@ async fn uncached_policy_snapshot_observes_committed_changes() -> Result<(), Box
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "authzgates-store").await?;
-    let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
     let result=async{
   owner.execute("INSERT INTO conditional_access_policies(id,priority,name,state,scope_type,scope_target,conditions,actions) VALUES(946001,-405,'authzgates-store','on','user',$1,'{}','{\"grants\":[{\"type\":\"block\"}]}')",&[&a.user.to_string()]).await?;
   let context=Context{user_id:a.user,..Default::default()};
-  assert_eq!(evaluate(&Snapshot::load(&exec).await.map_err(|e|e.message)?,&context).decision,"block");
+  assert_eq!(evaluate(&Snapshot::load(&pool).await.map_err(|e|e.message)?,&context).decision,"block");
   owner.execute("UPDATE conditional_access_policies SET actions='{\"grants\":[{\"type\":\"allow\"}]}' WHERE id=946001",&[]).await?;
-  assert_eq!(evaluate(&Snapshot::load(&exec).await.map_err(|e|e.message)?,&context).decision,"allow");
+  assert_eq!(evaluate(&Snapshot::load(&pool).await.map_err(|e|e.message)?,&context).decision,"allow");
   Ok::<_,BoxError>(())
  }.await;
     owner
@@ -40,11 +39,10 @@ async fn live_policy_snapshot_changes_only_after_invalidation() -> Result<(), Bo
     };
     let owner = db.connect().await?;
     let a = fixture::account(&owner, "authzgates-cache").await?;
-    let exec =
-        ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).map_err(|e| e.0)?;
+    let pool = AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)?;
     let result=async{
   owner.execute("INSERT INTO conditional_access_policies(id,priority,name,state,scope_type,scope_target,conditions,actions) VALUES(946002,-404,'authzgates-cache','on','user',$1,'{}','{\"grants\":[{\"type\":\"block\"}]}')",&[&a.user.to_string()]).await?;
-  let engine=Engine::new(exec);let context=Context{user_id:a.user,..Default::default()};
+  let engine=Engine::new(pool);let context=Context{user_id:a.user,..Default::default()};
   if engine.evaluate(context.clone()).await.decision!="block"{return Err("initial block missing".into());}
   owner.execute("UPDATE conditional_access_policies SET actions='{\"grants\":[{\"type\":\"allow\"}]}' WHERE id=946002",&[]).await?;
   if engine.evaluate(context.clone()).await.decision!="block"{return Err("cache unexpectedly bypassed".into());}
@@ -80,7 +78,7 @@ async fn cold_policy_failure_obeys_startup_fail_mode_and_break_glass() -> Result
   for(mode,bg,expected)in[("closed",false,"block"),("open",false,"allow"),("closed",true,"allow")]{
    owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_fail_mode'",&[&format!("\"{mode}\"")]).await?;
    owner.execute("UPDATE system_config SET value=$1::text::jsonb WHERE key='ca_break_glass_user_ids'",&[&if bg{format!("[{}]",a.user)}else{"[]".into()}]).await?;
-   let engine=Engine::new(ScopedExecutor::from_dsn(&fault_dsn,2).map_err(|e|e.0)?);
+   let engine=Engine::new(AppPool::from_dsn(&fault_dsn,2)?);
    let r=engine.evaluate(Context{user_id:a.user,..Default::default()}).await;
    if r.decision!=expected{return Err(format!("mode={mode} break_glass={bg}: {r:?}").into());}
   }
@@ -117,7 +115,7 @@ async fn missing_locations_fail_closed_even_when_condition_value_is_null() -> Re
     let app = db.app.as_deref().unwrap_or(&db.dsn);
     let sep = if app.contains('?') { "&" } else { "?" };
     let dsn = format!("{app}{sep}options=-csearch_path%3Dauthzgates_location_fault%2Cpg_catalog");
-    let engine = Engine::new(ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?);
+    let engine = Engine::new(AppPool::from_dsn(&dsn, 2)?);
     let actual = engine
         .evaluate(Context {
             auth_method: "jwt_bearer".into(),

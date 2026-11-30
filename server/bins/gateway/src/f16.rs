@@ -33,6 +33,7 @@ pub fn attachment_secrets_from_env() -> (Vec<u8>, Option<Vec<u8>>) {
 pub struct F16Config<K: KeySource> {
     pub exec: ScopedExecutor,
     pub worker_exec: ScopedExecutor,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
     pub keys: Arc<K>,
     pub issuer: String,
     pub denylist: Option<Arc<SessionDenylist>>,
@@ -45,6 +46,8 @@ pub struct F16Config<K: KeySource> {
 impl<K: KeySource> F16Config<K> {
     pub fn from_env(
         exec: ScopedExecutor,
+        worker_exec: ScopedExecutor,
+        tx_factory: setjoin_authz::principals::TxFactory,
         keys: Arc<K>,
         issuer: String,
         denylist: Option<Arc<SessionDenylist>>,
@@ -57,15 +60,6 @@ impl<K: KeySource> F16Config<K> {
             return Ok(None);
         }
         let store = Arc::new(S3Store::from_env()?);
-        let dsn = env("DB_WORKER_DSN")
-            .or_else(|| env("DB_DSN"))
-            .ok_or("DB_DSN is required for F16")?;
-        let worker_exec = ScopedExecutor::from_dsn(&dsn, 8)
-            .map_err(|e| format!("DB_WORKER_DSN: {}", e.0))?
-            .with_audit_keys(
-                env("DB_ENCRYPTION_KEY").unwrap_or_default(),
-                env("AUDIT_HMAC_KEY").unwrap_or_default(),
-            );
         let continuity = match ReceiptKeys::from_env() {
             Ok(keys) => keys.map(Arc::new),
             Err(error) => {
@@ -79,6 +73,7 @@ impl<K: KeySource> F16Config<K> {
         Ok(Some(Self {
             exec,
             worker_exec,
+            tx_factory,
             keys,
             issuer,
             denylist,
@@ -107,6 +102,7 @@ impl<K: KeySource + 'static> F16Route<K> {
             denylist: c.denylist,
             control_plane_ready: c.continuity.is_some(),
             store: Some(c.store.clone()),
+            tx_factory: c.tx_factory.clone(),
         });
         let begin = BeginRoute(recovery.clone(), c.continuity);
         let finalize = FinalizeRoute(recovery.clone(), c.scanner);
@@ -116,6 +112,7 @@ impl<K: KeySource + 'static> F16Route<K> {
             keys: c.keys,
             issuer: c.issuer.clone(),
             store: c.store.clone(),
+            tx_factory: c.tx_factory,
         }));
         let attachment = (!c.attachment_secret.is_empty()).then(|| {
             AttachmentRoute(Arc::new(AttachmentCommands {

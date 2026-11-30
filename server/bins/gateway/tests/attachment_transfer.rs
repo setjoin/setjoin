@@ -109,9 +109,9 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
     .with_workers(ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?)
     .with_device_secret(b"blobs1-test-jwt-secret-for-recording".to_vec(),setjoin_config_secret::CryptoProfile::Standard);
  let table=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route)).with_runtime(runtime)} else if skip_gate {RouteTable::proxy_all().with(route)} else {RouteTable::proxy_all().with(route).with_runtime(runtime)};
- let table=if recording {table}else{table.with(setjoin_gateway::blobs::BlobRoute(Arc::new(setjoin_gateway::blobs::BlobCommands{
-   exec:ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?,worker_exec:ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?,keys:common::recovery_keys(),issuer:"mailserver".into(),store:shared_store,
- })))};
+ let table=if recording {table}else{table.with(setjoin_gateway::blobs::BlobRoute(Arc::new({ let __tx_app = ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?; let __tx_worker = ScopedExecutor::from_dsn(&db.dsn,4).map_err(|e|e.0)?; setjoin_gateway::blobs::BlobCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+   exec: __tx_app,worker_exec: __tx_worker,keys:common::recovery_keys(),issuer:"mailserver".into(),store:shared_store,
+ } })))};
  let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inv.to_string())?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(g.serve(listener));
  let audit_start:i64=owner.query_one("SELECT COALESCE(max(id),0) FROM admin_audit_log",&[]).await?.get(0);

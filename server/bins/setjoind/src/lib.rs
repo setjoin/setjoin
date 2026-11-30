@@ -343,8 +343,20 @@ async fn init_in_process_auth(
     let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
         .map_err(|e| format!("open auth worker pool: {}", e.0))?;
 
-    if let Err(error) =
-        setjoin_identity::rp::reseal(&config.dsn, config.secret.as_bytes(), config.profile).await
+    let app_pool = exec
+        .try_app_pool()
+        .ok_or_else(|| "open auth request pool: AppPool unavailable".to_owned())?;
+    let admin_pool = worker_exec
+        .try_worker_pool()
+        .ok_or_else(|| "open auth worker pool: WorkerPool unavailable".to_owned())?
+        .admin_pool();
+    let boot_auth_db = setjoin_pg::AuthDb::from_pools(app_pool.clone(), admin_pool);
+    if let Err(error) = setjoin_identity::rp::reseal_with_auth_db(
+        &boot_auth_db,
+        config.secret.as_bytes(),
+        config.profile,
+    )
+    .await
     {
         eprintln!(
             "OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}"
@@ -368,7 +380,7 @@ async fn init_in_process_auth(
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker_pools, config.threat.clone(), geo)
+    let gate = setjoin_threat::Gate::load(app_pool, worker_pools, config.threat.clone(), geo)
         .await
         .map_err(|e| format!("auth threat gate init failed: {e}"))?;
     let watchers = if let Some(hub) = listen_hub {

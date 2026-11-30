@@ -811,7 +811,7 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
         };
         let exec = make(db.app.as_deref().unwrap_or(&db.dsn))?;
         let worker = make(&db.dsn)?;
-        let route_impl = CalendarRoute {
+        let route_impl = CalendarRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             queue: Some(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4)?),

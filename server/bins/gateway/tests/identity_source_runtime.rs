@@ -1106,7 +1106,7 @@ async fn a_stopped_workers_lease_is_released() -> Opt {
             .get(0);
         assert!(held, "the abandoned cycle held the lease");
         let other = "0b1a2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
-        let db = setjoin_pg::workers::WorkerDatabase::new(&st.db.dsn)?;
+        let db = setjoin_pg::WorkerPool::from_dsn(&st.db.dsn, 2).map_err(|e| e.0)?;
         setjoin_gateway::directory_sync_workers::ldap_normalized::release_abandoned(&db, other)
             .await?;
         let still: i64 = st

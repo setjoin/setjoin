@@ -109,14 +109,14 @@ impl GatewayHarness {
             "mail.test".into(),
             50_000_000,
         ));
-        let commands = Arc::new(JmapCommands {
+        let commands = Arc::new({ let __tx_worker = Some(worker.clone()); JmapCommands { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             services: Some(services),
-            worker: Some(worker.clone()),
+            worker: __tx_worker,
             exec,
             keys: common::recovery_keys(),
             issuer: "mailserver".into(),
             denylist: None,
-        });
+        } });
         let ws =
             WebSocketRoute::new(commands.clone(), db.direct.clone()).with_sync_hub(hub.clone());
         let sse = EventSourceRoute::new(&ws).with_sync_hub(hub.clone());
@@ -1758,7 +1758,7 @@ async fn sync_hub_none_ws_and_sse_fallback_stay_open() -> Result<(), BoxError> {
     let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
     let exec = common::patient_exec(app_dsn, 4)?;
     let worker = common::patient_exec(&db.dsn, 4)?;
-    let commands = Arc::new(JmapCommands {
+    let commands = Arc::new(JmapCommands { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: None,
         worker: Some(worker),
         exec,

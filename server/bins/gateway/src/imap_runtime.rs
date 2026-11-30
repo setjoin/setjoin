@@ -65,6 +65,17 @@ pub fn start(
     gate: Option<Arc<dyn ThreatGate>>,
     webhooks: Option<crate::webhook::Dispatcher>,
 ) -> Result<Option<ImapRuntime>, String> {
+    start_with_tx_factory(plain, implicit, get, gate, webhooks, None)
+}
+
+pub fn start_with_tx_factory(
+    plain: Option<TcpListener>,
+    implicit: Option<TcpListener>,
+    get: &dyn Fn(&str) -> Option<String>,
+    gate: Option<Arc<dyn ThreatGate>>,
+    webhooks: Option<crate::webhook::Dispatcher>,
+    shared_tx: Option<setjoin_authz::principals::TxFactory>,
+) -> Result<Option<ImapRuntime>, String> {
     if plain.is_none() && implicit.is_none() {
         return Ok(None);
     }
@@ -95,32 +106,43 @@ pub fn start(
     let max_conns: usize = number(get, "IMAP_MAX_CONNS", 500)?;
     let per_user: i64 = number(get, "IMAP_PER_USER_MAX_CONNS", 10)?;
     let pair = certificate_pair(get)?;
-    let executor = setjoin_pg::ScopedExecutor::from_dsn(&dsn, pool)
-        .map_err(|e| format!("IMAP DB_DSN: {e:?}"))?;
-    let auth_db = match get("DB_WORKER_DSN").filter(|v| !v.is_empty()) {
-        Some(worker_dsn) => Some(
-            setjoin_pg::ScopedExecutor::from_dsn(&worker_dsn, pool.clamp(2, 4))
-                .map_err(|e| format!("IMAP DB_WORKER_DSN: {e:?}"))?,
-        ),
-        None => None,
+    let tx_factory = match shared_tx {
+        Some(tx) => tx,
+        None => {
+            let mut app_pool = setjoin_pg::AppPool::from_dsn(&dsn, pool)
+                .map_err(|e| format!("IMAP DB_DSN: {e}"))?;
+            let enc = get("DB_ENCRYPTION_KEY").unwrap_or_default();
+            let hmac = get("AUDIT_HMAC_KEY").unwrap_or_default();
+            if !enc.is_empty() || !hmac.is_empty() {
+                app_pool = app_pool.with_audit_keys(enc.clone(), hmac.clone());
+            }
+            let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+            match get("DB_WORKER_DSN").filter(|v| !v.is_empty()) {
+                Some(worker_dsn) => {
+                    let mut wp = setjoin_pg::WorkerPool::from_dsn(&worker_dsn, pool.clamp(2, 4))
+                        .map_err(|e| format!("IMAP DB_WORKER_DSN: {e}"))?;
+                    if !enc.is_empty() || !hmac.is_empty() {
+                        wp = wp.with_audit_keys(enc, hmac);
+                    }
+                    setjoin_authz::principals::TxFactory::with_admin_pool(
+                        app_pool,
+                        wp.admin_pool(),
+                        groups,
+                    )
+                }
+                None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+            }
+        }
     };
-    let app_pool = executor
-        .try_app_pool()
-        .ok_or_else(|| "IMAP DB_DSN: AppPool unavailable".to_owned())?;
-    let tx_factory = setjoin_authz::principals::TxFactory::new(app_pool);
     let build = |tls: Option<&(PathBuf, PathBuf)>, implicit: bool| -> Result<Server, String> {
-        let mut server = Server::new(
-            executor.clone(),
+        let server = Server::new(
+            tx_factory.clone(),
             ThreatPolicy::Enforced(gate.clone()),
             WebhookPolicy::Wired(Arc::new(AuthEvents(webhooks.clone()))),
         )
-        .with_tx_factory(tx_factory.clone())
         .with_session_registry(registry.clone())
         .with_max_connections(max_conns)
         .with_per_user_max(per_user);
-        if let Some(auth_db) = auth_db.clone() {
-            server = server.with_auth_db(auth_db);
-        }
         let server = match (tls, implicit) {
             (Some((cert, key)), true) => server.with_tls_files(cert.clone(), key.clone())?,
             (Some((cert, key)), false) => server.with_starttls_files(cert.clone(), key.clone())?,
@@ -131,9 +153,6 @@ pub fn start(
         }
         if !server.webhooks_wired() {
             return Err("IMAP activation refused: auth webhooks are not wired".into());
-        }
-        if !server.tx_factory_wired() {
-            return Err("IMAP activation refused: TxFactory is not wired".into());
         }
         Ok(server)
     };
@@ -292,7 +311,7 @@ pub async fn load_security_with_hub(
     }
     let direct = settings.string("db.direct_dsn");
     let worker = settings.string("db.worker_dsn");
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(&request, 8).map_err(|e| e.0)?;
+    let pool = setjoin_pg::AppPool::from_dsn(&request, 8).map_err(|e| e.to_string())?;
     let worker = setjoin_threat::WorkerPools::from_dsns(&request, Some(&worker))
         .map_err(|e| e.to_string())?;
     let config = setjoin_threat::Config::from_lookup(&|_, path| {
@@ -300,7 +319,7 @@ pub async fn load_security_with_hub(
         (!value.is_empty()).then_some(value)
     })?;
     let gate = setjoin_threat::Gate::load(
-        exec,
+        pool,
         worker,
         config,
         setjoin_authz::geoip::CountryDb::from_env(),

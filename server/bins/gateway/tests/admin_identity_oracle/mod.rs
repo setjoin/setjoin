@@ -414,7 +414,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
         let worker = common::patient_exec(&worker_dsn, 4)?
             .with_audit_keys("22".repeat(32), String::new());
         let adapter = Probe {
-            inner: AdminIdentityRoute { exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: AdminIdentityRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

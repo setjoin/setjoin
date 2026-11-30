@@ -323,7 +323,7 @@ async fn observe(db: &Db, name: &str, record: bool) -> Result<(), BoxError> {
             PEER.parse::<SocketAddr>()?,
             &peer.ca,
         )?;
-        RouteTable::proxy_all().with(setjoin_gateway::surface::SurfaceRoute {
+        RouteTable::proxy_all().with(setjoin_gateway::surface::SurfaceRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::ScopedExecutor>),
             discovery: Some(Arc::new(discovery)),
             exec,
             worker: None,

@@ -1075,7 +1075,7 @@ async fn sources_plan_and_apply_answer_surrogates_and_huge_numbers_natively(
             .with_audit_keys("22".repeat(32), String::new());
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityV2Route {
+        let route = AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: Arc::new(common::recovery_keys()),
@@ -1298,7 +1298,7 @@ async fn dry_run_without_source_probe_returns_503_natively() -> Result<(), commo
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         // SourceSecrets::new has probe: None.
-        let route = AdminIdentityV2Route {
+        let route = AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: Arc::new(common::recovery_keys()),
@@ -1450,7 +1450,7 @@ async fn authority_lookup_failure_fails_closed_without_forwarding() -> Result<()
             common::patient_exec(&proxied_dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityV2Route {
+        let route = AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: Arc::new(common::recovery_keys()),
@@ -1634,7 +1634,7 @@ async fn wave2b_185_transition_report_stable_etag_304_and_nil_uuid() -> Result<(
             .with_audit_keys("22".repeat(32), String::new());
         let worker =
             common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-        let route = AdminIdentityV2Route {
+        let route = AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker),
             exec,
             worker,
             keys: Arc::new(common::recovery_keys()),
@@ -1890,7 +1890,7 @@ async fn wave7c_180_dry_run_key_secret_reason_and_conflict_no_304() -> Result<()
     let exec = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?
         .with_audit_keys("22".repeat(32), String::new());
     let worker = common::patient_exec(&db.dsn, 4)?.with_audit_keys("22".repeat(32), String::new());
-    let routes = RouteTable::proxy_all().with(AdminIdentityV2Route {
+    let routes = RouteTable::proxy_all().with(AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker),
         exec,
         worker,
         keys: Arc::new(common::recovery_keys()),

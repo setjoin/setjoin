@@ -2152,6 +2152,92 @@ impl AppPool {
         &self.audit_keys
     }
 
+    /// Run a 1-RTT pipelined `BEGIN READ ONLY` public/system query on
+    /// `setjoin_app` (`NOBYPASSRLS`) with empty tenant GUCs (admits `SELECT`
+    /// only; RLS-protected user tables fail closed).
+    pub async fn run_public_read_pipelined(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let preamble = Preamble {
+            mailbox: String::new(),
+            actor: String::new(),
+            operation_id: None,
+            audit_keys: self.audit_keys.clone(),
+            lock_key: None,
+        };
+        execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
+    }
+
+    /// Record a best-effort authentication event in `auth_event_log`.
+    pub async fn record_auth_event(
+        &self,
+        user: Option<i64>,
+        event: &str,
+        provider: &str,
+        email: Option<&str>,
+        ip: Option<&str>,
+        details: Option<&str>,
+    ) -> Result<(), StatementFailure> {
+        self.run_autocommit_statement(
+            "INSERT INTO auth_event_log (user_id, event, provider, email, ip_address, details) \
+             VALUES ($1, $2, $3, $4, $5::text::inet, $6::text::jsonb)",
+            &[
+                (&user, Type::INT8),
+                (&event, Type::TEXT),
+                (&provider, Type::TEXT),
+                (&email, Type::TEXT),
+                (&ip, Type::TEXT),
+                (&details, Type::TEXT),
+            ],
+        )
+        .await
+    }
+
+    /// Record a JMAP dispatch `app_blocked` audit row (no IP).
+    pub async fn audit_app_blocked_without_ip(
+        &self,
+        principal: &VerifiedUser,
+        app: &str,
+    ) -> Result<(), StatementFailure> {
+        let actor = principal.actor.get();
+        self.run_autocommit_statement(
+            "SELECT audit_write($1,'app_blocked','app',NULL,NULL,NULL,NULL::inet,$2,'routine')",
+            &[(&actor, Type::INT8), (&app, Type::TEXT)],
+        )
+        .await
+    }
+
+    /// Execute an admitted single-statement autocommit query returning rows.
+    pub async fn run_autocommit_query(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params).await
+    }
+
+    /// Execute an admitted single-statement autocommit statement discarding rows.
+    pub async fn run_autocommit_statement(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<(), StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params)
+            .await
+            .map(|_| ())
+    }
+
+    /// Execute an admitted single-statement autocommit statement returning affected row count.
+    pub async fn run_autocommit_count(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<u64, StatementFailure> {
+        run_pool_autocommit_count(&self.pool, sql, params).await
+    }
+
     /// Run a 1-RTT pipelined `BEGIN READ ONLY` public/system contract query on
     /// `setjoin_app` (`NOBYPASSRLS`) with empty tenant GUCs (strictly
     /// `SqlScope::AuthPreScope`; RLS-protected user tables fail closed).
@@ -3405,41 +3491,7 @@ impl WorkerAuthInner {
         sql: &'static str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        admit(sql).map_err(StatementFailure::refused)?;
-        let encoded = pre_encode_params(params)?;
-        let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
-        let lease = self
-            .pool
-            .get()
-            .await
-            .map_err(|_| StatementFailure::refused("pool unavailable"))?;
-        match tokio::time::timeout(
-            self.pool.timeouts.statement,
-            lease.client().query_typed(sql, &typed),
-        )
-        .await
-        {
-            Ok(Ok(rows)) => {
-                if !lease.is_closed() {
-                    lease.keep();
-                } else {
-                    lease.quarantine();
-                }
-                Ok(rows)
-            }
-            Ok(Err(error)) => {
-                if error.as_db_error().is_some() && !lease.is_closed() {
-                    lease.keep();
-                } else {
-                    lease.quarantine();
-                }
-                Err(StatementFailure::from_db(&error))
-            }
-            Err(_) => {
-                lease.quarantine();
-                Err(StatementFailure::refused("protocol write timed out"))
-            }
-        }
+        run_pool_autocommit_query(&self.pool, sql, params).await
     }
 
     pub(crate) async fn run_protocol_command<T, D>(
@@ -3571,6 +3623,41 @@ impl WorkerAuthInner {
     where
         D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
     {
+        self.run_protocol_tx_inner(
+            sql,
+            params,
+            None::<fn(&[Row]) -> Result<crate::ProvenStatement, StatementFailure>>,
+            decode,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_protocol_proof_tx<T, P, D>(
+        &self,
+        initial_sql: &'static str,
+        initial_params: &[Param<'_>],
+        prove: P,
+        decode: D,
+    ) -> Result<T, StatementFailure>
+    where
+        P: FnOnce(&[Row]) -> Result<crate::ProvenStatement, StatementFailure>,
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        self.run_protocol_tx_inner(initial_sql, initial_params, Some(prove), decode)
+            .await
+    }
+
+    async fn run_protocol_tx_inner<T, P, D>(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+        prove: Option<P>,
+        decode: D,
+    ) -> Result<T, StatementFailure>
+    where
+        P: FnOnce(&[Row]) -> Result<crate::ProvenStatement, StatementFailure>,
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
         admit(sql).map_err(StatementFailure::refused)?;
         let encoded = pre_encode_params(params)?;
         let preamble = Preamble {
@@ -3593,7 +3680,22 @@ impl WorkerAuthInner {
             let (rows, _) = run_interactive_statement(&lease, sql, &typed, false)
                 .await
                 .map_err(InteractiveStmtError::into_failure)?;
-            decode(&rows)
+            let final_rows = if let Some(prove) = prove {
+                let proven = prove(&rows)?;
+                admit(proven.sql).map_err(StatementFailure::refused)?;
+                let follow_params: Vec<Param<'_>> = proven
+                    .params
+                    .iter()
+                    .map(|(v, t)| (v.as_ref() as &(dyn ToSql + Sync), t.clone()))
+                    .collect();
+                run_interactive_statement(&lease, proven.sql, &follow_params, false)
+                    .await
+                    .map(|(rows, _)| rows)
+                    .map_err(InteractiveStmtError::into_failure)?
+            } else {
+                rows
+            };
+            decode(&final_rows)
         })
         .await
         {
@@ -4495,6 +4597,108 @@ impl AdminWorkerPool {
             .await
             .map(|_| ())
     }
+
+    /// Execute an admitted single-statement autocommit query on `setjoin_worker`.
+    pub async fn run_autocommit_query(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params).await
+    }
+
+    /// Execute an admitted single-statement autocommit statement on `setjoin_worker`.
+    pub async fn run_autocommit_statement(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<(), StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params)
+            .await
+            .map(|_| ())
+    }
+}
+
+async fn run_pool_autocommit_query(
+    pool: &SetjoinPool,
+    sql: &'static str,
+    params: &[Param<'_>],
+) -> Result<Vec<Row>, StatementFailure> {
+    admit(sql).map_err(StatementFailure::refused)?;
+    let encoded = pre_encode_params(params)?;
+    let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+    let lease = pool
+        .get()
+        .await
+        .map_err(|_| StatementFailure::refused("pool unavailable"))?;
+    match tokio::time::timeout(
+        pool.timeouts.statement,
+        lease.client().query_typed(sql, &typed),
+    )
+    .await
+    {
+        Ok(Ok(rows)) => {
+            if !lease.is_closed() {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            Ok(rows)
+        }
+        Ok(Err(error)) => {
+            if error.as_db_error().is_some() && !lease.is_closed() {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            Err(StatementFailure::from_db(&error))
+        }
+        Err(_) => {
+            lease.quarantine();
+            Err(StatementFailure::refused("protocol write timed out"))
+        }
+    }
+}
+
+async fn run_pool_autocommit_count(
+    pool: &SetjoinPool,
+    sql: &'static str,
+    params: &[Param<'_>],
+) -> Result<u64, StatementFailure> {
+    admit(sql).map_err(StatementFailure::refused)?;
+    let encoded = pre_encode_params(params)?;
+    let typed: Vec<Param<'_>> = encoded.iter().map(|p| p.as_param()).collect();
+    let lease = pool
+        .get()
+        .await
+        .map_err(|_| StatementFailure::refused("pool unavailable"))?;
+    match tokio::time::timeout(
+        pool.timeouts.statement,
+        lease.client().execute_typed(sql, &typed),
+    )
+    .await
+    {
+        Ok(Ok(count)) => {
+            if !lease.is_closed() {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            Ok(count)
+        }
+        Ok(Err(error)) => {
+            if error.as_db_error().is_some() && !lease.is_closed() {
+                lease.keep();
+            } else {
+                lease.quarantine();
+            }
+            Err(StatementFailure::from_db(&error))
+        }
+        Err(_) => {
+            lease.quarantine();
+            Err(StatementFailure::refused("protocol write timed out"))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4665,21 +4869,24 @@ impl WorkerPool {
         }
     }
 
-    /// Derive a `ScopedExecutor` over this pool's worker DSN (temporary bridge
-    /// for callers like SMTP submission that still construct an internal `ScopedExecutor`).
-    pub fn to_scoped_executor(
+    /// Execute an admitted single-statement autocommit query on `setjoin_worker`.
+    pub async fn run_autocommit_query(
         &self,
-        max_size: usize,
-    ) -> Result<crate::ScopedExecutor, ConfigError> {
-        let dsn = self
-            .dsn
-            .as_deref()
-            .ok_or_else(|| ConfigError("worker pool has no DSN configured".to_owned()))?;
-        let mut exec = crate::ScopedExecutor::from_dsn(dsn, max_size)?;
-        if let Some(keys) = &self.audit_keys {
-            exec = exec.with_audit_keys(keys.encryption.clone(), keys.audit_hmac.clone());
-        }
-        Ok(exec)
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params).await
+    }
+
+    /// Execute an admitted single-statement autocommit statement on `setjoin_worker`.
+    pub async fn run_autocommit_statement(
+        &self,
+        sql: &'static str,
+        params: &[Param<'_>],
+    ) -> Result<(), StatementFailure> {
+        run_pool_autocommit_query(&self.pool, sql, params)
+            .await
+            .map(|_| ())
     }
 
     fn worker_preamble(&self) -> Preamble {
@@ -4782,6 +4989,58 @@ impl WorkerPool {
     where
         D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
     {
+        self.run_user_write_inner(actor, operation, None, deadline, sql, params, decode)
+            .await
+    }
+
+    /// Run a `BEGIN READ WRITE` user-attributed reducer command on `WorkerPool`
+    /// (`DB_WORKER_DSN` / `setjoin_worker`, `BYPASSRLS`) with contract-validated
+    /// authority, advisory operation lock, durable `rust_operation_receipts` row,
+    /// and deployment audit/encryption keys.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_receipted_write<C, T, D>(
+        &self,
+        envelope: &CommandEnvelope<C>,
+        authority: AuthorityKey,
+        receipt: ReceiptCommand,
+        actor: ActorId,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        decode: D,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
+        if let Err(e) = envelope.validate(authority, accepted_contract()) {
+            return CommandOutcome::RolledBack(Rejection::Authority(LifecycleError::Contract(e)));
+        }
+        self.run_user_write_inner(
+            actor,
+            envelope.operation,
+            Some(receipt),
+            deadline,
+            sql,
+            params,
+            decode,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_user_write_inner<T, D>(
+        &self,
+        actor: ActorId,
+        operation: OperationId,
+        receipt: Option<ReceiptCommand>,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        decode: D,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        D: FnOnce(&[Row]) -> Result<T, StatementFailure>,
+    {
         if let Err(e) = admit(sql).map_err(StatementFailure::refused) {
             return CommandOutcome::RolledBack(Rejection::Statement(e));
         }
@@ -4790,7 +5049,7 @@ impl WorkerPool {
         let preamble = Preamble {
             mailbox: String::new(),
             actor: actor.decimal(),
-            operation_id: Some(op_hex),
+            operation_id: Some(op_hex.clone()),
             audit_keys: self.audit_keys.clone(),
             lock_key: Some(lock),
         };
@@ -4824,6 +5083,32 @@ impl WorkerPool {
                 return CommandOutcome::RolledBack(Rejection::Body(failure));
             }
         };
+        if let Some(cmd) = receipt {
+            if let Err(err) = run_interactive_statement(
+                &lease,
+                RECEIPT_INSERT_SQL,
+                &[
+                    (&op_hex, Type::TEXT),
+                    (&cmd.family, Type::TEXT),
+                    (&cmd.command, Type::TEXT),
+                ],
+                false,
+            )
+            .await
+            {
+                let transport = err.is_transport_loss() || lease.is_closed();
+                let failure = err.into_failure();
+                if transport {
+                    lease.quarantine();
+                } else {
+                    match lease.client().batch_execute("ROLLBACK").await {
+                        Ok(()) if !lease.is_closed() => lease.keep(),
+                        _ => lease.quarantine(),
+                    }
+                }
+                return CommandOutcome::RolledBack(Rejection::Statement(failure));
+            }
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             let _ = lease.client().batch_execute("ROLLBACK").await;

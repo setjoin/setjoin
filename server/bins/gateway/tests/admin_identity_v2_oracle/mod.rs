@@ -613,7 +613,7 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             .with_workers(worker.clone(), setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?)
             .with_direct(db.direct.clone());
         let adapter = Probe {
-            inner: AdminIdentityV2Route { exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?))) },
+            inner: AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoin_gateway::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoin_gateway::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?))) },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

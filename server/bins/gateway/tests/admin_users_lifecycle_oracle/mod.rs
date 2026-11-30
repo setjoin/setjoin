@@ -450,9 +450,9 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             .with_audit_keys("22".repeat(32), String::new()))
         };
         let adapter = Probe {
-            inner: AdminUsersLifecycleRoute {
-                exec: mk(&exec_dsn)?,
-                worker: mk(&worker_dsn)?,
+            inner: { let __tx_app = mk(&exec_dsn)?; let __tx_worker = mk(&worker_dsn)?; AdminUsersLifecycleRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),
+                exec: __tx_app,
+                worker: __tx_worker,
                 keys: Arc::new(common::recovery_keys()),
                 issuer: "mailserver".into(),
                 authserver_url: format!("http://{authserver}"),
@@ -462,7 +462,7 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
                     setjoin_pg::WorkerPool::from_dsn(&db.dsn, 4).map_err(|e| e.to_string())?,
                     None,
                 ),
-            },
+            } },
             changed_status: mutant,
         };
         let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

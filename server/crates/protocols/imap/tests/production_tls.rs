@@ -42,9 +42,10 @@ impl Drop for Dir {
     }
 }
 
-fn executor() -> setjoin_pg::ScopedExecutor {
+fn tx_factory() -> setjoin_authz::principals::TxFactory {
     // Never connects: these tests stop at the greeting and the handshake.
-    setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap()
+    let pool = setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:9/none", 1).unwrap();
+    setjoin_authz::principals::TxFactory::new(pool)
 }
 
 fn client(
@@ -77,7 +78,7 @@ async fn serve_implicit(
     cert: PathBuf,
     key: PathBuf,
 ) -> (std::net::SocketAddr, watch::Sender<bool>) {
-    let server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let server = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_tls_files(cert, key)
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -144,7 +145,7 @@ async fn implicit_tls_follows_gos_cipher_and_version_policy() {
 async fn starttls_reloads_the_pair_for_every_upgrade() {
     let dir = Dir::new("reload");
     let (cert, key) = dir.install();
-    let server = Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+    let server = Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
         .with_starttls_files(cert.clone(), key.clone())
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -280,7 +281,7 @@ fn a_bad_pair_is_refused_at_start_and_names_only_the_file() {
     let missing = production_tls(&dir.0.join("none.pem"), &key).err().unwrap();
     assert!(missing.contains("TLS certificate"), "{missing}");
     assert!(
-        Server::new(executor(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
+        Server::new(tx_factory(), ThreatPolicy::Unwired, WebhookPolicy::Unwired)
             .with_tls_files(cert, key)
             .is_err()
     );

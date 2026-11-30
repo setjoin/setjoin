@@ -12,6 +12,7 @@ pub struct ChannelRoute<K: KeySource + 'static> {
     pub federation_local_domain: String,
     pub unfurl: Option<Arc<crate::chat_unfurl::Unfurl>>,
     pub federation_typing: Option<Arc<crate::federation_typing::Typing>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
     fn requires_session(&self, _req: &Request<Body>) -> bool {
@@ -112,7 +113,12 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
         })
     }
     fn handle(&self, mut r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
-        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        let (exec, keys, issuer, factory) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.tx_factory.clone(),
+        );
         let local_domain = self.federation_local_domain.clone();
         let federation_typing = self.federation_typing.clone();
         let unfurl = self.unfurl.clone();
@@ -146,10 +152,6 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             let auth = match verdict {
                 Ok(auth) => auth,
                 Err(refusal) => return crate::deny::answer(refusal, r, &c).await,
-            };
-            let Some(factory) = crate::policy_composition::tx_factory_from_executors(&exec, None)
-            else {
-                return crate::mailboxes::bare(503, "service unavailable", &c, &id);
             };
             match setjoin_chat::channels::enabled(&factory).await {
                 Ok(true) => {}

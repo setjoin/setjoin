@@ -158,8 +158,8 @@ impl AuthServer {
         }
         let payload = row.to_string();
         if let Err(err) = self
-            .exec
-            .protocol_statement(
+            .app_pool
+            .run_autocommit_statement(
                 "SELECT ca_signin_log_append($1::text::jsonb)",
                 &[(&payload, setjoin_pg::Type::TEXT)],
             )
@@ -291,7 +291,7 @@ impl AuthServer {
         let device_hash = format!("{:x}", Sha256::digest(fp.as_bytes()));
         let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
         let rows = crate::policy_composition::user_read(
-            &self.exec,
+            &self.app_pool,
             actor,
             "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
             &[

@@ -14,6 +14,7 @@ pub struct F15Config<K: KeySource> {
     pub keys: Arc<K>,
     pub issuer: String,
     pub store: Option<Arc<S3Store>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 impl<K: KeySource> F15Config<K> {
     pub fn from_env(
@@ -30,13 +31,33 @@ impl<K: KeySource> F15Config<K> {
         } else {
             None
         };
+        let app_pool = exec
+            .try_app_pool()
+            .ok_or_else(|| "F15Config requires AppPool".to_owned())?;
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let tx_factory = match worker.try_worker_pool().or_else(|| exec.try_worker_pool()) {
+            Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                app_pool,
+                wp.admin_pool(),
+                groups,
+            ),
+            None => setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups),
+        };
         Ok(Self {
             exec,
             worker,
             keys,
             issuer,
             store,
+            tx_factory,
         })
+    }
+    pub fn with_tx_factory(
+        mut self,
+        tx_factory: setjoin_authz::principals::TxFactory,
+    ) -> Self {
+        self.tx_factory = tx_factory;
+        self
     }
 }
 pub struct F15Route<K: KeySource + 'static> {
@@ -46,13 +67,14 @@ pub struct F15Route<K: KeySource + 'static> {
 impl<K: KeySource + 'static> F15Route<K> {
     pub fn new(c: F15Config<K>) -> Self {
         Self {
-            wopi: OfficeRoute::new(c.exec.clone(), c.store),
+            wopi: OfficeRoute::new(c.exec.clone(), c.store).with_tx_factory(c.tx_factory.clone()),
             admin: OfficeAdminRoute {
                 exec: c.exec,
                 worker: c.worker,
                 keys: c.keys,
                 issuer: c.issuer,
                 provider_client: None,
+                tx_factory: c.tx_factory,
             },
         }
     }

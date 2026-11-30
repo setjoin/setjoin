@@ -923,9 +923,10 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
     if let Some(user) = b.user_id {
         c.user_id = user;
     }
+    let pool = x.factory.app_pool();
     if c.user_id != 0 {
         // The frozen simulator drops membership lookup errors, unlike live eval.
-        (c.group_ids, c.role_group_ids) = store::resolve_scope(x.worker, c.user_id)
+        (c.group_ids, c.role_group_ids) = store::resolve_scope(pool, c.user_id)
             .await
             .unwrap_or_default();
         let Ok(rows) = x
@@ -956,11 +957,11 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
         }
     }
     c.trust_tier = if b.device_trust.is_empty() {
-        store::resolve_trust(x.worker, &c).await
+        store::resolve_trust(pool, &c).await
     } else {
         b.device_trust
     };
-    let Ok(geo) = store::resolve_geo(x.worker, &c.country).await else {
+    let Ok(geo) = store::resolve_geo(pool, &c.country).await else {
         return x.database();
     };
     c.geo_tier = geo;
@@ -970,7 +971,7 @@ async fn simulate(r: &mut Request<Body>, x: &Ctx<'_>) -> Response<Body> {
         "low"
     }
     .into();
-    let Ok(snapshot) = Snapshot::load(x.worker).await else {
+    let Ok(snapshot) = Snapshot::load(pool).await else {
         return x.database();
     };
     x.json(simulate_json(&snapshot, &c), 200)

@@ -438,9 +438,9 @@ async fn exercise(
         providers.map(|p| p.peer.client.clone()),
     );
     let adapter = Probe {
-        inner: MigrationRoute {
+        inner: { let __tx_worker = worker.clone(); MigrationRoute { tx_factory: crate::common::tx_factory_with(&exec, &__tx_worker),
             exec,
-            worker: worker.clone(),
+            worker: __tx_worker,
             keys: Arc::new(common::recovery_keys()),
             issuer: "mailserver".into(),
             encryption_key: plan::root(),
@@ -449,7 +449,7 @@ async fn exercise(
                 orchestrator,
                 worker,
             }),
-        },
+        } },
         changed_status: mutant,
     };
     let mut inventory: Value = serde_json::from_str(include_str!("../../route-inventory.json"))?;

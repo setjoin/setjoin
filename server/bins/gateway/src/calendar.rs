@@ -35,6 +35,7 @@ pub struct CalendarRoute<K: KeySource + 'static> {
     /// `https://<hostname>`, the base of the verification link.
     pub public_base: String,
     pub kick: Option<Arc<dyn SubscriptionKick>>,
+    pub tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -404,6 +405,7 @@ impl<K: KeySource + 'static> Intercept for CalendarRoute<K> {
             store: self.store.clone(),
             public_base: self.public_base.clone(),
             kick: self.kick.clone(),
+            tx_factory: self.tx_factory.clone(),
         };
         Box::pin(async move {
             let what = action(r.method(), r.uri().path()).expect("matched route");
@@ -443,12 +445,7 @@ impl<K: KeySource + 'static> Intercept for CalendarRoute<K> {
                 path: decode(path.strip_prefix("/api").unwrap_or(&path)),
                 language: crate::chat_channels::problem_language(r.headers()),
             };
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(
-                &this.exec,
-                Some(&this.worker),
-            ) else {
-                return out.bare(500, "database unavailable");
-            };
+            let tx = this.tx_factory.clone();
             let client_ip = c.identity.client_ip.to_string();
             match what {
                 Action::PageList | Action::PagePut | Action::PageDelete => {

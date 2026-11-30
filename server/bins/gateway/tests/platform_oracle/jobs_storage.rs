@@ -814,7 +814,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
         }.map_err(|e| e.to_string())?);
         *runtime_to_stop.lock().unwrap() = storage_runtime.clone();
         let adapter = Probe {
-            inner: PlatformJobsRoute { exec, worker, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
+            inner: PlatformJobsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, storage: storage_runtime, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
             cancel_only: action=="storage-migration-cancel",
         };

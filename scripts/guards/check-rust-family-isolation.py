@@ -30,6 +30,7 @@ WORKER_POOL_FEATURE_ALLOWLIST = {
     "setjoin-auth",
     "setjoind",
     "setjoin-pg",
+    "setjoin-threat",
     "setjoin-workqueue",
     "setjoin-threat",
     "setjoin-backup",

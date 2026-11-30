@@ -928,7 +928,80 @@ pub async fn run_with_options(
     };
 
     let mut gateway_opt = None;
-    let mut chain_ready: Option<(ScopedExecutor, String)> = None;
+    let mut chain_ready: Option<(setjoin_pg::AppPool, String)> = None;
+    let shared_worker_pool = supervisor
+        .as_ref()
+        .map(|sup| sup.ctx().pool.clone())
+        .or_else(|| options.worker_pool.clone())
+        .or_else(|| {
+            if !(subsystems.http || subsystems.protocols) {
+                return None;
+            }
+            let dsn = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty())?;
+            let worker_dsn = std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(dsn);
+            let pool_size = std::env::var("GATEWAY_DB_POOL")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(8)
+                .max(2);
+            let enc = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+            let hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+            setjoin_pg::WorkerPool::from_dsn(&worker_dsn, pool_size)
+                .ok()
+                .map(|p| {
+                    if !enc.is_empty() || !hmac.is_empty() {
+                        p.with_audit_keys(enc, hmac)
+                    } else {
+                        p
+                    }
+                })
+        });
+    let mut group_listener_stop: Option<(
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    )> = None;
+    let shared_tx_factory = match options.tx_factory.clone() {
+        Some(tx) => Some(tx),
+        None if subsystems.http || subsystems.protocols => {
+            if let Some(dsn) = std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()) {
+                let pool_size = std::env::var("GATEWAY_DB_POOL")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(8)
+                    .max(2);
+                let mut app_pool = setjoin_pg::AppPool::from_dsn(&dsn, pool_size)
+                    .map_err(|e| format!("DB_DSN: {e}"))?;
+                let enc = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+                let hmac = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+                if !enc.is_empty() || !hmac.is_empty() {
+                    app_pool = app_pool.with_audit_keys(enc, hmac);
+                }
+                let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                if let Some(hub) = options.listen_hub.as_ref() {
+                    let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+                    if let Ok(handle) = groups.clone().subscribe_listen_hub(hub, watch_rx).await {
+                        group_listener_stop = Some((watch_tx, handle));
+                    }
+                }
+                Some(match shared_worker_pool.as_ref() {
+                    Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                        app_pool,
+                        wp.admin_pool(),
+                        groups,
+                    ),
+                    None => {
+                        setjoin_authz::principals::TxFactory::with_group_resolver(app_pool, groups)
+                    }
+                })
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
     if subsystems.http {
         let http_listen_addr = activated
             .http
@@ -958,20 +1031,20 @@ pub async fn run_with_options(
                 search_facade: search_facade.clone(),
                 search_work_queue,
                 http_listen_addr: Some(http_listen_addr),
-                tx_factory: options.tx_factory.clone(),
-                worker_pool: supervisor
-                    .as_ref()
-                    .map(|sup| sup.ctx().pool.clone())
-                    .or_else(|| options.worker_pool.clone()),
+                tx_factory: shared_tx_factory.clone(),
+                worker_pool: shared_worker_pool.clone(),
             },
         )
         .await?;
 
         if let Some((dsn, direct)) = chain_config {
-            let exec = ScopedExecutor::from_dsn(&dsn, 2).map_err(|e| e.0)?;
-            let registry = exec
-                .read(
-                    "SELECT mode FROM feature_toggle_registry_state WHERE singleton",
+            let app_pool = match shared_tx_factory.as_ref() {
+                Some(tx) => tx.app_pool().clone(),
+                None => setjoin_pg::AppPool::from_dsn(&dsn, 2).map_err(|e| e.to_string())?,
+            };
+            let registry = app_pool
+                .run_public_read_pipelined(
+                    "SELECT mode::text FROM feature_toggle_registry_state WHERE singleton",
                     &[],
                 )
                 .await
@@ -981,8 +1054,8 @@ pub async fn run_with_options(
             }) {
                 return Err("feature registry unavailable at startup".into());
             }
-            chain.reload(&exec).await?;
-            chain_ready = Some((exec, direct));
+            chain.reload(&app_pool).await?;
+            chain_ready = Some((app_pool, direct));
         }
 
         let config = Config {
@@ -1102,7 +1175,7 @@ pub async fn run_with_options(
     };
 
     let imap = if subsystems.protocols {
-        crate::imap_runtime::start(
+        crate::imap_runtime::start_with_tx_factory(
             activated.imap,
             activated.imaps,
             &|name| std::env::var(name).ok(),
@@ -1110,6 +1183,7 @@ pub async fn run_with_options(
                 .clone()
                 .map(|gate| gate as Arc<dyn setjoin_imap::ThreatGate>),
             webhook.clone(),
+            shared_tx_factory.clone(),
         )?
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -1119,7 +1193,7 @@ pub async fn run_with_options(
         None
     };
     let smtp = if subsystems.protocols {
-        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache(
+        crate::smtp_runtime::start_or_log(crate::smtp_runtime::start_with_trust_cache_and_tx(
             activated.smtp,
             activated.smtps,
             activated.submission,
@@ -1127,6 +1201,7 @@ pub async fn run_with_options(
             threat_gate,
             webhook.clone(),
             smime_cache,
+            shared_tx_factory,
         ))
         .map(|rt| match options.listen_hub.clone() {
             Some(hub) => rt.with_listen_hub(hub),
@@ -1166,6 +1241,16 @@ pub async fn run_with_options(
     let mut bg_tasks: JoinSet<(&'static str, Result<(), String>)> = JoinSet::new();
     let (watch_stop_tx, watch_stop_rx) = tokio::sync::watch::channel(false);
     let hub_opt = options.listen_hub.clone();
+
+    if let Some((watch_tx, handle)) = group_listener_stop {
+        let stop = root_stop.clone();
+        bg_tasks.spawn(async move {
+            stop.cancelled().await;
+            let _ = watch_tx.send(true);
+            let _ = handle.await;
+            ("group-resolver", Ok(()))
+        });
+    }
 
     if let Some((exec, direct)) = chain_ready {
         let stop = root_stop.clone();

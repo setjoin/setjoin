@@ -1,5 +1,5 @@
 //! #367: pooled, bounded, fail-closed Gate worker statements.
-use setjoin_pg::{ScopedExecutor, Timeouts};
+use setjoin_pg::{AppPool, Timeouts, WorkerPool};
 use setjoin_threat::{
     bounded_name, refusal_budget, CaptchaStep, Config, ConnectionMeta, Gate, ThreatAction,
     WorkerPools,
@@ -33,8 +33,8 @@ fn tagged(dsn: &str, app: &str) -> String {
     }
 }
 
-fn pool(dsn: &str, size: usize, wait_ms: u64, statement_ms: u64) -> ScopedExecutor {
-    ScopedExecutor::from_dsn_with(
+fn app_pool(dsn: &str, size: usize, wait_ms: u64, statement_ms: u64) -> AppPool {
+    AppPool::from_dsn_with(
         dsn,
         size,
         Timeouts {
@@ -46,8 +46,21 @@ fn pool(dsn: &str, size: usize, wait_ms: u64, statement_ms: u64) -> ScopedExecut
     .unwrap()
 }
 
-fn unreachable() -> ScopedExecutor {
-    pool("host=127.0.0.1 port=1 user=gate dbname=gate", 1, 100, 500)
+fn worker_pool(dsn: &str, size: usize, wait_ms: u64, statement_ms: u64) -> WorkerPool {
+    WorkerPool::from_dsn_with(
+        dsn,
+        size,
+        Timeouts {
+            pool_wait: Duration::from_millis(wait_ms),
+            create: Duration::from_secs(2),
+            statement: Duration::from_millis(statement_ms),
+        },
+    )
+    .unwrap()
+}
+
+fn unreachable() -> WorkerPool {
+    worker_pool("host=127.0.0.1 port=1 user=gate dbname=gate", 1, 100, 500)
 }
 
 fn quiet() -> Config {
@@ -233,8 +246,8 @@ async fn stop_attackers(
     (total, allowed)
 }
 
-async fn load(exec: ScopedExecutor, worker: WorkerPools, config: Config) -> std::sync::Arc<Gate> {
-    Gate::load(exec, worker, config, None).await.unwrap()
+async fn load(pool: AppPool, worker: WorkerPools, config: Config) -> std::sync::Arc<Gate> {
+    Gate::load(pool, worker, config, None).await.unwrap()
 }
 
 #[tokio::test]
@@ -247,10 +260,10 @@ async fn gate_reuses_pooled_worker_connections() {
     let (ip, user) = ("198.18.36.7", "gate367-reuse@example.test");
     forget(&db, ip, user).await;
     let worker = WorkerPools {
-        check: pool(&tagged(&dsn, app), 1, 1000, 2000),
-        record: pool(&tagged(&dsn, app), 1, 1000, 2000),
+        check: worker_pool(&tagged(&dsn, app), 1, 1000, 2000),
+        record: worker_pool(&tagged(&dsn, app), 1, 1000, 2000),
     };
-    let gate = load(ScopedExecutor::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
+    let gate = load(AppPool::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
     let pids = || async {
         db.query(
             "SELECT pid FROM pg_stat_activity WHERE datname=current_database() AND application_name=$1 ORDER BY pid",
@@ -293,10 +306,10 @@ async fn exhausted_check_pool_rejects_lockout_and_recovers() {
     let (ip, user) = ("198.18.36.8", "gate367-exhaust@example.test");
     forget(&db, ip, user).await;
     let worker = WorkerPools {
-        check: pool(&tagged(&dsn, app), 1, 300, 10_000),
-        record: pool(&tagged(&dsn, &format!("{app}-rec")), 1, 300, 500),
+        check: worker_pool(&tagged(&dsn, app), 1, 300, 10_000),
+        record: worker_pool(&tagged(&dsn, &format!("{app}-rec")), 1, 300, 500),
     };
-    let gate = load(ScopedExecutor::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
+    let gate = load(AppPool::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
     assert_eq!(
         gate.decide(&meta(ip, user), true).await.action,
         ThreatAction::Allow
@@ -351,10 +364,10 @@ async fn timed_out_lockout_check_is_cancelled_server_side() {
     let (ip, user) = ("198.18.36.9", "gate367-cancel@example.test");
     forget(&db, ip, user).await;
     let worker = WorkerPools {
-        check: pool(&tagged(&dsn, app), 1, 200, 300),
-        record: pool(&dsn, 1, 200, 300),
+        check: worker_pool(&tagged(&dsn, app), 1, 200, 300),
+        record: worker_pool(&dsn, 1, 200, 300),
     };
-    let gate = load(ScopedExecutor::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
+    let gate = load(AppPool::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
     db.batch_execute("BEGIN; LOCK TABLE auth_lockouts IN ACCESS EXCLUSIVE MODE")
         .await
         .unwrap();
@@ -374,7 +387,7 @@ async fn unreachable_worker_boots_and_fails_closed() {
         record: unreachable(),
     };
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         worker,
         with(quiet(), "spray_detect"),
     )
@@ -398,7 +411,7 @@ async fn boot_probe_refuses_credential_without_lockout_execute() {
     let _s = SERIAL.lock().await;
     let app = std::env::var("DB_APP_DSN").expect("DB_APP_DSN (REQUIRE_DB lane)");
     let refused = Gate::load(
-        ScopedExecutor::from_dsn(&dsn(), 2).unwrap(),
+        AppPool::from_dsn(&dsn(), 2).unwrap(),
         WorkerPools::from_dsn(&app).unwrap(),
         quiet(),
         None,
@@ -412,10 +425,7 @@ async fn boot_probe_refuses_credential_without_lockout_execute() {
 
 fn with_role_dsn(base: &str, role: &str, password: &str) -> String {
     if base.starts_with("postgres://") || base.starts_with("postgresql://") {
-        let rest = base
-            .split_once("://")
-            .map(|(_, r)| r)
-            .unwrap_or(base);
+        let rest = base.split_once("://").map(|(_, r)| r).unwrap_or(base);
         let host_part = rest.split_once('@').map(|(_, h)| h).unwrap_or(rest);
         format!("postgres://{role}:{password}@{host_part}")
     } else {
@@ -456,7 +466,7 @@ async fn boot_probe_refuses_denied_privilege_and_spray_probe() {
         .await
         .unwrap();
         let err = Gate::load(
-            ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+            AppPool::from_dsn(&dsn, 2).unwrap(),
             WorkerPools::from_dsn(&role_dsn).unwrap(),
             quiet(),
             None,
@@ -480,7 +490,7 @@ async fn boot_probe_refuses_denied_privilege_and_spray_probe() {
         // With spray_detect OFF, boot succeeds.
         assert!(
             Gate::load(
-                ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+                AppPool::from_dsn(&dsn, 2).unwrap(),
                 WorkerPools::from_dsn(&role_dsn).unwrap(),
                 quiet(),
                 None,
@@ -491,7 +501,7 @@ async fn boot_probe_refuses_denied_privilege_and_spray_probe() {
         );
         // With spray_detect ON, the detect_spray boot probe must refuse boot.
         let spray_err = Gate::load(
-            ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+            AppPool::from_dsn(&dsn, 2).unwrap(),
             WorkerPools::from_dsn(&role_dsn).unwrap(),
             with(quiet(), "spray_detect"),
             None,
@@ -532,10 +542,10 @@ async fn killed_pooled_backend_recovers() {
     let (ip, user) = ("198.18.36.77", "gate388-kill@example.test");
     forget(&db, ip, user).await;
     let worker = WorkerPools {
-        check: pool(&tagged(&dsn, app), 1, 1000, 2000),
-        record: pool(&tagged(&dsn, &format!("{app}-rec")), 1, 1000, 2000),
+        check: worker_pool(&tagged(&dsn, app), 1, 1000, 2000),
+        record: worker_pool(&tagged(&dsn, &format!("{app}-rec")), 1, 1000, 2000),
     };
-    let gate = load(ScopedExecutor::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
+    let gate = load(AppPool::from_dsn(&dsn, 2).unwrap(), worker, quiet()).await;
     assert_eq!(
         gate.decide(&meta(ip, user), true).await.action,
         ThreatAction::Allow
@@ -606,11 +616,11 @@ async fn reserved_record_pool_escalates_while_check_pool_is_saturated() {
     let (ip, user) = ("198.18.36.11", "gate367-reserve@example.test");
     forget(&db, ip, user).await;
     let worker = WorkerPools {
-        check: pool(&tagged(&dsn, app), 1, 200, 10_000),
-        record: pool(&dsn, 1, 1000, 2000),
+        check: worker_pool(&tagged(&dsn, app), 1, 200, 10_000),
+        record: worker_pool(&dsn, 1, 1000, 2000),
     };
     let gate = load(
-        pool(&dsn, 2, 1000, 300),
+        app_pool(&dsn, 2, 1000, 300),
         worker,
         with(quiet(), "spray_detect"),
     )
@@ -654,7 +664,7 @@ async fn rate_limited_flood_does_not_starve_another_source() {
     let mut config = with(quiet(), "rate_limit");
     config.rate_limit_per_min = 3;
     let gate = load(
-        ScopedExecutor::from_dsn(&tagged(&dsn, app), 8).unwrap(),
+        AppPool::from_dsn(&tagged(&dsn, app), 8).unwrap(),
         WorkerPools::from_dsn(&tagged(&dsn, app)).unwrap(),
         config,
     )
@@ -702,7 +712,7 @@ async fn large_attacker_history_does_not_block_other_sources() {
     let mut config = with(quiet(), "spray_detect");
     config.spray_max_users = 1_000_000;
     let gate = load(
-        ScopedExecutor::from_dsn(&tagged(&dsn, app), 8).unwrap(),
+        AppPool::from_dsn(&tagged(&dsn, app), 8).unwrap(),
         WorkerPools::from_dsn(&tagged(&dsn, app)).unwrap(),
         config,
     )
@@ -739,7 +749,7 @@ async fn oversized_username_still_escalates_ip_key() {
         + "@example.test";
     forget(&db, ip, &user).await;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         quiet(),
     )
@@ -780,7 +790,7 @@ async fn failing_user_key_does_not_roll_back_ip_escalation() {
     .await
     .unwrap();
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         quiet(),
     )
@@ -819,7 +829,7 @@ async fn nul_username_rejects_instead_of_skipping_lockout() {
     let _s = SERIAL.lock().await;
     let dsn = dsn();
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         quiet(),
     )
@@ -836,7 +846,7 @@ async fn unknown_source_ip_is_rejected() {
     let _s = SERIAL.lock().await;
     let dsn = dsn();
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         with(quiet(), "spray_detect"),
     )
@@ -881,7 +891,7 @@ async fn spray_detected_arms_audits_and_notifies() {
     let mut config = with(quiet(), "spray_detect");
     config.spray_max_users = 5;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -913,7 +923,7 @@ async fn unanswered_rate_limit_and_captcha_counts_fail_closed() {
     let (ip, user) = ("198.18.36.60", "gate367-rate@example.test");
     forget(&db, ip, user).await;
     let gate = load(
-        pool(&dsn, 2, 1000, 300),
+        app_pool(&dsn, 2, 1000, 300),
         WorkerPools::from_dsn(&dsn).unwrap(),
         with(with(quiet(), "rate_limit"), "captcha"),
     )
@@ -1004,7 +1014,7 @@ async fn protocol_long_name_failure_writes_a_bounded_row() {
         let bounded = bounded_name(&user).into_owned();
         forget(&db, &ip, &bounded).await;
         let gate = load(
-            ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+            AppPool::from_dsn(&dsn, 2).unwrap(),
             WorkerPools::from_dsn(&dsn).unwrap(),
             quiet(),
         )
@@ -1063,7 +1073,7 @@ async fn protocol_long_names_stay_distinct_for_spray() {
     let mut config = with(quiet(), "spray_detect");
     config.spray_max_users = 3;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1166,7 +1176,7 @@ async fn refusal_rows_are_bounded_per_source_and_window() {
     let mut config = with(quiet(), "tarpit");
     config.tarpit_window_mins = 1440;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1239,7 +1249,7 @@ async fn refusal_budget_holds_the_tarpit_at_a_high_threshold() {
     config.tarpit_threshold = 100;
     config.tarpit_window_mins = 1440;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1272,7 +1282,7 @@ async fn refusal_budget_slides_with_the_window() {
     let mut config = with(quiet(), "tarpit");
     config.tarpit_window_mins = 1;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1326,7 +1336,7 @@ async fn refusal_budget_is_per_source_and_outcome() {
     let mut config = quiet();
     config.tarpit_window_mins = 1440;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1365,7 +1375,7 @@ async fn concurrent_first_refusals_write_at_most_the_pool_size() {
     let ip = "198.18.37.65";
     purge_refusal_sources(&db, &[ip.to_owned()]).await;
     let gate = load(
-        pool(&dsn, 4, 5000, 5000),
+        app_pool(&dsn, 4, 5000, 5000),
         WorkerPools::from_dsn(&dsn).unwrap(),
         quiet(),
     )
@@ -1407,7 +1417,7 @@ async fn captcha_refusals_replenish_when_the_burst_is_at_the_window_edge() {
     let mut config = with(quiet(), "tarpit");
     config.tarpit_window_mins = 60;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
@@ -1450,7 +1460,7 @@ async fn refusal_budget_is_shared_across_routes_of_one_source() {
     let mut config = with(quiet(), "tarpit");
     config.tarpit_window_mins = 1440;
     let gate = load(
-        ScopedExecutor::from_dsn(&dsn, 2).unwrap(),
+        AppPool::from_dsn(&dsn, 2).unwrap(),
         WorkerPools::from_dsn(&dsn).unwrap(),
         config,
     )
