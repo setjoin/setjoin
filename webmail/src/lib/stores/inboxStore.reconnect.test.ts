@@ -1,8 +1,8 @@
 // #222 regression: after the push WebSocket drops and reconnects, the inbox must
 // resync from its last known Email state (Email/changes), not wait for the next
 // push or a manual reload. Exercised end-to-end over the REAL hub
-// ($lib/jmap/websocket) and the REAL PushHandlerStore with a fake WebSocket;
-// only the JMAP client is mocked.
+// ($lib/jmap/websocket), WebmailWakeupTransport, SyncCoordinator, and
+// createInboxSyncAdapter with a fake WebSocket; only the JMAP client is mocked.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Email } from '$lib/types/jmap';
 import { JmapMethodError } from '$lib/jmap/client';
@@ -38,7 +38,8 @@ vi.mock('$lib/jmap/savedsearches', () => ({
 }));
 
 import { InboxStore } from './inboxStore.svelte';
-import { disconnect } from '$lib/jmap/websocket';
+import { createInboxSyncAdapter } from '$lib/sync/webmail/adapters/jmapOnline';
+import { getWebmailSyncCoordinator, resetWebmailSyncRuntimeForTests } from '$lib/sync/webmail/runtime.svelte';
 
 class FakeWebSocket {
 	static readonly OPEN = 1;
@@ -62,6 +63,13 @@ class FakeWebSocket {
 const sock = () => FakeWebSocket.instances[FakeWebSocket.instances.length - 1];
 const push = (typeMap: Record<string, string>) =>
 	sock().onmessage?.({ data: JSON.stringify({ '@type': 'StateChange', changed: { '91001': typeMap } }) });
+const pushScopeRevoked = (scopeId: string) =>
+	sock().onmessage?.({
+		data: JSON.stringify({
+			'@type': 'ScopeRevoked',
+			event: { scopeKind: 'mailbox', scopeId, reason: 'grant_revoked' },
+		}),
+	});
 
 // Server model: one message whose $seen flips while client B is offline.
 let serverState = '5';
@@ -75,10 +83,20 @@ const message = (): Email => ({
 	receivedAt: '2026-10-29T00:00:00Z',
 });
 
-async function connectedStore(): Promise<InboxStore> {
+async function connectedStore(opts: { mailboxScopeId?: string; isSharedMailbox?: boolean } = {}): Promise<InboxStore> {
 	const s = new InboxStore();
 	s.mailboxes = [{ id: 'mb-inbox', name: 'Inbox', role: 'inbox' }];
-	s.subscribeToChanges();
+	if (opts.isSharedMailbox && opts.mailboxScopeId) {
+		s.accountOverride = opts.mailboxScopeId;
+	}
+	const coord = getWebmailSyncCoordinator('member');
+	coord.register(
+		createInboxSyncAdapter({
+			store: s,
+			mailboxScopeId: opts.mailboxScopeId ?? 'primary',
+			isSharedMailbox: opts.isSharedMailbox ?? false,
+		}),
+	);
 	sock().onopen?.();
 	await s.loadEmails();
 	return s;
@@ -93,6 +111,7 @@ async function dropAndReconnect(): Promise<void> {
 const isSeen = (s: InboxStore) => Boolean(s.emails.find((e) => e.id === 'm1')?.keywords?.$seen);
 
 beforeEach(() => {
+	resetWebmailSyncRuntimeForTests();
 	vi.useFakeTimers();
 	FakeWebSocket.instances = [];
 	vi.stubGlobal('WebSocket', FakeWebSocket as unknown as typeof WebSocket);
@@ -112,7 +131,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-	disconnect();
+	resetWebmailSyncRuntimeForTests();
 	vi.useRealTimers();
 	vi.unstubAllGlobals();
 });
@@ -135,9 +154,10 @@ describe('InboxStore — resync after a WebSocket reconnect (#222)', () => {
 		expect(isSeen(s)).toBe(true);
 	});
 
-	it('does not resync on the first connect', async () => {
+	it('opens a single WebSocket subscription and does not resync on the first connect', async () => {
 		await connectedStore();
 		await vi.advanceTimersByTimeAsync(1000);
+		expect(FakeWebSocket.instances).toHaveLength(1);
 		expect(emailChanges).not.toHaveBeenCalled();
 		expect(emailQuery).toHaveBeenCalledOnce(); // only the initial load
 	});
@@ -163,7 +183,7 @@ describe('InboxStore — resync after a WebSocket reconnect (#222)', () => {
 		expect(isSeen(s)).toBe(true);
 	});
 
-	it('loads once when a StateChange arrives right after the reconnect (coalesced)', async () => {
+	it('loads once when a StateChange arrives right after the reconnect (coalesced with reconnect > wakeup precedence)', async () => {
 		const s = await connectedStore();
 		sock().close();
 		seen = true;
@@ -175,6 +195,7 @@ describe('InboxStore — resync after a WebSocket reconnect (#222)', () => {
 		// a late duplicate push for the state the reload already reflects
 		push({ Email: '6', Mailbox: '3' });
 		await vi.advanceTimersByTimeAsync(300);
+		expect(emailChanges).toHaveBeenCalledOnce();
 		expect(emailQuery).toHaveBeenCalledTimes(2); // initial + exactly one resync load
 		expect(isSeen(s)).toBe(true);
 	});
@@ -298,5 +319,24 @@ describe('InboxStore — Email state anchoring across pagination (#225)', () => 
 		await vi.advanceTimersByTimeAsync(300);
 		expect(emailChanges).not.toHaveBeenCalled();
 		expect(emailQuery).toHaveBeenCalledTimes(3);
+	});
+});
+
+describe('InboxStore — shared-mailbox scope_revoked over WebSocket (#673)', () => {
+	it('purges shared-mailbox in-memory state and sets accessRevoked when ScopeRevoked arrives', async () => {
+		const s = await connectedStore({ mailboxScopeId: 'shared-42', isSharedMailbox: true });
+		expect(s.emails).toHaveLength(1);
+		s.selectedEmail = s.emails[0];
+		s.threadEmails = [s.emails[0]];
+
+		pushScopeRevoked('shared-42');
+		await getWebmailSyncCoordinator('member').flush();
+
+		expect(s.accessRevoked).toBe(true);
+		expect(s.emails).toEqual([]);
+		expect(s.threads.size).toBe(0);
+		expect(s.mailboxes).toEqual([]);
+		expect(s.selectedEmail).toBeNull();
+		expect(s.threadEmails).toEqual([]);
 	});
 });
