@@ -1,5 +1,5 @@
 import { renderEmailBodyHTML } from '$lib/sanitize';
-import { escapeHtml, openPrintWindow } from '$lib/util/printWindow';
+import { escapeHtml, openPrintWindow } from '$lib/utils/printWindow';
 import type { Email } from '$lib/types/jmap';
 
 // Header fields + the plain-text body fallback are escaped via escapeHtml. The HTML
@@ -8,7 +8,7 @@ import type { Email } from '$lib/types/jmap';
 // as SECONDARY containment (S20): the print surface renders sanitized attacker
 // HTML in a same-origin window, so even an independent sanitizer/allowlist escape
 // must not gain script execution, remote loads, or framing there. Printing itself
-// is opener-driven (util/printWindow), so the popup needs no script of its own.
+// is opener-driven (utils/printWindow), so the popup needs no script of its own.
 
 /**
  * Open a bare browser window and print a single message. Must be called

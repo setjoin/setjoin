@@ -9,7 +9,7 @@
 // login. getOrCreateDpopKey() (create-or-reuse, used by login) and peekDpopKey()
 // (reuse-only, used by the http client so an anonymous request never triggers
 // key generation) share one cached in-memory promise on top of that store.
-import { bufferToBase64url } from '$lib/util/base64url';
+import { bufferToBase64url } from '$lib/utils/base64url';
 
 export function publicJwkForCnf(jwk: JsonWebKey): JsonWebKey {
 	return { kty: jwk.kty, crv: jwk.crv, x: jwk.x, y: jwk.y };
