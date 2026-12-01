@@ -19,7 +19,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
     I/O or credentials.
   - `crates/db` (`setjoin-db`) — pure transaction-lifecycle model
     (`recover(CommitObservation)`). No database driver is linked here.
-  - `crates/domains/blobs` (`setjoin-blobs`, #265) — F16 qualified adapters and cleanup worker; read [DOX.md](crates/domains/blobs/DOX.md).
+  - `crates/domains/blobs` (`setjoin-blobs`, #265, #683) — F16 HTTP/S3/WORM/GC/recovery domain crate; read [DOX.md](crates/domains/blobs/DOX.md).
   - `crates/domains/jmap` (`setjoin-jmap`, #214/#316) — F18 mail and mailbox methods on `setjoin-pg`; [contract](crates/domains/jmap/DOX.md).
   - `crates/domains/static` (`setjoin-static`, #271) — F20/F22 public surface and Assist; read [DOX.md](crates/domains/static/DOX.md).
   - `crates/domains/recording` (`setjoin-recording`) — recording publication
@@ -91,7 +91,7 @@ F12 user channel scope and HTTP oracle: [Chat contract](crates/domains/chat/DOX.
 - `crates/domains/drive` (`setjoin-drive`, #273) — F14 slices; [contract](crates/domains/drive/DOX.md).
 - `crates/domains/admin-identity` (`setjoin-admin-identity`, #277) — F01 six-slice map, users+roles slices; [contract](crates/domains/admin-identity/DOX.md).
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
-- `crates/domains/meet` (`setjoin-meet`, #285) — F13 slices; [contract](crates/domains/meet/DOX.md).
+- `crates/domains/meet` (`setjoin-meet`, #285, #683) — F13 HTTP, LiveKit/Egress/ASR, `/rtc`, reconcile worker; [contract](crates/domains/meet/DOX.md).
 - `crates/domains/mailboxes` (`setjoin-mailboxes`, #292) — F05 slices (#293 migration); [contract](crates/domains/mailboxes/DOX.md).
 - `crates/domains/devices` (`setjoin-devices`, #310–#312) — F07 MDM/MAM/offline; [contract](crates/domains/devices/DOX.md).
 

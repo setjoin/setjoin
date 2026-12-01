@@ -1,7 +1,12 @@
 //! Blob and recovery-upload family contracts.
 #![forbid(unsafe_code)]
 
+pub mod content;
+pub mod gc;
+pub mod http;
+pub mod retention;
 pub mod sql;
+pub mod store;
 pub use sql::SQL_CONTRACTS;
 
 use setjoin_authz::principals::{TxFactory, UserPrincipal};

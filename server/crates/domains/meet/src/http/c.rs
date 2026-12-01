@@ -2,11 +2,11 @@
 //! stop, register), the two semantic-recording reads and the admin recordings
 //! registry. Frozen Go is the oracle. No peripheral is called: the reducers own
 //! every decision, and a local package is only ever a receipt, never bytes.
-use super::{meet_problem, Authed, Kind};
-use crate::chat::Fields;
-use crate::chat_channels::fold;
-use crate::{Body, Response};
+use super::{
+    fold_upper as fold, meet_problem, random_16, read_body, Authed, Body, Fields, Kind, ReadError,
+};
 use hyper::Request;
+use hyper::Response;
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -185,7 +185,7 @@ fn strings(pairs: &Pairs, name: &str) -> Result<Vec<String>, ()> {
 }
 
 fn go_quote(text: &str) -> String {
-    setjoin_admin_identity::scope_sets::go_quote(text)
+    setjoin_contracts::go_quote::quote(text.as_bytes())
 }
 
 /// `presentation.MediaSegment.Validate` for one sealed segment.
@@ -513,7 +513,7 @@ fn verify_digest(text: &str, claimed: &str) -> Result<(), String> {
 
 impl Authed<'_> {
     fn new_operation(&self) -> Result<[u8; 16], Response<Body>> {
-        crate::jmap::random().ok_or_else(|| self.problem(500, "request failed"))
+        random_16().ok_or_else(|| self.problem(500, "request failed"))
     }
 
     fn numeric(&self, text: &str, what: &str) -> Result<i64, Response<Body>> {
@@ -523,31 +523,21 @@ impl Authed<'_> {
 
     /// Go's `WriteProblem` 413: instance kept, title `http.StatusText(413)`.
     fn too_large(&self) -> Response<Body> {
-        let raw = crate::chat::go_problem_json(
-            "about:blank",
-            "Request Entity Too Large",
+        setjoin_http_wire::instance_problem(
             413,
             "request body exceeds the allowed size",
             self.path,
-            None,
-        );
-        let mut reply = crate::jmap::reply::response(raw, self.c.identity.proto, self.id.clone());
-        *reply.status_mut() = hyper::StatusCode::PAYLOAD_TOO_LARGE;
-        reply.headers_mut().insert(
-            "content-type",
-            hyper::header::HeaderValue::from_static("application/problem+json"),
-        );
-        if let Ok(tag) = self.language.parse() {
-            reply.headers_mut().insert("content-language", tag);
-        }
-        reply
+            Some(self.language),
+            self.scheme,
+            &self.id,
+        )
     }
 
     fn unprocessable(&self, detail: &str) -> Response<Body> {
         self.problem(422, detail)
     }
 
-    pub(super) async fn run_c(
+    pub(crate) async fn run_c(
         &self,
         kind: Kind,
         meeting: &str,
@@ -570,7 +560,7 @@ impl Authed<'_> {
         // Committed-state reads are never flag-gated; every local-capture route is
         // new intent behind feature.meet_local_recording (OFF is a plain 404).
         if !matches!(kind, Kind::SemPackage | Kind::SemReplay) {
-            match setjoin_meet::flag(factory, "feature.meet_local_recording", false).await {
+            match crate::flag(factory, "feature.meet_local_recording", false).await {
                 Ok(true) => {}
                 Ok(false) => return Err(self.plain(404, "not found")),
                 Err(_) => return Err(self.plain(500, "internal error")),
@@ -584,16 +574,16 @@ impl Authed<'_> {
         match kind {
             Kind::SemPackage | Kind::SemReplay => {
                 let out = if kind == Kind::SemPackage {
-                    setjoin_meet::semantic_package(factory, user, id, rid).await
+                    crate::semantic_package(factory, user, id, rid).await
                 } else {
-                    setjoin_meet::semantic_replay(factory, user, id, rid).await
+                    crate::semantic_replay(factory, user, id, rid).await
                 };
                 match out {
                     Ok(raw) => Ok(self.json(200, &raw)),
                     Err(e) => Err(super::failure(
                         &e,
                         self.path,
-                        self.c,
+                        self.scheme,
                         self.id.clone(),
                         self.language,
                     )),
@@ -646,7 +636,7 @@ impl Authed<'_> {
         }
         let surfaces_json = serde_json::to_string(&surfaces).expect("strings");
         // Go marshals a map: keys sorted, HTML characters escaped.
-        let producer_json = setjoin_admin_identity::go_escape(
+        let producer_json = setjoin_http_wire::go_escape(
             &serde_json::json!({
                 "platform": platform,
                 "platformVersion": version,
@@ -655,12 +645,12 @@ impl Authed<'_> {
             .to_string(),
         );
         let raw = self.commit(
-            setjoin_meet::local_lease_acquire(
+            crate::local_lease_acquire(
                 self.factory,
                 self.user,
                 id,
                 &device,
-                &setjoin_admin_identity::go_escape(&surfaces_json),
+                &setjoin_http_wire::go_escape(&surfaces_json),
                 &producer_json,
                 seconds,
                 self.new_operation()?,
@@ -694,7 +684,7 @@ impl Authed<'_> {
             &state
         };
         let raw = self.commit(
-            setjoin_meet::local_lease_heartbeat(
+            crate::local_lease_heartbeat(
                 self.factory,
                 self.user,
                 id,
@@ -729,7 +719,7 @@ impl Authed<'_> {
             return Err(self.unprocessable("a lease stop names user_stop or revoked"));
         }
         let raw = self.commit(
-            setjoin_meet::local_lease_stop(
+            crate::local_lease_stop(
                 self.factory,
                 self.user,
                 id,
@@ -749,15 +739,16 @@ impl Authed<'_> {
         rid: i64,
         r: &mut Request<Body>,
     ) -> Result<Response<Body>, Response<Body>> {
-        use crate::chat_channels::{read_body, ReadError};
         let bytes = match read_body(r).await {
             Ok(bytes) => bytes,
             Err(ReadError::TooLarge) => return Err(self.too_large()),
             Err(ReadError::Transport) => return Err(self.problem(400, "invalid JSON")),
         };
-        let text = crate::chat::go_json_text(&bytes);
+        let text_bytes = setjoin_http_wire::go_json_bytes(&bytes);
+        let text =
+            std::str::from_utf8(&text_bytes).map_err(|_| self.problem(400, "invalid JSON"))?;
         let invalid = || self.problem(400, "invalid JSON");
-        let mut decoder = serde_json::Deserializer::from_str(&text);
+        let mut decoder = serde_json::Deserializer::from_str(text);
         let Fields(pairs) =
             <Fields as serde::Deserialize>::deserialize(&mut decoder).map_err(|_| invalid())?;
         decoder.end().map_err(|_| invalid())?;
@@ -769,14 +760,14 @@ impl Authed<'_> {
                 "local-package-not-admitted",
                 "local-package-not-admitted",
                 self.path,
-                self.c,
+                self.scheme,
                 self.id.clone(),
                 self.language,
             )
         };
         // The slug here is Go's literal `Code`/`Type` pair, not a reducer code.
         validate(&parsed, id, rid).map_err(|e| not_admitted(&e))?;
-        verify_digest(&text, parsed.digest.as_deref().unwrap_or(""))
+        verify_digest(text, parsed.digest.as_deref().unwrap_or(""))
             .map_err(|e| not_admitted(&e))?;
         // The reducer receives the exact received bytes; Postgres refuses invalid
         // UTF-8 there, which Go reports as an unclassified 500.
@@ -784,7 +775,7 @@ impl Authed<'_> {
             return Err(self.problem(500, "request failed"));
         };
         let raw = self.commit(
-            setjoin_meet::local_register(
+            crate::local_register(
                 self.factory,
                 self.user,
                 id,
@@ -802,27 +793,27 @@ impl Authed<'_> {
 /// Shared authorization already passed; this is the permission, the filters and
 /// the RBAC-proved cross-tenant read.
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn registry(
+pub async fn registry(
     factory: &setjoin_authz::principals::TxFactory,
     auth: &setjoin_authz::Authorized,
     client_ip: &str,
     r: &Request<Body>,
-    c: &crate::RequestContext,
+    scheme: &'static str,
     id: String,
     language: &str,
     path: &str,
 ) -> Response<Body> {
-    let Some(operation) = crate::jmap::random() else {
-        return super::plain(503, "service unavailable", c, id);
+    let Some(operation) = random_16() else {
+        return super::plain(503, "service unavailable", scheme, id);
     };
     let Ok(user) = factory.mint_user_from_authorized(auth, client_ip).await else {
-        return super::plain(500, "internal error", c, id);
+        return super::plain(500, "internal error", scheme, id);
     };
     let proof = if auth.context().signed_admin() {
         match factory.mint_admin_from_authorized(auth, client_ip).await {
             Ok(admin) => admin.require_permission("drive.view").ok(),
             Err(setjoin_authz::principals::PrincipalError::Unavailable(_)) => {
-                return super::plain(500, "internal error", c, id);
+                return super::plain(500, "internal error", scheme, id);
             }
             Err(_) => None,
         }
@@ -836,27 +827,27 @@ pub(super) async fn registry(
             "missingPermission": "drive.view"
         })
         .to_string();
-        let _ = setjoin_meet::console_denied(factory, &user, &before, path, operation).await;
-        return super::plain(403, "Forbidden", c, id);
+        let _ = crate::console_denied(factory, &user, &before, path, operation).await;
+        return super::plain(403, "Forbidden", scheme, id);
     };
     let query = r.uri().query().unwrap_or("");
-    let value = |name: &str| query_value(query, name).filter(|v| !v.is_empty());
+    let value =
+        |name: &str| setjoin_http_wire::query_param(Some(query), name).filter(|v| !v.is_empty());
     let state = value("state");
     let meeting = match value("meetingId") {
         None => None,
         Some(text) => match text.parse::<i64>() {
             Ok(v) => Some(v),
-            Err(_) => return super::problem(400, "invalid meetingId", path, c, id, language),
+            Err(_) => return super::problem(400, "invalid meetingId", path, scheme, id, language),
         },
     };
-    let rows = match setjoin_meet::registry_list(factory, &proof, state.as_deref(), meeting).await {
+    let rows = match crate::registry_list(factory, &proof, state.as_deref(), meeting).await {
         Ok(rows) => rows,
-        Err(_) => return super::problem(500, "request failed", path, c, id, language),
+        Err(_) => return super::problem(500, "request failed", path, scheme, id, language),
     };
     // Audited read; a failure only matters to Go's log, never to the caller.
-    let _ = setjoin_meet::registry_audit(factory, &user, client_ip, operation).await;
-    let text =
-        |v: &str| setjoin_admin_identity::go_escape(&serde_json::to_string(v).expect("text"));
+    let _ = crate::registry_audit(factory, &user, client_ip, operation).await;
+    let text = |v: &str| setjoin_http_wire::go_escape(&serde_json::to_string(v).expect("text"));
     let items: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -888,45 +879,44 @@ pub(super) async fn registry(
             out + "}"
         })
         .collect();
-    super::json_reply(200, format!("[{}]\n", items.join(",")), c, id)
+    super::json_reply(200, format!("[{}]\n", items.join(",")), scheme, id)
 }
 
-/// Go's `r.URL.Query().Get`: first match, `;` pairs and bad escapes dropped.
-fn query_value(raw: &str, name: &str) -> Option<String> {
-    fn decode(s: &str) -> Option<String> {
-        let bytes = s.as_bytes();
-        let (mut out, mut i) = (Vec::new(), 0);
-        while i < bytes.len() {
-            match bytes[i] {
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b'%' => {
-                    let a = (*bytes.get(i + 1)? as char).to_digit(16)?;
-                    let b = (*bytes.get(i + 2)? as char).to_digit(16)?;
-                    out.push((a * 16 + b) as u8);
-                    i += 3;
-                }
-                b => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        Some(String::from_utf8_lossy(&out).into_owned())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_seal_and_coverage_verification_reject_drift() {
+        let mut map: BTreeMap<String, Box<RawValue>> = BTreeMap::new();
+        map.insert(
+            "schema".into(),
+            RawValue::from_string("\"sjrec.local.v1\"".into()).unwrap(),
+        );
+        map.insert(
+            "integrityDigest".into(),
+            RawValue::from_string("null".into()).unwrap(),
+        );
+        map.insert(
+            "meetingId".into(),
+            RawValue::from_string("42".into()).unwrap(),
+        );
+        let mut sealed = String::new();
+        canonical_map(&map, &mut sealed).unwrap();
+        assert_eq!(
+            sealed,
+            r#"{"integrityDigest":null,"meetingId":42,"schema":"sjrec.local.v1"}"#
+        );
+        let sum = Sha256::digest(sealed.as_bytes());
+        let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+        let raw =
+            format!(r#"{{"meetingId":42,"schema":"sjrec.local.v1","integrityDigest":"{hex}"}}"#);
+        assert!(verify_digest(&raw, &hex).is_ok());
+        assert!(verify_digest(&raw, "0".repeat(64).as_str()).is_err());
     }
-    for pair in raw.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(k), Some(v)) = (decode(k), decode(v)) else {
-            continue;
-        };
-        if k == name {
-            return Some(v);
-        }
+
+    #[test]
+    fn go_quote_escapes_controls_without_admin_identity() {
+        assert_eq!(go_quote("a\nb\x07"), "\"a\\nb\\a\"");
     }
-    None
 }

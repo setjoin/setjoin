@@ -201,7 +201,7 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
 
 ## Meet leftovers (#410)
 
-- **`/rtc`, `/rtc/`** (plus `/api/rtc`, `/api/rtc/` alias, `src/rtc.rs`, F13, ON): reverse proxy to the
+- **`/rtc`, `/rtc/`** (plus `/api/rtc`, `/api/rtc/` alias, `src/rtc.rs` adapter over `setjoin_meet::rtc`, F13, ON): reverse proxy to the
   LiveKit SFU signal upstream derived from `LIVEKIT_URL` (defaulting to `SFU_SIGNAL` `127.0.0.1:7880`
   when unset or invalid, `#215`), never behind `requireAuth` (LiveKit checks its own
   token). Mirrors prefix strip over the decoded path (re-escaped), `SetXForwarded`, hop-by-hop
@@ -214,7 +214,7 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
   proxy to the SFU for LiveKit token validation). Kill switch: inventory OFF or `GATEWAY_ENABLED=false`. `/meet`, `/meet/` catch-alls stay on Go with the generic
   ones (#416).
-- **`meet-reconcile`** (`src/meet_worker.rs`): `RUST_WORKERS_ON=meet-reconcile` with
+- **`meet-reconcile`** (`src/meet_worker.rs` adapter over `setjoin_meet::worker::MeetReconcileRunner`): `RUST_WORKERS_ON=meet-reconcile` with
   `GO_WORKERS_OFF=meet-reconcile` (startup refuses otherwise); worker credential, 60 s tick.
   Legs and gates are Go's (`mailserver/internal/meet/worker*.go`): unconditional drains
   (recording reconcile, ingest, staging reaper, semantic sweep and exports, Drive-History,
@@ -1183,9 +1183,9 @@ account lockout (`check_account_lockout`), fail-closed guest refusal before `eve
 TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Tests:
 `tests/dav_negotiate_auth.rs`, `tests/delete_gate.rs`.
 
-## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)
+## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs` adapter over `setjoin_blobs::gc`, #550, #683)
 
-`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerDatabase::connect_session()` / `SET LOCAL`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
+`setjoin_blobs::gc` (`BlobGcRunner`, `BlobGcStore`) implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC logic (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), while `src/blob_gc.rs` (`GatewayBlobGcStore`) wires `WorkerPool`, fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerDatabase::connect_session()` / `SET LOCAL`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
 
 ## Scope-keyed `SyncWakeupHub` and live `scope_revoked` detachment (#552)
 
