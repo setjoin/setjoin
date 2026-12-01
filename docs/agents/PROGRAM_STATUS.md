@@ -9,7 +9,7 @@ Active program authority index. Consult the owning plan and the GitHub issue que
   - **Repository layout reorg (`#577`, PRs `#626`–`#628`):** Promoted `server/`, `sql/`, `sql/auth/`, `webmail/`, `deploy/`, `api/` to top level and split `scripts/` into `guards/`, `ci/`, `deploy/`, `dev/`.
   - **Client UI stack Wayfinder (`#616`–`#625`):** Reaffirmed SvelteKit 5 + Electron (`ARCH-013`) and shipped `MessageList.svelte` virtualization (`#625`).
   - **Hardening Waves 1–8 & retro guardrails (PRs `#639`–`#666`):** Closed domain/conformance/security findings, replaced `chrono`/`humantime` with `jiff`, and cleared all 12 known-red guards (`scripts/guards-known-red.txt` empty).
-- **Remaining open queue (GitHub issues):** Exchange-first launch matrix/verification (`#1`–`#20`), Agent access door (`#148`, ADR first), release trust roots (`#300`), and native client repo-split evaluation (`#336`).
+- **Remaining open queue (GitHub issues):** Exchange-first launch matrix/verification (`#1`–`#20`), Agent access door (`#148`, [ARCH-039](../adr/ARCH-039-agent-access-door.md) accepted, implementation pending, default-OFF), release trust roots (`#300`), and native client repo-split evaluation (`#336`).
 
 ## Active / held programs
 
