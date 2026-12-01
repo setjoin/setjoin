@@ -244,7 +244,7 @@ impl Inventory {
         self.0
             .iter()
             .filter_map(|route| {
-                if crate::unmatched::is_auth_path(path) && route.family != 21 {
+                if setjoin_edge_contract::routes::is_auth_path(path) && route.family != 21 {
                     return None;
                 }
                 if route.listener != "gateway" && route.listener != "auth" {
@@ -358,7 +358,7 @@ impl Inventory {
                 // Auth's real /auth route wins over a proxy stub. On shared
                 // paths (health, discovery, admin reload), preserve gateway
                 // ownership; exclusive auth paths still beat its SPA subtree.
-                let preferred = if crate::unmatched::is_auth_path(path) {
+                let preferred = if setjoin_edge_contract::routes::is_auth_path(path) {
                     "auth"
                 } else {
                     "gateway"

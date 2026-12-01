@@ -188,7 +188,7 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
                 Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
                     setjoin_gateway::jmap::limit::Limiter::new(600, 60)))
             } else { None },
-        }, routes)?.with_inventory(&inventory.to_string())?;
+        }, routes)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

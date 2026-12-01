@@ -132,7 +132,7 @@ pub(crate) fn protected(r: &Request<Body>) -> bool {
             (method == "*"
                 || method == r.method().as_str()
                 || (method == "GET" && r.method() == Method::HEAD))
-                && crate::inventory::path_score(pattern, &path).is_some()
+                && crate::routes::path_score(pattern, &path).is_some()
         })
 }
 

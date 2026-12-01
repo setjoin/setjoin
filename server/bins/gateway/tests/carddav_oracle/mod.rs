@@ -187,7 +187,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let table=if recording {RouteTable::proxy_all()}else{table};
         let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for row in inventory["routes"].as_array_mut().ok_or("routes")? {if row["path"]=="/carddav/" {row["state"]=json!(if recording {"OFF"}else{"ON"});row["upstream"]=json!(if recording {"go-mail"}else{"local-rust"});}}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
         let listener = setjoin_conformance::ports::listener().await;let address=listener.local_addr()?;
         drop(listener);
         let executable=if !recording && (route=="client-executable" || label=="bridge-disabled") {Some(session::executable(address,app).await?)}else{None};

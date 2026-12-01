@@ -67,17 +67,6 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == "/auth/webauthn/");
-    if record.is_some() {
-        for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
@@ -89,8 +78,6 @@ async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
         },
         RouteTable::proxy_all(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()

@@ -30,7 +30,10 @@ impl<K: KeySource + 'static> Intercept for Probe<K> {
                 )
                 .await
                 else {
-                    return c.upstream.forward(r, &c.identity).await;
+                    return hyper::Response::builder()
+                        .status(502)
+                        .body(crate::common::full("bad gateway\n"))
+                        .unwrap();
                 };
                 let user = auth.context().user_id();
                 let source = setjoin_guests::sql::GUEST_LIST.sql;

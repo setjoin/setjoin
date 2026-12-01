@@ -155,7 +155,7 @@ impl<K: KeySource + 'static> Intercept for FinalizeRoute<K> {
             let Some(raw_session) = target(r.uri().path()) else {
                 return problem(404, "not found", c.identity.proto, id);
             };
-            let session = String::from_utf8(crate::inventory::unescape(raw_session))
+            let session = String::from_utf8(crate::routes::unescape(raw_session))
                 .ok()
                 .and_then(|v| setjoin_blobs::recovery_uuid(&v));
             let Some(session) = session else {

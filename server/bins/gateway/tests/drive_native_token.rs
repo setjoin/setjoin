@@ -82,17 +82,6 @@ async fn native_routes(
     })
 }
 async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Server {
-    let mut inv: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    for r in inv["routes"].as_array_mut().unwrap() {
-        if r["path"] == "/drive/native-token" || (upstream.is_some() && r["family"] == "F14") {
-            r["state"] = json!(if upstream.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if upstream.is_some() {
-                "go-mail"
-            } else {
-                "local-rust"
-            });
-        }
-    }
     let gateway = Gateway::new(
         setjoin_gateway::Config {
             upstream: upstream.map(|a| format!("http://{a}").parse().unwrap()),
@@ -104,8 +93,6 @@ async fn start(upstream: Option<std::net::SocketAddr>, routes: RouteTable) -> Se
         },
         routes,
     )
-    .unwrap()
-    .with_inventory(&inv.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -637,8 +624,6 @@ mod basic_tests {
             },
             routes,
         )
-        .unwrap()
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)
         .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

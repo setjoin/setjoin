@@ -36,10 +36,10 @@ const HOP_BY_HOP: [&str; 8] = [
 /// take longer to start, so waiting past it only holds the client.
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Handle to the Go upstream; cheap to clone.
+/// Handle to an internal HTTP upstream (`setjoin-auth` or test peer); cheap to clone.
 #[derive(Clone)]
 pub struct Upstream {
-    base: Option<Uri>,
+    base: Uri,
     client: Client<HttpConnector, Body>,
     header_timeout: Duration,
 }
@@ -55,15 +55,10 @@ impl Upstream {
                 "upstream must not carry a path or query, got {base}"
             ));
         }
-        Ok(Self::with_base(Some(base)))
+        Ok(Self::with_base(base))
     }
 
-    /// Disable proxying: a declined or unclaimed request gets a 502.
-    pub fn disabled() -> Self {
-        Self::with_base(None)
-    }
-
-    fn with_base(base: Option<Uri>) -> Self {
+    fn with_base(base: Uri) -> Self {
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(10)));
         connector.set_nodelay(true);
@@ -87,9 +82,7 @@ impl Upstream {
     /// Forwards `req` to the configured upstream and returns its response (502 if
     /// unreachable). Never partially answers a request itself.
     pub async fn forward(&self, mut req: Request<Body>, id: &ClientIdentity) -> Response<Body> {
-        let Some(base) = &self.base else {
-            return status(StatusCode::BAD_GATEWAY, "bad gateway\n");
-        };
+        let base = &self.base;
         let upgrade = upgrade_protocol(req.headers());
         let client_upgrade = upgrade.as_ref().map(|_| hyper::upgrade::on(&mut req));
 

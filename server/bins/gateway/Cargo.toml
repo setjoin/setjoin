@@ -78,6 +78,7 @@ setjoin-blobs = { path = "../../crates/domains/blobs" }
 # Mark-read route (#215): the Rust command and its scoped executor. The driver
 # is reached only through setjoin-pg; the gateway links none directly.
 setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-edge-contract = { path = "../../crates/edge-contract" }
 setjoin-http-wire = { path = "../../crates/http-wire" }
 setjoin-db = { path = "../../crates/db" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }

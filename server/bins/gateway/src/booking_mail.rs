@@ -536,7 +536,7 @@ pub fn invite(payload: &str) -> Result<Option<Invite>, String> {
     }
     let parse =
         |value: &Option<String>| -> Result<(jiff::civil::DateTime, jiff::Timestamp), String> {
-            let (dt, _, ts) = crate::go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
+            let (dt, _, ts) = setjoin_contracts::go_time::parse_rfc3339_jiff(value.as_deref().unwrap_or(""))
                 .ok_or_else(|| "parse time: invalid RFC 3339".to_owned())?;
             Ok((dt, ts))
         };

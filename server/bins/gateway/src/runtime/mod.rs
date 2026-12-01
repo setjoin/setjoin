@@ -266,14 +266,12 @@ pub async fn run_with_options(
     if let Some(err) = crate::acme::retirement_error_from_env() {
         return Err(err);
     }
-    if !options.allow_route_inventory_env
-        && std::env::var("GATEWAY_ROUTE_INVENTORY")
-            .ok()
-            .is_some_and(|v| !v.is_empty())
+    if std::env::var("GATEWAY_ROUTE_INVENTORY")
+        .ok()
+        .is_some_and(|v| !v.is_empty())
     {
         return Err(
-            "GATEWAY_ROUTE_INVENTORY is retired in setjoind; unified routing is always active"
-                .into(),
+            "GATEWAY_ROUTE_INVENTORY is retired; unified routing is always active".into(),
         );
     }
 
@@ -1057,14 +1055,16 @@ pub async fn run_with_options(
                 .parse()
                 .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?;
         }
-        let mut gateway = Gateway::new(config, route_table)?
+        let gateway = Gateway::new(config, route_table)?
             .with_http_limits(http_limits)
             .map_err(|e| format!("GATEWAY_MAX_CONNECTIONS: {e}"))?
             .with_configuration(&configuration)
             .with_search_runtime(search_runtime.clone());
-        if let Some(facade) = search_facade {
-            gateway = gateway.with_search_facade(facade);
-        }
+        let mut gateway = if let Some(facade) = search_facade {
+            gateway.with_search_facade(facade)
+        } else {
+            gateway
+        };
         if let Some(authority) = options.auth_authority.clone() {
             gateway = gateway.with_auth_authority(authority);
         } else {
@@ -1086,16 +1086,6 @@ pub async fn run_with_options(
             if let Some((var, auth)) = rust_auth {
                 gateway = gateway
                     .with_rust_auth_upstream(auth.parse().map_err(|e| format!("{var}: {e}"))?)?;
-            }
-        }
-        if options.allow_route_inventory_env {
-            if let Ok(path) = std::env::var("GATEWAY_ROUTE_INVENTORY") {
-                let json = std::fs::read_to_string(path)
-                    .map_err(|e| format!("GATEWAY_ROUTE_INVENTORY: {e}"))?;
-                let candidate = crate::inventory::Inventory::parse(&json)?;
-                let qualified = crate::inventory::Inventory::parse(crate::inventory::BUNDLED)?;
-                candidate.require_qualified(&qualified)?;
-                gateway = gateway.with_inventory(&json)?;
             }
         }
         gateway_opt = Some(gateway);

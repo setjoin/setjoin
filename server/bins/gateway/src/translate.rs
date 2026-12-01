@@ -27,7 +27,7 @@ pub(crate) async fn serve(
         .path()
         .split('/')
         .nth(4)
-        .and_then(|s| String::from_utf8(crate::inventory::unescape(s)).ok())
+        .and_then(|s| String::from_utf8(crate::routes::unescape(s)).ok())
         .and_then(|s| s.parse::<i64>().ok());
     let Some(message) = message else {
         return crate::chat::problem(400, "invalid id", path, c, id);

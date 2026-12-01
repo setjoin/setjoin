@@ -111,7 +111,7 @@ pub async fn switches() -> Result<(), BoxError> {
                 RouteTable::proxy_all().with(adapter(&db)?),
             )?;
             if !global {
-                if gateway.with_inventory(&inventory.to_string()).is_ok() {
+                if crate::common::inventory::Inventory::parse(&inventory.to_string()).is_ok() {
                     return Err(
                         "OFF/go-mail F04 retention-audit inventory should have been rejected"
                             .into(),
@@ -120,9 +120,7 @@ pub async fn switches() -> Result<(), BoxError> {
                 golden::compare(&json!([]), &json!(*calls.lock().unwrap()))?;
                 continue;
             }
-            let gateway = gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(false);
+            let gateway = gateway.with_enabled(false);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
             let server = tokio::spawn(gateway.serve(listener));
@@ -227,8 +225,7 @@ pub async fn forwarding() -> Result<(), BoxError> {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(adapter(&db)?),
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

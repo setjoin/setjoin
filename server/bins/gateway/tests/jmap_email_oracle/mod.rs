@@ -1095,7 +1095,7 @@ async fn execute(
         routes,
     )?;
     let gateway = if spec.http.is_some() && recording.is_some() {
-        let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+        let mut inventory: Value = serde_json::from_str(crate::common::inventory::BUNDLED)?;
         for route in inventory["routes"].as_array_mut().ok_or("route table")? {
             if format!(
                 "{} {}",
@@ -1111,7 +1111,7 @@ async fn execute(
                 });
             }
         }
-        gateway.with_inventory(&inventory.to_string())?
+        gateway
     } else {
         gateway
     };

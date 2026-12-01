@@ -40,7 +40,7 @@ impl Intercept for OfficeRoute {
                 "/api/office/wopi/files/{id}/contents",
             ]
             .iter()
-            .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some())
+            .any(|p| crate::routes::path_score(p, r.uri().path()).is_some())
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let _ = &self.exec;
@@ -665,7 +665,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
     }
     fn matches(&self, r: &Request<Body>) -> bool {
         (matches!(*r.method(), Method::GET | Method::HEAD)
-            && crate::inventory::path_score("/api/admin/office", r.uri().path()).is_some())
+            && crate::routes::path_score("/api/admin/office", r.uri().path()).is_some())
             || (matches!(*r.method(), Method::PUT | Method::POST | Method::DELETE)
                 && [
                     "/api/admin/office/providers/{providerId}",
@@ -673,7 +673,7 @@ impl<K: setjoin_authz::token::KeySource + 'static> Intercept for OfficeAdminRout
                     "/api/admin/office/providers/{providerId}/activate",
                 ]
                 .iter()
-                .any(|p| crate::inventory::path_score(p, r.uri().path()).is_some()))
+                .any(|p| crate::routes::path_score(p, r.uri().path()).is_some()))
     }
     fn admits_member(&self, h: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
         let exec = self.exec.clone();
@@ -1195,7 +1195,7 @@ fn request_id(r: &Request<Body>) -> String {
 }
 
 fn decoded_path(raw: &str) -> String {
-    String::from_utf8_lossy(&crate::inventory::unescape(raw)).into_owned()
+    String::from_utf8_lossy(&crate::routes::unescape(raw)).into_owned()
 }
 fn provider_id(raw: &str) -> String {
     raw.split('/').nth(5).map(decoded_path).unwrap_or_default()

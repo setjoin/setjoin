@@ -3,7 +3,6 @@ use crate::common;
 use common::BoxError;
 use hyper::{Request, Response};
 use serde_json::{json, Value};
-use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
 use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -175,15 +174,8 @@ async fn executable_answers_all_six_catchalls_without_go_and_global_rollback_pre
 }
 #[tokio::test]
 async fn inventory_rollback_to_go_is_rejected_for_every_fallback() -> Result<(), BoxError> {
-    let go = common::fake_upstream(|r| async move {
-        Response::builder()
-            .status(207)
-            .body(common::full(format!("{} {}", r.method(), r.uri())))
-            .unwrap()
-    })
-    .await;
     for logical in ["/", "/api/", "/chat/", "/drive/", "/meet/", "/meet"] {
-        let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+        let mut inventory: Value = serde_json::from_str(common::inventory::BUNDLED)?;
         let row = inventory["routes"]
             .as_array_mut()
             .unwrap()
@@ -192,22 +184,13 @@ async fn inventory_rollback_to_go_is_rejected_for_every_fallback() -> Result<(),
             .unwrap();
         row["state"] = json!("OFF");
         row["upstream"] = json!("go-mail");
-        let err = Gateway::new(
-            Config {
-                upstream: Some(format!("http://{go}").parse()?),
-                upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
-                trusted_proxies: TrustedProxies::parse("")?,
-                edge_limit: None,
-            },
-            RouteTable::proxy_all().with_catchall(setjoin_gateway::catchall::CatchallRoute::new()),
-        )?
-        .with_inventory(&inventory.to_string())
-        .err()
-        .expect("OFF/go-mail fallback row must be rejected");
+        let err = common::inventory::Inventory::parse(&inventory.to_string())
+            .err()
+            .expect("OFF/go-mail fallback row must be rejected");
         assert!(
-            err.to_string().contains("invalid inventory upstream/state")
-                || err.to_string().contains("go-mail")
-                || err.to_string().contains("OFF"),
+            err.contains("invalid inventory upstream/state")
+                || err.contains("go-mail")
+                || err.contains("OFF"),
             "{logical}: unexpected error: {err}"
         );
     }

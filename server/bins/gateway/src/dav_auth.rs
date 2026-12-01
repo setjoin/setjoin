@@ -500,7 +500,7 @@ async fn map_dav_denial(
                 crate::jmap::random().unwrap_or([0; 16]),
             );
             let instance =
-                crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+                crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
             let body = crate::problem::Problem::new(
                 403,
                 "Access to this application is not permitted for your account.",

@@ -181,7 +181,7 @@ const GET_ROUTES: [(&str, Kind); 22] = [
 
 fn classify(method: &Method, path: &str) -> Option<Kind> {
     if *method == Method::POST {
-        return crate::inventory::path_score("/api/telemetry", path).map(|_| Kind::Telemetry);
+        return crate::routes::path_score("/api/telemetry", path).map(|_| Kind::Telemetry);
     }
     if !matches!(*method, Method::GET | Method::HEAD) {
         return None;
@@ -194,7 +194,7 @@ fn classify(method: &Method, path: &str) -> Option<Kind> {
     }
     GET_ROUTES
         .iter()
-        .find(|(pattern, _)| crate::inventory::path_score(pattern, path).is_some())
+        .find(|(pattern, _)| crate::routes::path_score(pattern, path).is_some())
         .map(|(_, kind)| *kind)
 }
 
@@ -386,10 +386,10 @@ impl<K: KeySource + 'static> SurfaceRoute<K> {
         c: &RequestContext,
     ) -> Result<Reply<'static>, ReplyRejection> {
         let path = r.uri().path();
-        let decoded = || String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned();
+        let decoded = || String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned();
         let segment = |index: usize| -> Option<String> {
             let raw = path.split('/').nth(index)?;
-            Some(String::from_utf8_lossy(&crate::inventory::unescape(raw)).into_owned())
+            Some(String::from_utf8_lossy(&crate::routes::unescape(raw)).into_owned())
         };
         let cfg = &self.config;
         let get = *r.method() == Method::GET;

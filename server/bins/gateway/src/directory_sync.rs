@@ -114,8 +114,8 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     // Go's mux prefers the literal resolve-all over the {id} wildcard.
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
@@ -186,7 +186,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                 None
             };
             let deny_console = || async {
-                let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(
+                let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(
                     r.uri()
                         .path()
                         .strip_prefix("/api")
@@ -322,7 +322,7 @@ impl<K: KeySource + 'static> Intercept for DirectorySyncRoute<K> {
                     let target = if what == Action::Resolve {
                         let segment = r.uri().path().split('/').nth(5).unwrap_or("");
                         let decoded =
-                            crate::guests_input::go_utf8(&crate::inventory::unescape(segment));
+                            crate::guests_input::go_utf8(&crate::routes::unescape(segment));
                         match decoded.parse::<i64>() {
                             Ok(n) if n > 0 => Some(n),
                             _ => return fail(400, "invalid conflict id", &c, &id),

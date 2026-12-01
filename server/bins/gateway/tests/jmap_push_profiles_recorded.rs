@@ -311,8 +311,7 @@ async fn serve(upstream: Option<SocketAddr>, routes: RouteTable) -> Result<Serve
             edge_limit: None,
         },
         routes,
-    )?
-    .with_inventory(include_str!("../route-inventory.json"))?;
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));

@@ -196,7 +196,7 @@ pub(crate) async fn handle(
             let since_text = get("since");
             let mut since = None;
             if !since_text.is_empty() {
-                let Ok(parsed) = crate::go_time::parse_rfc3339(&since_text) else {
+                let Ok(parsed) = setjoin_contracts::go_time::parse_rfc3339(&since_text) else {
                     return reply(
                         setjoin_mail_security::done(
                             "{\"error\":\"invalid since format, use RFC 3339\"}".into(),

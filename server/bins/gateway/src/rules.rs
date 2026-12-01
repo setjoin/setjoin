@@ -47,7 +47,7 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
             ("GET", "/api/settings/rule-templates"),
         ]
         .iter()
-        .any(|(m, p)| method == *m && crate::inventory::path_score(p, r.uri().path()).is_some())
+        .any(|(m, p)| method == *m && crate::routes::path_score(p, r.uri().path()).is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
         let (e, k, i) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
@@ -187,7 +187,7 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
                         _ => crate::mailboxes::bare(404, "template not found", &c, &id),
                     };
                 }
-                if crate::inventory::path_score("/api/admin/rule-templates/{id}", r.uri().path())
+                if crate::routes::path_score("/api/admin/rule-templates/{id}", r.uri().path())
                     .is_some()
                 {
                     let Some(target) = numeric_target(&r) else {
@@ -644,7 +644,7 @@ impl<K: KeySource + 'static> Intercept for RulesRoute<K> {
 }
 
 fn decoded(path: &str) -> String {
-    String::from_utf8_lossy(&crate::inventory::unescape(path)).into_owned()
+    String::from_utf8_lossy(&crate::routes::unescape(path)).into_owned()
 }
 fn segment(r: &Request<Body>, index: usize) -> String {
     decoded(r.uri().path().split('/').nth(index).unwrap_or_default())

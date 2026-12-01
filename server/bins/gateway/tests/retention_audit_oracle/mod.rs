@@ -184,7 +184,7 @@ pub async fn run(action: &str, label: &str, mutant: &str) -> Result<(), BoxError
          if recording{r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}
          else if r["state"]!="ON"||r["upstream"]!="local-rust"||r["oracle_commands"]!=json!([""]){return Err(format!("bundled route is not qualified ON: {} {}",r["method"],r["path"]).into());}
         }}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
         let(method,path)=route(action);let mut external=path.replace("{id}",if label=="invalid"{"bad"}else{"960002"});if label=="bad-query"||(label=="invalid"&&matches!(action,"log_get"|"log_prune")){external+="?limit=-1&offset=wat";}let mut body=if action=="search"{r#"{"keywords":"oracle"}"#}else if action=="audit_set"{r#"{"level":"full","reasonRequiredAreas":["roles","audit"],"reason":"Policy <change>","updatedBy":-42}"#}else if action=="log_set"{r#"{"messageTraceDays":7,"mailboxAuditLogDays":null,"authEventDays":-4,"webhookDeliveryDays":30}"#}else if action=="update"{r#"{"name":"Renamed <policy>","description":"","retainDays":60,"action":"archive","isDefault":true}"#}else if action=="create"{r#"{"name":"New <policy>","description":"Evidence","retainDays":14,"createdBy":-42}"#}else{""}.to_owned();
         if action=="audit_list"{external+=match label{"invalid"=>"?user_id=wat","invalid-utf8"=>"?q=%ff","all"=>"","filter"=>"?target_type=message&q=formula","empty"=>"?action=missing","pagination"=>"?limit=1&offset=1",_=>"?action=compl2.seed"};}
@@ -700,8 +700,7 @@ pub async fn retention_policy_create_archive() -> Result<(), BoxError> {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(include_str!("../../route-inventory.json"))?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

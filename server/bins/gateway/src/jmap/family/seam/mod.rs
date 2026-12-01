@@ -26,12 +26,12 @@ use super::Method;
 pub(super) fn parse_rfc3339_jiff(
     raw: &str,
 ) -> Option<(jiff::civil::DateTime, jiff::tz::Offset, jiff::Timestamp)> {
-    crate::go_time::parse_rfc3339_jiff(raw)
+    setjoin_contracts::go_time::parse_rfc3339_jiff(raw)
 }
 
 /// Validate and normalize an RFC 3339 timestamp while preserving its numeric offset.
 pub(super) fn parse_rfc3339(raw: &str) -> Option<String> {
-    let (dt, offset, _) = crate::go_time::parse_rfc3339_jiff(raw)?;
+    let (dt, offset, _) = setjoin_contracts::go_time::parse_rfc3339_jiff(raw)?;
     let secs = offset.seconds();
     let sign = if secs < 0 { '-' } else { '+' };
     let abs = secs.abs();

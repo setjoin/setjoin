@@ -573,7 +573,7 @@ impl<K: KeySource> JmapCommands<K> {
         }
         let parts = req.uri().path()[19..]
             .split('/')
-            .map(|s| String::from_utf8_lossy(&crate::inventory::unescape(s)).into_owned())
+            .map(|s| String::from_utf8_lossy(&crate::routes::unescape(s)).into_owned())
             .collect::<Vec<_>>();
         let account = parts[0].parse::<i64>().ok().filter(|n| *n > 0);
         let message = parts[1].parse::<i64>().ok().filter(|n| *n > 0);

@@ -6,19 +6,7 @@ Parent: [server/AGENTS.md](../../AGENTS.md). Canonical Rust server binary `setjo
 
 Historical front-door and per-family qualification details below document how each surface transferred into `bins/gateway/`:
 
-Rust front door (#255). Dispatches by `bins/gateway/route-inventory.json`
-to local Rust, `setjoin-auth`, Go mailserver or Go authserver. OFF entries
-select Go; ON entries select their Rust adapter. The inventory includes
-family F01–F22, slice, method/path, listener, upstream, state and Go source
-provenance; auxiliary listeners are listed but never publicly mounted.
-Reverse-proxies unported requests unchanged
-(streamed bodies, WebSocket tunnel, unbuffered SSE); strips client
-`Forwarded`/`X-Forwarded-*`/`X-Real-IP` and sets its own by the
-`shared/clientip` rules (library default none; the executable starts with Go's
-loopback defaults and refreshes `system_config`, as described below). No
-business logic: `src/routes.rs` installs local adapters only after parity;
-a route that cannot handle a whole request forwards it to Go. Env:
-`src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
+Rust front door (#255, updated #682). Runtime HTTP dispatch uses `RouteTable` and compile-time `setjoin_edge_contract::routes` metadata (`EDGE_ROUTES`) to route to local Rust handlers or `setjoin-auth` (`bins/gateway/src/inventory.rs` and `route-inventory.json` are test/CI conformance-ratchet artifacts only, and `GATEWAY_ROUTE_INVENTORY` is retired fail-closed on both `setjoin-server` and `setjoind`). Handles HTTP identity forwarding (`Forwarded`/`X-Forwarded-*`/`X-Real-IP` stripping and `shared/clientip` normalization; library default none, executable defaults to loopback and refreshes `system_config`). Business logic lives in reducers; `src/routes.rs` binds concrete local adapters and `Upstream` forwarding is reserved for `setjoin-auth` (`RequestContext::upstream` and `Upstream::disabled()` deleted in `#682`). Env: `src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
 See [route budgets](../../DOX.md#rate-limits-and-threat).
 `src/workers.rs` provides the cron scheduler: families explicitly register
 their own task callbacks by frozen Go task name, schedule and timeout; no
@@ -57,19 +45,16 @@ assert native refresh/version dispatch and no Go-counter contribution;
 unported SAML (#341) preserves the separate Go-auth transport check. Native RP
 login/callback/link and its mixed namespace are ON (#340); the gateway GET-link
 alias retains the auth server's POST-only405. Gateway `GET /terms/pending` and
-`POST /terms/accept` are ON -> `rust-auth` (#363); `inventory.rs` `PINNED_AND_MOUNTED`
+`POST /terms/accept` are ON -> `rust-auth` (#363); `setjoin_edge_contract::routes::MountMode::PinnedAndMounted`
 mounts `/setup/status`, `/terms/pending`, `/terms/accept`, `/auth/admin/`, and
 `/auth/admin/users/{id}/impersonate` on both root and `/api/...` (stripping `/api` on
-`Target::RustAuth` forward), so `POST /api/auth/admin/users/{id}/impersonate` outscores
+`RouteTarget::RustAuth` forward), so `POST /api/auth/admin/users/{id}/impersonate` outscores
 the wildcard subtree. `src/auth_admin.rs` (#365) owns `gateway * /auth/admin/`
 (`local-rust` ON, zero `.forward(` calls): bare `/auth/admin` and `/api/auth/admin` redirect
 `307` -> `/auth/admin/` before auth; subtree requests authenticate as `Scope::Member` via
 `deny::admit` + `deny::native_or_unauthorized`, require live `IDENTITY_WRITE` via
 `setjoin_platform::authority` (writing durable `console.denied` on 403), and return
-Go's bare `404 page not found\n` when authorized. Optional
-`GATEWAY_ROUTE_INVENTORY` loads reviewed JSON instead of the bundled file;
-the executable rejects ON entries absent or OFF in the bundled inventory,
-but accepts turning a bundled ON entry OFF for rollback.
+Go's bare `404 page not found\n` when authorized. `GATEWAY_ROUTE_INVENTORY` is retired fail-closed (`#682`); direct auth-listener mode is configured via `Gateway::with_auth_listener(bool)`.
 `GET /_gateway/metrics` exports Prometheus
 `setjoin_gateway_proxied_to_go_total` and
 `setjoin_gateway_proxied_to_go_by_family_total{family="F01"…"F22"}`
@@ -958,11 +943,10 @@ snapshot; `smtp.env` carries the allow-listed settings (`SMTP_INBOUND_MAX_CONNS`
 `SMTP_SUBMISSION_MAX_CONNS`, `SMTP_PER_USER_MAX_CONNS`, `SMTP_INBOUND_TLS_ENFORCE`,
 `SMTP_TLS_CERT_FILE`/`SMTP_TLS_KEY_FILE` or TLS_CERT/TLS_KEY, and the derived link-protect keys; no master secret, so HS256 auth/device/attachment secrets stay unset and the /link-protect click route and forward un-rewrite use the derived keys). Submission revocation reuses `SessionDenylist::attach_protocol`.
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
-OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
-`Inventory::find` maps `POST /auth/oidc/op/complete` onto the census's single
-`GET /auth/oidc/op/complete` registration, so the CSRF-protected bind is served by
-the same owner (rust-auth). The inventory/census is unchanged: frozen Go never
-registered a POST, and the route-inventory guard forbids an extra entry.
+OIDC OP completion POST (#523, updated #682):
+`POST /auth/oidc/op/complete` is explicitly registered in `setjoin_edge_contract::routes::EDGE_ROUTES`
+(beside `GET /auth/oidc/op/complete`) so the CSRF-protected bind routes directly to `rust-auth`
+without a runtime `Inventory` alias. `route-inventory.json` keeps only frozen Go's single GET census row.
 
 ## Message REST routes (#469, JMAP1B)
 
@@ -1069,10 +1053,8 @@ private IMAP server migrates them through the admin API).
 ## Subtree rows and Go-proxy attribution (#472)
 
 The wildcard-method rows `/`, `/api/` (F22), `/chat/` (F12), `/drive/` (F14), `/meet` and `/meet/` (F13) are
-served by the catch-all alone (`Inventory::is_subtree_row`): a request only they claim never reaches a
-concrete adapter that merely matches it. A rolled-back F15/F16 request arrives under `/api` and is claimed
-only by the F22 `/api/` row; `Inventory::proxy_family` counts its Go forward under the owning family
-(F15/F16), not F22. Tests: `tests/subtree_dispatch.rs`.
+served by the catch-all alone (`EdgeRoute::is_subtree` in `setjoin-edge-contract`): a request only they claim never reaches a
+concrete adapter that merely matches it. Tests: `tests/subtree_dispatch.rs`.
 
 ## JMAP families (#369-#377)
 
@@ -1219,3 +1201,9 @@ TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Test
 - **Shared `PolicyRuntime` + `http_gate::PolicyGateHttpAdapter` (`src/http_gate.rs`):** `runtime/routes.rs` builds a single `setjoin_authz::policy_runtime::PolicyRuntime` (via `build_with_pools` sharing `ListenHub` and `AdminWorkerPool`) and installs `PolicyGateHttpAdapter` on `RouteTable::with_policy_gate`. `Gateway::serve_connections` runs `PolicyGate::check_optional_guest_belt` at Step 5 and `PolicyGate::admit` (via `admit_http`) at Step 6/7 for non-self-gating routes (preserving `<= 1 MiB` `DEVICE_PROOF_HEADERS` `ChainedBody` buffering, inserting `LimitedWeb(true)`, `GET /.well-known/jmap` on `ProtocolSurface::Http`, and exact `401`/`403`/`503` Problem Details + tarpit sleeps).
 - **DAV & DriveNative (`src/dav_auth.rs`, `caldav.rs`, `carddav.rs`, `drive_native.rs`):** All three routes set `owns_policy_gate() == true` and admit JWT, Negotiate, and Basic credentials through `PolicyGate::admit_with_denied_user` under their true `ProtocolSurface` (`CalDav`, `CardDav`, `DriveNativeToken`, preserving CSRF-before-auth on `drive_native.rs`, `403 application/problem+json` + `blocked_audit` on `EntitlementDenied`, and `401 WWW-Authenticate`).
 - **JMAP WebSocket & SSE (`src/jmap/push.rs`, `src/jmap/sse.rs`):** Both set `owns_policy_gate() == true` and admit handshakes, periodic (`300s ± 20%`) revalidation (`revalidate_push_session`), and per-frame/`ScopeAttach` checks (`revalidate_push_frame`, closing revoked WS sockets with `CloseCode::Policy` rather than dropping frames, and checking `check_push_app_entitlement` for both members and guests). Legacy `runtime_access.rs`, `admission.rs`, `policy_composition.rs`, `jmap/device_cache.rs`, and `workers::SessionDenylist` were deleted in `#680`; `PolicyGate` and `http_gate::PolicyGateHttpAdapter` are the sole HTTP/DAV/WS/SSE admission path.
+
+## `EdgeContract` Dispatch Cutover, Relic Stripping, & `go_time` Collapse (#682)
+
+- **No runtime `Inventory` lookup:** `src/inventory.rs` is `#[cfg(test)]`-only; `route-inventory.json` and `data/route-inventory.json` remain CI conformance/ratchet artifacts (`check-edge-contract-ratchet.sh`, `check-openapi-*`, `inventory_guard`). Live production binaries (`setjoin-server`, `setjoind`) dispatch from `RouteTable` + compile-time `setjoin_edge_contract::routes::EDGE_ROUTES` (`match_route`, `match_mux`, `allowed_methods`, `allow_header`) and refuse `GATEWAY_ROUTE_INVENTORY` fail-closed.
+- **Explicit route registrations:** `POST /auth/oidc/op/complete` and `GET /api/chat/channels/{id}/changes` are explicit `EDGE_ROUTES` entries rather than runtime `Inventory::find` aliases.
+- **No Go-proxy `RequestContext` relics:** `RequestContext::upstream` and `Upstream::disabled()` are deleted; `go_time` now lives in `setjoin_contracts::go_time`.

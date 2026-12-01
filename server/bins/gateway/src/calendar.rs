@@ -89,13 +89,13 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| *action)
 }
 
 fn decode(segment: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(segment))
+    crate::guests_input::go_utf8(&crate::routes::unescape(segment))
 }
 
 /// Go's `r.URL.Query().Get(name)`: first match; a pair with a bad escape or a
@@ -639,7 +639,7 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                 if !body.website.is_empty() {
                     return out.ok(SUCCESS.into());
                 }
-                if crate::go_time::parse_rfc3339(&body.start).is_err() {
+                if setjoin_contracts::go_time::parse_rfc3339(&body.start).is_err() {
                     return out.bare(400, "invalid start");
                 }
                 if !crate::booking_mail::valid_address(&body.email) {
@@ -840,11 +840,11 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
         if body.end.is_empty() {
             return error(400, "end is required");
         }
-        let start = match crate::go_time::parse_rfc3339(&body.start) {
+        let start = match setjoin_contracts::go_time::parse_rfc3339(&body.start) {
             Ok(t) => t,
             Err(e) => return error(400, &format!("invalid start: {e}")),
         };
-        let end = match crate::go_time::parse_rfc3339(&body.end) {
+        let end = match setjoin_contracts::go_time::parse_rfc3339(&body.end) {
             Ok(t) => t,
             Err(e) => return error(400, &format!("invalid end: {e}")),
         };
@@ -910,8 +910,8 @@ impl<K: KeySource + 'static> CalendarRoute<K> {
                             match item.get(name) {
                                 Some(serde_json::Value::String(s)) => {
                                     let parsed =
-                                        crate::go_time::parse_rfc3339(s).map_err(|_| ())?;
-                                    Ok(crate::go_time::format_rfc3339_nano(&parsed))
+                                        setjoin_contracts::go_time::parse_rfc3339(s).map_err(|_| ())?;
+                                    Ok(setjoin_contracts::go_time::format_rfc3339_nano(&parsed))
                                 }
                                 // A JSON null leaves Go's zero time.
                                 None | Some(serde_json::Value::Null) => {

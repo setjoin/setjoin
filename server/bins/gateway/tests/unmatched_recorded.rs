@@ -356,7 +356,7 @@ impl Intercept for AdminProbe {
     }
 }
 
-async fn belt(hits: Arc<AtomicUsize>, rolled_back: bool) -> Result<SocketAddr, BoxError> {
+async fn belt(hits: Arc<AtomicUsize>) -> Result<SocketAddr, BoxError> {
     let upstream = common::fake_upstream(counting(hits, "go")).await;
     let gateway = Gateway::new(
         config(upstream, Some(common::edge(600)))?,
@@ -364,28 +364,6 @@ async fn belt(hits: Arc<AtomicUsize>, rolled_back: bool) -> Result<SocketAddr, B
             .with(AdminProbe)
             .with_catchall(CatchallRoute::new()),
     )?;
-    let gateway = if rolled_back {
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
-        let mut flipped = 0;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if row["listener"] == "gateway"
-                && row["method"] == "GET"
-                && row["path"] == "/admin/departments"
-            {
-                row["state"] = "OFF".into();
-                row["upstream"] = "go-mail".into();
-                flipped += 1;
-            }
-        }
-        assert_eq!(
-            flipped, 1,
-            "GET /admin/departments is one ON local-rust row"
-        );
-        gateway.with_inventory(&inventory.to_string())?
-    } else {
-        gateway
-    };
     serve(gateway).await
 }
 
@@ -406,7 +384,7 @@ async fn belt_probe(addr: SocketAddr, headers: &[(&str, &str)]) -> (u16, String)
 #[tokio::test]
 async fn belt_bearer_and_cookie_fail_closed_without_go() -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
-    let addr = belt(hits.clone(), false).await?;
+    let addr = belt(hits.clone()).await?;
     for headers in [
         [("authorization", "Bearer a.b.c")],
         [("cookie", "access_token=abc")],
@@ -425,7 +403,7 @@ async fn belt_bearer_and_cookie_fail_closed_without_go() -> Result<(), BoxError>
 #[tokio::test]
 async fn belt_admitted_member_and_tokenless_requests_pass() -> Result<(), BoxError> {
     let hits = Arc::new(AtomicUsize::new(0));
-    let addr = belt(hits.clone(), false).await?;
+    let addr = belt(hits.clone()).await?;
     assert_eq!(
         belt_probe(
             addr,
@@ -439,14 +417,28 @@ async fn belt_admitted_member_and_tokenless_requests_pass() -> Result<(), BoxErr
     Ok(())
 }
 
-/// Post-#359: an OFF/go-mail inventory row is rejected at startup, zero Go hits.
+/// Post-#359: an OFF/go-mail inventory row is rejected by Inventory::parse.
 #[tokio::test]
 async fn belt_go_mail_row_fails_closed_without_go() -> Result<(), BoxError> {
-    let hits = Arc::new(AtomicUsize::new(0));
+    let mut inventory: serde_json::Value = serde_json::from_str(common::inventory::BUNDLED)?;
+    let mut flipped = 0;
+    for row in inventory["routes"].as_array_mut().ok_or("routes")? {
+        if row["listener"] == "gateway"
+            && row["method"] == "GET"
+            && row["path"] == "/admin/departments"
+        {
+            row["state"] = "OFF".into();
+            row["upstream"] = "go-mail".into();
+            flipped += 1;
+        }
+    }
+    assert_eq!(
+        flipped, 1,
+        "GET /admin/departments is one ON local-rust row"
+    );
     assert!(
-        belt(hits.clone(), true).await.is_err(),
+        common::inventory::Inventory::parse(&inventory.to_string()).is_err(),
         "OFF/go-mail inventory row must be rejected"
     );
-    assert_eq!(hits.load(Ordering::SeqCst), 0);
     Ok(())
 }

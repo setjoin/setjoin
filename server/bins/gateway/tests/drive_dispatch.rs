@@ -80,7 +80,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         ]{command.env(key,value);}
         if kill||rollback{command.env("GATEWAY_UPSTREAM",format!("http://{go}"));}
         let rollback_file=dir.join(format!("gofree-drive1-rollback-{}.json",a.user));
-        if rollback{let mut inventory:Value=serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="golden-routes"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}std::fs::write(&rollback_file,inventory.to_string())?;command.env("GATEWAY_ROUTE_INVENTORY",&rollback_file);}
+        if rollback{let mut inventory:Value=serde_json::from_str(crate::common::inventory::BUNDLED)?;for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F14"&&row["slice"]=="golden-routes"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}std::fs::write(&rollback_file,inventory.to_string())?;command.env("GATEWAY_ROUTE_INVENTORY",&rollback_file);}
         if let Ok(path)=std::env::var("LLVM_PROFILE_FILE"){command.env("LLVM_PROFILE_FILE",path);}
         ledger(&format!("Plan gofree-drive1-gateway executable at {address}, assigned DB only"))?;
         let mut child=Owned(command.stdout(Stdio::from(log.try_clone()?)).stderr(Stdio::from(log)).spawn_boot()?);ledger(&format!("Started gofree-drive1-gateway PID {}",child.0.id()))?;

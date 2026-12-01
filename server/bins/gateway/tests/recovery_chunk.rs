@@ -122,7 +122,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
         let entry=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|e|e["method"]=="PUT" && e["path"]=="/recovery/uploads/{sessionId}/items/{itemId}").unwrap();
         entry["state"]="ON".into();entry["upstream"]="local-rust".into();
         let routes=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route))} else {RouteTable::proxy_all().with(route)};
-        let gateway=Gateway::new(Config {upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config {upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
         let caller=if case=="foreign" {foreign.user} else {account.user};let range=if case=="invalid" {"bytes 1-0/1"} else {"bytes 0-0/1"};
         let mut before=common::recovery::rows(&owner,&session,account.mailbox).await?;

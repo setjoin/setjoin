@@ -97,7 +97,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                 .path()
                 .split('/')
                 .nth(1)
-                .is_some_and(|part| part != "api" && crate::inventory::unescape(part) == b"api")
+                .is_some_and(|part| part != "api" && crate::routes::unescape(part) == b"api")
             {
                 let mut response = crate::jmap::reply::response(
                     "404 page not found\n".into(),
@@ -203,7 +203,7 @@ impl<K: KeySource + 'static> Intercept for GuestsRoute<K> {
                 };
                 let Some(proof) = proof else {
                     let decoded =
-                        crate::guests_input::go_utf8(&crate::inventory::unescape(r.uri().path()));
+                        crate::guests_input::go_utf8(&crate::routes::unescape(r.uri().path()));
                     let path = decoded.strip_prefix("/api").unwrap_or(&decoded);
                     let _ = setjoin_guests::console_denied(
                         &factory,
@@ -985,7 +985,7 @@ fn problem(
     id: String,
     classified: Option<(&str, &str)>,
 ) -> Response<Body> {
-    let decoded = crate::guests_input::go_utf8(&crate::inventory::unescape(path));
+    let decoded = crate::guests_input::go_utf8(&crate::routes::unescape(path));
     let path = decoded.as_str();
     let code = hyper::StatusCode::from_u16(status).expect("status");
     let mut body = format!(
@@ -1137,7 +1137,7 @@ fn query(r: &Request<Body>, name: &str) -> Result<String, ()> {
                 return None;
             }
         }
-        Some(crate::inventory::unescape(&s))
+        Some(crate::routes::unescape(&s))
     }
     for part in r.uri().query().unwrap_or("").split('&') {
         if part.contains(';') {
@@ -1159,7 +1159,7 @@ fn canonical_path(path: &str) -> String {
     path.split('/')
         .map(|part| {
             let mut out = String::new();
-            for byte in crate::inventory::unescape(part) {
+            for byte in crate::routes::unescape(part) {
                 if byte.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&byte) {
                     out.push(byte as char)
                 } else {

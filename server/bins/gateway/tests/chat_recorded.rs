@@ -764,7 +764,7 @@ async fn run_inner(
             for r in inventory["routes"].as_array_mut().unwrap() {
                 if r["family"]=="F12" && r["slice"]=="golden-routes" {r["state"]="OFF".into();r["upstream"]="go-mail".into();}
             }
-            if gateway.with_inventory(&inventory.to_string()).is_ok() {
+            if common::inventory::Inventory::parse(&inventory.to_string()).is_ok() {
                 return Err("OFF/go-mail F12 golden-routes inventory should have been rejected".into());
             }
             if go_hits.load(std::sync::atomic::Ordering::SeqCst)!=0 {return Err("rejected inventory reached Go".into());}

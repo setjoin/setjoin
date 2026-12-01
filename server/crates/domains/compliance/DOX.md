@@ -149,7 +149,7 @@ and best-effort core audit in one request-owned transaction on the explicit work
 credential. Persisted search/read actors come only from auth; DTOs build an
 allowlisted query. Go's Han property comes from `setjoin_contracts::han`. Raw JSONB
 field order and arbitrarily large numeric tokens survive response compaction.
-Date validation uses shared `go_time::parse_rfc3339` (`GoTime` preserving
+Date validation uses shared `setjoin_contracts::go_time::parse_rfc3339` (`GoTime` preserving
 ±24:00..±24:60 UTC offsets across all callers, #220) while sending the
 unchanged bound to PostgreSQL.
 The matcher decodes resource segments and preserves Go StripPrefix's encoded-API

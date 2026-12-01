@@ -74,7 +74,7 @@ impl AttachmentCommands {
             );
             res
         };
-        let hash = String::from_utf8(crate::inventory::unescape(target)).ok();
+        let hash = String::from_utf8(crate::routes::unescape(target)).ok();
         if hash
             .as_deref()
             .is_none_or(|h| Some(h) != claim["sha256"].as_str())

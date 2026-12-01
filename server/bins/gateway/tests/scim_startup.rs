@@ -108,7 +108,7 @@ async fn bundled_scim_is_native_and_every_kill_switch_forwards() -> Result<(), B
                     "GATEWAY_ENABLED",
                     if mode == "all-go" { "false" } else { "true" },
                 )
-                .env("GATEWAY_ROUTE_INVENTORY", &inventory.0)
+                .envs((mode == "routes-off").then_some(("GATEWAY_ROUTE_INVENTORY", &inventory.0)))
                 .env(
                     "SCIM_ENABLED",
                     if mode == "scim-disabled" {

@@ -1540,8 +1540,6 @@ async fn run_inner(route: &str, case: &str, mutant: bool, no_notify: bool) -> Re
         let tx_factory = common::tx_factory(&exec, None);
         let adapter=setjoin_gateway::chat_channels::ChannelRoute{ unfurl:if matches!(case,"url_cached"|"url_claim"|"foreign_url"|"url_invalid_type"|"url_malformed"|"url_raw_query"|"url_repeat"|"url_budget") || case.starts_with("commit-") {Some(std::sync::Arc::new(setjoin_gateway::chat_unfurl::Unfurl::production(tx_factory.clone(),std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{fake}"),"mailblobs","test-access","test-secret")?))))}else{None},federation_typing:None,federation_local_domain:if case=="no_domain"{String::new()}else{"gofree-chat2.test".into()},exec,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),tx_factory};
         let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},if recording{RouteTable::proxy_all()}else if mutant{RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)})?;
-        let inventory:Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
-        let gateway=if recording{gateway}else{gateway.with_inventory(&inventory.to_string())?};
         let listen=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listen.local_addr()?;
         let server=tokio::spawn(gateway.serve(listen));
@@ -2546,8 +2544,8 @@ async fn all_channel_routes_roll_back_intact() -> Result<(), BoxError> {
    if !global{for row in inventory["routes"].as_array_mut().unwrap(){if row["family"]=="F12"&&row["slice"]=="sub-router-a"{row["state"]="OFF".into();row["upstream"]="go-mail".into();}}}
    let adapter={ let __tx_app = loaded_host_exec(db.app.as_deref().unwrap_or(&db.dsn))?; setjoin_gateway::chat_channels::ChannelRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>), unfurl:None,federation_typing:None,exec: __tx_app,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),federation_local_domain:"gofree-chat2.test".into()} };
    let gateway=Gateway::new(Config{upstream:Some(format!("http://{endpoint}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
-   if !global{assert!(gateway.with_inventory(&inventory.to_string()).is_err(),"OFF/go-mail F12 sub-router-a inventory must be rejected");assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);continue;}
-   let gateway=gateway.with_inventory(&inventory.to_string())?.with_enabled(false);
+   if !global{assert!(common::inventory::Inventory::parse(&inventory.to_string()).is_err(),"OFF/go-mail F12 sub-router-a inventory must be rejected");assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),0);continue;}
+   let gateway=gateway.with_enabled(false);
    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
    let check=async{
     for route in &routes{

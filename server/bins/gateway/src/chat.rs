@@ -20,7 +20,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
     }
     fn matches(&self, r: &Request<Body>) -> bool {
         if matches!(*r.method(), Method::GET | Method::HEAD)
-            && (crate::inventory::path_score("/api/admin/chat-channels", r.uri().path()).is_some()
+            && (crate::routes::path_score("/api/admin/chat-channels", r.uri().path()).is_some()
                 || channel(r.uri().path(), "audit").is_some()
                 || channel(r.uri().path(), "audit/verify").is_some())
         {
@@ -49,7 +49,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
         let worker = self.worker.clone();
         Box::pin(async move {
             let is_list =
-                crate::inventory::path_score("/api/admin/chat-channels", r.uri().path()).is_some();
+                crate::routes::path_score("/api/admin/chat-channels", r.uri().path()).is_some();
             let is_audit = channel(r.uri().path(), "audit").is_some();
             let is_verify = channel(r.uri().path(), "audit/verify").is_some();
             let action = if is_list {
@@ -81,7 +81,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                 .path()
                 .split('/')
                 .nth(1)
-                .is_some_and(|s| s != "api" && crate::inventory::unescape(s) == b"api");
+                .is_some_and(|s| s != "api" && crate::routes::unescape(s) == b"api");
             // Go's StripPrefix checks RawPath as well as decoded Path.
             if encoded_mount
                 || (!is_list && channel(r.uri().path(), action).is_some_and(|id| id.contains('/')))
@@ -98,7 +98,7 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
                 );
                 return response;
             }
-            let decoded_path = go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let decoded_path = go_utf8(&crate::routes::unescape(r.uri().path()));
             let path = decoded_path
                 .strip_prefix("/api")
                 .unwrap_or(&decoded_path)
@@ -439,13 +439,13 @@ fn channel(path: &str, action: &str) -> Option<String> {
     let mut parts: Vec<_> = path.split('/').collect();
     if parts
         .get(1)
-        .is_some_and(|s| crate::inventory::unescape(s) == b"api")
+        .is_some_and(|s| crate::routes::unescape(s) == b"api")
     {
         parts.remove(1);
     }
     if parts.len() < 5
-        || crate::inventory::unescape(parts[1]) != b"admin"
-        || crate::inventory::unescape(parts[2]) != b"chat-channels"
+        || crate::routes::unescape(parts[1]) != b"admin"
+        || crate::routes::unescape(parts[2]) != b"chat-channels"
     {
         return None;
     }
@@ -454,11 +454,11 @@ fn channel(path: &str, action: &str) -> Option<String> {
         || suffix
             .iter()
             .zip(&parts[4..])
-            .any(|(a, b)| crate::inventory::unescape(a) != crate::inventory::unescape(b))
+            .any(|(a, b)| crate::routes::unescape(a) != crate::routes::unescape(b))
     {
         return None;
     }
-    Some(String::from_utf8_lossy(&crate::inventory::unescape(parts[3])).into_owned())
+    Some(String::from_utf8_lossy(&crate::routes::unescape(parts[3])).into_owned())
 }
 
 /// `httputil.Problem` as Go's `json.Encoder` writes it (see [`crate::problem`]).

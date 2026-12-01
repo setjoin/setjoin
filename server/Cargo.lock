@@ -5637,6 +5637,7 @@ dependencies = [
 name = "setjoin-contracts"
 version = "0.0.0"
 dependencies = [
+ "jiff",
  "uuid",
 ]
 
@@ -5793,6 +5794,7 @@ dependencies = [
  "setjoin-devices",
  "setjoin-directory-sync",
  "setjoin-drive",
+ "setjoin-edge-contract",
  "setjoin-federation",
  "setjoin-guests",
  "setjoin-http-wire",

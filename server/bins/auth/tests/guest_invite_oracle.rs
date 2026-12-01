@@ -187,17 +187,6 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
 }
 
 async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == PATH);
-    for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-        if record.is_some() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
@@ -209,8 +198,6 @@ async fn gateway(auth: SocketAddr, record: Option<String>) -> Server {
         },
         RouteTable::proxy_all(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
@@ -1537,7 +1524,7 @@ cases! {
 /// GET and POST) are ON/rust-auth in the bundled inventory (#342).
 #[test]
 fn guest_invite_bundled_registrations_stay_off_go_auth() {
-    let inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
+    let inventory: Value = serde_json::from_str(include_str!("../../gateway/route-inventory.json")).unwrap();
     let mut seen: Vec<(String, String)> = Vec::new();
     for r in inventory["routes"].as_array().unwrap() {
         if r["path"] == PATH {

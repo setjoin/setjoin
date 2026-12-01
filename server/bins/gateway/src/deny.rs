@@ -128,7 +128,6 @@ mod tests {
                 client_ip: "127.0.0.1".parse().unwrap(),
                 proto: "http",
             },
-            upstream: crate::proxy::Upstream::new("http://127.0.0.1:9".parse().unwrap()).unwrap(),
         }
     }
 

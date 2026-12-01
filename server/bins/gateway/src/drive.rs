@@ -25,33 +25,33 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
         b::matches(r)
             || acl::matches(r)
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::inventory::path_score("/api/me/sharing", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/me/sharing", r.uri().path()).is_some())
             || (r.method() == hyper::Method::POST
-                && crate::inventory::path_score("/api/me/sharing/delegates", r.uri().path())
+                && crate::routes::path_score("/api/me/sharing/delegates", r.uri().path())
                     .is_some())
             || (r.method() == hyper::Method::DELETE
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/me/sharing/delegates/{userId}",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == hyper::Method::PUT
-                && crate::inventory::path_score("/api/me/sharing/default", r.uri().path())
+                && crate::routes::path_score("/api/me/sharing/default", r.uri().path())
                     .is_some())
             || (r.method() == hyper::Method::DELETE
-                && crate::inventory::path_score("/api/me/sharing/default/{id}", r.uri().path())
+                && crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD" | "POST")
-                && crate::inventory::path_score("/api/admin/sharing/defaults", r.uri().path())
+                && crate::routes::path_score("/api/admin/sharing/defaults", r.uri().path())
                     .is_some())
             || (r.method() == hyper::Method::DELETE
-                && crate::inventory::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
+                && crate::routes::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::inventory::path_score("/api/admin/sharing/users/{id}", r.uri().path())
+                && crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::inventory::path_score("/api/admin/sharing/audit", r.uri().path())
+                && crate::routes::path_score("/api/admin/sharing/audit", r.uri().path())
                     .is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
@@ -114,7 +114,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 else {
                     return problem(500, "database error", None, &c, id);
                 };
-                if crate::inventory::path_score("/api/admin/sharing/audit", r.uri().path())
+                if crate::routes::path_score("/api/admin/sharing/audit", r.uri().path())
                     .is_some()
                 {
                     let path = "/admin/sharing/audit";
@@ -140,10 +140,10 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         Err(_) => problem(500, "database error", Some(path), &c, id),
                     };
                 }
-                if crate::inventory::path_score("/api/admin/sharing/users/{id}", r.uri().path())
+                if crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
                     .is_some()
                 {
-                    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
+                    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
                         .strip_prefix("/api")
                         .unwrap()
                         .to_owned();
@@ -153,7 +153,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                             .await;
                         return problem(403, "Forbidden", None, &c, id);
                     };
-                    let value = String::from_utf8_lossy(&crate::inventory::unescape(
+                    let value = String::from_utf8_lossy(&crate::routes::unescape(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
                     ))
                     .into_owned();
@@ -169,13 +169,13 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::DELETE
-                    && crate::inventory::path_score(
+                    && crate::routes::path_score(
                         "/api/admin/sharing/defaults/{id}",
                         r.uri().path(),
                     )
                     .is_some()
                 {
-                    let path = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path()))
+                    let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
                         .strip_prefix("/api")
                         .unwrap()
                         .to_owned();
@@ -198,7 +198,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         .await;
                         return problem(400, "reason_required", None, &c, id);
                     }
-                    let value = String::from_utf8_lossy(&crate::inventory::unescape(
+                    let value = String::from_utf8_lossy(&crate::routes::unescape(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
                     ))
                     .into_owned();
@@ -217,7 +217,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         }
                     };
                 }
-                if crate::inventory::path_score("/api/admin/sharing/defaults", r.uri().path())
+                if crate::routes::path_score("/api/admin/sharing/defaults", r.uri().path())
                     .is_some()
                 {
                     let path = "/admin/sharing/defaults";
@@ -339,11 +339,11 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::DELETE {
-                    let value = String::from_utf8_lossy(&crate::inventory::unescape(
+                    let value = String::from_utf8_lossy(&crate::routes::unescape(
                         r.uri().path().rsplit('/').next().unwrap_or(""),
                     ))
                     .into_owned();
-                    let is_default = crate::inventory::path_score(
+                    let is_default = crate::routes::path_score(
                         "/api/me/sharing/default/{id}",
                         r.uri().path(),
                     )

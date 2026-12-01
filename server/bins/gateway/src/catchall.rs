@@ -1,7 +1,10 @@
-//! Frozen Go's root mux and SPA fallback (#416).
+//! Root mux and SPA fallback (#416).
 mod static_file;
-use crate::{inventory::Inventory, Body, BoxFuture, Intercept, RequestContext};
+use crate::{Body, BoxFuture, Intercept, RequestContext};
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_edge_contract::routes::{
+    allow_header, match_mux, match_route, AppSubrouter, SubtreeKind,
+};
 
 use setjoin_authz::{token::KeySource, Authorized};
 use setjoin_pg::{AppPool, Type};
@@ -67,7 +70,6 @@ impl<K: KeySource + 'static> CatchallAuth for Verifier<K> {
 
 #[derive(Clone)]
 pub struct CatchallRoute {
-    inventory: Arc<Inventory>,
     exec: Option<AppPool>,
     tx_factory: Option<setjoin_authz::principals::TxFactory>,
     admission: Option<Arc<dyn CatchallAuth>>,
@@ -82,9 +84,6 @@ impl Default for CatchallRoute {
 impl CatchallRoute {
     pub fn new() -> Self {
         Self {
-            inventory: Arc::new(
-                Inventory::parse(crate::inventory::BUNDLED).expect("bundled inventory"),
-            ),
             exec: None,
             tx_factory: None,
             admission: None,
@@ -156,23 +155,20 @@ impl Intercept for CatchallRoute {
         r.uri()
             .path()
             .strip_prefix("/api")
-            .and_then(|path| self.inventory.go_match(r.method(), path, None))
+            .and_then(|path| match_mux(r.method().as_str(), path, None))
             .is_some_and(|route| {
                 matches!(
-                    route.path.as_str(),
-                    "/chat/" | "/drive/" | "/meet" | "/meet/"
+                    route.subtree,
+                    SubtreeKind::Chat
+                        | SubtreeKind::Drive
+                        | SubtreeKind::MeetExact
+                        | SubtreeKind::Meet
                 )
             })
     }
     fn matches(&self, r: &Request<Body>) -> bool {
-        self.inventory
-            .find(r.method(), r.uri().path())
-            .is_some_and(|route| {
-                matches!(
-                    route.path.as_str(),
-                    "/" | "/api/" | "/chat/" | "/drive/" | "/meet" | "/meet/"
-                )
-            })
+        match_route(r.method().as_str(), r.uri().path(), false)
+            .is_some_and(|route| route.is_subtree())
     }
     fn admits_member(&self, h: hyper::HeaderMap, _s: &'static str) -> BoxFuture<bool> {
         let admission = self.admission.clone();
@@ -185,7 +181,6 @@ impl Intercept for CatchallRoute {
     }
     fn handle(&self, r: Request<Body>, c: RequestContext) -> BoxFuture<Response<Body>> {
         let website = self.website.clone();
-        let inventory = self.inventory.clone();
         let (exec, admission, configured, tx_factory) = (
             self.exec.clone(),
             self.admission.clone(),
@@ -198,21 +193,24 @@ impl Intercept for CatchallRoute {
             if path
                 .split('/')
                 .nth(1)
-                .is_some_and(|p| p != "api" && crate::inventory::unescape(p) == b"api")
+                .is_some_and(|p| p != "api" && crate::routes::unescape(p) == b"api")
             {
                 return plain(&r, &c, 404, "404 page not found\n");
             }
             if let Some(path) = path.strip_prefix("/api/") {
                 let stripped = format!("/{path}");
-                if let Some(reply) = mux_redirect(&inventory, &r, &c, &stripped, None) {
+                if let Some(reply) = mux_redirect(&r, &c, &stripped, None) {
                     return reply;
                 }
-                if let Some(route) = inventory.go_match(r.method(), &stripped, None) {
+                if let Some(route) = match_mux(r.method().as_str(), &stripped, None) {
                     if matches!(
-                        route.path.as_str(),
-                        "/chat/" | "/drive/" | "/meet" | "/meet/"
+                        route.subtree,
+                        SubtreeKind::Chat
+                            | SubtreeKind::Drive
+                            | SubtreeKind::MeetExact
+                            | SubtreeKind::Meet
                     ) {
-                        let scope = if route.path == "/drive/" {
+                        let scope = if route.subtree == SubtreeKind::Drive {
                             crate::deny::Scope::DriveUser
                         } else {
                             crate::deny::Scope::User
@@ -249,10 +247,10 @@ impl Intercept for CatchallRoute {
                             // verifier. Fail closed natively.
                             return problem(&r, &c, 503, "service unavailable");
                         };
-                        let app = match route.family {
-                            12 => "chat",
-                            14 => "drive",
-                            _ => "meet",
+                        let (app, subrouter) = match route.subtree {
+                            SubtreeKind::Chat => ("chat", AppSubrouter::Chat),
+                            SubtreeKind::Drive => ("drive", AppSubrouter::Drive),
+                            _ => ("meet", AppSubrouter::Meet),
                         };
                         let key = format!("feature.{app}");
                         let on=exec.run_public_read_pipelined("SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key=$1),false)",&[(&key,Type::TEXT)]).await;
@@ -261,8 +259,7 @@ impl Intercept for CatchallRoute {
                                 return problem(&r, &c, 404, "not found")
                             }
                             Ok(_) => {}
-                            // Go reads toggles from memory: an unreadable toggle fails closed
-                            // with #354's approved precondition-read answer (no Go counterpart).
+                            // Unreadable toggle fails closed with 503 precondition-read answer.
                             Err(_) => return problem(&r, &c, 503, "service unavailable"),
                         }
                         let user = auth.context().user_id();
@@ -272,7 +269,7 @@ impl Intercept for CatchallRoute {
                                 &[(&user, Type::INT8), (&app, Type::TEXT)],
                             )
                             .await;
-                        // Go's RequireApp: false and a reducer error are both a 403 (fail closed).
+                        // RequireApp: false and a reducer error are both a 403 (fail closed).
                         if !entitled.is_ok_and(|rows| rows[0].get::<_, bool>(0)) {
                             return not_entitled(
                                 &r,
@@ -290,25 +287,23 @@ impl Intercept for CatchallRoute {
                                 crate::jmap::random().unwrap_or([0; 16]),
                             );
                             return crate::meet::unconfigured(
-                                &String::from_utf8_lossy(&crate::inventory::unescape(&stripped)),
+                                &String::from_utf8_lossy(&crate::routes::unescape(&stripped)),
                                 &c,
                                 id,
                                 &crate::chat_channels::problem_language(r.headers()),
                             );
                         }
-                        if let Some(reply) =
-                            mux_redirect(&inventory, &r, &c, &stripped, Some(route.family))
-                        {
+                        if let Some(reply) = mux_redirect(&r, &c, &stripped, Some(subrouter)) {
                             return reply;
                         }
-                        return mux_error(&inventory, &r, &c, &stripped, Some(route.family));
+                        return mux_error(&r, &c, &stripped, Some(subrouter));
                     }
                     return plain(&r, &c, 404, "404 page not found\n");
                 }
-                return mux_error(&inventory, &r, &c, &stripped, None);
+                return mux_error(&r, &c, &stripped, None);
             } else if !matches!(*r.method(), Method::GET | Method::HEAD)
-                && (inventory.go_match(r.method(), path, None).is_some()
-                    || trailing(&inventory, r.method(), path, None))
+                && (match_mux(r.method().as_str(), path, None).is_some()
+                    || trailing(r.method(), path, None))
                 && !pinned(path)
             {
                 return redirect(
@@ -387,7 +382,7 @@ async fn not_entitled(
             .await;
         }
     }
-    let path = String::from_utf8_lossy(&crate::inventory::unescape(stripped)).into_owned();
+    let path = String::from_utf8_lossy(&crate::routes::unescape(stripped)).into_owned();
     let id = crate::jmap::reply::request_id(
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
@@ -406,21 +401,20 @@ async fn not_entitled(
 }
 
 fn mux_error(
-    i: &Inventory,
     r: &Request<Body>,
     c: &RequestContext,
     path: &str,
-    inner: Option<usize>,
+    inner: Option<AppSubrouter>,
 ) -> Response<Body> {
-    let allowed = i.go_allowed(path, inner);
-    if allowed.is_empty() {
-        plain(r, c, 404, "404 page not found\n")
-    } else {
-        let mut reply = plain(r, c, 405, "Method Not Allowed\n");
-        reply
-            .headers_mut()
-            .insert("allow", allowed.parse().unwrap());
-        reply
+    match allow_header(path, inner) {
+        None => plain(r, c, 404, "404 page not found\n"),
+        Some(allowed) => {
+            let mut reply = plain(r, c, 405, "Method Not Allowed\n");
+            reply
+                .headers_mut()
+                .insert("allow", allowed.parse().unwrap());
+            reply
+        }
     }
 }
 
@@ -439,7 +433,7 @@ pub(crate) fn root_redirect(r: &Request<Body>, c: &RequestContext) -> Option<Res
     } else {
         clean(path)
     };
-    if crate::inventory::unescape(&clean) == b"/api" {
+    if crate::routes::unescape(&clean) == b"/api" {
         return Some(redirect(r, c, 307, &with_query("/api/", r)));
     }
     (path != clean).then(|| redirect(r, c, 307, &with_query(&escape_path(clean.as_bytes()), r)))
@@ -478,7 +472,7 @@ fn with_query(path: &str, r: &Request<Body>) -> String {
         _ => path.into(),
     }
 }
-fn trailing(i: &Inventory, m: &Method, path: &str, inner: Option<usize>) -> bool {
+fn trailing(m: &Method, path: &str, inner: Option<AppSubrouter>) -> bool {
     if path.ends_with('/') {
         return false;
     }
@@ -490,27 +484,23 @@ fn trailing(i: &Inventory, m: &Method, path: &str, inner: Option<usize>) -> bool
             true
         }
     };
-    i.go_match(m, &slash, inner)
-        .is_some_and(|route| exact(&route.path, &slash))
-        && !i
-            .go_match(m, path, inner)
-            .is_some_and(|route| exact(&route.path, path))
+    match_mux(m.as_str(), &slash, inner).is_some_and(|route| exact(route.mux_path(), &slash))
+        && !match_mux(m.as_str(), path, inner).is_some_and(|route| exact(route.mux_path(), path))
 }
 fn mux_redirect(
-    i: &Inventory,
     r: &Request<Body>,
     c: &RequestContext,
     path: &str,
-    inner: Option<usize>,
+    inner: Option<AppSubrouter>,
 ) -> Option<Response<Body>> {
-    trailing(i, r.method(), path, inner).then(|| {
+    trailing(r.method(), path, inner).then(|| {
         redirect(
             r,
             c,
             307,
             &with_query(
                 // #223: `mux_redirect` is called on `/api`-stripped paths; retain the `/api` prefix.
-                &format!("/api{}/", escape_path(&crate::inventory::unescape(path))),
+                &format!("/api{}/", escape_path(&crate::routes::unescape(path))),
                 r,
             ),
         )

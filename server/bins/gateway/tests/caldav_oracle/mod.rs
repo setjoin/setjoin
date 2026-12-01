@@ -430,7 +430,7 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
                 row["upstream"]=json!(if recording {"go-mail"} else {"local-rust"});
             }
         }
-        let gateway=Gateway::new(Config {upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter).with_catchall(setjoin_gateway::catchall::CatchallRoute::new()))?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config {upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter).with_catchall(setjoin_gateway::catchall::CatchallRoute::new()))?;
         let listener = setjoin_conformance::ports::listener().await;
         let address=listener.local_addr()?;
         let (executable,server)=if route=="executable" {drop(listener);(Some(session::executable(address,app).await?),None)} else {(None,Some(tokio::spawn(gateway.serve(listener))))};

@@ -173,7 +173,7 @@ pub async fn run_with(action: &str, label: &str, mutant: &str) -> Result<(), Box
         let adapter=ComplianceRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),store:Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)),worm:None,exec,worker,jobs,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into()};
         let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         for r in inventory["routes"].as_array_mut().unwrap() {if r["family"]=="F04" && r["slice"]=="ediscovery" { if recording {r["state"]=json!("OFF");r["upstream"]=json!("go-mail");}else{assert_eq!(r["state"],"ON");assert_eq!(r["upstream"],"local-rust");}r["oracle_commands"]=json!([""]); }}
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(mutants::Status{inner:adapter,change:mutant=="status"}))?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(mutants::Status{inner:adapter,change:mutant=="status"}))?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));
         if action=="create" {owner.query_one("SELECT setval('ediscovery_cases_id_seq',970100,true)",&[]).await?;}
@@ -632,8 +632,7 @@ pub async fn forwarding() -> Result<(), BoxError> {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(adapter),
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let _server = AbortOnDrop(tokio::spawn(gateway.serve(listener)));
@@ -997,16 +996,14 @@ pub async fn kill_switch() -> Result<(), BoxError> {
         )?;
         if !global {
             assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
+                crate::common::inventory::Inventory::parse(&inventory.to_string()).is_err(),
                 "OFF/go-mail F04 ediscovery inventory must be rejected"
             );
             assert!(calls.lock().unwrap().is_empty());
             assert_eq!(before, snapshot(&owner, None).await?);
             continue;
         }
-        let gateway = gateway
-            .with_inventory(&inventory.to_string())?
-            .with_enabled(false);
+        let gateway = gateway.with_enabled(false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

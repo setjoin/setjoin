@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod generated;
+pub mod routes;
+mod routes_data;
 
 pub use generated::*;
 

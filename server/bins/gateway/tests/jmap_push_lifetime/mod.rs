@@ -149,7 +149,7 @@ pub async fn run(case: &str) -> Result<(), BoxError> {
         };
         let inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
         if !recording && !inventory["routes"].as_array().unwrap().iter().any(|r|r["path"]=="/jmap/ws" && r["state"]=="ON" && r["upstream"]=="local-rust") {return Err("bundled websocket route is not ON".into())}
-        let gateway=Gateway::new(Config {upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse().unwrap()),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config {upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse().unwrap()),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(30),edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;let _server=Server(tokio::spawn(gateway.serve(listener)));
         let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();

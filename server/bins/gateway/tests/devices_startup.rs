@@ -168,7 +168,7 @@ async fn bundled_devices_all_routes_are_native_and_both_kill_switches_forward(
                         "GATEWAY_ENABLED",
                         if mode == "all-go" { "false" } else { "true" },
                     )
-                    .env("GATEWAY_ROUTE_INVENTORY", &inventory.0)
+                    .envs((mode == "routes-off").then_some(("GATEWAY_ROUTE_INVENTORY", &inventory.0)))
                     .env("DB_DSN", db.app_dsn())
                     .env("DB_WORKER_DSN", db.worker_dsn())
                     .env("DB_DIRECT_DSN", &db.dsn)

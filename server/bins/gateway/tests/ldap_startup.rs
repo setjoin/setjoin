@@ -52,7 +52,7 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
+    inventory: Option<&std::path::Path>,
     enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
@@ -64,7 +64,7 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
+        .envs(inventory.map(|p| ("GATEWAY_ROUTE_INVENTORY", p)))
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)
@@ -105,7 +105,7 @@ async fn ldap_worker_starts_without_go_workers_off() -> Result<(), BoxError> {
             go,
             keys,
             &db,
-            &inventory.0,
+            None,
             true,
             &[("RUST_WORKERS_ON", "ldap-sync"), ("GO_WORKERS_OFF", go_off)],
         )?;
@@ -210,7 +210,7 @@ async fn bundled_ldap_routes_are_native_and_every_kill_switch_forwards() -> Resu
                 go,
                 keys,
                 &db,
-                &inventory.0,
+                (mode == "routes-off").then_some(inventory.0.as_path()),
                 mode != "all-go",
                 &[],
             )?;

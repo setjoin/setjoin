@@ -28,22 +28,34 @@ async fn enough_window_time(window_secs: u64) {
 /// Test-only forwarding adapter for exercising `Upstream` transport semantics
 /// (headers, streaming, SSE, WebSocket upgrades, timeouts) after Go forwarding
 /// was removed from `Gateway` itself (#359).
-#[derive(Clone, Copy)]
-struct ForwardAll;
+#[derive(Clone)]
+struct ForwardAll(setjoin_gateway::Upstream);
 
 impl Intercept for ForwardAll {
     fn matches(&self, _req: &Request<Body>) -> bool {
         true
     }
     fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
-        Box::pin(async move { ctx.upstream.forward(req, &ctx.identity).await })
+        let upstream = self.0.clone();
+        Box::pin(async move { upstream.forward(req, &ctx.identity).await })
     }
 }
 
-fn forward_all() -> RouteTable {
-    RouteTable::proxy_all()
-        .with(ForwardAll)
-        .with_catchall(ForwardAll)
+fn upstream_for(addr: std::net::SocketAddr) -> setjoin_gateway::Upstream {
+    setjoin_gateway::Upstream::new(format!("http://{addr}").parse().unwrap()).unwrap()
+}
+
+fn forward_all(addr: std::net::SocketAddr) -> RouteTable {
+    let f = ForwardAll(upstream_for(addr));
+    RouteTable::proxy_all().with(f.clone()).with_catchall(f)
+}
+
+fn forward_all_with_timeout(
+    addr: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> RouteTable {
+    let f = ForwardAll(upstream_for(addr).with_header_timeout(timeout));
+    RouteTable::proxy_all().with(f.clone()).with_catchall(f)
 }
 
 #[tokio::test]
@@ -62,7 +74,7 @@ async fn plain_request_reaches_upstream_unchanged_and_response_returns_unchanged
             .unwrap()
     })
     .await;
-    let gw = gateway(upstream, "", forward_all()).await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     let resp = send(
         gw,
@@ -112,7 +124,8 @@ fn lines(body: &[u8]) -> Vec<String> {
 
 #[tokio::test]
 async fn untrusted_client_cannot_spoof_identity_headers_and_end_to_end_headers_pass_through() {
-    let gw = gateway(header_echo().await, "", forward_all()).await;
+    let upstream = header_echo().await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     let resp = send(
         gw,
@@ -185,10 +198,11 @@ async fn untrusted_client_cannot_spoof_identity_headers_and_end_to_end_headers_p
 
 #[tokio::test]
 async fn trusted_peer_forwards_rightmost_client_ip_and_scheme() {
+    let upstream = header_echo().await;
     let gw = gateway(
-        header_echo().await,
+        upstream,
         "127.0.0.1, ::1",
-        forward_all(),
+        forward_all(upstream),
     )
     .await;
 
@@ -223,7 +237,7 @@ async fn large_request_body_streams_up_and_back_byte_for_byte() {
             |req| async move { Response::new(req.into_body().map_err(Into::into).boxed()) },
         )
         .await;
-    let gw = gateway(upstream, "", forward_all()).await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     let payload: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
     let (mut tx, rx) = Channel::<Bytes, BoxError>::new(4);
@@ -280,7 +294,7 @@ async fn sse_events_arrive_before_the_stream_ends() {
         }
     })
     .await;
-    let gw = gateway(upstream, "", forward_all()).await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     let resp = send(
         gw,
@@ -321,7 +335,7 @@ async fn upstream_status_codes_pass_through() {
         Response::builder().status(code).body(full(body)).unwrap()
     })
     .await;
-    let gw = gateway(upstream, "", forward_all()).await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     for code in [
         200u16, 204, 301, 304, 400, 401, 403, 404, 409, 429, 500, 503,
@@ -383,7 +397,7 @@ async fn websocket_upgrade_tunnels_frames_both_ways() {
             .unwrap()
     })
     .await;
-    let gw = gateway(upstream, "", forward_all()).await;
+    let gw = gateway(upstream, "", forward_all(upstream)).await;
 
     within(async move {
         let mut s = tokio::net::TcpStream::connect(gw).await.unwrap();
@@ -428,7 +442,7 @@ async fn upstream_down_is_bad_gateway_and_health_stays_up() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap()
     };
-    let gw = gateway(closed, "", forward_all()).await;
+    let gw = gateway(closed, "", forward_all(closed)).await;
 
     let resp = send(gw, Request::builder().uri("/jmap").body(full("")).unwrap()).await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
@@ -445,7 +459,7 @@ async fn upstream_down_is_bad_gateway_and_health_stays_up() {
 /// A route that serves `POST /jmap` itself only when `x-take: yes`, and
 /// otherwise declines by forwarding the whole request to Go: the shape #215
 /// fills in.
-struct TakeWhenAsked;
+struct TakeWhenAsked(Option<setjoin_gateway::Upstream>);
 
 impl Intercept for TakeWhenAsked {
     fn matches(&self, req: &Request<Body>) -> bool {
@@ -453,11 +467,17 @@ impl Intercept for TakeWhenAsked {
     }
 
     fn handle(&self, req: Request<Body>, ctx: RequestContext) -> BoxFuture<Response<Body>> {
+        let fallback = self.0.clone();
         Box::pin(async move {
             if req.headers().get("x-take").is_some_and(|v| v == "yes") {
                 Response::new(full("served by rust"))
+            } else if let Some(upstream) = fallback {
+                upstream.forward(req, &ctx.identity).await
             } else {
-                ctx.upstream.forward(req, &ctx.identity).await
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(full("bad gateway\n"))
+                    .unwrap()
             }
         })
     }
@@ -471,8 +491,11 @@ async fn unset_go_upstream_serves_claimed_routes_and_fails_closed_on_fallback() 
         upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
         edge_limit: None,
     };
-    let server =
-        setjoin_gateway::Gateway::new(config, RouteTable::proxy_all().with(TakeWhenAsked)).unwrap();
+    let server = setjoin_gateway::Gateway::new(
+        config,
+        RouteTable::proxy_all().with(TakeWhenAsked(None)),
+    )
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(server.serve(listener));
@@ -495,7 +518,12 @@ async fn route_table_intercepts_only_matching_requests() {
         Response::new(full(format!("go {} {}", req.method(), req.uri().path())))
     })
     .await;
-    let gw = gateway(upstream, "", RouteTable::proxy_all().with(TakeWhenAsked)).await;
+    let gw = gateway(
+        upstream,
+        "",
+        RouteTable::proxy_all().with(TakeWhenAsked(Some(upstream_for(upstream)))),
+    )
+    .await;
 
     let post = |take: bool| {
         let mut b = Request::builder().method("POST").uri("/jmap");
@@ -537,7 +565,7 @@ async fn upstream_that_never_answers_is_gateway_timeout_after_the_header_bound()
     let gw = common::gateway_with(
         upstream,
         "",
-        forward_all(),
+        forward_all_with_timeout(upstream, std::time::Duration::from_millis(300)),
         std::time::Duration::from_millis(300),
     )
     .await;
@@ -567,7 +595,7 @@ async fn the_edge_budget_is_one_budget_with_go_s_429() {
         async { Response::new(full("ok")) }
     })
     .await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(2)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(2)).await;
     for path in ["/jmap", "/api/settings"] {
         let resp = send(gw, Request::get(path).body(full("")).unwrap()).await;
         assert_eq!(resp.status(), StatusCode::OK, "{path}");
@@ -598,7 +626,7 @@ async fn rust_served_and_go_served_requests_share_the_budget() {
     let upstream = fake_upstream(|_req| async move { Response::new(full("go")) }).await;
     let gw = common::gateway_limited(
         upstream,
-        RouteTable::proxy_all().with(TakeWhenAsked),
+        RouteTable::proxy_all().with(TakeWhenAsked(Some(upstream_for(upstream)))),
         common::edge(2),
     )
     .await;
@@ -636,26 +664,6 @@ async fn booking_write_budget_is_shared_across_rust_and_go_routes() {
     }
 
     let mail = fake_upstream(|_| async { Response::new(full("go")) }).await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    let original = inventory["routes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|route| {
-            route["listener"] == "gateway"
-                && route["method"] == "POST"
-                && route["path"] == "/public/booking/{slug}/book"
-        })
-        .unwrap();
-    let mut transferred = original.clone();
-    transferred["path"] = "/api/public/booking/{slug}/book".into();
-    transferred["state"] = "ON".into();
-    transferred["upstream"] = "local-rust".into();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .push(transferred);
     let gateway = setjoin_gateway::Gateway::new(
         setjoin_gateway::Config {
             upstream: Some(format!("http://{mail}").parse().unwrap()),
@@ -663,10 +671,10 @@ async fn booking_write_budget_is_shared_across_rust_and_go_routes() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(common::edge(600)),
         },
-        RouteTable::proxy_all().with(Booking).with(ForwardAll),
+        RouteTable::proxy_all()
+            .with(Booking)
+            .with(ForwardAll(upstream_for(mail))),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -701,7 +709,7 @@ async fn booking_write_budget_is_shared_across_rust_and_go_routes() {
 async fn admin_routes_share_go_s_sixty_per_minute_budget() {
     enough_window_time(60).await;
     let upstream = fake_upstream(|_| async { Response::new(full("ok")) }).await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for i in 0..60 {
         let path = if i % 2 == 0 {
             "/api/admin/users"
@@ -742,7 +750,7 @@ async fn auth_budget_is_shared_between_mail_and_direct_auth_upstreams() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: Some(common::edge(600)),
         },
-        forward_all(),
+        forward_all(mail),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{auth}").parse().unwrap())
@@ -776,7 +784,7 @@ async fn auth_budget_is_shared_between_mail_and_direct_auth_upstreams() {
 async fn meet_guest_write_budget_is_per_ip_and_meeting_slug() {
     enough_window_time(15 * 60).await;
     let upstream = fake_upstream(|_| async { Response::new(full("ok")) }).await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for _ in 0..20 {
         let response = send(
             gw,
@@ -823,7 +831,7 @@ async fn csrf_rejection_precedes_route_limit_after_core_admission() {
         }
     })
     .await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for _ in 0..5 {
         let response = send(
             gw,
@@ -851,7 +859,7 @@ async fn csrf_rejection_precedes_route_limit_after_core_admission() {
 async fn route_limit_response_has_go_s_security_headers() {
     enough_window_time(15 * 60).await;
     let upstream = fake_upstream(|_| async { Response::new(full("ok")) }).await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for _ in 0..5 {
         let response = send(
             gw,
@@ -908,7 +916,7 @@ async fn guest_gate_precedes_route_budget_without_exposing_a_429() {
         }
     })
     .await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for _ in 0..60 {
         let response = send(gw, Request::get("/api/admin/users").body(full("")).unwrap()).await;
         assert_eq!(response.status(), StatusCode::OK);
@@ -972,17 +980,6 @@ async fn qualified_auth_process_owns_threat_admission() {
         panic!("qualified auth must reach setjoin-auth before any unported-shape handoff")
     })
     .await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    for route in inventory["routes"].as_array_mut().unwrap() {
-        if route["listener"] == "auth"
-            && route["method"] == "POST"
-            && route["path"] == "/auth/login"
-        {
-            route["state"] = "ON".into();
-            route["upstream"] = "rust-auth".into();
-        }
-    }
     let gateway = setjoin_gateway::Gateway::new(
         setjoin_gateway::Config {
             upstream: Some(format!("http://{mail}").parse().unwrap()),
@@ -996,8 +993,6 @@ async fn qualified_auth_process_owns_threat_admission() {
     .with_auth_upstream(format!("http://{auth}").parse().unwrap())
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust}").parse().unwrap())
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1053,17 +1048,6 @@ async fn resolved_disabled_scim_is_not_registered_and_never_proxies() {
             .unwrap()
     })
     .await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-    for route in inventory["routes"].as_array_mut().unwrap() {
-        if route["listener"] == "gateway"
-            && route["method"] == "GET"
-            && route["path"] == "/scim/v2/Users"
-        {
-            route["state"] = "ON".into();
-            route["upstream"] = "local-rust".into();
-        }
-    }
     let gateway = setjoin_gateway::Gateway::new(
         setjoin_gateway::Config {
             upstream: Some(format!("http://{mail}").parse().unwrap()),
@@ -1073,8 +1057,6 @@ async fn resolved_disabled_scim_is_not_registered_and_never_proxies() {
         },
         RouteTable::proxy_all().with(Scim),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1161,7 +1143,6 @@ async fn inventory_dispatches_to_local_and_rust_auth_without_go() {
     let rust_auth =
         fake_upstream(|req| async move { Response::new(full(format!("rust auth {}", req.uri()))) })
             .await;
-    let inventory = include_str!("../route-inventory.json");
     let gateway = setjoin_gateway::Gateway::new(
         setjoin_gateway::Config {
             upstream: None,
@@ -1169,12 +1150,10 @@ async fn inventory_dispatches_to_local_and_rust_auth_without_go() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked),
+        RouteTable::proxy_all().with(TakeWhenAsked(None)),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
-    .unwrap()
-    .with_inventory(inventory)
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1224,7 +1203,7 @@ async fn legacy_with_enabled_false_never_forwards_to_go() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked),
+        RouteTable::proxy_all().with(TakeWhenAsked(None)),
     )
     .unwrap()
     .with_enabled(false);
@@ -1256,7 +1235,7 @@ async fn go_proxy_metrics_stay_zero_across_all_families() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(TakeWhenAsked),
+        RouteTable::proxy_all().with(TakeWhenAsked(None)),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
@@ -1331,12 +1310,6 @@ async fn auth_csrf_is_scoped_to_the_listener() {
     let paths = ["/auth/totp/verify", "/auth/webauthn/login/finish"];
     for auth_only in [false, true] {
         for limited in [true, false] {
-            let mut inventory: serde_json::Value =
-                serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-            let routes = inventory["routes"].as_array_mut().unwrap();
-            if auth_only {
-                routes.retain(|row| row["listener"] == "auth");
-            }
             let gateway = setjoin_gateway::Gateway::new(
                 setjoin_gateway::Config {
                     upstream: None,
@@ -1349,8 +1322,7 @@ async fn auth_csrf_is_scoped_to_the_listener() {
             .unwrap()
             .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
             .unwrap()
-            .with_inventory(&inventory.to_string())
-            .unwrap();
+            .with_auth_listener(auth_only);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let server = tokio::spawn(gateway.serve(listener));
@@ -1408,7 +1380,7 @@ async fn auth_only_paths_reach_auth_without_overriding_gateway_routes() {
             upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
             edge_limit: None,
         },
-        forward_all(),
+        forward_all(mail),
     )
     .unwrap()
     .with_rust_auth_upstream(format!("http://{rust_auth}").parse().unwrap())
@@ -1442,7 +1414,7 @@ async fn auth_only_paths_reach_auth_without_overriding_gateway_routes() {
 async fn escaped_pinned_paths_share_the_same_route_budget() {
     enough_window_time(60).await;
     let upstream = fake_upstream(|_| async { Response::new(full("go")) }).await;
-    let gw = common::gateway_limited(upstream, forward_all(), common::edge(600)).await;
+    let gw = common::gateway_limited(upstream, forward_all(upstream), common::edge(600)).await;
     for _ in 0..60 {
         let response = send(gw, Request::get("/setup/status").body(full("")).unwrap()).await;
         assert_eq!(response.status(), StatusCode::OK);

@@ -33,72 +33,72 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 "/api/chat/channels/{id}/federation",
             ]
             .iter()
-            .any(|path| crate::inventory::path_score(path, r.uri().path()).is_some())
+            .any(|path| crate::routes::path_score(path, r.uri().path()).is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/chat/channels", r.uri().path()).is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/join", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/join", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/typing", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/typing", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/read", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/read", r.uri().path())
                     .is_some())
             || (r.method() == Method::PUT
-                && crate::inventory::path_score("/api/chat/channels/{id}/notif", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/notif", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/members", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some())
             || (r.method() == Method::PATCH
-                && crate::inventory::path_score("/api/chat/channels/{id}", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}", r.uri().path())
                     .is_some())
             || (r.method() == Method::DELETE
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/members/{userId}",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/dm", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/chat/dm", r.uri().path()).is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/dm/federated", r.uri().path()).is_some())
+                && crate::routes::path_score("/api/chat/dm/federated", r.uri().path()).is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation/invite",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation/remove",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/space", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/space", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/members/guest-preview",
                     r.uri().path(),
                 )
                 .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/messages", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/messages", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/polls", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/polls", r.uri().path())
                     .is_some())
             || (r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/messages/schedule",
                     r.uri().path(),
                 )
@@ -162,23 +162,23 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 }
             }
             let conversation =
-                crate::inventory::path_score("/api/chat/conversations", r.uri().path()).is_some();
+                crate::routes::path_score("/api/chat/conversations", r.uri().path()).is_some();
             let decoded =
-                String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path())).into_owned();
+                String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let client_ip = c.identity.client_ip.to_string();
             let Ok(user) = factory.mint_user_from_authorized(&auth, &client_ip).await else {
                 return problem(500, "request failed", &path, &c, id, &language);
             };
             if r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/messages/schedule",
                     r.uri().path(),
                 )
                 .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -226,11 +226,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/polls", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/polls", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -270,11 +270,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/messages", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/messages", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -367,11 +367,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 return json_response(outcome, 201, &path, &c, id, &language);
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/join", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/join", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -390,11 +390,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/typing", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/typing", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -422,11 +422,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 return void_response(outcome, &path, &c, id, &language);
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/read", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/read", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -458,11 +458,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::PUT
-                && crate::inventory::path_score("/api/chat/channels/{id}/notif", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/notif", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -493,11 +493,11 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/members", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -529,10 +529,10 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::PATCH
-                && crate::inventory::path_score("/api/chat/channels/{id}", r.uri().path()).is_some()
+                && crate::routes::path_score("/api/chat/channels/{id}", r.uri().path()).is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -582,14 +582,14 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::DELETE
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/members/{userId}",
                     r.uri().path(),
                 )
                 .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -597,7 +597,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     None => return problem(400, "invalid channel id", &path, &c, id, &language),
                 };
                 let target = match r.uri().path().split('/').nth(6).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -619,7 +619,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if matches!(*r.method(), Method::GET | Method::HEAD)
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation",
                     r.uri().path(),
                 )
@@ -634,7 +634,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     }
                 }
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -654,7 +654,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation/remove",
                     r.uri().path(),
                 )
@@ -669,7 +669,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     }
                 }
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -703,7 +703,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation/invite",
                     r.uri().path(),
                 )
@@ -718,7 +718,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     }
                 }
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -755,7 +755,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation",
                     r.uri().path(),
                 )
@@ -770,7 +770,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     }
                 }
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -797,7 +797,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/dm/federated", r.uri().path()).is_some()
+                && crate::routes::path_score("/api/chat/dm/federated", r.uri().path()).is_some()
             {
                 match setjoin_chat::channels::federation_enabled(&factory).await {
                     Ok(true) => {}
@@ -836,7 +836,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/dm", r.uri().path()).is_some()
+                && crate::routes::path_score("/api/chat/dm", r.uri().path()).is_some()
             {
                 let bytes = match read_body(&mut r).await {
                     Ok(v) => v,
@@ -864,7 +864,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels/{id}/space", r.uri().path())
+                && crate::routes::path_score("/api/chat/channels/{id}/space", r.uri().path())
                     .is_some()
             {
                 match setjoin_chat::channels::drive_enabled(&factory).await {
@@ -876,7 +876,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                     }
                 }
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -897,14 +897,14 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score(
+                && crate::routes::path_score(
                     "/api/chat/channels/{id}/members/guest-preview",
                     r.uri().path(),
                 )
                 .is_some()
             {
                 let channel = match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {
@@ -946,7 +946,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::inventory::path_score("/api/chat/channels", r.uri().path()).is_some()
+                && crate::routes::path_score("/api/chat/channels", r.uri().path()).is_some()
             {
                 let bytes = match read_body(&mut r).await {
                     Ok(v) => v,
@@ -999,32 +999,32 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 };
             }
             let roster =
-                crate::inventory::path_score("/api/chat/channels/{id}/members", r.uri().path())
+                crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some();
-            let search = crate::inventory::path_score(
+            let search = crate::routes::path_score(
                 "/api/chat/channels/{id}/members/search",
                 r.uri().path(),
             )
             .is_some();
-            let pins = crate::inventory::path_score("/api/chat/channels/{id}/pins", r.uri().path())
+            let pins = crate::routes::path_score("/api/chat/channels/{id}/pins", r.uri().path())
                 .is_some();
             let readers =
-                crate::inventory::path_score("/api/chat/channels/{id}/readers", r.uri().path())
+                crate::routes::path_score("/api/chat/channels/{id}/readers", r.uri().path())
                     .is_some();
             let messages =
-                crate::inventory::path_score("/api/chat/channels/{id}/messages", r.uri().path())
+                crate::routes::path_score("/api/chat/channels/{id}/messages", r.uri().path())
                     .is_some();
-            let since = crate::inventory::path_score(
+            let since = crate::routes::path_score(
                 "/api/chat/channels/{id}/messages/since",
                 r.uri().path(),
             )
             .is_some();
             let changes =
-                crate::inventory::path_score("/api/chat/channels/{id}/changes", r.uri().path())
+                crate::routes::path_score("/api/chat/channels/{id}/changes", r.uri().path())
                     .is_some();
             let channel = if roster || search || pins || readers || messages || since || changes {
                 match r.uri().path().split('/').nth(4).and_then(|s| {
-                    String::from_utf8_lossy(&crate::inventory::unescape(s))
+                    String::from_utf8_lossy(&crate::routes::unescape(s))
                         .parse::<i64>()
                         .ok()
                 }) {

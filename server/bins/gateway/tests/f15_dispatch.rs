@@ -79,14 +79,14 @@ async fn run(kill: bool, rollback: bool) -> Result<(), common::BoxError> {
         .with_enabled(!kill);
         let gateway = if rollback {
             let mut inventory: serde_json::Value =
-                serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+                serde_json::from_str(common::inventory::BUNDLED)?;
             for r in inventory["routes"].as_array_mut().unwrap() {
                 if r["family"] == "F15" {
                     r["state"] = "OFF".into();
                     r["upstream"] = "go-mail".into();
                 }
             }
-            if gateway.with_inventory(&inventory.to_string()).is_ok() {
+            if common::inventory::Inventory::parse(&inventory.to_string()).is_ok() {
                 return Err("F15 OFF/go-mail inventory should have been rejected".into());
             }
             if hits.load(Ordering::SeqCst) != 0 {

@@ -23,13 +23,38 @@ impl Drop for TempInventory {
 }
 
 #[test]
-fn executable_rejects_unqualified_routes_in_a_custom_inventory() {
+fn executable_rejects_retired_gateway_route_inventory() {
+    let bundled = common::inventory::Inventory::parse(common::inventory::BUNDLED).unwrap();
+    let unqualified = r#"{"version":1,"routes":[{"listener":"gateway","method":"GET","path":"/unqualified","family":"F16","slice":"routes","upstream":"local-rust","state":"ON"}]}"#;
+    let parsed_unqualified = common::inventory::Inventory::parse(unqualified).unwrap();
+    assert!(
+        parsed_unqualified
+            .require_qualified(&bundled)
+            .err()
+            .is_some_and(|e| e.contains("unqualified")),
+        "Inventory::require_qualified must still reject unqualified ON routes"
+    );
+    let mut rolled_back: serde_json::Value =
+        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
+    let route = rolled_back["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|route| {
+            route["listener"] == "gateway" && route["method"] == "POST" && route["path"] == "/jmap"
+        })
+        .unwrap();
+    route["state"] = "OFF".into();
+    assert!(
+        common::inventory::Inventory::parse(&rolled_back.to_string()).is_err(),
+        "Inventory::parse must still reject OFF Go rollback rows"
+    );
+
     let path = TempInventory(std::env::temp_dir().join(format!(
         "gofree-oracle-inventory-{}.json",
         std::process::id()
     )));
-    let data = r#"{"version":1,"routes":[{"listener":"gateway","method":"GET","path":"/unqualified","family":"F16","slice":"routes","upstream":"local-rust","state":"ON"}]}"#;
-    std::fs::write(&path.0, data).unwrap();
+    std::fs::write(&path.0, include_str!("../route-inventory.json")).unwrap();
     let mut process = Process(
         Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
             .env_clear()
@@ -52,88 +77,51 @@ fn executable_rejects_unqualified_routes_in_a_custom_inventory() {
     };
     assert!(
         status.is_some_and(|status| !status.success()),
-        "unqualified ON route started the executable"
+        "GATEWAY_ROUTE_INVENTORY must fail closed when retired"
     );
     let mut stderr = String::new();
     std::io::Read::read_to_string(process.0.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-    assert!(stderr.contains("unqualified"), "{stderr}");
+    assert!(
+        stderr.contains("GATEWAY_ROUTE_INVENTORY") && stderr.contains("retired"),
+        "{stderr}"
+    );
 }
 
 #[tokio::test]
-async fn executable_accepts_qualified_custom_inventory_and_rejects_go_rollback() {
-    for demote in [false, true] {
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
-        if demote {
-            let route = inventory["routes"]
-                .as_array_mut()
-                .unwrap()
-                .iter_mut()
-                .find(|route| {
-                    route["listener"] == "gateway"
-                        && route["method"] == "POST"
-                        && route["path"] == "/jmap"
-                })
-                .unwrap();
-            route["state"] = "OFF".into();
-        }
-        let path = TempInventory(std::env::temp_dir().join(format!(
-            "gofree-oracle-inventory-{}-{demote}.json",
-            std::process::id()
-        )));
-        std::fs::write(&path.0, inventory.to_string()).unwrap();
-        let reserved = setjoin_conformance::ports::listener().await;
-        let addr = reserved.local_addr().unwrap();
-        drop(reserved);
-        let mut process = Process(
-            Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
-                .env_clear()
-                .env("GATEWAY_LISTEN", addr.to_string())
-                .env("GATEWAY_ROUTE_INVENTORY", &path.0)
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn_boot()
-                .unwrap(),
+async fn executable_boots_without_route_inventory_and_serves_health() {
+    let reserved = setjoin_conformance::ports::listener().await;
+    let addr = reserved.local_addr().unwrap();
+    drop(reserved);
+    let mut process = Process(
+        Command::new(env!("CARGO_BIN_EXE_setjoin-server"))
+            .env_clear()
+            .env("GATEWAY_LISTEN", addr.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_boot()
+            .unwrap(),
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        assert!(
+            process.0.try_wait().unwrap().is_none(),
+            "executable exited unexpectedly during boot"
         );
-        if demote {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            let status = loop {
-                if let Some(status) = process.0.try_wait().unwrap() {
-                    break Some(status);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break None;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
-            assert!(
-                status.is_some_and(|s| !s.success()),
-                "Go rollback OFF route started the executable"
-            );
-            continue;
+        if tokio::net::TcpStream::connect(addr).await.is_ok() {
+            break;
         }
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            assert!(
-                process.0.try_wait().unwrap().is_none(),
-                "qualified inventory was rejected"
-            );
-            if tokio::net::TcpStream::connect(addr).await.is_ok() {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "gateway never listened"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        let response = send(
-            addr,
-            Request::get("/_gateway/healthz").body(full("")).unwrap(),
-        )
-        .await;
-        assert_eq!(response.status(), hyper::StatusCode::OK);
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "gateway never listened"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+    let response = send(
+        addr,
+        Request::get("/_gateway/healthz").body(full("")).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), hyper::StatusCode::OK);
 }
 
 #[test]

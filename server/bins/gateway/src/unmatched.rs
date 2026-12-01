@@ -1,40 +1,24 @@
-//! Frozen Go's ServeMux answer for an `/auth/*` spelling no inventory row claims
-//! (#357, #378). Every `/auth` registration sits on the pinned API mux, so a bare
-//! spelling of a subtree registration (`/auth/totp`, `/auth/%74otp`) gets ServeMux's
-//! trailing-slash redirect; anything else falls to the root fallback (SPA or 404).
-use crate::inventory::Inventory;
+//! Root-mux answers for unmatched `/auth/*` spellings (#357, #378): a bare
+//! spelling of a subtree registration (`/auth/totp`, `/auth/%74otp`) gets a
+//! `307` trailing-slash redirect; anything else falls to the root fallback (SPA or 404).
 use crate::Body;
 use hyper::header::HeaderValue;
 use hyper::{Method, Request, Response, StatusCode};
+use setjoin_edge_contract::routes::is_f21_auth_subtree;
 
-/// Reports whether `raw` has `"auth"` as its first percent-decoded path segment
-/// followed by a slash, without treating `%2F` as a path separator (matching
-/// Go's `ServeMux` canonical segment matching, e.g. `/%61uth/totp`).
-pub(crate) fn is_auth_path(raw: &str) -> bool {
-    let Some(rest) = raw.strip_prefix('/') else {
-        return false;
-    };
-    let Some((seg, _)) = rest.split_once('/') else {
-        return false;
-    };
-    crate::inventory::unescape(seg) == b"auth"
-}
+pub(crate) use setjoin_edge_contract::routes::is_auth_path;
 
-/// ServeMux's redirect when only `path + "/"` names an F21 subtree registration.
-/// Matching uses decoded segments (Go's `exactMatch`); an escaped `/` stays inside its
-/// segment and never matches. `Location` is the row literal plus the raw query.
-pub(crate) fn slash_redirect(
-    inventory: &Inventory,
-    r: &Request<Body>,
-    proto: &'static str,
-) -> Option<Response<Body>> {
+/// Trailing-slash redirect when only `path + "/"` names an F21 `/auth/.../` subtree.
+/// Matching uses decoded segments; an escaped `/` stays inside its segment and
+/// never matches. `Location` is the row literal plus the raw query.
+pub(crate) fn slash_redirect(r: &Request<Body>, proto: &'static str) -> Option<Response<Body>> {
     let raw = r.uri().path();
     if !is_auth_path(raw) || raw.ends_with('/') || *r.method() == Method::CONNECT {
         return None;
     }
     let mut decoded = String::new();
     for segment in raw.split('/').skip(1) {
-        let bytes = crate::inventory::unescape(segment);
+        let bytes = crate::routes::unescape(segment);
         if bytes.contains(&b'/') {
             return None;
         }
@@ -42,8 +26,7 @@ pub(crate) fn slash_redirect(
         decoded.push_str(std::str::from_utf8(&bytes).ok()?);
     }
     let slash = format!("{decoded}/");
-    let route = inventory.find(r.method(), &slash)?;
-    if route.family != 21 || route.path != slash || !route.path.starts_with("/auth/") {
+    if !is_f21_auth_subtree(&slash) {
         return None;
     }
     let location = match r.uri().query() {
@@ -107,13 +90,8 @@ mod tests {
             .unwrap()
     }
 
-    fn inventory() -> Inventory {
-        Inventory::parse(crate::inventory::BUNDLED).expect("bundled inventory")
-    }
-
     #[test]
     fn redirects_follow_go_for_bare_decoded_and_queried_spellings() {
-        let inventory = inventory();
         for (method, uri, location) in [
             ("POST", "/auth/totp?x=1", "/auth/totp/?x=1"),
             ("GET", "/auth/%74otp", "/auth/totp/"),
@@ -124,7 +102,7 @@ mod tests {
             ),
             ("HEAD", "/auth/webauthn", "/auth/webauthn/"),
         ] {
-            let reply = slash_redirect(&inventory, &request(method, uri), "http").expect(uri);
+            let reply = slash_redirect(&request(method, uri), "http").expect(uri);
             assert_eq!(reply.status(), StatusCode::TEMPORARY_REDIRECT, "{uri}");
             assert_eq!(reply.headers()["location"], location, "{uri}");
         }
@@ -139,7 +117,7 @@ mod tests {
             ("GET", "/chat"),
         ] {
             assert!(
-                slash_redirect(&inventory, &request(method, uri), "http").is_none(),
+                slash_redirect(&request(method, uri), "http").is_none(),
                 "{method} {uri}"
             );
         }
@@ -149,7 +127,6 @@ mod tests {
     /// a gateway/auth F21 `/auth/.../` subtree row, and always points at that row.
     #[test]
     fn a_redirect_fires_only_for_f21_auth_subtree_rows() {
-        let inventory = inventory();
         let doc: serde_json::Value = serde_json::from_str(crate::inventory::BUNDLED).unwrap();
         let rows = doc["routes"].as_array().unwrap();
         let subtree = |path: &str| {
@@ -177,7 +154,7 @@ mod tests {
                 continue;
             }
             for method in METHODS {
-                let reply = slash_redirect(&inventory, &request(method, bare), "http");
+                let reply = slash_redirect(&request(method, bare), "http");
                 let expected = bare != path && method != "CONNECT" && subtree(path);
                 assert_eq!(reply.is_some(), expected, "{method} {bare}");
                 if let Some(reply) = reply {
@@ -191,7 +168,6 @@ mod tests {
     /// a route bucket, so Go's guest belt (lib.rs) never fires for it.
     #[test]
     fn unmatched_auth_spellings_carry_no_route_bucket() {
-        let inventory = inventory();
         for uri in [
             "/auth/unknown",
             "/auth/unknown/deeper",
@@ -204,7 +180,8 @@ mod tests {
         ] {
             for method in METHODS {
                 let method: hyper::Method = method.parse().unwrap();
-                if inventory.find(&method, uri).is_none() {
+                if setjoin_edge_contract::routes::match_route(method.as_str(), uri, false).is_none()
+                {
                     assert!(
                         !crate::jmap::limit::has_route_limit(&method, uri),
                         "{method} {uri}"
@@ -214,8 +191,8 @@ mod tests {
         }
         assert!(is_auth_path("/%61uth/totp"));
         assert!(!is_auth_path("/auth%2Flogin"));
-        assert!(inventory.find(&Method::GET, "/%61uth/totp").is_none());
-        let reply = slash_redirect(&inventory, &request("GET", "/%61uth/totp"), "http")
+        assert!(setjoin_edge_contract::routes::match_route("GET", "/%61uth/totp", false).is_none());
+        let reply = slash_redirect(&request("GET", "/%61uth/totp"), "http")
             .expect("/%61uth/totp should redirect to /auth/totp/");
         assert_eq!(reply.headers()["location"], "/auth/totp/");
     }

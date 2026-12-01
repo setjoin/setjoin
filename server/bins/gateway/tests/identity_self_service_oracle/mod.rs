@@ -1117,7 +1117,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             // sees a fixed public address instead of the host's resolver.
             webhook_resolver:std::sync::Arc::new(PublicFixture),
         } },mutant,mutant_path:path.split('?').next().unwrap_or(&path).to_owned()});
-        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address=listener.local_addr()?;
         let server=tokio::spawn(gateway.serve(listener));

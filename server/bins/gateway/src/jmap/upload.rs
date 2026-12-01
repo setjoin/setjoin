@@ -22,7 +22,7 @@ impl<K: KeySource> JmapCommands<K> {
         let services = self.services.as_ref().unwrap();
         let fail = |s, k, d| problem(s, k, d, ctx, id);
         let raw = &req.uri().path()[13..];
-        let account = String::from_utf8(crate::inventory::unescape(raw)).unwrap_or_default();
+        let account = String::from_utf8(crate::routes::unescape(raw)).unwrap_or_default();
         let Some(account_id) = account.parse::<i64>().ok().filter(|n| *n > 0) else {
             return fail(400, "accountNotFound", "invalid accountId");
         };
