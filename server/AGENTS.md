@@ -127,7 +127,8 @@ Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailb
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
 
 
-- `crates/boot` (`setjoin-boot`, #415) — pre-listener startup checks; [contract](crates/boot/DOX.md).
+- `crates/boot` (`setjoin-boot`, #415, #681) — pre-listener startup checks, `HostConfig`, internal auth path guard, `NotifyIntentDrain`; [contract](crates/boot/DOX.md).
+- `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP `Problem`, JSON/HTML/query wire helpers, `hyper` response framing; [contract](crates/http-wire/DOX.md).
 
 Shared mailbox mail-read grants (#419): [authz contract](crates/authz/DOX.md#mailbox-mail-read-grants-419).
 
@@ -139,7 +140,7 @@ Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-i
 - `crates/certificates` — shared Go certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
 
 - `crates/calendar-format` — shared Go calendar parser; [contract](crates/calendar-format/DOX.md).
-- `crates/workqueue` (#548/#549) — durable WorkQueue, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated). `bins/gateway/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
+- `crates/workqueue` (`setjoin-workqueue`, #548/#549/#681) — durable WorkQueue, `WorkHeartbeatGuard`, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated); [contract](crates/workqueue/DOX.md). `bins/gateway/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
 - `SyncWakeupHub` (`bins/gateway/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561) — edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).

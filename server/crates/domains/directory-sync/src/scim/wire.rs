@@ -231,15 +231,7 @@ pub fn error_json(status: u16, detail: &str, scim_type: &str) -> String {
 
 type Decoded<T> = Result<T, ()>;
 
-fn fold(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            '\u{212a}' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+use setjoin_http_wire::fold;
 
 /// `null` leaves the field untouched; any other non-string is a type error.
 fn text_into(target: &mut String, value: &Value) -> Decoded<()> {

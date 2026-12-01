@@ -307,14 +307,17 @@ impl Out<'_> {
     }
     /// Go's `WriteProblemStatus`: no instance, no language.
     fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        self.problem_response(status, Problem::new(status, detail).body(), false)
+        setjoin_http_wire::bare_problem(status, detail, self.c.identity.proto, &self.id)
     }
     /// Go's `WriteProblem`: the request path and the negotiated language.
     fn problem(&self, status: u16, detail: &str) -> Response<Body> {
-        self.problem_response(
+        setjoin_http_wire::instance_problem(
             status,
-            Problem::new(status, detail).instance(&self.path).body(),
-            true,
+            detail,
+            &self.path,
+            Some(&self.language),
+            self.c.identity.proto,
+            &self.id,
         )
     }
     fn unknown(&self, operation: String) -> Response<Body> {
@@ -350,20 +353,15 @@ impl Out<'_> {
             _ => return self.problem(500, "request failed"),
         };
         let code = f.sqlstate.as_deref().unwrap_or("");
-        let kind = format!(
-            "https://setjoin.com/problems/reducer/{}",
-            code.to_ascii_lowercase()
-        );
-        self.problem_response(
+        setjoin_http_wire::reducer_problem(
             status,
-            Problem::new(status, fallback)
-                .kind(&kind)
-                .instance(&self.path)
-                .remediation(remediation)
-                .code(code)
-                .retryable(false)
-                .body(),
-            true,
+            code,
+            fallback,
+            remediation,
+            &self.path,
+            Some(&self.language),
+            self.c.identity.proto,
+            &self.id,
         )
     }
     fn rolled_back(&self, e: &Rejection<StatementFailure>, public: bool) -> Response<Body> {

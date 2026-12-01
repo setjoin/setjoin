@@ -24,7 +24,7 @@ pub use authority::InProcessAuthAuthority;
 use bytes::Bytes;
 pub use ca::CaListener;
 pub use config::Config;
-use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited};
+use http_body_util::{combinators::BoxBody, BodyExt, Limited};
 use hyper::body::Body as _;
 use hyper::{Method, Request, Response};
 use serde::Deserialize;
@@ -54,12 +54,9 @@ where
 {
     Box::pin(make())
 }
-#[path = "../../gateway/src/problem.rs"]
-pub mod problem;
+pub use setjoin_http_wire::problem;
 pub fn body(text: impl Into<Bytes>) -> Body {
-    Full::new(text.into())
-        .map_err(|never| match never {})
-        .boxed()
+    problem::full_body(text)
 }
 
 /// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`] so
@@ -700,14 +697,7 @@ impl AuthServer {
             .unwrap()
     }
     fn json(status: u16, v: Value) -> Response<Body> {
-        let text = v
-            .to_string()
-            .replace('&', "\\u0026")
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e")
-            .replace('\u{2028}', "\\u2028")
-            .replace('\u{2029}', "\\u2029")
-            + "\n";
+        let text = setjoin_http_wire::go_escape(&v.to_string()) + "\n";
         Response::builder()
             .status(status)
             .header("content-type", "application/json")

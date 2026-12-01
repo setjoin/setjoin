@@ -103747,7 +103747,7 @@
       "mutator": false,
       "handler_sources": [
         "server/bins/gateway/src/platform.rs",
-        "server/bins/gateway/src/configuration/mod.rs",
+        "server/crates/boot/src/host_config.rs",
         "server/bins/gateway/src/configuration/runtime.rs"
       ],
       "cases": [

@@ -20,10 +20,7 @@ use setjoin_identity::issuance::{self, ClientProof};
 use setjoin_pg::CommandOutcome;
 
 use crate::{AuthServer, Body, ConnectionMeta};
-
-/// Paths owned by `AuthServer` that are strictly internal (`INTERNAL_API_KEY`)
-/// and must NEVER be exposed on the public unified HTTP listener.
-const INTERNAL_ONLY_PATHS: [&str; 2] = ["/auth/scim/disable", "/admin/reload"];
+use setjoin_boot::{is_internal_only_auth_path, normalize_auth_path};
 
 /// Default in-process request body cap (1 MiB), matching auth's per-route cap.
 const DEFAULT_BODY_CAP: usize = 1 << 20;
@@ -39,36 +36,6 @@ const UNTRUSTED_FORWARD_HEADERS: [&str; 4] = [
     "x-forwarded-host",
     "x-real-ip",
 ];
-
-/// Normalize a request path for security checks: percent-decode, collapse
-/// repeated slashes (`//` -> `/`), and trim trailing slashes (preserving `/`).
-pub(crate) fn normalize_path(raw: &str) -> String {
-    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
-    let mut collapsed = String::with_capacity(decoded.len());
-    let mut prev_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            collapsed.push(ch);
-            prev_slash = false;
-        }
-    }
-    while collapsed.len() > 1 && collapsed.ends_with('/') {
-        collapsed.pop();
-    }
-    collapsed
-}
-
-fn is_internal_only_path(raw: &str) -> bool {
-    let normalized = normalize_path(raw);
-    INTERNAL_ONLY_PATHS
-        .iter()
-        .any(|blocked| normalized.eq_ignore_ascii_case(blocked))
-}
 
 fn body_cap_for_path(normalized_path: &str) -> usize {
     if normalized_path.starts_with("/auth/saml/") || normalized_path == "/auth/saml" {
@@ -170,8 +137,8 @@ impl AuthAuthority for InProcessAuthAuthority {
         meta: AuthRequestMeta,
     ) -> AuthFuture<'a, Result<Response<AuthBody>, AuthAuthorityError>> {
         Box::pin(async move {
-            let normalized = normalize_path(req.uri().path());
-            if self.block_internal_routes && is_internal_only_path(req.uri().path()) {
+            let normalized = normalize_auth_path(req.uri().path());
+            if self.block_internal_routes && is_internal_only_auth_path(req.uri().path()) {
                 return Ok(AuthServer::not_found().map(Self::adapt_resp_body));
             }
             let cap = body_cap_for_path(&normalized);
@@ -462,13 +429,16 @@ mod tests {
 
     #[test]
     fn normalize_path_and_body_cap_helpers() {
-        assert_eq!(normalize_path("/auth/scim/%64isable"), "/auth/scim/disable");
         assert_eq!(
-            normalize_path("//auth//scim/disable///"),
+            normalize_auth_path("/auth/scim/%64isable"),
             "/auth/scim/disable"
         );
-        assert_eq!(normalize_path("/admin/reload/"), "/admin/reload");
-        assert_eq!(normalize_path("/"), "/");
+        assert_eq!(
+            normalize_auth_path("//auth//scim/disable///"),
+            "/auth/scim/disable"
+        );
+        assert_eq!(normalize_auth_path("/admin/reload/"), "/admin/reload");
+        assert_eq!(normalize_auth_path("/"), "/");
         assert_eq!(body_cap_for_path("/auth/saml/acs"), SAML_BODY_CAP);
         assert_eq!(body_cap_for_path("/auth/login"), DEFAULT_BODY_CAP);
     }

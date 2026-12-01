@@ -146,16 +146,7 @@ pub(crate) fn problem(
         headers.get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    let mut response = crate::jmap::reply::response(
-        crate::problem::Problem::new(status, detail).body(),
-        identity.proto,
-        id,
-    );
-    *response.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-    response
-        .headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
-    response
+    setjoin_http_wire::bare_problem(status, detail, identity.proto, &id)
 }
 
 pub(crate) fn not_found(headers: &HeaderMap, identity: &ClientIdentity) -> Response<Body> {

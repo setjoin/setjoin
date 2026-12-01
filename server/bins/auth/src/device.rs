@@ -90,7 +90,7 @@ impl AuthServer {
             json!(device_trust::go_now()),
             policy.wipe_requested
         );
-        cached(go_escape(text), version)
+        cached(setjoin_http_wire::go_escape(&text), version)
     }
 
     async fn device_checkin(&self, req: Request<Body>) -> Response<Body> {
@@ -388,15 +388,6 @@ fn cached(text: String, version: i64) -> Response<Body> {
         .header("etag", version.to_string())
         .body(body(text))
         .unwrap()
-}
-
-/// encoding/json's HTML-safe escaping (only string content can contain these).
-fn go_escape(text: String) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
 }
 
 #[cfg(test)]

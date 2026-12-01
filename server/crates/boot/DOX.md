@@ -92,6 +92,19 @@ helpers — logs `ERROR` and refuses boot with exit `1` before binding any
 listener. `tests/oracle/oracle.py` defaults Rust replay to `DB_APP_DSN` +
 `DB_WORKER_DSN`, normalizes the documented Release N+1 INFO-event divergence
 against immutable frozen-Go `goldens.json`, and asserts the documented `#547`
-refusal divergence on `partition-ddl-denied-go-warns` (whose companion test in
+-refusal divergence on `partition-ddl-denied-go-warns` (whose companion test in
 `tests/recorded.rs` proves a distinct unprivileged `DB_OWNER_DSN` still boots
 cleanly).
+
+## Unified host boot plumbing (#681)
+
+- `host_config::HostConfig`: single YAML (`SETJOIN_CONFIG` via `serde-saphyr` +
+  `defaults.json`) and environment loader + subsystem-gated validator shared by
+  `setjoin-gateway`, `setjoin-auth`, and `setjoind` (provides both `Settings`
+  key/boolean/projection/validation APIs and `lookup_env_or_yaml`).
+- `internal_path::{normalize_auth_path, is_internal_only_auth_path}`: canonical
+  percent-decoded, slash-collapsed, case-insensitive check blocking internal
+  auth endpoints (`/auth/scim/disable`, `/admin/reload`) on public HTTP listeners.
+- `notify_drain::NotifyIntentDrain`: canonical `WorkerPool` drain + 24h
+  `PRUNE_STALE` reaper shared by `setjoin-gateway`, `setjoin-auth`, and
+  `setjoind` (tested live in `tests/notify_drain.rs`).

@@ -1941,27 +1941,9 @@ pub(crate) fn raw_json_as(
     response
 }
 
-fn title(status: u16) -> &'static str {
-    crate::problem::title(status)
-}
+use crate::problem::title;
 
 /// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
 pub(crate) fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let quote = |t: &str| serde_json::to_string(t).expect("string");
-    let body = format!(
-        "{{\"type\":\"about:blank\",\"title\":{},\"status\":{status},\"detail\":{},\"instance\":\"\"}}",
-        quote(title(status)),
-        quote(detail)
-    );
-    let mut r = crate::jmap::reply::response(
-        setjoin_admin_identity::go_escape(&body) + "\n",
-        c.identity.proto,
-        id.to_owned(),
-    );
-    *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    r
+    setjoin_http_wire::bare_problem(status, detail, c.identity.proto, id)
 }

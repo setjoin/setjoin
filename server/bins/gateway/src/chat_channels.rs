@@ -1224,38 +1224,7 @@ fn optional_int(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
         .transpose()
 }
 
-fn decode_query_component_strict(raw: &str) -> Result<String, ()> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' => {
-                let hi = bytes.get(i + 1).copied().ok_or(())?;
-                let lo = bytes.get(i + 2).copied().ok_or(())?;
-                let hex = |b: u8| -> Result<u8, ()> {
-                    match b {
-                        b'0'..=b'9' => Ok(b - b'0'),
-                        b'a'..=b'f' => Ok(b - b'a' + 10),
-                        b'A'..=b'F' => Ok(b - b'A' + 10),
-                        _ => Err(()),
-                    }
-                };
-                out.push((hex(hi)? << 4) | hex(lo)?);
-                i += 3;
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| ())
-}
+use setjoin_http_wire::decode_query_component_strict;
 
 fn strict_query_int(r: &Request<Body>, key: &str) -> Result<Option<i64>, ()> {
     let Some(query) = r.uri().query() else {
@@ -1299,12 +1268,7 @@ pub(crate) fn problem(
     id: String,
     language: &str,
 ) -> Response<Body> {
-    let mut response = crate::chat::problem(status, detail, path, c, id);
-    response.headers_mut().insert(
-        "content-language",
-        language.parse().expect("validated language tag"),
-    );
-    response
+    setjoin_http_wire::instance_problem(status, detail, path, Some(language), c.identity.proto, &id)
 }
 pub(crate) fn problem_language(headers: &hyper::HeaderMap) -> String {
     let valid = || -> Option<&str> {

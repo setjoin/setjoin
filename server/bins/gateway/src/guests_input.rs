@@ -89,15 +89,7 @@ impl<'de> serde::Deserialize<'de> for Profile {
         decoder.deserialize_any(Fields)
     }
 }
-pub fn fold(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ſ' => 's',
-            'K' => 'k',
-            _ => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+pub use setjoin_http_wire::fold;
 pub async fn read<T: serde::de::DeserializeOwned>(
     r: &mut hyper::Request<crate::Body>,
     cap: usize,
@@ -505,73 +497,7 @@ impl<'de> serde::Deserialize<'de> for Invite {
 
 /// encoding/json replaces each malformed UTF-8 byte and unpaired UTF-16 escape.
 /// Syntax errors still reach the strict JSON decoder unchanged.
-pub(crate) fn go_utf8(mut input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len());
-    loop {
-        match std::str::from_utf8(input) {
-            Ok(s) => {
-                out.push_str(s);
-                return out;
-            }
-            Err(e) => {
-                let at = e.valid_up_to();
-                out.push_str(std::str::from_utf8(&input[..at]).expect("validated prefix"));
-                out.push('\u{fffd}');
-                input = &input[at + 1..];
-            }
-        }
-    }
-}
-pub(crate) fn go_json_bytes(input: &[u8]) -> Vec<u8> {
-    let text = go_utf8(input);
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let (mut i, mut quoted) = (0, false);
-    fn escape(bytes: &[u8], at: usize) -> Option<u16> {
-        if bytes.get(at..at + 2)? != b"\\u" {
-            return None;
-        }
-        u16::from_str_radix(std::str::from_utf8(bytes.get(at + 2..at + 6)?).ok()?, 16).ok()
-    }
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            quoted = !quoted;
-            out.push(b);
-            i += 1;
-            continue;
-        }
-        if quoted && b == b'\\' {
-            if let Some(code) = escape(bytes, i) {
-                if (0xd800..=0xdbff).contains(&code) {
-                    if escape(bytes, i + 6).is_some_and(|n| (0xdc00..=0xdfff).contains(&n)) {
-                        out.extend_from_slice(&bytes[i..i + 12]);
-                        i += 12;
-                        continue;
-                    } else {
-                        out.extend_from_slice(b"\\ufffd");
-                        i += 6;
-                        continue;
-                    }
-                } else if (0xdc00..=0xdfff).contains(&code) {
-                    out.extend_from_slice(b"\\ufffd");
-                    i += 6;
-                    continue;
-                }
-            }
-            out.push(b);
-            i += 1;
-            if let Some(b) = bytes.get(i) {
-                out.push(*b);
-                i += 1;
-            }
-            continue;
-        }
-        out.push(b);
-        i += 1;
-    }
-    out
-}
+pub(crate) use setjoin_http_wire::{go_json_bytes, go_utf8};
 
 #[derive(Default)]
 pub struct Reinvite {

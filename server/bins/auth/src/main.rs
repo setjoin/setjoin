@@ -134,7 +134,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (drain_stop_tx, drain_stop_rx) = tokio::sync::oneshot::channel::<()>();
     let drain_task = setjoin_pg::WorkerPool::from_dsns(&drain_dsn, drain_worker_dsn.as_deref(), 4)
         .ok()
-        .map(|pool| tokio::spawn(run_auth_notify_drain(pool, drain_stop_rx)));
+        .map(|pool| {
+            let worker = setjoin_boot::NotifyIntentDrain::new(pool);
+            tokio::spawn(async move {
+                worker
+                    .run_until(async move {
+                        let _ = drain_stop_rx.await;
+                    })
+                    .await;
+            })
+        });
     setjoin_auth::serve_until(server, listener, tls, async move {
         #[cfg(unix)]
         {
@@ -165,63 +174,4 @@ async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let _ = handle.await;
     }
     Ok(())
-}
-
-async fn run_auth_notify_drain(
-    pool: setjoin_pg::WorkerPool,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
-) {
-    const DRAIN_SQL: &str = "WITH batch AS (
-        DELETE FROM notify_intents
-         WHERE id IN (SELECT id FROM notify_intents ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED)
-         RETURNING id, channel, payload
-    ),
-    emitted AS (
-        SELECT pg_notify(channel, payload)
-          FROM (SELECT channel, payload FROM batch GROUP BY channel, payload ORDER BY MIN(id)) deduped
-    )
-    SELECT (SELECT count(*) FROM batch)::bigint, (SELECT count(*) FROM emitted)::bigint";
-    const BATCH: i64 = 500;
-    let mut ticks = tokio::time::interval(std::time::Duration::from_millis(50));
-    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = &mut stop => return,
-            _ = ticks.tick() => {}
-        }
-        loop {
-            let mut tx = tokio::select! {
-                biased;
-                _ = &mut stop => return,
-                res = pool.begin_read_write() => match res {
-                    Ok(tx) => tx,
-                    Err(_) => break,
-                },
-            };
-            let queried = tokio::select! {
-                biased;
-                _ = &mut stop => {
-                    let _ = tx.rollback().await;
-                    return;
-                }
-                res = tx.query(DRAIN_SQL, &[(&BATCH, setjoin_pg::Type::INT8)]) => res,
-            };
-            match queried {
-                Ok(rows) => {
-                    let deleted = rows
-                        .first()
-                        .and_then(|r| r.try_get::<_, i64>(0).ok())
-                        .unwrap_or(0);
-                    if tx.commit().await.is_err() || deleted < BATCH {
-                        break;
-                    }
-                }
-                Err(_) => {
-                    let _ = tx.rollback().await;
-                    break;
-                }
-            }
-        }
-    }
 }

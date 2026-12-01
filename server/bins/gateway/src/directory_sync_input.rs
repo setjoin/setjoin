@@ -101,36 +101,5 @@ pub fn atoi(text: &str) -> i64 {
 
 /// Go `r.URL.Query().Get(name)`: pairs with `;` or bad escapes are dropped.
 pub fn query(uri: &hyper::Uri, name: &str) -> Option<String> {
-    fn decode(value: &str) -> Option<String> {
-        let input = value.as_bytes();
-        let mut out = Vec::new();
-        let mut index = 0;
-        while index < input.len() {
-            match input[index] {
-                b'+' => out.push(b' '),
-                b'%' => {
-                    let a = (*input.get(index + 1)? as char).to_digit(16)?;
-                    let b = (*input.get(index + 2)? as char).to_digit(16)?;
-                    out.push((a * 16 + b) as u8);
-                    index += 2;
-                }
-                b => out.push(b),
-            }
-            index += 1;
-        }
-        Some(crate::guests_input::go_utf8(&out))
-    }
-    for pair in uri.query()?.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(key), Some(value)) = (decode(key), decode(value)) else {
-            continue;
-        };
-        if key == name {
-            return Some(value);
-        }
-    }
-    None
+    setjoin_http_wire::query_param(uri.query(), name)
 }

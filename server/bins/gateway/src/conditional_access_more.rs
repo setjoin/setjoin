@@ -183,11 +183,7 @@ impl Ctx<'_> {
         self.json(body, status)
     }
     fn no_content(&self) -> Response<Body> {
-        let mut response =
-            crate::jmap::reply::response(String::new(), self.c.identity.proto, self.id.to_owned());
-        *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-        response.headers_mut().remove("content-type");
-        response
+        setjoin_http_wire::no_content(self.c.identity.proto, self.id)
     }
     fn bare(&self, status: u16, detail: &str) -> Response<Body> {
         bare(status, detail, self.c, self.id)

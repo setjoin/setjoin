@@ -323,13 +323,7 @@ fn hex_escape_non_ascii(s: &str) -> String {
     out
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape;
 
 /// `http.Redirect`: `None` when the target has bytes a header cannot carry
 /// (the request then goes to Go).

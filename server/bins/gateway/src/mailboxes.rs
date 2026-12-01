@@ -561,22 +561,12 @@ pub(crate) fn render(
     c: &RequestContext,
     id: &str,
 ) -> Response<Body> {
-    let status = problem.status;
-    let mut r = crate::jmap::reply::response(problem.body(), c.identity.proto, id.to_owned());
-    *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-    r.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    if let Some(lang) = language.and_then(|l| l.parse().ok()) {
-        r.headers_mut().insert("content-language", lang);
-    }
-    r
+    setjoin_http_wire::problem_response(&problem, language, c.identity.proto, id)
 }
 
 /// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
 pub(crate) fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(Problem::new(status, detail), None, c, id)
+    setjoin_http_wire::bare_problem(status, detail, c.identity.proto, id)
 }
 
 pub(crate) fn unknown_outcome(

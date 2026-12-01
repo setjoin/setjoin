@@ -6,10 +6,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
-setjoin-pg = { path = "../pg" }
+setjoin-pg = { path = "../pg", features = ["worker-pool"] }
+setjoin-contracts = { path = "../contracts" }
+setjoin-http-wire = { path = "../http-wire" }
 setjoin-schema = { path = "../schema" }
 serde_json = "=1.0.145"
 serde = { version = "=1.0.229", features = ["derive"] }
+serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 ring = "=0.17.14"
 setjoin-authz = { path = "../authz" }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
@@ -22,5 +25,8 @@ p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa", "st
 libc = "=0.2.191"
 zeroize = "=1.9.1"
 setjoin-config-secret = { path = "../config-secret" }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 quick-xml = { version = "=0.41.0", features = ["serialize"] }
+
+[dev-dependencies]
+setjoin-conformance = { path = "../../tests/conformance" }

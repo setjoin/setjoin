@@ -10,7 +10,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use setjoin_pg::{ListenEvent, Type};
 use setjoin_workqueue::{
-    BackoffPolicy, ClaimSpec, WorkItem, WorkQueue, WorkQueueError, WORK_WAKEUP_CHANNEL,
+    BackoffPolicy, ClaimSpec, WorkHeartbeatGuard, WorkItem, WorkQueue, WorkQueueError,
+    WORK_WAKEUP_CHANNEL,
 };
 
 use crate::blob_gc::{is_bare_sha256, DEFAULT_S3_HTTP_TIMEOUT};
@@ -29,51 +30,6 @@ pub fn worm_backoff_policy() -> BackoffPolicy {
 /// Backoff policy for `blob.s3_reap_retry` and `blob.promote_*`: 5s base -> 1h cap.
 pub fn reap_backoff_policy() -> BackoffPolicy {
     BackoffPolicy::new(Duration::from_secs(5), Duration::from_secs(3600))
-}
-
-/// Drop-guarded per-item WorkQueue lease heartbeat (prevents lease expiry
-/// during slow S3 retry storms and never leaks a background task on cancel).
-struct WorkHeartbeatGuard {
-    handle: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl WorkHeartbeatGuard {
-    fn spawn(
-        queue: WorkQueue,
-        item_id: i64,
-        claim_generation: i32,
-        worker_id: String,
-        lease_secs: i32,
-    ) -> Self {
-        let interval_dur = Duration::from_secs(((lease_secs.max(3) as u64) / 3).max(1));
-        let handle = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(interval_dur);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                match queue
-                    .heartbeat(item_id, claim_generation, &worker_id, lease_secs)
-                    .await
-                {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(_) => {}
-                }
-            }
-        });
-        Self {
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for WorkHeartbeatGuard {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
-    }
 }
 
 /// Atomically records `worm_locked_until` in `blob_gc_state` and completes the

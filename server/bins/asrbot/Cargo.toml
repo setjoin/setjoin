@@ -23,6 +23,7 @@ tokio-tungstenite = { version = "=0.30.0", default-features = false, features = 
 tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util"] }
 hyper = { version = "=1.12.0", features = ["http1", "server", "client"] }
 hyper-util = { version = "=0.1.21", features = ["tokio", "server", "http1"] }
+setjoin-http-wire = { path = "../../crates/http-wire" }
 http-body-util = "=0.1.5"
 bytes = "=1.12.1"
 serde = { version = "=1.0.229", features = ["derive"] }

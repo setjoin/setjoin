@@ -28,13 +28,7 @@ fn form_error(raw: &str) -> Option<String> {
     }
     None
 }
-fn html_escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&#34;")
-        .replace('\'', "&#39;")
-}
+use setjoin_http_wire::html_escape;
 fn valid_form(raw: &str) -> String {
     raw.split('&')
         .filter(|part| form_error(part).is_none())

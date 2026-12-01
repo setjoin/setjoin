@@ -9,6 +9,7 @@ publish.workspace = true
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 serde_json = "=1.0.145"

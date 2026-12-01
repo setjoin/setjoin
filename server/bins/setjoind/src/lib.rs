@@ -567,7 +567,7 @@ pub async fn run_subsystems(
             })
             .map(|pool| {
                 let stop = shutdown.clone();
-                let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+                let worker = setjoin_boot::NotifyIntentDrain::new(pool);
                 tokio::spawn(async move {
                     worker.run_until(stop.cancelled_owned()).await;
                 })
@@ -728,7 +728,7 @@ pub async fn run_subsystems(
     if !subsystems.workers {
         if let Some(pool) = injected_worker_pool.clone() {
             let stop = shutdown.clone();
-            let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(pool);
+            let drainer = setjoin_boot::NotifyIntentDrain::new(pool);
             extra_tasks.push(tokio::spawn(async move {
                 drainer.run_until(stop.cancelled_owned()).await;
             }));
