@@ -1,4 +1,7 @@
-use crate::routes::{AppSubrouter, EdgeRoute, MountMode, RouteScope, RouteTarget, SubtreeKind};
+use crate::routes::{
+    AppSubrouter, EdgeRoute, MountMode, RateLimitBucket, RouteLimit, RouteScope, RouteTarget,
+    SubtreeKind,
+};
 
 pub static EDGE_ROUTES: &[EdgeRoute] = &[
     EdgeRoute {
@@ -9,6 +12,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -18,6 +23,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -27,6 +34,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -36,6 +45,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -45,6 +56,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -54,6 +67,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -63,6 +78,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -72,6 +89,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -81,6 +100,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -90,6 +111,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -99,6 +122,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -108,6 +133,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -117,6 +144,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -126,6 +155,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -135,6 +166,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -144,6 +177,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "DELETE",
@@ -153,6 +188,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -162,6 +199,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -171,6 +210,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -180,6 +221,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -189,6 +232,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -198,6 +243,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -207,6 +254,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -216,6 +265,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -225,6 +276,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -234,6 +287,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -243,6 +298,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -252,6 +309,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -261,6 +320,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -270,6 +331,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -279,6 +342,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -288,6 +353,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -297,6 +364,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -306,6 +375,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -315,6 +386,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -324,6 +397,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -333,6 +408,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -342,6 +419,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -351,6 +430,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -360,6 +441,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -369,6 +452,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -378,6 +463,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -387,6 +474,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -396,6 +485,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -405,6 +496,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -414,6 +507,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -423,6 +518,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -432,6 +529,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -441,6 +540,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -450,6 +551,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -459,6 +562,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -468,6 +573,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -477,6 +584,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -486,6 +595,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -495,6 +606,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -504,6 +617,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -513,6 +628,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -522,6 +639,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -531,6 +650,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "*",
@@ -540,6 +661,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -549,6 +672,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -558,6 +683,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -567,6 +694,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -576,6 +705,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "*",
@@ -585,6 +716,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -594,6 +727,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -603,6 +738,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "*",
@@ -612,6 +749,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -621,6 +760,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -630,6 +771,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -639,6 +782,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -648,6 +793,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -657,6 +804,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::AuthListener,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -666,6 +815,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -675,6 +826,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -684,6 +837,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -693,6 +848,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -702,6 +859,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -711,6 +870,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -720,6 +881,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -729,6 +892,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -738,6 +903,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -747,6 +914,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -756,6 +925,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -765,6 +936,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -774,6 +947,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -783,6 +958,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -792,6 +969,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -801,6 +980,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -810,6 +991,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -819,6 +1002,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -828,6 +1013,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -837,6 +1024,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -846,6 +1035,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -855,6 +1046,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -864,6 +1057,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -873,6 +1068,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -882,6 +1079,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -891,6 +1090,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -900,6 +1101,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -909,6 +1112,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -918,6 +1123,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -927,6 +1134,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -936,6 +1145,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -945,6 +1156,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -954,6 +1167,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -963,6 +1178,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -972,6 +1189,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -981,6 +1200,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -990,6 +1211,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -999,6 +1222,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1008,6 +1233,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1017,6 +1244,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1026,6 +1255,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1035,6 +1266,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1044,6 +1277,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1053,6 +1288,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1062,6 +1299,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Chat),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1071,6 +1310,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1080,6 +1321,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1089,6 +1332,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1098,6 +1343,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1107,6 +1354,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1116,6 +1365,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1125,6 +1376,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1134,6 +1387,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -1143,6 +1398,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -1152,6 +1409,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1161,6 +1420,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1170,6 +1431,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "HEAD",
@@ -1179,6 +1442,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -1188,6 +1453,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1197,6 +1464,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1206,6 +1475,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1215,6 +1486,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1224,6 +1497,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1233,6 +1508,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1242,6 +1519,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -1251,6 +1530,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1260,6 +1541,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1269,6 +1552,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1278,6 +1563,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1287,6 +1574,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1296,6 +1585,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1305,6 +1596,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1314,6 +1607,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1323,6 +1618,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1332,6 +1629,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1341,6 +1640,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1350,6 +1651,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -1359,6 +1662,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1368,6 +1673,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1377,6 +1684,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1386,6 +1695,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1395,6 +1706,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1404,6 +1717,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1413,6 +1728,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1422,6 +1739,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -1431,6 +1750,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -1440,6 +1761,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1449,6 +1772,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1458,6 +1783,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1467,6 +1794,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1476,6 +1805,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1485,6 +1816,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -1494,6 +1827,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1503,6 +1838,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1512,6 +1849,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1521,6 +1860,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1530,6 +1871,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -1539,6 +1882,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1548,6 +1893,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1557,6 +1904,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1566,6 +1915,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1575,6 +1926,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1584,6 +1937,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1593,6 +1948,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1602,6 +1959,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1611,6 +1970,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1620,6 +1981,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1629,6 +1992,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1638,6 +2003,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1647,6 +2014,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1656,6 +2025,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1665,6 +2036,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1674,6 +2047,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Drive),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1683,6 +2058,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1692,6 +2069,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1701,6 +2080,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1710,6 +2091,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1719,6 +2102,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1728,6 +2113,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1737,6 +2124,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1746,6 +2135,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1755,6 +2146,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1764,6 +2157,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1773,6 +2168,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1782,6 +2179,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1791,6 +2190,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1800,6 +2201,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1809,6 +2212,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1818,6 +2223,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1827,6 +2234,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1836,6 +2245,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1845,6 +2256,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1854,6 +2267,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1863,6 +2278,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1872,6 +2289,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -1881,6 +2300,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1890,6 +2311,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1899,6 +2322,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1908,6 +2333,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1917,6 +2344,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1926,6 +2355,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1935,6 +2366,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1944,6 +2377,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1953,6 +2388,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1962,6 +2399,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -1971,6 +2410,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1980,6 +2421,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1989,6 +2432,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -1998,6 +2443,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2007,6 +2454,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2016,6 +2465,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -2025,6 +2476,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Meet),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2034,6 +2487,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -2043,6 +2498,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -2052,6 +2509,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2061,6 +2520,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -2070,6 +2531,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2079,6 +2542,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2088,6 +2553,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "POST",
@@ -2097,6 +2564,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "DELETE",
@@ -2106,6 +2575,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2115,6 +2586,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PATCH",
@@ -2124,6 +2597,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "PUT",
@@ -2133,6 +2608,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Inner(AppSubrouter::Scim),
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "*",
@@ -2142,6 +2619,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::Root,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2151,6 +2630,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2160,6 +2641,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2169,6 +2652,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2178,6 +2663,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2187,6 +2674,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2196,6 +2685,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2205,6 +2696,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -2214,6 +2707,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -2223,6 +2718,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::Api,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Unset,
     },
     EdgeRoute {
         method: "GET",
@@ -2232,6 +2729,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2241,6 +2740,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2250,6 +2751,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2259,6 +2762,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2268,6 +2773,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2277,6 +2784,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2286,6 +2795,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2295,6 +2806,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2304,6 +2817,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2313,6 +2828,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2322,6 +2839,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2331,6 +2850,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2340,6 +2861,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2349,6 +2872,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2358,6 +2883,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2367,6 +2894,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2376,6 +2905,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2385,6 +2916,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2394,6 +2927,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2403,6 +2938,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2412,6 +2949,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2421,6 +2960,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2430,6 +2971,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2439,6 +2982,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2448,6 +2993,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2457,6 +3004,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2466,6 +3015,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2475,6 +3026,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -2484,6 +3037,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2493,6 +3048,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2502,6 +3059,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2511,6 +3070,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2520,6 +3081,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2529,6 +3092,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2538,6 +3103,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2547,6 +3114,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2556,6 +3125,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2565,6 +3136,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2574,6 +3147,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2583,6 +3158,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2592,6 +3169,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2601,6 +3180,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2610,6 +3191,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2619,6 +3202,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2628,6 +3213,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2637,6 +3224,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2646,6 +3235,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2655,6 +3246,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2664,6 +3257,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2673,6 +3268,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2682,6 +3279,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2691,6 +3290,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2700,6 +3301,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2709,6 +3312,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2718,6 +3323,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2727,6 +3334,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2736,6 +3345,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2745,6 +3356,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2754,6 +3367,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2763,6 +3378,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2772,6 +3389,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -2781,6 +3400,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2790,6 +3411,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2799,6 +3422,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2808,6 +3433,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -2817,6 +3444,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2826,6 +3455,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2835,6 +3466,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2844,6 +3477,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2853,6 +3488,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2862,6 +3499,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2871,6 +3510,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2880,6 +3521,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2889,6 +3532,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2898,6 +3543,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2907,6 +3554,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -2916,6 +3565,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2925,6 +3576,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2934,6 +3587,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2943,6 +3598,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2952,6 +3609,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2961,6 +3620,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -2970,6 +3631,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -2979,6 +3642,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -2988,6 +3653,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -2997,6 +3664,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3006,6 +3675,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3015,6 +3686,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3024,6 +3697,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3033,6 +3708,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3042,6 +3719,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3051,6 +3730,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3060,6 +3741,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3069,6 +3752,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3078,6 +3763,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3087,6 +3774,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3096,6 +3785,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3105,6 +3796,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3114,6 +3807,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3123,6 +3818,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3132,6 +3829,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3141,6 +3840,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3150,6 +3851,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3159,6 +3862,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3168,6 +3873,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3177,6 +3884,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3186,6 +3895,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3195,6 +3906,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3204,6 +3917,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3213,6 +3928,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3222,6 +3939,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3231,6 +3950,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3240,6 +3961,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3249,6 +3972,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3258,6 +3983,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3267,6 +3994,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3276,6 +4005,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3285,6 +4016,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3294,6 +4027,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3303,6 +4038,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3312,6 +4049,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3321,6 +4060,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3330,6 +4071,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3339,6 +4082,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3348,6 +4093,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3357,6 +4104,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3366,6 +4115,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3375,6 +4126,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3384,6 +4137,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3393,6 +4148,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3402,6 +4159,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3411,6 +4170,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3420,6 +4181,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3429,6 +4192,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3438,6 +4203,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3447,6 +4214,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3456,6 +4225,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3465,6 +4236,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3474,6 +4247,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3483,6 +4258,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3492,6 +4269,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3501,6 +4280,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3510,6 +4291,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3519,6 +4302,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3528,6 +4313,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3537,6 +4324,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3546,6 +4335,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3555,6 +4346,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3564,6 +4357,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3573,6 +4368,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3582,6 +4379,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3591,6 +4390,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3600,6 +4401,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3609,6 +4412,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3618,6 +4423,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3627,6 +4434,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3636,6 +4445,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3645,6 +4456,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3654,6 +4467,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3663,6 +4478,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3672,6 +4489,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3681,6 +4500,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3690,6 +4511,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3699,6 +4522,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3708,6 +4533,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3717,6 +4544,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3726,6 +4555,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3735,6 +4566,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3744,6 +4577,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3753,6 +4588,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3762,6 +4599,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3771,6 +4610,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3780,6 +4621,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3789,6 +4632,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3798,6 +4643,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3807,6 +4654,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3816,6 +4665,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3825,6 +4676,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3834,6 +4687,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3843,6 +4698,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3852,6 +4709,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3861,6 +4720,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3870,6 +4731,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3879,6 +4742,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3888,6 +4753,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3897,6 +4764,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3906,6 +4775,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -3915,6 +4786,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3924,6 +4797,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3933,6 +4808,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3942,6 +4819,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3951,6 +4830,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -3960,6 +4841,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -3969,6 +4852,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3978,6 +4863,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3987,6 +4874,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -3996,6 +4885,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4005,6 +4896,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4014,6 +4907,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4023,6 +4918,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4032,6 +4929,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4041,6 +4940,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4050,6 +4951,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4059,6 +4962,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4068,6 +4973,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4077,6 +4984,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4086,6 +4995,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4095,6 +5006,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4104,6 +5017,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4113,6 +5028,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4122,6 +5039,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4131,6 +5050,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4140,6 +5061,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4149,6 +5072,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4158,6 +5083,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4167,6 +5094,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4176,6 +5105,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4185,6 +5116,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4194,6 +5127,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4203,6 +5138,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4212,6 +5149,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4221,6 +5160,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4230,6 +5171,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4239,6 +5182,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4248,6 +5193,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4257,6 +5204,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4266,6 +5215,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4275,6 +5226,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4284,6 +5237,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4293,6 +5248,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4302,6 +5259,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4311,6 +5270,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4320,6 +5281,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4329,6 +5292,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4338,6 +5303,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4347,6 +5314,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4356,6 +5325,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4365,6 +5336,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4374,6 +5347,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4383,6 +5358,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4392,6 +5369,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4401,6 +5380,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4410,6 +5391,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4419,6 +5402,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4428,6 +5413,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4437,6 +5424,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4446,6 +5435,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4455,6 +5446,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4464,6 +5457,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4473,6 +5468,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4482,6 +5479,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4491,6 +5490,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4500,6 +5501,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4509,6 +5512,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4518,6 +5523,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4527,6 +5534,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4536,6 +5545,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4545,6 +5556,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4554,6 +5567,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4563,6 +5578,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4572,6 +5589,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4581,6 +5600,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4590,6 +5611,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4599,6 +5622,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4608,6 +5633,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4617,6 +5644,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4626,6 +5655,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4635,6 +5666,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4644,6 +5677,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4653,6 +5688,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4662,6 +5699,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4671,6 +5710,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4680,6 +5721,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4689,6 +5732,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4698,6 +5743,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4707,6 +5754,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4716,6 +5765,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4725,6 +5776,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4734,6 +5787,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4743,6 +5798,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4752,6 +5809,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4761,6 +5820,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4770,6 +5831,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4779,6 +5842,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4788,6 +5853,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4797,6 +5864,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4806,6 +5875,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4815,6 +5886,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4824,6 +5897,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4833,6 +5908,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4842,6 +5919,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4851,6 +5930,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4860,6 +5941,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4869,6 +5952,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4878,6 +5963,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4887,6 +5974,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4896,6 +5985,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4905,6 +5996,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4914,6 +6007,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4923,6 +6018,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -4932,6 +6029,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -4941,6 +6040,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4950,6 +6051,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -4959,6 +6062,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -4968,6 +6073,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -4977,6 +6084,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4986,6 +6095,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -4995,6 +6106,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5004,6 +6117,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5013,6 +6128,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5022,6 +6139,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5031,6 +6150,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5040,6 +6161,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5049,6 +6172,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5058,6 +6183,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5067,6 +6194,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5076,6 +6205,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5085,6 +6216,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5094,6 +6227,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5103,6 +6238,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5112,6 +6249,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5121,6 +6260,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5130,6 +6271,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5139,6 +6282,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5148,6 +6293,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5157,6 +6304,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5166,6 +6315,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5175,6 +6326,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5184,6 +6337,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5193,6 +6348,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5202,6 +6359,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5211,6 +6370,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5220,6 +6381,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5229,6 +6392,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5238,6 +6403,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5247,6 +6414,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5256,6 +6425,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5265,6 +6436,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5274,6 +6447,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5283,6 +6458,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5292,6 +6469,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5301,6 +6480,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5310,6 +6491,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5319,6 +6502,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5328,6 +6513,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5337,6 +6524,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5346,6 +6535,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5355,6 +6546,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5364,6 +6557,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5373,6 +6568,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5382,6 +6579,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5391,6 +6590,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5400,6 +6601,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5409,6 +6612,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5418,6 +6623,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5427,6 +6634,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5436,6 +6645,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5445,6 +6656,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5454,6 +6667,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5463,6 +6678,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5472,6 +6689,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5481,6 +6700,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5490,6 +6711,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5499,6 +6722,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5508,6 +6733,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5517,6 +6744,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5526,6 +6755,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5535,6 +6766,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5544,6 +6777,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5553,6 +6788,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5562,6 +6799,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5571,6 +6810,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5580,6 +6821,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5589,6 +6832,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5598,6 +6843,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5607,6 +6854,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5616,6 +6865,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5625,6 +6876,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5634,6 +6887,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5643,6 +6898,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5652,6 +6909,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5661,6 +6920,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5670,6 +6931,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5679,6 +6942,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5688,6 +6953,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5697,6 +6964,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5706,6 +6975,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5715,6 +6986,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5724,6 +6997,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5733,6 +7008,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5742,6 +7019,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5751,6 +7030,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5760,6 +7041,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5769,6 +7052,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5778,6 +7063,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5787,6 +7074,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5796,6 +7085,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5805,6 +7096,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5814,6 +7107,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5823,6 +7118,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5832,6 +7129,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5841,6 +7140,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5850,6 +7151,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -5859,6 +7162,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5868,6 +7173,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5877,6 +7184,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5886,6 +7195,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5895,6 +7206,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5904,6 +7217,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5913,6 +7228,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5922,6 +7239,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5931,6 +7250,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5940,6 +7261,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5949,6 +7272,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5958,6 +7283,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5967,6 +7294,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -5976,6 +7305,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -5985,6 +7316,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -5994,6 +7327,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6003,6 +7338,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6012,6 +7349,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6021,6 +7360,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6030,6 +7371,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6039,6 +7382,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6048,6 +7393,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6057,6 +7404,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6066,6 +7415,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6075,6 +7426,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6084,6 +7437,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6093,6 +7448,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6102,6 +7459,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6111,6 +7470,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6120,6 +7481,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6129,6 +7492,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6138,6 +7503,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6147,6 +7514,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6156,6 +7525,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6165,6 +7536,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6174,6 +7547,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6183,6 +7558,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6192,6 +7569,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6201,6 +7580,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6210,6 +7591,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6219,6 +7602,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6228,6 +7613,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6237,6 +7624,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6246,6 +7635,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6255,6 +7646,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6264,6 +7657,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6273,6 +7668,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6282,6 +7679,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6291,6 +7690,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6300,6 +7701,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6309,6 +7712,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6318,6 +7723,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6327,6 +7734,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6336,6 +7745,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6345,6 +7756,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6354,6 +7767,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6363,6 +7778,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6372,6 +7789,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6381,6 +7800,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6390,6 +7811,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6399,6 +7822,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6408,6 +7833,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6417,6 +7844,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6426,6 +7855,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6435,6 +7866,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6444,6 +7877,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6453,6 +7888,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6462,6 +7899,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6471,6 +7910,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6480,6 +7921,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6489,6 +7932,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6498,6 +7943,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6507,6 +7954,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6516,6 +7965,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6525,6 +7976,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6534,6 +7987,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6543,6 +7998,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6552,6 +8009,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -6561,6 +8020,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6570,6 +8031,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6579,6 +8042,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6588,6 +8053,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6597,6 +8064,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6606,6 +8075,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6615,6 +8086,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6624,6 +8097,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -6633,6 +8108,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -6642,6 +8119,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6651,6 +8130,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -6660,6 +8141,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -6669,6 +8152,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -6678,6 +8163,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -6687,6 +8174,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -6696,6 +8185,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6705,6 +8196,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -6714,6 +8207,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6723,6 +8218,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6732,6 +8229,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6741,6 +8240,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -6750,6 +8251,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6759,6 +8262,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6768,6 +8273,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::Chat,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6777,6 +8284,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6786,6 +8295,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6795,6 +8306,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6804,6 +8317,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6813,6 +8328,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::Drive,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6822,6 +8339,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6831,6 +8350,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6840,6 +8361,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6849,6 +8372,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -6858,6 +8383,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6867,6 +8394,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6876,6 +8405,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6885,6 +8416,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6894,6 +8427,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6903,6 +8438,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -6912,6 +8449,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -6921,6 +8460,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6930,6 +8471,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -6939,6 +8482,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6948,6 +8493,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::MeetExact,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -6957,6 +8504,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::Meet,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6966,6 +8515,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6975,6 +8526,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -6984,6 +8537,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -6993,6 +8548,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7002,6 +8559,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7011,6 +8570,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7020,6 +8581,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7029,6 +8592,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7038,6 +8603,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7047,6 +8614,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7056,6 +8625,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7065,6 +8636,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7074,6 +8647,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7083,6 +8658,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7092,6 +8669,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -7101,6 +8680,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -7110,6 +8691,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7119,6 +8702,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7128,6 +8713,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::BookingWrite),
     },
     EdgeRoute {
         method: "POST",
@@ -7137,6 +8724,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::BookingWrite),
     },
     EdgeRoute {
         method: "GET",
@@ -7146,6 +8735,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::BookingRead),
     },
     EdgeRoute {
         method: "POST",
@@ -7155,6 +8746,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::BookingWrite),
     },
     EdgeRoute {
         method: "GET",
@@ -7164,6 +8757,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::BookingRead),
     },
     EdgeRoute {
         method: "POST",
@@ -7173,6 +8768,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::MeetGuestWrite),
     },
     EdgeRoute {
         method: "GET",
@@ -7182,6 +8779,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::MeetGuestRead),
     },
     EdgeRoute {
         method: "GET",
@@ -7191,6 +8790,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7200,6 +8801,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7209,6 +8812,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7218,6 +8823,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7227,6 +8834,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -7236,6 +8845,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -7245,6 +8856,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -7254,6 +8867,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -7263,6 +8878,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "PUT",
@@ -7272,6 +8889,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Recovery),
     },
     EdgeRoute {
         method: "POST",
@@ -7281,6 +8900,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "GET",
@@ -7290,6 +8911,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7299,6 +8922,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7308,6 +8933,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7317,6 +8944,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7326,6 +8955,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7335,6 +8966,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7344,6 +8977,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "PUT",
@@ -7353,6 +8988,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7362,6 +8999,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7371,6 +9010,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7380,6 +9021,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7389,6 +9032,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -7398,6 +9043,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7407,6 +9054,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7416,6 +9065,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7425,6 +9076,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7434,6 +9087,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7443,6 +9098,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7452,6 +9109,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7461,6 +9120,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7470,6 +9131,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7479,6 +9142,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -7488,6 +9153,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7497,6 +9164,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7506,6 +9175,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -7515,6 +9186,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7524,6 +9197,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7533,6 +9208,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7542,6 +9219,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7551,6 +9230,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7560,6 +9241,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Telemetry),
     },
     EdgeRoute {
         method: "GET",
@@ -7569,6 +9252,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7578,6 +9263,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7587,6 +9274,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7596,6 +9285,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7605,6 +9296,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7614,6 +9307,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7623,6 +9318,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7632,6 +9329,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7641,6 +9340,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7650,6 +9351,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7659,6 +9362,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7668,6 +9373,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7677,6 +9384,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7686,6 +9395,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7695,6 +9406,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7704,6 +9417,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7713,6 +9428,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -7722,6 +9439,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7731,6 +9450,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7740,6 +9461,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "PUT",
@@ -7749,6 +9472,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7758,6 +9483,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7767,6 +9494,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -7776,6 +9505,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7785,6 +9516,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -7794,6 +9527,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7803,6 +9538,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7812,6 +9549,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7821,6 +9560,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7830,6 +9571,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7839,6 +9582,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "DELETE",
@@ -7848,6 +9593,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7857,6 +9604,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -7866,6 +9615,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7875,6 +9626,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -7884,6 +9637,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -7893,6 +9648,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -7902,6 +9659,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -7911,6 +9670,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7920,6 +9681,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -7929,6 +9692,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -7938,6 +9703,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7947,6 +9714,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7956,6 +9725,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7965,6 +9736,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7974,6 +9747,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7983,6 +9758,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -7992,6 +9769,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8001,6 +9780,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8010,6 +9791,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8019,6 +9802,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8028,6 +9813,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -8037,6 +9824,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8046,6 +9835,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8055,6 +9846,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8064,6 +9857,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "DELETE",
@@ -8073,6 +9868,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8082,6 +9879,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "POST",
@@ -8091,6 +9890,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "DELETE",
@@ -8100,6 +9901,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Admin),
     },
     EdgeRoute {
         method: "*",
@@ -8109,6 +9912,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -8118,6 +9923,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -8127,6 +9934,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8136,6 +9945,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "POST",
@@ -8145,6 +9956,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8154,6 +9967,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -8163,6 +9978,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: true,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -8172,6 +9989,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8181,6 +10000,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8190,6 +10011,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8199,6 +10022,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8208,6 +10033,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8217,6 +10044,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8226,6 +10055,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8235,6 +10066,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8244,6 +10077,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8253,6 +10088,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8262,6 +10099,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8271,6 +10110,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8280,6 +10121,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8289,6 +10132,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8298,6 +10143,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8307,6 +10154,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8316,6 +10165,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8325,6 +10176,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "POST",
@@ -8334,6 +10187,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8343,6 +10198,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8352,6 +10209,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8361,6 +10220,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::LinkProtect),
     },
     EdgeRoute {
         method: "GET",
@@ -8370,6 +10231,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: true,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8379,6 +10242,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8388,6 +10253,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8397,6 +10264,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8406,6 +10275,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8415,6 +10286,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8424,6 +10297,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8433,6 +10308,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8442,6 +10319,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "*",
@@ -8451,6 +10330,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
     EdgeRoute {
         method: "GET",
@@ -8460,6 +10341,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Setup),
     },
     EdgeRoute {
         method: "POST",
@@ -8469,6 +10352,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "GET",
@@ -8478,6 +10363,8 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: false,
+        require_auth: false,
+        rate_limit: RouteLimit::Bucket(RateLimitBucket::Auth),
     },
     EdgeRoute {
         method: "*",
@@ -8487,5 +10374,7 @@ pub static EDGE_ROUTES: &[EdgeRoute] = &[
         scope: RouteScope::Outer,
         subtree: SubtreeKind::None,
         auth_family: true,
+        require_auth: false,
+        rate_limit: RouteLimit::None,
     },
 ];

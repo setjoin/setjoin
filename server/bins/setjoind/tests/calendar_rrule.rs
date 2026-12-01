@@ -65,7 +65,7 @@ where
     let worker = common::patient_worker(&db.dsn, 2)?;
     let keys = Arc::new(common::recovery_keys());
 
-    let jmap_route = JmapRoute(Arc::new({
+    let jmap_route = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),

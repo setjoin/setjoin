@@ -34,7 +34,7 @@ pub trait Sink: Send + Sync {
     fn deliver(&self, event: Event) -> SinkFuture<'_>;
 }
 
-/// Narrow storage port implemented by `bins/gateway` over `WorkerPool`.
+/// Narrow storage port implemented by `bins/setjoind` over `WorkerPool`.
 pub trait SecurityEventStore: Send + Sync {
     fn claim(
         &self,

@@ -12,15 +12,6 @@ use setjoind::{
 };
 use std::{sync::Arc, time::Duration};
 
-fn inventory() -> Result<String, BoxError> {
-    let d: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-    if !d["routes"].as_array().unwrap().iter().any(|r| {
-        r["path"] == "/jmap/eventsource" && r["state"] == "ON" && r["upstream"] == "local-rust"
-    }) {
-        return Err("bundled SSE route is not ON".into());
-    }
-    Ok(d.to_string())
-}
 fn service(db: &Db) -> Result<WebSocketRoute<setjoind::jmap::jwks::Jwks>, BoxError> {
     let commands = Arc::new({
         let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn), 4)?;

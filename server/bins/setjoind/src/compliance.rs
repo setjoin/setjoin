@@ -968,7 +968,9 @@ async fn execute_search_job(
                 .await
             {
                 Ok(_) => {
-                    let _ = tx.commit().await;
+                    if let Err(e) = tx.commit().await {
+                        eprintln!("compliance: failed-status update commit failed for search {id}: {}", e.message);
+                    }
                 }
                 Err(_) => {
                     let _ = tx.rollback().await;

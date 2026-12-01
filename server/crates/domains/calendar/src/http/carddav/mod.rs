@@ -13,7 +13,7 @@ use setjoin_authz::principals::{TxFactory, UserPrincipal};
 use setjoin_authz::Authorized;
 use setjoin_http_wire::{go_utf8, request_id, unescape_percent, Problem};
 
-/// Narrow worker-credential port for Global Address List queries (`WorkerPool` in gateway).
+/// Narrow worker-credential port for Global Address List queries (`WorkerPool` in `bins/setjoind`).
 pub trait CardDavGalPort: Send + Sync {
     fn search_users<'a>(
         &'a self,

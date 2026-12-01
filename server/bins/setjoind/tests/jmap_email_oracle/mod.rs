@@ -1003,7 +1003,7 @@ async fn execute(
     } else {
         db.dsn.clone()
     };
-    let handler = JmapRoute(Arc::new({
+    let handler = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         let __tx_worker = Some(setjoin_pg::WorkerPool::from_dsn(&worker_dsn, 1).map_err(|e| e.0)?);
         JmapCommands {
@@ -1093,22 +1093,6 @@ async fn execute(
         routes,
     )?;
     let gateway = if spec.http.is_some() && recording.is_some() {
-        let mut inventory: Value = serde_json::from_str(crate::common::inventory::BUNDLED)?;
-        for route in inventory["routes"].as_array_mut().ok_or("route table")? {
-            if format!(
-                "{} {}",
-                route["method"].as_str().unwrap_or(""),
-                route["path"].as_str().unwrap_or("")
-            ) == spec.route
-            {
-                route["state"] = json!(if recording.is_some() { "OFF" } else { "ON" });
-                route["upstream"] = json!(if recording.is_some() {
-                    "go-mail"
-                } else {
-                    "local-rust"
-                });
-            }
-        }
         gateway
     } else {
         gateway

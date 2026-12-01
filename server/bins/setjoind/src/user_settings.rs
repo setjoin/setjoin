@@ -19,7 +19,7 @@ pub struct UserSettingsRoute<K: KeySource + 'static> {
     pub worker: Option<WorkerPool>,
     pub keys: Arc<K>,
     pub issuer: String,
-    tx_factory: setjoin_authz::principals::TxFactory,
+    pub(crate) tx_factory: setjoin_authz::principals::TxFactory,
 }
 
 impl<K: KeySource + 'static> UserSettingsRoute<K> {
@@ -41,7 +41,7 @@ impl<K: KeySource + 'static> UserSettingsRoute<K> {
     }
     pub fn with_worker(mut self, worker: WorkerPool) -> Self {
         let app_pool = self.tx_factory.app_pool().clone();
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let groups = Arc::clone(self.tx_factory.group_resolver());
         self.tx_factory = setjoin_authz::principals::TxFactory::with_admin_pool(
             app_pool,
             worker.admin_pool(),

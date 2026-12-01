@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -26,6 +26,7 @@ use hyper::header::HeaderValue;
 use hyper::{Response, StatusCode};
 
 use crate::ports::Body;
+use setjoin_edge_contract::routes::{RateLimitBucket, RouteLimit};
 
 /// The front-door core budget and Go's per-route budgets. Every over-budget
 /// request is answered here with Go's own 429; nothing defers to Go (#357).
@@ -106,12 +107,12 @@ impl EdgeLimit {
             return self.scim.allow(ip, now);
         }
         match route_bucket(method, path) {
-            Some("bookingWriteLimit") => self.booking_write.allow(ip, now),
-            Some("adminLimit") => self.admin.allow(ip, now),
-            Some("authLimit") => self.auth.allow(ip, now),
-            Some("bookingReadLimit") => self.booking_read.allow(ip, now),
-            Some("meetGuestReadLimit") => self.meet_read.allow(ip, now),
-            Some("meetGuestWriteLimit") => {
+            Some(RateLimitBucket::BookingWrite) => self.booking_write.allow(ip, now),
+            Some(RateLimitBucket::Admin) => self.admin.allow(ip, now),
+            Some(RateLimitBucket::Auth) => self.auth.allow(ip, now),
+            Some(RateLimitBucket::BookingRead) => self.booking_read.allow(ip, now),
+            Some(RateLimitBucket::MeetGuestRead) => self.meet_read.allow(ip, now),
+            Some(RateLimitBucket::MeetGuestWrite) => {
                 let path = path.strip_prefix("/api").unwrap_or(path);
                 let slug = path.split('/').nth(3).unwrap_or_default();
                 let mut key = ip.to_string().into_bytes();
@@ -119,11 +120,11 @@ impl EdgeLimit {
                 key.extend(setjoin_http_wire::unescape_percent(slug));
                 self.meet_write.allow_key(&key, now)
             }
-            Some("setupLimit") => self.setup.allow(ip, now),
-            Some("recoveryLimit") => self.recovery.allow(ip, now),
-            Some("telemetryLimit") => self.telemetry.allow(ip, now),
-            Some("linkProtectLimit") => self.link_protect.allow(ip, now),
-            _ => true,
+            Some(RateLimitBucket::Setup) => self.setup.allow(ip, now),
+            Some(RateLimitBucket::Recovery) => self.recovery.allow(ip, now),
+            Some(RateLimitBucket::Telemetry) => self.telemetry.allow(ip, now),
+            Some(RateLimitBucket::LinkProtect) => self.link_protect.allow(ip, now),
+            None => true,
         }
     }
 
@@ -151,85 +152,43 @@ fn scim_route(method: &hyper::Method, path: &str) -> bool {
 
 /// Select the middleware of the actual Go ServeMux match, including routes
 /// without a limiter (which can override a less-specific limited subtree).
-fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
-    const ROUTES: &str = include_str!("../../../../../bins/gateway/data/route_inventory.golden");
-    type Rule = (&'static str, &'static str, &'static str);
-    static RULES: OnceLock<Vec<Rule>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        ROUTES
-            .lines()
-            .filter(|line| !line.starts_with('#'))
-            .filter_map(|line| {
-                let (pattern, chain) = line.split_once('\t')?;
-                let (method, path) = pattern.split_once(' ').unwrap_or(("*", pattern));
-                Some((method, path, chain.split(" > ").next()?))
-            })
-            .collect()
-    });
-    let select = |path: &str| {
-        rules
-            .iter()
-            .filter_map(|(route_method, pattern, bucket)| {
-                let method_score = if *route_method == method.as_str() {
-                    2
-                } else if method == hyper::Method::HEAD && *route_method == "GET" {
-                    1
-                } else if *route_method == "*" {
-                    0
-                } else {
-                    return None;
-                };
-                let mut score = setjoin_edge_contract::routes::path_score(pattern, path)?;
-                score.push(method_score);
-                Some((score, *bucket))
-            })
-            .max_by(|a, b| a.0.cmp(&b.0))
-            .map(|(_, bucket)| bucket)
-    };
+fn route_bucket(method: &hyper::Method, path: &str) -> Option<RateLimitBucket> {
+    let select = |path: &str| setjoin_edge_contract::routes::route_limit(method.as_str(), path);
 
-    if path.starts_with("/api/") {
+    let matched = if path.starts_with("/api/") {
         // Literal /api routes take precedence; all other API handlers receive
         // a path with the mount prefix stripped by mailserver's root mux.
-        return select(path).or_else(|| select(&path[4..]));
-    }
-    const PINNED: &str = include_str!("../../../../../../scripts/api-pinned-prefixes.txt");
-    let pinned = PINNED.lines().filter_map(|line| {
-        let prefix = line.split('#').next()?.trim();
-        (!prefix.is_empty()).then_some(prefix)
-    });
-    // isPinnedPath in Go reads URL.Path (decoded), while ServeMux matches
-    // escaped segments. Decode only for the root pin check; select must keep
-    // segment boundaries so an escaped slash cannot create a different route.
-    let decoded = setjoin_http_wire::unescape_percent(path);
-    if pinned.into_iter().any(|prefix| {
-        decoded == prefix.as_bytes()
-            || decoded
-                .strip_prefix(prefix.as_bytes())
-                .is_some_and(|rest| rest.starts_with(b"/"))
-    }) {
-        select(path)
+        select(path).or_else(|| select(&path[4..]))
     } else {
-        // Unpinned bare paths are redirects or SPA fallbacks, not API calls.
-        None
+        const PINNED: &str = include_str!("../../../../../../scripts/api-pinned-prefixes.txt");
+        let pinned = PINNED.lines().filter_map(|line| {
+            let prefix = line.split('#').next()?.trim();
+            (!prefix.is_empty()).then_some(prefix)
+        });
+        // isPinnedPath in Go reads URL.Path (decoded), while ServeMux matches
+        // escaped segments. Decode only for the root pin check; select must keep
+        // segment boundaries so an escaped slash cannot create a different route.
+        let decoded = setjoin_http_wire::unescape_percent(path);
+        if pinned.into_iter().any(|prefix| {
+            decoded == prefix.as_bytes()
+                || decoded
+                    .strip_prefix(prefix.as_bytes())
+                    .is_some_and(|rest| rest.starts_with(b"/"))
+        }) {
+            select(path)
+        } else {
+            // Unpinned bare paths are redirects or SPA fallbacks, not API calls.
+            None
+        }
+    };
+    match matched {
+        Some(RouteLimit::Bucket(bucket)) => Some(bucket),
+        Some(RouteLimit::None | RouteLimit::Unset) | None => None,
     }
 }
 
 pub fn has_route_limit(method: &hyper::Method, path: &str) -> bool {
-    matches!(
-        route_bucket(method, path),
-        Some(
-            "bookingWriteLimit"
-                | "bookingReadLimit"
-                | "adminLimit"
-                | "authLimit"
-                | "meetGuestReadLimit"
-                | "meetGuestWriteLimit"
-                | "setupLimit"
-                | "recoveryLimit"
-                | "telemetryLimit"
-                | "linkProtectLimit"
-        )
-    )
+    route_bucket(method, path).is_some()
 }
 
 /// What Go's `coreLimit` writes (`httputil.WriteProblemStatus(w, 429,

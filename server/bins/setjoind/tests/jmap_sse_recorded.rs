@@ -149,7 +149,7 @@ async fn run_inner(case: &str, mutant: bool) -> Result<(), BoxError> {
             } });
             let mut ws = setjoind::jmap::push::WebSocketRoute::new(commands,db.direct.clone());
             if case.starts_with("prod-"){ws.production=true;ws.allowed_host="mail.test".into();}
-            let presence=setjoind::jmap::presence::PresenceRoute{commands:ws.commands.clone(),registry:ws.registry.clone()};
+            let presence=setjoind::jmap::presence::PresenceRoute::new(ws.commands.clone(),ws.registry.clone());
             let mut sse=setjoind::jmap::sse::EventSourceRoute::new(&ws);
             // Frozen Go's `write-deadline.json` specifically records Go's legacy
             // 120s whole-stream `http.Server.WriteTimeout` cutoff.
@@ -512,8 +512,6 @@ async fn sse_idle_without_ping_receives_keepalive_and_closes_on_revocation() -> 
         let ws = setjoind::jmap::push::WebSocketRoute::new(commands, db.direct.clone());
         let sse = setjoind::jmap::sse::EventSourceRoute::new(&ws)
             .with_keepalive_interval(Some(Duration::from_millis(50)));
-        let inventory: Value =
-            serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
         let gateway = Gateway::new(
             Config {
                 upstream: None,
@@ -621,7 +619,6 @@ async fn sse_idle_keepalive_survives_past_120s_and_revalidates_within_jitter_bou
         // Production defaults: 30s server keepalive, per-write 120s timeout (NO whole-stream
         // 120s cutoff), and jittered [240s, 360s] periodic re-validation (#390).
         let sse = setjoind::jmap::sse::EventSourceRoute::new(&ws);
-        let inventory: Value = serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
         let gateway = Gateway::new(
             Config {
                 upstream: None,

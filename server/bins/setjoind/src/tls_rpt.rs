@@ -26,7 +26,10 @@ pub async fn enabled(pool: &WorkerPool) -> bool {
             return true;
         }
     };
-    let _ = tx.commit().await;
+    if let Err(e) = tx.commit().await {
+        eprintln!("tls-rpt: toggle check commit failed: {}", e.message);
+        return true;
+    }
     rows.first()
         .and_then(|r| r.try_get::<_, bool>(0).ok())
         .unwrap_or(true)
@@ -96,7 +99,7 @@ impl TlsRptStore for GatewayTlsRptStore {
                     return Err(e.message);
                 }
             };
-            let _ = tx.commit().await;
+            tx.commit().await.map_err(|e| e.message)?;
             Ok(rows
                 .iter()
                 .filter_map(|r| {

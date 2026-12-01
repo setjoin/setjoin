@@ -817,18 +817,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             changed_status: mutant,
             cancel_only: action=="storage-migration-cancel",
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F08" && r["slice"] == "jobs-storage" {
-                if recording {
-                    r["state"] = json!("OFF");
-                    r["upstream"] = json!("go-mail");
-                } else {
-                    assert_eq!(r["state"], "ON", "bundled jobs-storage ownership");
-                    assert_eq!(r["upstream"], "local-rust");
-                }
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,

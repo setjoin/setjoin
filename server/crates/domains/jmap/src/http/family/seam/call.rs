@@ -298,10 +298,24 @@ async fn scoped_write(
                 )
                 .await
         }
-        Gate::Mutate | Gate::Read => {
+        Gate::Mutate => {
             let cap = principal.require_mutate().map_err(|_| forbidden())?;
             tx_factory
                 .run_mailbox_write_contract_pipelined(
+                    &cap,
+                    &envelope,
+                    deadline,
+                    sql,
+                    &values,
+                    receipt,
+                    |rows| first_text(&rows),
+                )
+                .await
+        }
+        Gate::Read => {
+            let cap = principal.require_read().map_err(|_| forbidden())?;
+            tx_factory
+                .run_mailbox_audited_read_contract(
                     &cap,
                     &envelope,
                     deadline,

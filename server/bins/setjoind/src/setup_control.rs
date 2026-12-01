@@ -50,7 +50,9 @@ impl SetupControlStore for GatewaySetupControlStore {
                         .await;
                     match res {
                         Ok(rows) => {
-                            let _ = tx.commit().await;
+                            if let Err(e) = tx.commit().await {
+                                eprintln!("setup-control: source_key commit failed: {}", e.message);
+                            }
                             rows.first()
                                 .and_then(|r| r.try_get::<_, String>(0).ok())
                                 .map(|mref| {

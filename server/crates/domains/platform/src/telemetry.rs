@@ -28,7 +28,7 @@ pub struct TelemetryReport {
     pub feature_usage: BTreeMap<String, i64>,
 }
 
-/// Narrow infrastructure port implemented by `bins/gateway` over `AppPool`,
+/// Narrow infrastructure port implemented by `bins/setjoind` over `AppPool`,
 /// `DeviceResolver`, and `WorkerPool`.
 pub trait TelemetryStore: Send + Sync {
     fn feature_enabled(&self) -> BoxFuture<'_, bool>;

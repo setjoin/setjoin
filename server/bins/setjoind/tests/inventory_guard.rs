@@ -770,3 +770,58 @@ fn edge_contract_routes_match_bundled_inventory_and_explicit_aliases() {
         "EDGE_ROUTES drifted from route-inventory.json"
     );
 }
+
+#[test]
+fn edge_contract_auth_and_rate_limit_match_route_inventory_golden() {
+    use setjoin_edge_contract::routes::{RouteLimit, EDGE_ROUTES};
+    use std::collections::BTreeMap;
+
+    let actual: BTreeMap<(&str, &str), (bool, RouteLimit)> = EDGE_ROUTES
+        .iter()
+        .filter(|r| r.rate_limit != RouteLimit::Unset)
+        .map(|r| ((r.method, r.mux_path()), (r.require_auth, r.rate_limit)))
+        .collect();
+
+    let mut expected: BTreeMap<(&str, &str), (bool, &str)> = BTreeMap::new();
+    for line in include_str!("../../gateway/data/route_inventory.golden").lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (pattern, chain) = line
+            .split_once('\t')
+            .unwrap_or_else(|| panic!("malformed golden line: {line}"));
+        let (method, path) = pattern.split_once(' ').unwrap_or(("*", pattern));
+        let req_auth = chain.split(" > ").any(|m| m == "requireAuth");
+        let head = chain.split(" > ").next().unwrap();
+        expected.insert((method, path), (req_auth, head));
+    }
+
+    let rendered_actual: BTreeMap<(&str, &str), (bool, &str)> = actual
+        .into_iter()
+        .map(|(k, (req_auth, limit))| {
+            let label = match limit {
+                RouteLimit::Bucket(b) => b.as_str(),
+                RouteLimit::None => "(none)",
+                RouteLimit::Unset => unreachable!(),
+            };
+            (k, (req_auth, label))
+        })
+        .collect();
+
+    let normalized_expected: BTreeMap<(&str, &str), (bool, &str)> = expected
+        .into_iter()
+        .map(|(k, (req_auth, head))| {
+            let label = if head == "requireAuth" {
+                "(none)"
+            } else {
+                head
+            };
+            (k, (req_auth, label))
+        })
+        .collect();
+
+    assert_eq!(
+        rendered_actual, normalized_expected,
+        "EDGE_ROUTES require_auth/rate_limit drifted from route_inventory.golden"
+    );
+}

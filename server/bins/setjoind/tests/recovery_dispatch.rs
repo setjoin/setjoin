@@ -91,20 +91,6 @@ async fn blob_download_api_mount_preserves_the_bare_spa_path() {
     let upstream =
         common::fake_upstream(|_| async { panic!("legacy Go upstream must never be reached") })
             .await;
-    let mut inventory: serde_json::Value =
-        serde_json::from_str(include_str!("../../gateway/route-inventory.json")).unwrap();
-    let entry = inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|entry| {
-            entry["family"] == "F16"
-                && entry["method"] == "GET"
-                && entry["path"] == "/blobs/{sha256}"
-        })
-        .unwrap();
-    entry["state"] = "ON".into();
-    entry["upstream"] = "local-rust".into();
     let gateway = Gateway::new(
         Config {
             upstream: Some(format!("http://{upstream}").parse().unwrap()),

@@ -4173,13 +4173,13 @@ impl AdminWorkerPool {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn as_inner(&self) -> WorkerAuthInner {
         WorkerAuthInner {
             pool: self.pool.clone(),
             audit_keys: self.audit_keys.clone(),
         }
     }
+
     /// Construct an `AdminWorkerPool` from `DB_WORKER_DSN` with default timeouts.
     pub fn from_dsn(dsn: &str, max_size: usize) -> Result<Self, ConfigError> {
         Self::from_dsn_with(dsn, max_size, Timeouts::resolved())

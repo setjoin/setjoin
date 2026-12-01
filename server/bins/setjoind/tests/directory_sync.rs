@@ -176,20 +176,6 @@ async fn wave3c_dirsync_regressions() -> Result<(), common::BoxError> {
         ldap: None,
         ad: None,
     };
-    let mut inventory: Value =
-        serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-        let ldap_read = r["method"] == "GET"
-            && matches!(
-                r["path"].as_str(),
-                Some("/admin/ldap/config" | "/admin/ldap/sync-log")
-            );
-        if r["family"] == "F02" && (r["slice"] == "ad-admin" || ldap_read) {
-            r["state"] = json!("ON");
-            r["upstream"] = json!("local-rust");
-            r["oracle_commands"] = json!([""]);
-        }
-    }
     let gateway = Gateway::new(
         Config {
             upstream: None,

@@ -82,21 +82,6 @@ impl Staged {
     pub(super) fn method(&self) -> &Method {
         &self.parts.method
     }
-
-    /// Request headers, for preflight session/header forwarding before admission.
-    #[allow(dead_code)]
-    pub(super) fn headers(&self) -> &hyper::HeaderMap {
-        &self.parts.headers
-    }
-
-    /// The whole original request, for a preflight forward before any admission effect.
-    #[allow(dead_code)]
-    pub(super) fn into_request(self) -> Request<Body> {
-        match self.stage {
-            Stage::Pass(input) => Request::from_parts(self.parts, input),
-            Stage::Read { raw, .. } => Request::from_parts(self.parts, body(raw)),
-        }
-    }
 }
 
 impl AuthServer {

@@ -97,9 +97,6 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
             keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None,control_plane_ready:true,
             store:Some(Arc::new(setjoind::recovery_worker::S3Store::new(&format!("http://{endpoint}"),"mailblobs","test-access","test-secret")?)),
         } }));
-        let mut inventory:serde_json::Value=serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-        let entry=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|e|e["method"]=="POST" && e["path"]=="/recovery/artifacts/{id}/fork-consent").unwrap();
-        entry["state"]="ON".into();entry["upstream"]="local-rust".into();
         let routes=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route))} else {RouteTable::proxy_all().with(route)};
         let gateway=Gateway::new(Config {
             upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,

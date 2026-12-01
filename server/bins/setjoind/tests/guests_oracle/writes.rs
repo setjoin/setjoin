@@ -90,8 +90,6 @@ pub async fn run_fault(action: &str, kind: &str, fault: Option<&str>) -> Result<
         let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
         let worker=setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
         let adapter=GuestsRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),exec,worker,keys:Arc::new(common::recovery_keys()),issuer:"mailserver".into(),lifecycle:None,delivery:None};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for route in inventory["routes"].as_array_mut().ok_or("routes")? {if route["family"]=="F11"{route["state"]=json!(if recording{"OFF"}else{"ON"});route["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});route["oracle_commands"]=json!([""]);}}
         let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoind::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(super::probe::Probe{inner:adapter,changed_status:mutant,unfiltered:false}))?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
         let (method,pattern)=if action=="profile-delete"{("DELETE","/admin/guest-profiles/{id}")}else if action=="profile-update"{("PUT","/admin/guest-profiles/{id}")}else{("POST","/admin/guest-profiles")};

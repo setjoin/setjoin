@@ -132,7 +132,7 @@ impl GatewayHarness {
         let routes = RouteTable::proxy_all()
             .with(ws)
             .with(sse)
-            .with(JmapRoute(commands));
+            .with(JmapRoute::new(commands));
         let gateway = Gateway::new(
             Config {
                 upstream: None,

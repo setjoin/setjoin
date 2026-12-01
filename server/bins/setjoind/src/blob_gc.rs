@@ -587,7 +587,9 @@ impl BlobGcStore for GatewayBlobGcStore {
                     .await
                     .is_ok();
                 if ok {
-                    let _ = tx.commit().await;
+                    if let Err(e) = tx.commit().await {
+                        eprintln!("blob-gc: delete_inline_orphan commit failed: {}", e.message);
+                    }
                 } else {
                     let _ = tx.rollback().await;
                 }
@@ -722,7 +724,12 @@ impl BlobGcStore for GatewayBlobGcStore {
                 .await
                 .is_ok()
             {
-                let _ = tx.commit().await;
+                if let Err(e) = tx.commit().await {
+                    eprintln!(
+                        "blob-gc: orphaned raw_ref={raw_ref} delete commit failed: {}",
+                        e.message
+                    );
+                }
             } else {
                 let _ = tx.rollback().await;
             }
@@ -753,7 +760,10 @@ impl BlobGcStore for GatewayBlobGcStore {
                 .ok()
                 .and_then(|r| r.first().and_then(|row| row.try_get::<_, bool>(0).ok()))
                 .unwrap_or(true);
-            let _ = tx.commit().await;
+            if let Err(e) = tx.commit().await {
+                eprintln!("blob-gc: staging intent check commit failed: {}", e.message);
+                return true;
+            }
             has_active_intent
         })
     }

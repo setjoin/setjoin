@@ -182,7 +182,9 @@ impl WebhookStore for GatewayWebhookStore {
                         .await;
                     match res {
                         Ok(_) => {
-                            let _ = tx.commit().await;
+                            if let Err(e) = tx.commit().await {
+                                eprintln!("webhook: secret seal commit failed for subscription {subscription}: {}", e.message);
+                            }
                         }
                         Err(_) => {
                             let _ = tx.rollback().await;

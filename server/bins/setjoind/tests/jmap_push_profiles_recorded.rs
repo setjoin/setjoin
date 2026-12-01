@@ -287,10 +287,7 @@ fn native_routes(db: &Db, keys: Jwks) -> Result<RouteTable, BoxError> {
         }
     });
     let ws = WebSocketRoute::new(commands, db.direct.clone());
-    let presence = PresenceRoute {
-        commands: ws.commands.clone(),
-        registry: ws.registry.clone(),
-    };
+    let presence = PresenceRoute::new(ws.commands.clone(), ws.registry.clone());
     let sse = EventSourceRoute::new(&ws);
     Ok(RouteTable::proxy_all().with(sse).with(ws).with(presence))
 }

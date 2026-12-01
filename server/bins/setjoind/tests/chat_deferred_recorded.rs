@@ -88,7 +88,7 @@ async fn run(route: &str, case: &str) -> Result<(), BoxError> {
   let oracle=common::go_oracle::start_named(&db,s3,None,"gofree-chat3-deferred").await?;
   let routes=if oracle.is_some(){RouteTable::proxy_all()}else{
    let commands=std::sync::Arc::new({ let __tx_app = common::patient_exec(db.app.as_deref().unwrap_or(&db.dsn),2)?; setjoind::jmap::JmapCommands { tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),services:None,worker:None,exec: __tx_app,keys:common::recovery_keys(),issuer:"mailserver".into(),denylist:None} });
-   RouteTable::proxy_all().with(setjoind::jmap::presence::PresenceRoute{commands,registry:setjoin_jmap::connections::ConnectionRegistry::default()})
+   RouteTable::proxy_all().with(setjoind::jmap::presence::PresenceRoute::new(commands,setjoin_jmap::connections::ConnectionRegistry::default()))
   };
   let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoind::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));

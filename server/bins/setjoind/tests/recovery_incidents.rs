@@ -158,12 +158,6 @@ async fn run_case(case: Case) -> Result<(), common::BoxError> {
             control_plane_ready: true,
             store: None,
         } }));
-        let mut inventory: serde_json::Value = serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-        let entry = inventory["routes"].as_array_mut().unwrap().iter_mut().find(|row|
-            row["listener"] == "gateway" && row["method"] == "GET" && row["path"] == "/recovery/incidents"
-        ).ok_or("recovery incidents inventory entry is absent")?;
-        entry["state"] = "ON".into();
-        entry["upstream"] = "local-rust".into();
         let oracle=if std::env::var_os("GOFREE_RECORD_GO_BINARY").is_some() && !matches!(case,Case::Guest|Case::Mutant) {
             let endpoint=common::fake_upstream(|request|async move {
                 if request.uri().query()==Some("location=") {hyper::Response::new(common::full("<LocationConstraint>us-east-1</LocationConstraint>"))}

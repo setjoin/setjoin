@@ -219,14 +219,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             } },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F07" && r["slice"] == "mdm" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,
@@ -532,15 +524,6 @@ pub async fn mdm_devices_filters_query() -> Result<(), BoxError> {
                 issuer: "mailserver".into(),
             }
         };
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F07" && r["slice"] == "mdm" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: None,

@@ -241,7 +241,9 @@ fn has_wildcard_match(
 mod tests {
     use super::*;
     use hyper::Method;
-    use setjoin_edge_contract::routes::{MountMode, RouteScope, RouteTarget, SubtreeKind};
+    use setjoin_edge_contract::routes::{
+        MountMode, RouteLimit, RouteScope, RouteTarget, SubtreeKind,
+    };
 
     fn outer_api(method: &'static str, path: &'static str) -> EdgeRoute {
         EdgeRoute {
@@ -252,6 +254,8 @@ mod tests {
             scope: RouteScope::Outer,
             subtree: SubtreeKind::None,
             auth_family: false,
+            require_auth: false,
+            rate_limit: RouteLimit::Unset,
         }
     }
 

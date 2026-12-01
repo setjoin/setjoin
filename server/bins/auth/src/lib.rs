@@ -146,6 +146,15 @@ pub struct AuthServer {
     boot_posture: Option<Arc<setjoin_pg::rls_preflight::BootPosture>>,
     /// Post-commit AD password write-back connector (#301), enabled when `AD_SYNC_ENABLED=true`.
     ad_writeback: Option<Arc<dyn setjoin_directory_sync::ad::AdPasswordWriteback>>,
+    pr_stop_tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for AuthServer {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.pr_stop_tx {
+            let _ = tx.send(true);
+        }
+    }
 }
 impl AuthServer {
     fn oidc_cors(&self, req: &Request<Body>, mut reply: Response<Body>) -> Response<Body> {
@@ -274,6 +283,7 @@ impl AuthServer {
             unified: false,
             boot_posture: None,
             ad_writeback: None,
+            pr_stop_tx: None,
         }
     }
     /// Construct an [`AuthServer`] with explicit request and worker pools.
@@ -530,7 +540,7 @@ impl AuthServer {
             None
         };
         let keys_arc = Arc::new(keys);
-        let (_pr_stop_tx, pr_stop_rx) = tokio::sync::watch::channel(false);
+        let (pr_stop_tx, pr_stop_rx) = tokio::sync::watch::channel(false);
         let (policy_runtime, policy_gate, ca_engine) = match &pre_auth_pool {
             Some(admin) => {
                 let mut pr_cfg = setjoin_authz::policy_runtime::PolicyRuntimeConfig::new(
@@ -609,6 +619,7 @@ impl AuthServer {
             legacy: Some(legacy),
             config,
             unified,
+            pr_stop_tx: Some(pr_stop_tx),
         })
     }
     /// Embedding/test seam (#342): replace the guest-invite worker executor; the

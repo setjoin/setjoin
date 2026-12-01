@@ -832,14 +832,6 @@ async fn run_inner(route: &str, label: &str, fault: Option<&str>) -> Result<(), 
             kick: Some(Arc::new(SharedKicks(kicks.clone()))),
         };
         let adapter = Probe { inner: route_impl, changed_status: mutant };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F17" && r["slice"] == "calendar-booking" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,

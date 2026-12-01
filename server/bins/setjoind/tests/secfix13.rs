@@ -113,19 +113,6 @@ impl World {
                 webhook_resolver: resolver,
             }
         };
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            let mailserver = r["sources"].as_array().is_some_and(|xs| {
-                xs.iter()
-                    .any(|x| x.as_str().is_some_and(|s| s.starts_with("mailserver/")))
-            });
-            if mailserver && r["path"].as_str().unwrap_or("").starts_with("/auth/me/") {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: None,

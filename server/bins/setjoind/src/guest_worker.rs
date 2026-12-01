@@ -49,7 +49,7 @@ impl GuestLifecycle {
             if outcome.is_ok() && now >= i128::from(horizon) {
                 if let Ok(mut tx) = self.pool.begin_read_write().await {
                     match tx.query("UPDATE guest_live_eviction_intents SET completed_at=now(),next_attempt_at=now(),last_error=NULL WHERE id=$1", &[(&id, Type::INT8)]).await {
-                        Ok(_) => { let _ = tx.commit().await; }
+                        Ok(_) => { if let Err(e) = tx.commit().await { eprintln!("guest-worker: intent completion commit failed for {id}: {}", e.message); } }
                         Err(_) => { let _ = tx.rollback().await; }
                     }
                 }
@@ -76,7 +76,7 @@ impl GuestLifecycle {
             };
             if let Ok(mut tx) = self.pool.begin_read_write().await {
                 match tx.query("UPDATE guest_live_eviction_intents SET next_attempt_at=now()+make_interval(secs=>$2::integer),last_error=NULLIF($3,'') WHERE id=$1", &[(&id, Type::INT8), (&delay, Type::INT4), (&error, Type::TEXT)]).await {
-                    Ok(_) => { let _ = tx.commit().await; }
+                    Ok(_) => { if let Err(e) = tx.commit().await { eprintln!("guest-worker: intent reschedule commit failed for {id}: {}", e.message); } }
                     Err(_) => { let _ = tx.rollback().await; }
                 }
             }

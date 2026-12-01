@@ -368,8 +368,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
  let go=common::go_oracle::start_named_with_env(&db,s3,"gofree-mbox3-http",&go_env).await?;
  let recording=go.is_some();
  if let Some(store)=&storage{store.reset();if kind=="put-denied"{store.reject_put();}}
- let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
- for row in inventory["routes"].as_array_mut().unwrap(){if row["slice"]=="exchange-replacement"{row["state"]=json!(if recording{"OFF"}else{"ON"});row["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});row["oracle_commands"]=json!([""]);}}
  let exec=setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
  let worker=setjoin_pg::WorkerPool::from_dsn(&db.dsn,4).map_err(|e|e.0)?.with_audit_keys("22".repeat(32),String::new());
  let adapter=Probe{inner:setjoind::exchange::ExchangeRoute { tx_factory: crate::common::tx_factory_with(&exec, &worker),exec,worker,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into(),artifacts:setjoind::exchange::Artifacts {

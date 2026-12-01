@@ -959,7 +959,7 @@ async fn continuity_without_signer_returns_forbidden_natively() -> Result<(), Bo
                 upstream_header_timeout: std::time::Duration::from_secs(5),
                 edge_limit: None,
             },
-            RouteTable::proxy_all().with(JmapRoute(commands)),
+            RouteTable::proxy_all().with(JmapRoute::new(commands)),
         )?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

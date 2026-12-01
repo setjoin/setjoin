@@ -213,7 +213,7 @@ pub struct ExpiredChunk {
 }
 
 /// Narrow worker-store boundary for recovery chunk cleanup, keeping
-/// `WorkerPool` / `WorkerTx` inside `bins/gateway`.
+/// `WorkerPool` / `WorkerTx` inside `bins/setjoind`.
 pub trait RecoveryCleanupStore: Send + Sync {
     fn expire_uploads(&self) -> BoxFuture<'_, Result<(), String>>;
     fn select_expired_chunks(&self) -> BoxFuture<'_, Result<Vec<ExpiredChunk>, String>>;

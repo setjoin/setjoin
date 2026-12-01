@@ -152,14 +152,6 @@ async fn run_at(
         let s3=common::fake_upstream(|_| async {Response::new(common::full(""))}).await;
         let go=if record_address.is_none(){common::go_oracle::start_named(&db,s3,None,"gofree-rules1-http").await?}else{None};
         let recording=go.is_some()||record_address.is_some();
-        let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"]=="F09" {
-                r["state"]=json!(if recording {"OFF"} else {"ON"});
-                r["upstream"]=json!(if recording {"go-mail"} else {"local-rust"});
-                r["oracle_commands"]=json!([""]);
-            }
-        }
         let mut request_dsn=db.app.clone().unwrap_or_else(||db.dsn.clone());
         let mut worker_dsn=db.dsn.clone();
         let mut cut_task=None;
