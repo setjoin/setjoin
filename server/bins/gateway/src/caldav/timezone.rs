@@ -1,93 +1,45 @@
-//! Process-local TZID catalog keyed by (calendar, TZID): a TZID stored in one calendar never
-//! serves another (owner-approved security fix 2026-11-05, #512; frozen Go keyed by TZID alone).
-use super::stored_timezone;
+//! Gateway `AppPool` + `ListenHub`/`DirectListener` lifecycle wrapper over `TimezoneCache`.
+use setjoin_calendar::http::caldav::timezone::TimezoneCache;
 use setjoin_pg::{workers::DirectListener, AppPool};
 use std::{
-    collections::HashMap,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, RwLock,
+        Arc, Mutex,
     },
     time::Duration,
 };
 
 #[derive(Default)]
 pub(super) struct Timezones {
-    values: RwLock<HashMap<(i64, String), String>>,
+    cache: TimezoneCache,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     listening: AtomicBool,
 }
-/// The cache key. The mutant `caldav-tz-global-key` restores frozen Go's TZID-only key.
-fn key(calendar: i64, tzid: &str) -> (i64, String) {
-    let calendar = if setjoin_contracts::mutants::on("caldav-tz-global-key") {
-        0
-    } else {
-        calendar
-    };
-    (calendar, tzid.to_owned())
-}
+
 impl Timezones {
     pub async fn warm(exec: &AppPool) -> Arc<Self> {
-        let cache = Arc::new(Self::default());
-        cache.reload(exec).await;
-        cache
+        let tz = Arc::new(Self::default());
+        tz.reload(exec).await;
+        tz
     }
+
+    pub fn cache(&self) -> &TimezoneCache {
+        &self.cache
+    }
+
     async fn reload(&self, exec: &AppPool) {
         let rows = exec
             .run_public_read_pipelined(setjoin_calendar::sql::DAV_TIMEZONE_CATALOG.sql, &[])
             .await
             .map(|r| setjoin_calendar::dav::decode_timezone_catalog(&r))
             .unwrap_or_default();
-        let mut values = self.values.write().expect("timezone cache");
-        // Clear cached entries on reload so RLS-scoped `owned_timezone` refreshes
-        // updated definitions when the process runs on `setjoin_app`.
-        values.clear();
-        for (calendar, tzid, standard) in rows {
-            if !standard.is_empty() {
-                values.insert(key(calendar, &tzid), stored_timezone(&tzid, &standard));
-            }
-        }
+        self.cache.replace_catalog(rows);
     }
-    pub async fn lookup(
-        &self,
-        tx: &setjoin_authz::principals::TxFactory,
-        user: &setjoin_authz::principals::UserPrincipal,
-        calendar: i64,
-        tzid: &str,
-    ) -> Option<String> {
-        if !tzid.is_empty() && tzid != "UTC" {
-            if let Some(value) = self
-                .values
-                .read()
-                .expect("timezone cache")
-                .get(&key(calendar, tzid))
-                .cloned()
-            {
-                return Some(value);
-            }
-        }
-        if let Some(standard) = setjoin_calendar::dav::owned_timezone(tx, user, calendar, tzid)
-            .await
-            .ok()
-            .flatten()
-            .filter(|s| !s.is_empty())
-        {
-            let value = stored_timezone(tzid, &standard);
-            self.values
-                .write()
-                .expect("timezone cache")
-                .insert(key(calendar, tzid), value.clone());
-            return Some(value);
-        }
-        if !tzid.is_empty() && tzid != "UTC" {
-            super::ical::timezone(tzid)
-        } else {
-            None
-        }
-    }
+
     pub fn listening(&self) -> bool {
         self.listening.load(Ordering::SeqCst)
     }
+
     pub fn start(self: &Arc<Self>, exec: AppPool, direct: String) {
         let mut task = self.task.lock().expect("timezone task");
         if task.is_some() {
@@ -129,6 +81,7 @@ impl Timezones {
             }
         }));
     }
+
     pub fn start_with_hub(self: &Arc<Self>, exec: AppPool, hub: setjoin_pg::ListenHub) {
         let mut task = self.task.lock().expect("timezone task");
         if task.is_some() {
@@ -156,6 +109,7 @@ impl Timezones {
             }
         }));
     }
+
     pub fn stop(&self) {
         if let Some(task) = self.task.lock().expect("timezone task").take() {
             task.abort();
@@ -163,6 +117,7 @@ impl Timezones {
         self.listening.store(false, Ordering::SeqCst);
     }
 }
+
 impl Drop for Timezones {
     fn drop(&mut self) {
         if let Ok(task) = self.task.get_mut() {

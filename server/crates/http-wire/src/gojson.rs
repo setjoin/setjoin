@@ -190,6 +190,32 @@ pub async fn read_json_body<E, T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&go_json_bytes(&bytes)).map_err(|_| ())
 }
 
+/// Read up to `cap` bytes from a streaming `hyper::Request` body and decode only
+/// the first JSON value (trailing bytes ignored, matching `json.NewDecoder(r.Body).Decode`).
+pub async fn read_json_first<E, T: serde::de::DeserializeOwned>(
+    r: &mut hyper::Request<BoxBody<Bytes, E>>,
+    cap: usize,
+) -> Result<T, ()> {
+    let mut bytes = Vec::new();
+    while let Some(frame) = r.body_mut().frame().await {
+        let frame = frame.map_err(|_| ())?;
+        if let Ok(data) = frame.into_data() {
+            if data.len() > cap.saturating_sub(bytes.len()) {
+                return Err(());
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    let fixed = go_json_bytes(&bytes);
+    match serde_json::Deserializer::from_slice(&fixed)
+        .into_iter::<T>()
+        .next()
+    {
+        Some(Ok(value)) => Ok(value),
+        _ => Err(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

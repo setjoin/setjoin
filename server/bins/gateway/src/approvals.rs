@@ -72,8 +72,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     r.headers().get("x-request-id"),
                     crate::jmap::random().unwrap_or([0; 16]),
                 );
-                let token =
-                    String::from_utf8_lossy(&crate::routes::unescape(token)).into_owned();
+                let token = String::from_utf8_lossy(&crate::routes::unescape(token)).into_owned();
                 let Some(cap) = setjoin_approvals::email::Capability::verify(&token, &secret, now)
                 else {
                     return html(400, crate::approval_pages::BAD.into(), &c, id);

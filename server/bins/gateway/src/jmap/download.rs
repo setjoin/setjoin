@@ -26,8 +26,7 @@ impl<K: KeySource> JmapCommands<K> {
         };
         let primary_mailbox = auth.mailbox_optional().map(|m| m.get());
         let segments = req.uri().path()[15..].split('/').collect::<Vec<_>>();
-        let account =
-            String::from_utf8_lossy(&crate::routes::unescape(segments[0])).into_owned();
+        let account = String::from_utf8_lossy(&crate::routes::unescape(segments[0])).into_owned();
         let hash = String::from_utf8_lossy(&crate::routes::unescape(segments[1])).into_owned();
         // Owner-approved security fix 2026-11-05 (#478): ownership is decided before the blob
         // metadata is read, so a foreign hash and an unknown hash both answer 404 (frozen Go

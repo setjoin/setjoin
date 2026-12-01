@@ -160,19 +160,24 @@ impl Inner {
     }
 }
 
-fn cards(data: &str) -> (Vec<crate::contacts_vcard::VCard>, Vec<String>) {
+fn cards(
+    data: &str,
+) -> (
+    Vec<setjoin_calendar::http::contacts_vcard::VCard>,
+    Vec<String>,
+) {
     let mut cards = vec![];
     let mut errors = vec![];
-    for block in crate::contacts_vcard::split(data) {
-        match crate::contacts_vcard::parse(&block) {
+    for block in setjoin_calendar::http::contacts_vcard::split(data) {
+        match setjoin_calendar::http::contacts_vcard::parse(&block) {
             Ok(card) => cards.push(card),
             Err(e) => errors.push(format!("vcard parse: {e}")),
         }
     }
     (cards, errors)
 }
-fn card_json(c: &crate::contacts_vcard::VCard) -> Value {
-    use crate::contacts_vcard as v;
+fn card_json(c: &setjoin_calendar::http::contacts_vcard::VCard) -> Value {
+    use setjoin_calendar::http::contacts_vcard as v;
     let mut out = json!({"uid":c.uid,"displayName":c.fn_,"firstName":v::first_name(&c.n),"lastName":v::last_name(&c.n),"company":c.org,"jobTitle":c.title,"emails":serde_json::from_str::<Value>(&v::values_json(&c.emails,"address")).unwrap(),"phones":serde_json::from_str::<Value>(&v::values_json(&c.phones,"number")).unwrap(),"urls":serde_json::from_str::<Value>(&v::values_json(&c.urls,"url")).unwrap(),"instantMessengers":serde_json::from_str::<Value>(&v::values_json(&c.impps,"value")).unwrap(),"addresses":serde_json::from_str::<Value>(&v::addresses_json(&c.addresses)).unwrap(),"notes":c.note});
     if let Some(value) = &c.birthday {
         out["birthday"] = json!(value);
@@ -182,11 +187,11 @@ fn card_json(c: &crate::contacts_vcard::VCard) -> Value {
     }
     out
 }
-fn events(data: &str) -> (Vec<crate::ics::Event>, Vec<String>) {
+fn events(data: &str) -> (Vec<setjoin_calendar_format::Event>, Vec<String>) {
     let mut events = vec![];
     let mut errors = vec![];
-    for block in crate::ics::split_components(data) {
-        match crate::ics::parse_component(&block) {
+    for block in setjoin_calendar_format::split_components(data) {
+        match setjoin_calendar_format::parse_component(&block) {
             Ok(event) => events.push(event),
             Err(error) => errors.push(format!("parse error: {error}")),
         }
@@ -250,7 +255,7 @@ impl Inner {
         let (objects, parse_error) = if item.kind == ItemKind::Calendar {
             let (events, errors) = events(payload);
             (
-                crate::ics::events_to_json(&events),
+                setjoin_calendar_format::events_to_json(&events),
                 (!errors.is_empty() || events.len() != 1).then_some(
                     "calendar source object must contain exactly one valid event".to_owned(),
                 ),
@@ -306,9 +311,10 @@ impl Inner {
                 errors.push(e);
                 continue;
             }
-            let mut value: Value =
-                serde_json::from_str(&crate::ics::events_to_json(std::slice::from_ref(event)))
-                    .unwrap();
+            let mut value: Value = serde_json::from_str(&setjoin_calendar_format::events_to_json(
+                std::slice::from_ref(event),
+            ))
+            .unwrap();
             let mut obj = value[0].take();
             if let Some(map) = obj.as_object_mut() {
                 map.extend(event.migration.clone());

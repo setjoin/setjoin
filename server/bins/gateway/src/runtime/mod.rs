@@ -270,9 +270,7 @@ pub async fn run_with_options(
         .ok()
         .is_some_and(|v| !v.is_empty())
     {
-        return Err(
-            "GATEWAY_ROUTE_INVENTORY is retired; unified routing is always active".into(),
-        );
+        return Err("GATEWAY_ROUTE_INVENTORY is retired; unified routing is always active".into());
     }
 
     let mut reload_signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
