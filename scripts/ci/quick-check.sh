@@ -70,6 +70,11 @@ run() {
   step "check-agent-docs" bash scripts/guards/check-agent-docs.sh
   step "check-workflow-log-hygiene" bash scripts/guards/check-workflow-log-hygiene.sh
   step "check-table-ownership-manifest" bash scripts/guards/check-table-ownership-manifest.sh
+  step "check-dox-deleted-crates" bash scripts/guards/check-dox-deleted-crates.sh
+  step "check-rust-family-isolation" python3 scripts/guards/check-rust-family-isolation.py
+  step "check-rust-sql-contracts" python3 scripts/guards/check-rust-sql-contracts.py --root "$ROOT"
+  step "check-group-resolver-overwrite" bash scripts/guards/check-group-resolver-overwrite.sh
+  step "check-no-swallowed-commit" bash scripts/guards/check-no-swallowed-commit.sh
   mapfile -t added < <(git -c diff.renameLimit=0 diff -M --name-only --diff-filter=A "$BASE...HEAD" -- '*.rs' 2>/dev/null)
   if [ "${#added[@]}" -eq 0 ]; then
     skip "rustfmt added files" "no Rust file added"

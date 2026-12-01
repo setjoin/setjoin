@@ -80,12 +80,13 @@ fi
 cat <<INNER_EOF
 
 ==> Recommended shell exports (WSL2 / Linux ext4 checkout):
-export CARGO_BUILD_JOBS="\${CARGO_BUILD_JOBS:-2}"
+export CARGO_BUILD_JOBS="\${CARGO_BUILD_JOBS:-6}"
 export PGPASSWORD="$PG_PASS"
 export DB_DSN="postgres://${PG_ROLE}:${PG_PASS}@127.0.0.1:${PG_PORT}/${PG_DB}?sslmode=disable"
 export TEST_DB_DSN="\$DB_DSN"
 
 ==> WSL2 Windows host reminders:
   - Keep repo on WSL2 ext4 (not /mnt/c); run \`wsl --manage <distro> --set-sparse true\` on Windows.
-  - Clean \`server/target/\` after task completion to prevent VHDX bloat.
+  - Use \`bash scripts/dev/clone-test-db.sh create <db> [template]\` for <1s PG17 test clones instead of repeated schema reloads.
+  - Clean \`server/target/\` (and any temporary worktree target dirs) after task completion to prevent VHDX bloat.
 INNER_EOF
