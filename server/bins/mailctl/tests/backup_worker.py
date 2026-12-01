@@ -162,7 +162,7 @@ def observe(binary, dsn, recording, variant="worker", preserve=True):
             command = (
                 [binary, "-test.run=^TestMCTL4RecordBackupTick$", "-test.v"]
                 if recording
-                else [binary]
+                else ([binary, "--subsystems=http,protocols,workers"] if os.path.basename(binary) == "setjoind" else [binary])
             )
             log = root / "process.log"
             with log.open("w") as output:

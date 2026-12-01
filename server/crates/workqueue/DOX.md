@@ -15,8 +15,7 @@ Durable PostgreSQL `WorkQueue` (`FOR UPDATE SKIP LOCKED`), distributed
   `truncate_utf8_bytes`). Exposes zero `WorkerPool` or `WorkerTx` types.
 - `worker` feature: enables `setjoin-pg/worker-pool`, `WorkQueue`,
   `WorkHeartbeatGuard`, `WorkScheduledActionConsumer`, and `ScheduleStore`.
-  Strictly restricted to composition roots (`setjoin-gateway`, `setjoind`,
-  `setjoin-workqueue`) by `scripts/guards/check-rust-family-isolation.py`.
+  Strictly restricted to composition roots (`setjoind`, `setjoin-workqueue`; retired `setjoin-gateway` removed) by `scripts/guards/check-rust-family-isolation.py`.
 - `operator` feature: enables `OperatorConnection`-based DLQ inspection/replay
   helpers for `setjoin-mailctl`.
 

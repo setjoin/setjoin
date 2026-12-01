@@ -203,7 +203,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix6.rs::undo_send_never_deletes_another_tenants_queue_row",
+    "secure_test": "bins/setjoind/tests/secfix6.rs::undo_send_never_deletes_another_tenants_queue_row",
     "mutant": "sql:undo-queue-unscoped"
   },
   {
@@ -215,7 +215,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/jmap_other.rs::jmap_download_cross_tenant",
+    "secure_test": "bins/setjoind/tests/jmap_other.rs::jmap_download_cross_tenant",
     "mutant": "download-existence-oracle"
   },
   {
@@ -227,7 +227,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix6.rs::attachments_zip_neutralises_dot_names_and_bounds_entries",
+    "secure_test": "bins/setjoind/tests/secfix6.rs::attachments_zip_neutralises_dot_names_and_bounds_entries",
     "mutant": "zip-dot-names"
   },
   {
@@ -239,7 +239,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix6.rs::attachments_zip_neutralises_dot_names_and_bounds_entries",
+    "secure_test": "bins/setjoind/tests/secfix6.rs::attachments_zip_neutralises_dot_names_and_bounds_entries",
     "mutant": "zip-dot-names"
   },
   {
@@ -253,7 +253,7 @@
     "reviewer": "codex_356_plan_review (settled control #2, 2026-11-21)",
     "reviewed": true,
     "review": "Wave 2b settled security divergence: fail-closed signSMIME and actor-scoped S/MIME keys",
-    "secure_test": "bins/gateway/tests/jmap_batch_delegate.rs::wave2b_smime_attachments_and_decrypt_on_read"
+    "secure_test": "bins/setjoind/tests/jmap_batch_delegate.rs::wave2b_smime_attachments_and_decrypt_on_read"
   },
   {
     "route": "GET /jmap/ws",
@@ -1133,7 +1133,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/jmap_other.rs::jmap_session_native"
+    "secure_test": "bins/setjoind/tests/jmap_other.rs::jmap_session_native"
   },
   {
     "baseline": "goldens/jmap-session-native-row-effects.json",
@@ -1144,7 +1144,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/jmap_other.rs::jmap_session_native"
+    "secure_test": "bins/setjoind/tests/jmap_other.rs::jmap_session_native"
   },
   {
     "baseline": "sse/streamed-notifications.json",
@@ -1155,7 +1155,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_streamed_notifications"
+    "secure_test": "bins/setjoind/tests/jmap_sse_recorded.rs::sse_streamed_notifications"
   },
   {
     "baseline": "sse/raw-json.json",
@@ -1166,7 +1166,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/jmap_sse_recorded.rs::sse_raw_json"
+    "secure_test": "bins/setjoind/tests/jmap_sse_recorded.rs::sse_raw_json"
   },
   {
     "baseline": "goldens/submission-get-missing-id.json",

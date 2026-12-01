@@ -347,18 +347,18 @@ class FamilyIsolation(unittest.TestCase):
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../pg", features = ["mint"] }\n'
             )
-            gw = root / "bins/gateway"
-            (gw / "src").mkdir(parents=True)
-            (gw / "src/lib.rs").write_text("")
-            (gw / "Cargo.toml").write_text(
-                '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+            sd = root / "bins/setjoind"
+            (sd / "src").mkdir(parents=True)
+            (sd / "src/lib.rs").write_text("")
+            (sd / "Cargo.toml").write_text(
+                '[package]\nname = "setjoind"\nversion = "0.1.0"\n'
                 "[dependencies]\n"
                 'setjoin-pg = { path = "../../crates/pg", '
                 'features = ["worker-pool"] }\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
-                'members = ["crates/pg", "crates/authz", "bins/gateway"]\n'
+                'members = ["crates/pg", "crates/authz", "bins/setjoind"]\n'
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],
@@ -369,7 +369,6 @@ class FamilyIsolation(unittest.TestCase):
 
     def test_binaries_cannot_enable_setjoin_pg_mint_feature(self):
         for pkg_dir, pkg_name in (
-            ("bins/gateway", "setjoin-gateway"),
             ("bins/auth", "setjoin-auth"),
             ("bins/setjoind", "setjoind"),
         ):
@@ -459,7 +458,7 @@ class FamilyIsolation(unittest.TestCase):
         for pkg_dir, pkg_name, allowed in (
             ("bins/auth", "setjoin-auth", True),
             ("bins/setjoind", "setjoind", True),
-            ("bins/gateway", "setjoin-gateway", False),
+            ("bins/other", "setjoin-other", False),
             ("crates/domains/alpha", "alpha", False),
         ):
             with (
@@ -523,11 +522,11 @@ class FamilyIsolation(unittest.TestCase):
                     '[package]\nname = "setjoin-identity"\nversion = "0.1.0"\n'
                     "[features]\nin-process-authority = []\n"
                 )
-                gw = root / "bins/gateway"
-                (gw / "src").mkdir(parents=True)
-                (gw / "src/lib.rs").write_text("")
-                (gw / "Cargo.toml").write_text(
-                    '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+                other = root / "bins/other"
+                (other / "src").mkdir(parents=True)
+                (other / "src/lib.rs").write_text("")
+                (other / "Cargo.toml").write_text(
+                    '[package]\nname = "setjoin-other"\nversion = "0.1.0"\n'
                     f"[features]\n{feat_line}\n"
                     "[dependencies]\n"
                     'id_alias = { package = "setjoin-identity", '
@@ -535,7 +534,7 @@ class FamilyIsolation(unittest.TestCase):
                 )
                 (root / "Cargo.toml").write_text(
                     '[workspace]\nresolver = "2"\n'
-                    'members = ["crates/domains/identity", "bins/gateway"]\n'
+                    'members = ["crates/domains/identity", "bins/other"]\n'
                 )
                 result = subprocess.run(
                     ["python3", str(GUARD), str(root)],
@@ -545,11 +544,11 @@ class FamilyIsolation(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
                     'forbidden setjoin-identity feature "in-process-authority" '
-                    "forwarded by setjoin-gateway",
+                    "forwarded by setjoin-other",
                     result.stderr,
                 )
 
-    def test_in_process_source_ban_covers_domains_and_gateway_but_allows_issuance(self):
+    def test_in_process_source_ban_covers_domains_but_allows_issuance(self):
         bad_cases = [
             (
                 "crates/domains/alpha",
@@ -564,13 +563,6 @@ class FamilyIsolation(unittest.TestCase):
                 "src/other.rs",
                 "fn f() { let _ = in_process(); }",
                 "in_process",
-            ),
-            (
-                "bins/gateway",
-                "setjoin-gateway",
-                "src/lib.rs",
-                "fn f() { let _ = ClientProof::in_process(); }",
-                "ClientProof::in_process",
             ),
         ]
         for crate_dir, pkg_name, rel_file, source, expected in bad_cases:
@@ -608,15 +600,15 @@ class FamilyIsolation(unittest.TestCase):
             (ident / "Cargo.toml").write_text(
                 '[package]\nname = "setjoin-identity"\nversion = "0.1.0"\n'
             )
-            gw = root / "bins/gateway"
-            (gw / "src").mkdir(parents=True)
-            (gw / "src/lib.rs").write_text("pub fn check() -> bool { is_in_process() }")
-            (gw / "Cargo.toml").write_text(
-                '[package]\nname = "setjoin-gateway"\nversion = "0.1.0"\n'
+            sd = root / "bins/setjoind"
+            (sd / "src").mkdir(parents=True)
+            (sd / "src/lib.rs").write_text("pub fn check() -> bool { is_in_process() }")
+            (sd / "Cargo.toml").write_text(
+                '[package]\nname = "setjoind"\nversion = "0.1.0"\n'
             )
             (root / "Cargo.toml").write_text(
                 '[workspace]\nresolver = "2"\n'
-                'members = ["crates/domains/identity", "bins/gateway"]\n'
+                'members = ["crates/domains/identity", "bins/setjoind"]\n'
             )
             result = subprocess.run(
                 ["python3", str(GUARD), str(root)],

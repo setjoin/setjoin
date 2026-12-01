@@ -4,7 +4,7 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable, TrustedProxies};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -79,12 +79,12 @@ async fn gateway_mode(
     mutant: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Server {
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoind::jmap::limit::EdgeLimit::for_front_door(
+                setjoind::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all().with(NamespaceMutation(mutant)),
@@ -172,23 +172,19 @@ fn corpus() -> std::path::PathBuf {
 }
 
 struct NamespaceMutation(Option<Arc<std::sync::atomic::AtomicBool>>);
-impl setjoin_gateway::Intercept for NamespaceMutation {
-    fn matches(&self, req: &Request<setjoin_gateway::Body>) -> bool {
-        setjoin_gateway::Intercept::matches(&setjoin_gateway::oidc_namespace::Namespace, req)
+impl setjoind::Intercept for NamespaceMutation {
+    fn matches(&self, req: &Request<setjoind::Body>) -> bool {
+        setjoind::Intercept::matches(&setjoind::oidc_namespace::Namespace, req)
     }
     fn handle(
         &self,
-        req: Request<setjoin_gateway::Body>,
-        ctx: setjoin_gateway::RequestContext,
-    ) -> setjoin_gateway::BoxFuture<hyper::Response<setjoin_gateway::Body>> {
+        req: Request<setjoind::Body>,
+        ctx: setjoind::RequestContext,
+    ) -> setjoind::BoxFuture<hyper::Response<setjoind::Body>> {
         let mutant = self.0.clone();
         Box::pin(async move {
-            let mut r = setjoin_gateway::Intercept::handle(
-                &setjoin_gateway::oidc_namespace::Namespace,
-                req,
-                ctx,
-            )
-            .await;
+            let mut r =
+                setjoind::Intercept::handle(&setjoind::oidc_namespace::Namespace, req, ctx).await;
             if mutant
                 .as_ref()
                 .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))

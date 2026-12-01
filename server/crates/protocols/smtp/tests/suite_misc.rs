@@ -7,7 +7,7 @@ pub mod auth_blobs;
 #[path = "support/auth_dns.rs"]
 pub mod auth_dns;
 #[allow(clippy::if_same_then_else, dead_code)]
-#[path = "../../../../bins/gateway/tests/common/commit.rs"]
+#[path = "../../../../bins/setjoind/tests/common/commit.rs"]
 pub mod commit;
 #[allow(dead_code)]
 #[path = "support/pipeline.rs"]

@@ -1,6 +1,6 @@
 # Rust source workspace — canonical server reference & qualification log
 
-> **Post-Go status (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** All server-side Go code, Go oracle recorders, `.github/workflows/gofree-record.yml`, and Go-rehearsal guards (`check-gofree-rehearsal.py`, `check-gofree-route-inventory.py`, `gomod-cache`) were deleted in `#142`. The primary server binary target in `bins/gateway/Cargo.toml` was renamed from `setjoin-gateway` to `setjoin-server` while keeping the Cargo package name `setjoin-gateway` and systemd unit name `setjoin-gateway.service` unchanged until Wave 1 `#544`. All recorded JSON goldens, transcripts, vectors, and `divergences.json` remain under `tests/conformance/` as permanent Rust regression tests.
+> **Post-Go status (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** All server-side Go code, Go oracle recorders, `.github/workflows/gofree-record.yml`, and Go-rehearsal guards (`check-gofree-rehearsal.py`, `check-gofree-route-inventory.py`, `gomod-cache`) were deleted in `#142`. The primary server binary target in `bins/gateway/Cargo.toml` was renamed from `setjoin-gateway` to `setjoin-server` while Cargo package `setjoin-gateway` was later retired/migrated into `setjoind` in `#685` (systemd unit `setjoin-gateway.service` unchanged). All recorded JSON goldens, transcripts, vectors, and `divergences.json` remain under `tests/conformance/` as permanent Rust regression tests.
 
 Historical qualification log: the paragraphs below describe the workspace at
 each ticket's adoption point. Current layout, binary names, and verification
@@ -200,7 +200,7 @@ process exit. `tests/startup.rs` checks an in-flight response through the
 executable and verifies connections queued on an activated listener across a
 restart.
 
-- `setjoin-gateway` proxy tests need no DB or network: 7 unit tests on the
+- `setjoind` (formerly `setjoin-gateway`, retired `#685`) proxy tests need no DB or network: 7 unit tests on the
   forwarded-header rules and black-box tests (`tests/proxy.rs`) through a
   local fake upstream (plain HTTP, identity-header spoofing, trusted peer,
   16 MiB streamed body, SSE, status codes, WebSocket tunnel, upstream down,
@@ -449,7 +449,7 @@ removed on exit; no installed Setjoin units are changed. The mandatory portable
 Rust lane continues to use the parent-owned socket executable tests.
 
 The installer runs the front door ON by default as the socket-activated
-`setjoin-gateway` unit behind the existing TLS terminator, with Go's
+`setjoin-gateway.service` unit (served by `setjoind`, replacing retired `setjoin-gateway`) behind the existing TLS terminator, with Go's
 `HTTP_MODE=proxy` listener as `GATEWAY_UPSTREAM`; the signed updater stages and
 adopts the gateway in the core cohort and `*.prev` rollback covers it (installer
 contract: `deploy/DOX.md`). Go retains public TLS/ACME and protocol listeners

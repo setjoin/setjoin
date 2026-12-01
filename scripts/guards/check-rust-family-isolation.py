@@ -23,7 +23,6 @@ MINT_FEATURE_ALLOWLIST = {
     "setjoin-pg",
 }
 WORKER_POOL_FEATURE_ALLOWLIST = {
-    "setjoin-gateway",
     "setjoin-auth",
     "setjoind",
     "setjoin-pg",
@@ -35,7 +34,6 @@ WORKER_POOL_FEATURE_ALLOWLIST = {
     "setjoin-federation",
 }
 WORKQUEUE_WORKER_ALLOWLIST = {
-    "setjoin-gateway",
     "setjoind",
     "setjoin-workqueue",
 }
@@ -100,7 +98,7 @@ def strip_rust_comments(text: str) -> str:
 
 
 def scan_in_process_sources(root: pathlib.Path, errors: list[str]) -> None:
-    targets = [root / "crates/domains", root / "bins/gateway"]
+    targets = [root / "crates/domains"]
     for base in targets:
         if not base.is_dir():
             continue

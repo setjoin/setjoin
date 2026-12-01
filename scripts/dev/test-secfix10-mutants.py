@@ -20,7 +20,7 @@ if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
 OIDC = ("setjoin-auth", "setjoin_auth", "SETJOIN_SECFIX10_MUTANT", "suite_misc", "oidc_secfix10")
-STORAGE = ("setjoin-gateway", "setjoin_gateway", "SETJOIN_SECFIX3_MUTANT", "suite_serial_platform", "platform_storage_runtime")
+STORAGE = ("setjoind", "setjoind", "SETJOIN_SECFIX3_MUTANT", "suite_serial_platform", "platform_storage_runtime")
 # mutant id -> (spec, test name)
 MUTANTS = {
     "oidc-direct-refresh-anchor": (OIDC, "the_refresh_grant_derives_its_user_from_the_presented_hash"),

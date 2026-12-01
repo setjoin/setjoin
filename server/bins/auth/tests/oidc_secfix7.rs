@@ -15,7 +15,10 @@ const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded")
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 
 fn basic(id: &str) -> String {
-    format!("Basic {}", STANDARD.encode(format!("{id}:client-secret-339")))
+    format!(
+        "Basic {}",
+        STANDARD.encode(format!("{id}:client-secret-339"))
+    )
 }
 fn bearer(token: &str) -> String {
     format!("Bearer {token}")
@@ -134,7 +137,11 @@ async fn introspection_only_answers_the_client_the_token_was_issued_to() {
     scenario(|env| async move {
         let first = tokens::fresh(&env).await.unwrap();
         let other = introspect(&env, OTHER, &first.access).await;
-        assert_eq!(other, json!({"active": false}), "another client learned a token");
+        assert_eq!(
+            other,
+            json!({"active": false}),
+            "another client learned a token"
+        );
         let own = introspect(&env, CLIENT, &first.access).await;
         assert_eq!(own["active"], true);
         assert_eq!(own["client_id"], CLIENT);
@@ -172,31 +179,87 @@ async fn completion_requires_post_with_csrf_and_the_callback_is_bound_to_the_ses
         let victim = grants::session(&env, false).await.unwrap();
         let attacker = grants::session(&env, true).await.unwrap();
         // A lured GET only shows a consent page: it binds nothing.
-        let page = request(env.gw.addr, "GET", &format!("/auth/oidc/op/complete?id={id}"), String::new(), &[("authorization", &victim)]).await.unwrap();
+        let page = request(
+            env.gw.addr,
+            "GET",
+            &format!("/auth/oidc/op/complete?id={id}"),
+            String::new(),
+            &[("authorization", &victim)],
+        )
+        .await
+        .unwrap();
         assert_eq!(page.0, 200, "{}", page.2);
         assert!(page.2.contains("<form method=\"post\""));
-        assert_eq!(bound(&env, &id).await, (false, None), "a GET bound the request");
+        assert_eq!(
+            bound(&env, &id).await,
+            (false, None),
+            "a GET bound the request"
+        );
         let csrf = grants::csrf_of(&page.2).unwrap();
         let post = |auth: &str, payload: String, extra: Option<(&str, &str)>| {
             let mut hs = vec![FORM, ("authorization", auth)];
             hs.extend(extra);
             let addr = env.gw.addr;
-            let hs: Vec<(String, String)> = hs.into_iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+            let hs: Vec<(String, String)> = hs
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
             async move {
-                let hs: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                request(addr, "POST", "/auth/oidc/op/complete", payload, &hs).await.unwrap()
+                let hs: Vec<(&str, &str)> =
+                    hs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                request(addr, "POST", "/auth/oidc/op/complete", payload, &hs)
+                    .await
+                    .unwrap()
             }
         };
         // No token, a forged token, another session's token, a cross-site origin.
         assert_eq!(post(&victim, format!("id={id}"), None).await.0, 403);
-        assert_eq!(post(&victim, format!("id={id}&csrf=AAAA"), None).await.0, 403);
-        assert_eq!(post(&attacker, format!("id={id}&csrf={csrf}"), None).await.0, 403, "token not bound to the session");
+        assert_eq!(
+            post(&victim, format!("id={id}&csrf=AAAA"), None).await.0,
+            403
+        );
+        assert_eq!(
+            post(&attacker, format!("id={id}&csrf={csrf}"), None)
+                .await
+                .0,
+            403,
+            "token not bound to the session"
+        );
         let other = grants::pending(&env).await.unwrap();
-        assert_eq!(post(&victim, format!("id={other}&csrf={csrf}"), None).await.0, 403, "token not bound to the request");
-        assert_eq!(post(&victim, format!("id={id}&csrf={csrf}"), Some(("origin", "https://evil.example"))).await.0, 403);
-        assert_eq!(post(&victim, format!("id={id}&csrf={csrf}"), Some(("sec-fetch-site", "cross-site"))).await.0, 403);
+        assert_eq!(
+            post(&victim, format!("id={other}&csrf={csrf}"), None)
+                .await
+                .0,
+            403,
+            "token not bound to the request"
+        );
+        assert_eq!(
+            post(
+                &victim,
+                format!("id={id}&csrf={csrf}"),
+                Some(("origin", "https://evil.example"))
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            post(
+                &victim,
+                format!("id={id}&csrf={csrf}"),
+                Some(("sec-fetch-site", "cross-site"))
+            )
+            .await
+            .0,
+            403
+        );
         assert_eq!(bound(&env, &id).await, (false, None));
-        let done = post(&victim, format!("id={id}&csrf={csrf}"), Some(("origin", "http://auth.idfed1.test"))).await;
+        let done = post(
+            &victim,
+            format!("id={id}&csrf={csrf}"),
+            Some(("origin", "http://auth.idfed1.test")),
+        )
+        .await;
         assert_eq!(done.0, 302, "{}", done.2);
         assert_eq!(bound(&env, &id).await, (true, Some(env.a.user)));
         // The code goes to the completing session only.
@@ -204,16 +267,30 @@ async fn completion_requires_post_with_csrf_and_the_callback_is_bound_to_the_ses
             let addr = env.gw.addr;
             let path = format!("/authorize/callback?id={id}");
             async move {
-                let hs: Vec<(&str, &str)> = auth.iter().map(|a| ("authorization", a.as_str())).collect();
-                request(addr, "GET", &path, String::new(), &hs).await.unwrap()
+                let hs: Vec<(&str, &str)> =
+                    auth.iter().map(|a| ("authorization", a.as_str())).collect();
+                request(addr, "GET", &path, String::new(), &hs)
+                    .await
+                    .unwrap()
             }
         };
         let anonymous = callback(None).await;
         assert_eq!(anonymous.0, 401, "anonymous callback minted a code");
         let foreign = callback(Some(attacker)).await;
         assert_eq!(foreign.0, 400);
-        assert!(!foreign.1["location"].as_str().unwrap_or("").contains("code="));
-        let hash: Option<Vec<u8>> = env.c.query_one("SELECT code_hash FROM oidc_auth_requests WHERE id=$1", &[&id]).await.unwrap().get(0);
+        assert!(!foreign.1["location"]
+            .as_str()
+            .unwrap_or("")
+            .contains("code="));
+        let hash: Option<Vec<u8>> = env
+            .c
+            .query_one(
+                "SELECT code_hash FROM oidc_auth_requests WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert!(hash.is_none(), "a code was bound for a stranger");
         let own = callback(Some(victim)).await;
         assert_eq!(own.0, 302);
@@ -226,7 +303,10 @@ async fn completion_requires_post_with_csrf_and_the_callback_is_bound_to_the_ses
 async fn bound(env: &Env, id: &str) -> (bool, Option<i64>) {
     let row = env
         .c
-        .query_one("SELECT done, user_id FROM oidc_auth_requests WHERE id=$1", &[&id])
+        .query_one(
+            "SELECT done, user_id FROM oidc_auth_requests WHERE id=$1",
+            &[&id],
+        )
         .await
         .unwrap();
     (row.get::<_, bool>(0), row.get::<_, Option<i64>>(1))
@@ -235,7 +315,10 @@ fn refresh_payload(refresh: &str) -> String {
     format!("grant_type=refresh_token&client_id={CLIENT}&refresh_token={refresh}")
 }
 fn field(r: &(u16, Value, String), key: &str) -> String {
-    serde_json::from_str::<Value>(&r.2).unwrap()[key].as_str().unwrap_or_default().to_owned()
+    serde_json::from_str::<Value>(&r.2).unwrap()[key]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 #[tokio::test]
@@ -244,16 +327,38 @@ async fn reusing_a_rotated_refresh_token_revokes_its_whole_family() {
         let first = tokens::fresh(&env).await.unwrap();
         let second = token(&env, refresh_payload(&first.refresh)).await;
         assert_eq!(second.0, 200, "{}", second.2);
-        let (refresh2, access2) = (field(&second, "refresh_token"), field(&second, "access_token"));
+        let (refresh2, access2) = (
+            field(&second, "refresh_token"),
+            field(&second, "access_token"),
+        );
         assert_eq!(userinfo(&env, &access2).await, 200);
         let third = token(&env, refresh_payload(&refresh2)).await;
         assert_eq!(third.0, 200, "{}", third.2);
-        let (refresh3, access3) = (field(&third, "refresh_token"), field(&third, "access_token"));
+        let (refresh3, access3) = (
+            field(&third, "refresh_token"),
+            field(&third, "access_token"),
+        );
         // The leaked first token is replayed: refused, and the family dies.
         assert_eq!(token(&env, refresh_payload(&first.refresh)).await.0, 400);
-        assert_eq!(token(&env, refresh_payload(&refresh3)).await.0, 400, "family survived reuse");
-        assert_eq!(userinfo(&env, &access3).await, 403, "live access token survived reuse");
-        let live: i64 = env.c.query_one("SELECT count(*) FROM oidc_tokens WHERE client_id=$1 AND revoked_at IS NULL", &[&CLIENT]).await.unwrap().get(0);
+        assert_eq!(
+            token(&env, refresh_payload(&refresh3)).await.0,
+            400,
+            "family survived reuse"
+        );
+        assert_eq!(
+            userinfo(&env, &access3).await,
+            403,
+            "live access token survived reuse"
+        );
+        let live: i64 = env
+            .c
+            .query_one(
+                "SELECT count(*) FROM oidc_tokens WHERE client_id=$1 AND revoked_at IS NULL",
+                &[&CLIENT],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(live, 0);
         // Another client's token is untouched by the reuse path (no cross-client revocation).
         env
@@ -332,14 +437,32 @@ async fn a_non_preflight_options_request_cannot_mint_a_callback_code() {
     scenario(|env| async move {
         let id = grants::pending(&env).await.unwrap();
         let victim = grants::session(&env, false).await.unwrap();
-        assert_eq!(grants::complete_flow(&env, &id, &victim).await.unwrap().0, 302);
+        assert_eq!(
+            grants::complete_flow(&env, &id, &victim).await.unwrap().0,
+            302
+        );
         let path = format!("/authorize/callback?id={id}");
         for hs in [vec![], vec![("origin", "https://evil.example")]] {
-            let r = request(env.gw.addr, "OPTIONS", &path, String::new(), &hs).await.unwrap();
-            assert!(!r.1["location"].as_str().unwrap_or("").contains("code="), "OPTIONS minted a code: {} {:?}", r.0, r.1);
+            let r = request(env.gw.addr, "OPTIONS", &path, String::new(), &hs)
+                .await
+                .unwrap();
+            assert!(
+                !r.1["location"].as_str().unwrap_or("").contains("code="),
+                "OPTIONS minted a code: {} {:?}",
+                r.0,
+                r.1
+            );
             assert_ne!(r.0, 302);
         }
-        let hash: Option<Vec<u8>> = env.c.query_one("SELECT code_hash FROM oidc_auth_requests WHERE id=$1", &[&id]).await.unwrap().get(0);
+        let hash: Option<Vec<u8>> = env
+            .c
+            .query_one(
+                "SELECT code_hash FROM oidc_auth_requests WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert!(hash.is_none(), "OPTIONS bound a code");
         env
     })
@@ -350,13 +473,40 @@ async fn a_non_preflight_options_request_cannot_mint_a_callback_code() {
 async fn narrowed_scope_refresh_spends_the_token_and_joins_the_family() {
     scenario(|env| async move {
         let first = tokens::fresh(&env).await.unwrap();
-        let narrowed = token(&env, format!("{}&scope=openid+email", refresh_payload(&first.refresh))).await;
+        let narrowed = token(
+            &env,
+            format!("{}&scope=openid+email", refresh_payload(&first.refresh)),
+        )
+        .await;
         assert_eq!(narrowed.0, 200, "{}", narrowed.2);
-        let live_family: i64 = env.c.query_one("SELECT count(*) FROM oidc_tokens WHERE refresh_family=$1 AND revoked_at IS NULL", &[&first.jti]).await.unwrap().get(0);
-        assert_eq!(live_family, 1, "the narrowed grant's access row did not join the family");
+        let live_family: i64 = env
+            .c
+            .query_one(
+                "SELECT count(*) FROM oidc_tokens WHERE refresh_family=$1 AND revoked_at IS NULL",
+                &[&first.jti],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            live_family, 1,
+            "the narrowed grant's access row did not join the family"
+        );
         // The original token is spent: replaying it is reuse and kills the family.
-        assert_eq!(token(&env, refresh_payload(&first.refresh)).await.0, 400, "a narrowed refresh left the token redeemable");
-        let live: i64 = env.c.query_one("SELECT count(*) FROM oidc_tokens WHERE client_id=$1 AND revoked_at IS NULL", &[&CLIENT]).await.unwrap().get(0);
+        assert_eq!(
+            token(&env, refresh_payload(&first.refresh)).await.0,
+            400,
+            "a narrowed refresh left the token redeemable"
+        );
+        let live: i64 = env
+            .c
+            .query_one(
+                "SELECT count(*) FROM oidc_tokens WHERE client_id=$1 AND revoked_at IS NULL",
+                &[&CLIENT],
+            )
+            .await
+            .unwrap()
+            .get(0);
         assert_eq!(live, 0, "reuse after a narrowed refresh left live tokens");
         env
     })
@@ -380,17 +530,38 @@ async fn another_client_cannot_burn_a_code() {
 /// A held family lock must block both reducers: rotation and reuse revocation
 /// serialise per family, so a concurrent successor cannot outlive a revoke.
 async fn blocked_by_family_lock(env: &Env, family: &str, user: i64, call: &str) -> String {
-    let other = Db::for_case("IDFED1-grants").unwrap().connect().await.unwrap();
+    let other = Db::for_case("IDFED1-grants")
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
     env.c.batch_execute("BEGIN").await.unwrap();
-    env.c.execute("SELECT pg_advisory_xact_lock(hashtextextended('oidc-family:'||$1::text,0))", &[&family]).await.unwrap();
-    other.batch_execute("BEGIN; SET LOCAL lock_timeout='400ms'").await.unwrap();
-    other.execute("SELECT set_config('app.current_user_id',$1::text,true)", &[&user.to_string()]).await.unwrap();
+    env.c
+        .execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('oidc-family:'||$1::text,0))",
+            &[&family],
+        )
+        .await
+        .unwrap();
+    other
+        .batch_execute("BEGIN; SET LOCAL lock_timeout='400ms'")
+        .await
+        .unwrap();
+    other
+        .execute(
+            "SELECT set_config('app.current_user_id',$1::text,true)",
+            &[&user.to_string()],
+        )
+        .await
+        .unwrap();
     let result = other.query(call, &[]).await;
     let _ = other.batch_execute("ROLLBACK").await;
     env.c.batch_execute("ROLLBACK").await.unwrap();
     match result {
         Ok(_) => String::new(),
-        Err(e) => e.code().map_or_else(|| e.to_string(), |c| c.code().to_owned()),
+        Err(e) => e
+            .code()
+            .map_or_else(|| e.to_string(), |c| c.code().to_owned()),
     }
 }
 #[tokio::test]
@@ -412,8 +583,15 @@ async fn refresh_reuse_revocation_waits_for_the_family_lock() {
         let first = tokens::fresh(&env).await.unwrap();
         assert_eq!(token(&env, refresh_payload(&first.refresh)).await.0, 200);
         let hash = format!("{:x}", Sha256::digest(first.refresh.as_bytes()));
-        let call = format!("SELECT * FROM rust_identity_oidc_reuse({},'{CLIENT}','{hash}')", env.a.user);
-        assert_eq!(blocked_by_family_lock(&env, &first.jti, env.a.user, &call).await, "55P03", "reuse revocation ignored the family lock");
+        let call = format!(
+            "SELECT * FROM rust_identity_oidc_reuse({},'{CLIENT}','{hash}')",
+            env.a.user
+        );
+        assert_eq!(
+            blocked_by_family_lock(&env, &first.jti, env.a.user, &call).await,
+            "55P03",
+            "reuse revocation ignored the family lock"
+        );
         env
     })
     .await;

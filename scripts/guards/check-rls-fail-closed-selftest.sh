@@ -15,7 +15,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/server/crates/boot/src" \
   "$tmp/server/crates/pg/src" \
   "$tmp/server/bins/auth/src" \
-  "$tmp/server/bins/gateway/src" \
+  "$tmp/server/bins/setjoind/src" \
   "$tmp/server/bins/mailctl/src/direct" \
   "$tmp/server/bins/updater/src"
 cp "$ROOT/server/crates/boot/src/lib.rs" "$tmp/server/crates/boot/src/lib.rs"

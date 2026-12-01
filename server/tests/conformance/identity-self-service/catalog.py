@@ -39,7 +39,7 @@ QUALIFIED = {
 
 
 def replay(test):
-    return dict(package="setjoin-gateway", target="identity_self_service", test=test)
+    return dict(package="setjoind", target="identity_self_service", test=test)
 
 
 def main():
@@ -57,12 +57,12 @@ def main():
         suite = dict(listener="gateway", method=method, path=path, family="F21", command="",
                      mutator=mutator, cases=[],
                      mutant=dict(replay(prefix.replace("-", "_") + "_status_mutant"), name="status"),
-                     handler_sources=["server/bins/gateway/src/identity_self_service.rs",
+                     handler_sources=["server/bins/setjoind/src/identity_self_service.rs",
                                       "server/crates/domains/identity/src/self_service.rs"])
         if prefix.startswith(("cert-", "recipient-")):
-            suite["handler_sources"].append("server/bins/gateway/src/identity_smime.rs")
+            suite["handler_sources"].append("server/bins/setjoind/src/identity_smime.rs")
         if prefix.startswith("migration-"):
-            suite["handler_sources"].append("server/bins/gateway/src/identity_migration.rs")
+            suite["handler_sources"].append("server/bins/setjoind/src/identity_migration.rs")
         for file in sorted((CORPUS / "goldens").glob(prefix + "-*.json")):
             if file.stem.endswith("-rows"):
                 continue

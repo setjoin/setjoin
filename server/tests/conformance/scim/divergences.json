@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/scim.rs::groups_create_rls_members",
+    "secure_test": "bins/setjoind/tests/scim.rs::groups_create_rls_members",
     "mutant": "scim-members-request-pool"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/scim.rs::groups_create_rls_members",
+    "secure_test": "bins/setjoind/tests/scim.rs::groups_create_rls_members",
     "mutant": "scim-members-request-pool"
   },
   {
@@ -32,7 +32,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/scim.rs::groups_create_rls_members",
+    "secure_test": "bins/setjoind/tests/scim.rs::groups_create_rls_members",
     "mutant": "scim-members-request-pool"
   },
   {
@@ -44,7 +44,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/scim.rs::groups_create_rls_members",
+    "secure_test": "bins/setjoind/tests/scim.rs::groups_create_rls_members",
     "mutant": "scim-members-request-pool"
   },
   {

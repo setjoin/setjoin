@@ -18,7 +18,7 @@ Rule (owner decision 2026-11-16):
     (dev-dependency edges do not count) join only when there are at most MAX_RDEPS of them;
     otherwise only the changed package itself runs, noted (pg, db, contracts, authz, ...).
   * A selected package runs ALL its integration test targets (tests/*.rs), except a HEAVY one
-    (setjoin-gateway; setjoin-auth) that selects at submodule granularity inside consolidated
+    (setjoind; setjoin-auth) that selects at submodule granularity inside consolidated
     `tests/suite_*.rs` binaries (`#[path = "<file>.rs"] mod <stem>;`) and whole standalone
     targets, running only the units
       exact       whose own tests/<name>.rs changed (or whose suite_*.rs root changed),
@@ -40,7 +40,7 @@ import sys
 
 MAX_RDEPS = 5
 MAX_TOTAL_UNITS = 60
-HEAVY = {"setjoin-gateway": 30, "setjoin-auth": 20}
+HEAVY = {"setjoind": 30, "setjoin-auth": 20}
 WORKSPACE_WIDE = ("server/Cargo.toml", "server/Cargo.lock")
 GENERIC = {"src", "tests", "lib", "main", "mod", "common", "fixtures", "golden", "goldens", "testdata",
            "support", "util", "utils", "helpers", "build", "benches", "examples", "setjoin", "crates",
@@ -312,13 +312,13 @@ def selftest():
         pkg("setjoin-pg", "crates/pg", ["suite_misc"]),
         pkg("setjoin-static", "crates/domains/static", [], ["setjoin-pg"]),
         pkg("setjoin-identity", "crates/domains/identity", ["suite_misc", "saml_acs"], ["setjoin-pg"]),
-        pkg("setjoin-gateway", "bins/gateway", gw_suites, ["setjoin-pg", "setjoin-static", "setjoin-identity"]),
-        pkg("setjoin-auth", "bins/auth", ["suite_auth_catalog", "suite_misc"], ["setjoin-pg", "setjoin-identity"], ["setjoin-gateway"]),
+        pkg("setjoind", "bins/setjoind", gw_suites, ["setjoin-pg", "setjoin-static", "setjoin-identity"]),
+        pkg("setjoin-auth", "bins/auth", ["suite_auth_catalog", "suite_misc"], ["setjoin-pg", "setjoin-identity"], ["setjoind"]),
         pkg("setjoin-a", "crates/a", [], ["setjoin-pg"]), pkg("setjoin-b", "crates/b", [], ["setjoin-pg"]),
         pkg("setjoin-c", "crates/c", [], ["setjoin-pg"]),
     ]}
     pkgs = load(meta, "/r")
-    gw_dir = "server/bins/gateway/tests/"
+    gw_dir = "server/bins/setjoind/tests/"
     auth_dir = "server/bins/auth/tests/"
     srcs = {
         gw_dir + "suite_chat.rs": (
@@ -349,33 +349,33 @@ def selftest():
         auth_dir + "startup.rs": "use crate::common;\n",
     }
     read = lambda src: srcs.get(src, "")
-    gw = "server/bins/gateway/"
+    gw = "server/bins/setjoind/"
     cases = [
         ("docs-only", ["server/DOX.md", ".github/workflows/x.yml", "docs/a.md"], {}, "no server-rust code change"),
         ("workspace-wide", ["server/Cargo.lock", gw + "src/static.rs"], {}, "workspace-wide change"),
         ("domain-crate-to-gateway", ["server/crates/domains/static/src/lib.rs"],
-         {"setjoin-gateway": [("suite_static", "static_recorded")]}, None),
+         {"setjoind": [("suite_static", "static_recorded")]}, None),
         ("gateway-src-no-dev-edge", [gw + "src/chat_compliance.rs"],
-         {"setjoin-gateway": [("suite_chat", "chat_compliance_recorded")]}, None),
+         {"setjoind": [("suite_chat", "chat_compliance_recorded")]}, None),
         ("word-match", [gw + "src/compliance/mod.rs"],
-         {"setjoin-gateway": [("suite_chat", "chat_compliance_recorded"), ("suite_chat", "compliance_recorded")]}, None),
+         {"setjoind": [("suite_chat", "chat_compliance_recorded"), ("suite_chat", "compliance_recorded")]}, None),
         ("light-rdep-runs-whole", ["server/crates/domains/identity/src/login.rs"],
-         {"setjoin-gateway": [("suite_static", "identity_self_service")],
+         {"setjoind": [("suite_static", "identity_self_service")],
           "setjoin-identity": [("saml_acs", None), ("suite_misc", None)]},
          "setjoin-auth: the change names no integration test target"),
         ("auth-heavy-path-match", ["server/crates/domains/identity/src/guest_invite.rs"],
          {"setjoin-auth": [("suite_auth_catalog", "guest_invite_oracle")],
-          "setjoin-gateway": [("suite_static", "identity_self_service")],
+          "setjoind": [("suite_static", "identity_self_service")],
           "setjoin-identity": [("saml_acs", None), ("suite_misc", None)]}, None),
         ("rdep-cap", ["server/crates/pg/src/lib.rs"], {"setjoin-pg": [("suite_misc", None)]}, "reverse dependents (over 5)"),
-        ("exact-submod-file", [gw + "tests/startup.rs"], {"setjoin-gateway": [("suite_misc", "startup")]}, None),
-        ("exact-suite-root", [gw + "tests/suite_chat.rs"], {"setjoin-gateway": [("suite_chat", None)]}, None),
-        ("exact-standalone-file", [gw + "tests/platform_dns.rs"], {"setjoin-gateway": [("platform_dns", None)]}, None),
-        ("referenced-dir", [gw + "tests/static_oracle/cases.rs"], {"setjoin-gateway": [("suite_static", "static_recorded")]}, None),
-        ("referenced-golden", [gw + "tests/golden/go-list-1.json"], {"setjoin-gateway": [("suite_misc", "golden_user")]}, None),
+        ("exact-submod-file", [gw + "tests/startup.rs"], {"setjoind": [("suite_misc", "startup")]}, None),
+        ("exact-suite-root", [gw + "tests/suite_chat.rs"], {"setjoind": [("suite_chat", None)]}, None),
+        ("exact-standalone-file", [gw + "tests/platform_dns.rs"], {"setjoind": [("platform_dns", None)]}, None),
+        ("referenced-dir", [gw + "tests/static_oracle/cases.rs"], {"setjoind": [("suite_static", "static_recorded")]}, None),
+        ("referenced-golden", [gw + "tests/golden/go-list-1.json"], {"setjoind": [("suite_misc", "golden_user")]}, None),
         ("no-target-named", [gw + "src/lib.rs"], {}, "names no integration test target"),
         ("shared-helper-cap", [gw + "tests/common/mod.rs", gw + "tests/startup.rs"],
-         {"setjoin-gateway": [("suite_misc", "startup")]}, "kept only the changed test files"),
+         {"setjoind": [("suite_misc", "startup")]}, "kept only the changed test files"),
         ("whole-suite-weight-cap", [gw + "tests/suite_chat.rs", gw + "tests/suite_static.rs"],
          {}, "deferred to the merge queue full lane"),
         ("total-units-cap", [gw + "tests/suite_chat.rs", "server/crates/domains/identity/src/login.rs"],
@@ -385,24 +385,24 @@ def selftest():
     for name, changed, want, note in cases:
         kw = {}
         if name in ("shared-helper-cap", "whole-suite-weight-cap"):
-            kw["heavy"] = {"setjoin-gateway": 3}
+            kw["heavy"] = {"setjoind": 3}
         if name == "total-units-cap":
             kw["max_total_units"] = 3
         got, notes = select(changed, pkgs, read, **kw)
         ok = got == want and (note is None or any(note in n for n in notes))
         print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": got {got} notes {notes}"))
         fails += not ok
-    args = cargo_args({"setjoin-gateway": [("suite_static", "static_recorded")], "setjoin-auth": [("suite_misc", "startup")]})
-    ok = args == "-p setjoin-auth -p setjoin-gateway --test suite_misc --test suite_static"
+    args = cargo_args({"setjoind": [("suite_static", "static_recorded")], "setjoin-auth": [("suite_misc", "startup")]})
+    ok = args == "-p setjoin-auth -p setjoind --test suite_misc --test suite_static"
     print(("ok   " if ok else "FAIL ") + "cargo-args" + ("" if ok else f": {args}"))
     fails += not ok
     flt_cases = [
         ("filter-single-submod",
-         {"setjoin-gateway": [("suite_chat", "chat_compliance_recorded")]},
-         "(binary_id(=setjoin-gateway::suite_chat) & test(/^chat_compliance_recorded::/))"),
+         {"setjoind": [("suite_chat", "chat_compliance_recorded")]},
+         "(binary_id(=setjoind::suite_chat) & test(/^chat_compliance_recorded::/))"),
         ("filter-multi-submod",
-         {"setjoin-gateway": [("suite_chat", "chat_compliance_recorded"), ("suite_chat", "compliance_recorded")]},
-         "(binary_id(=setjoin-gateway::suite_chat) & (test(/^chat_compliance_recorded::/) | test(/^compliance_recorded::/)))"),
+         {"setjoind": [("suite_chat", "chat_compliance_recorded"), ("suite_chat", "compliance_recorded")]},
+         "(binary_id(=setjoind::suite_chat) & (test(/^chat_compliance_recorded::/) | test(/^compliance_recorded::/)))"),
         ("filter-cross-pkg-and-whole",
          {"setjoin-auth": [("suite_misc", "startup")], "setjoin-identity": [("saml_acs", None), ("suite_misc", None)]},
          "(binary_id(=setjoin-auth::suite_misc) & test(/^startup::/)) | binary_id(=setjoin-identity::saml_acs) | binary_id(=setjoin-identity::suite_misc)"),
@@ -415,7 +415,7 @@ def selftest():
         ok = got_flt == want_flt
         print(("ok   " if ok else "FAIL ") + name + ("" if ok else f": got {got_flt!r} want {want_flt!r}"))
         fails += not ok
-    for bad_sel in ({"setjoin-gateway": [("x; rm -rf /", None)]}, {"setjoin-gateway": [("suite_chat", "bad;mod")]}):
+    for bad_sel in ({"setjoind": [("x; rm -rf /", None)]}, {"setjoind": [("suite_chat", "bad;mod")]}):
         try:
             cargo_args(bad_sel)
             print(f"FAIL unsafe-name accepted: {bad_sel}")

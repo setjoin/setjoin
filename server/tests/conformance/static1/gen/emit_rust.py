@@ -17,6 +17,6 @@ keys=[c["name"][:-len("_success")] for c in spec.CASES if c["name"].endswith("_s
 for k in keys:
     out.append(f'#[tokio::test]\nasync fn {k}_rejects_status() -> Result<(), BoxError> {{\n    run_inner({rs(k+"_success")}, Mutant::Status).await\n}}\n\n')
 out.append('#[tokio::test]\nasync fn autoconfig_oracle_rejects_missing_domain_filter() -> Result<(), BoxError> {\n    run_inner("autoconfig_foreign", Mutant::NoFilter).await\n}\n\n#[tokio::test]\nasync fn assist_oracle_rejects_missing_authentication() -> Result<(), BoxError> {\n    run_inner("assist_anonymous", Mutant::NoFilter).await\n}\n')
-open(os.path.join(ROOT,"server/bins/gateway/tests/static_oracle/cases.rs"),"w").write("".join(out))
-subprocess.run(["rustfmt","--edition","2021",os.path.join(ROOT,"server/bins/gateway/tests/static_oracle/cases.rs")],check=True)
+open(os.path.join(ROOT,"server/bins/setjoind/tests/static_oracle/cases.rs"),"w").write("".join(out))
+subprocess.run(["rustfmt","--edition","2021",os.path.join(ROOT,"server/bins/setjoind/tests/static_oracle/cases.rs")],check=True)
 print("ok",len(spec.CASES))

@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -32,7 +32,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -44,7 +44,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -56,7 +56,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -68,7 +68,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -80,7 +80,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -92,7 +92,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -104,7 +104,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -116,7 +116,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -128,7 +128,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -140,7 +140,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -152,7 +152,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -164,7 +164,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -176,7 +176,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -188,7 +188,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -200,7 +200,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -212,7 +212,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::scope_sets_are_confined_to_the_callers_domain",
     "mutant": "scopeset-unscoped"
   },
   {
@@ -224,7 +224,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
     "mutant": "jit-policy-foreign-role"
   },
   {
@@ -236,7 +236,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
     "mutant": "jit-policy-foreign-role"
   },
   {
@@ -248,7 +248,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
     "mutant": "jit-policy-foreign-role"
   },
   {
@@ -260,7 +260,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::activation_policy_is_confined_to_roles_the_caller_owns",
     "mutant": "jit-policy-foreign-role"
   },
   {
@@ -272,7 +272,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -284,7 +284,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -296,7 +296,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -308,7 +308,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -320,7 +320,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -332,7 +332,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -344,7 +344,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -356,7 +356,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::departments_are_organization_wide_objects",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::departments_are_organization_wide_objects",
     "mutant": "sql:dept-no-org-wide-rule"
   },
   {
@@ -368,7 +368,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -380,7 +380,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -392,7 +392,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -404,7 +404,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -416,7 +416,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -428,7 +428,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -440,7 +440,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -452,7 +452,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -464,7 +464,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -476,7 +476,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
+    "secure_test": "bins/setjoind/tests/secfix4.rs::ad_conflicts_and_email_policies_follow_the_grant",
     "mutant": "eap-foreign"
   },
   {
@@ -488,7 +488,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::member_assign_scoped"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::member_assign_scoped"
   },
   {
     "baseline": "goldens/member-assign-scoped-row-effects.json",
@@ -499,7 +499,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::member_assign_scoped"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::member_assign_scoped"
   },
   {
     "baseline": "goldens/member-assign-scoped-override.json",
@@ -510,7 +510,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::member_assign_scoped_override"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::member_assign_scoped_override"
   },
   {
     "baseline": "goldens/member-assign-scoped-override-row-effects.json",
@@ -521,7 +521,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::member_assign_scoped_override"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::member_assign_scoped_override"
   },
   {
     "baseline": "goldens/bulk-assign-foreign.json",
@@ -532,7 +532,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::bulk_assign_cross_tenant"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::bulk_assign_cross_tenant"
   },
   {
     "baseline": "goldens/bulk-assign-foreign-row-effects.json",
@@ -543,7 +543,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::bulk_assign_cross_tenant"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::bulk_assign_cross_tenant"
   },
   {
     "baseline": "goldens/bulk-revoke-foreign.json",
@@ -554,7 +554,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::bulk_revoke_cross_tenant"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::bulk_revoke_cross_tenant"
   },
   {
     "baseline": "goldens/bulk-revoke-foreign-row-effects.json",
@@ -565,7 +565,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_roles.rs::bulk_revoke_cross_tenant"
+    "secure_test": "bins/setjoind/tests/admin_identity_roles.rs::bulk_revoke_cross_tenant"
   },
   {
     "baseline": "goldens/scope-sets-create-bad-domain.json",
@@ -576,7 +576,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_scope_sets.rs::create_bad_domain"
+    "secure_test": "bins/setjoind/tests/admin_scope_sets.rs::create_bad_domain"
   },
   {
     "baseline": "goldens/scope-sets-create-bad-domain-row-effects.json",
@@ -587,7 +587,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_scope_sets.rs::create_bad_domain"
+    "secure_test": "bins/setjoind/tests/admin_scope_sets.rs::create_bad_domain"
   },
   {
     "baseline": "goldens/scope-sets-update-empty-name.json",
@@ -598,7 +598,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_scope_sets.rs::update_empty_name"
+    "secure_test": "bins/setjoind/tests/admin_scope_sets.rs::update_empty_name"
   },
   {
     "baseline": "goldens/scope-sets-update-empty-name-row-effects.json",
@@ -609,7 +609,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_scope_sets.rs::update_empty_name"
+    "secure_test": "bins/setjoind/tests/admin_scope_sets.rs::update_empty_name"
   },
   {
     "baseline": "goldens/sessions-scoped.json",
@@ -700,7 +700,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::create_quoted"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::create_quoted"
   },
   {
     "baseline": "goldens/lifecycle-create-quoted-row-effects.json",
@@ -711,7 +711,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::create_quoted"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::create_quoted"
   },
   {
     "baseline": "goldens/lifecycle-delete-missing.json",
@@ -722,7 +722,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::delete_missing"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::delete_missing"
   },
   {
     "baseline": "goldens/lifecycle-delete-missing-row-effects.json",
@@ -733,7 +733,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::delete_missing"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::delete_missing"
   },
   {
     "baseline": "goldens/lifecycle-delete-repeat.json",
@@ -744,7 +744,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::delete_repeat"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::delete_repeat"
   },
   {
     "baseline": "goldens/lifecycle-delete-repeat-row-effects.json",
@@ -755,7 +755,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_users_lifecycle.rs::delete_repeat"
+    "secure_test": "bins/setjoind/tests/admin_users_lifecycle.rs::delete_repeat"
   },
   {
     "baseline": "goldens/idv2-mappings-put-saml-missing.json",
@@ -766,7 +766,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_v2.rs::mappings_put_saml_missing"
+    "secure_test": "bins/setjoind/tests/admin_identity_v2.rs::mappings_put_saml_missing"
   },
   {
     "baseline": "goldens/idv2-mappings-put-saml-missing-row-effects.json",
@@ -777,7 +777,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_v2.rs::mappings_put_saml_missing"
+    "secure_test": "bins/setjoind/tests/admin_identity_v2.rs::mappings_put_saml_missing"
   },
   {
     "baseline": "goldens/idv2-pause-etag-match.json",
@@ -788,7 +788,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_v2.rs::pause_etag_match"
+    "secure_test": "bins/setjoind/tests/admin_identity_v2.rs::pause_etag_match"
   },
   {
     "baseline": "goldens/idv2-pause-etag-match-row-effects.json",
@@ -799,7 +799,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_identity_v2.rs::pause_etag_match"
+    "secure_test": "bins/setjoind/tests/admin_identity_v2.rs::pause_etag_match"
   },
   {
     "baseline": "goldens/org-policies-dept-create-parent-negative.json",
@@ -810,7 +810,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_create_parent_negative"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_create_parent_negative"
   },
   {
     "baseline": "goldens/org-policies-dept-create-parent-negative-row-effects.json",
@@ -821,7 +821,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_create_parent_negative"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_create_parent_negative"
   },
   {
     "baseline": "goldens/org-policies-dept-create-parent-zero.json",
@@ -832,7 +832,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_create_parent_zero"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_create_parent_zero"
   },
   {
     "baseline": "goldens/org-policies-dept-create-parent-zero-row-effects.json",
@@ -843,7 +843,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_create_parent_zero"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_create_parent_zero"
   },
   {
     "baseline": "goldens/org-policies-dept-update-big-sort.json",
@@ -854,7 +854,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_big_sort"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_big_sort"
   },
   {
     "baseline": "goldens/org-policies-dept-update-big-sort-row-effects.json",
@@ -865,7 +865,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_big_sort"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_big_sort"
   },
   {
     "baseline": "goldens/org-policies-dept-update-empty.json",
@@ -876,7 +876,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_empty"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_empty"
   },
   {
     "baseline": "goldens/org-policies-dept-update-empty-row-effects.json",
@@ -887,7 +887,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_empty"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_empty"
   },
   {
     "baseline": "goldens/org-policies-dept-update-parent-zero.json",
@@ -898,7 +898,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_parent_zero"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_parent_zero"
   },
   {
     "baseline": "goldens/org-policies-dept-update-parent-zero-row-effects.json",
@@ -909,7 +909,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::dept_update_parent_zero"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::dept_update_parent_zero"
   },
   {
     "baseline": "goldens/org-policies-policy-preview-empty-local.json",
@@ -920,7 +920,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_preview_empty_local"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_preview_empty_local"
   },
   {
     "baseline": "goldens/org-policies-policy-preview-empty-local-row-effects.json",
@@ -931,7 +931,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_preview_empty_local"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_preview_empty_local"
   },
   {
     "baseline": "goldens/org-policies-policy-preview-no-user.json",
@@ -942,7 +942,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_preview_no_user"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_preview_no_user"
   },
   {
     "baseline": "goldens/org-policies-policy-preview-no-user-row-effects.json",
@@ -953,7 +953,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_preview_no_user"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_preview_no_user"
   },
   {
     "baseline": "goldens/org-policies-policy-reorder-collision.json",
@@ -964,7 +964,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_reorder_collision"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_reorder_collision"
   },
   {
     "baseline": "goldens/org-policies-policy-reorder-collision-row-effects.json",
@@ -975,7 +975,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_reorder_collision"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_reorder_collision"
   },
   {
     "baseline": "goldens/org-policies-policy-reorder-dups.json",
@@ -986,7 +986,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_reorder_dups"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_reorder_dups"
   },
   {
     "baseline": "goldens/org-policies-policy-reorder-dups-row-effects.json",
@@ -997,6 +997,6 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/admin_org_policies.rs::policy_reorder_dups"
+    "secure_test": "bins/setjoind/tests/admin_org_policies.rs::policy_reorder_dups"
   }
 ]
