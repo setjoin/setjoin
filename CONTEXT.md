@@ -309,7 +309,7 @@ A selectable runtime unit of the unified `setjoind` server binary (`--subsystems
 
 ## PolicyGate
 
-The single fail-closed request and connection admission seam across all interactive protocols (`HTTP`, `JMAP`, `DAV`, `WS`/`SSE`, `IMAP`, `SMTP` submission, `LDAP`), parameterized by `ProtocolSurface`. Evaluates all cross-cutting outer caps — session revocation/CAE, Conditional Access, Device Trust, Guest constraints, app entitlements, and live admin JIT/SoD — before any domain code runs; no domain ACL may ever widen an outer cap.
+The single fail-closed request and connection admission seam across all interactive protocols (`HTTP`, `JMAP`, `DAV`, `WS`/`SSE`, `IMAP`, `SMTP` submission, `LDAP`, `Agent`), parameterized by `ProtocolSurface`. Evaluates all cross-cutting outer caps — session revocation/CAE, Conditional Access, Device Trust, Guest constraints, app entitlements, and live admin JIT/SoD — before any domain code runs; no domain ACL may ever widen an outer cap.
 
 - _Avoid_: per-listener ad-hoc auth checks, **ReBAC** for outer session/device/conditional-access caps.
 
@@ -354,3 +354,15 @@ The two-tier full-text and eDiscovery search seam (`ARCH-034`): **Tier 1** is Po
 The schema-first HTTP API contract for Setjoin's non-JMAP/non-DAV routes (`ARCH-035`): authored in modular per-family TypeSpec (`@typespec/openapi3`), compiled to OpenAPI 3.1 baselines gated by `oasdiff` (enforcing the 12-month compatibility window), consumed in webmail via `openapi-typescript` + `openapi-fetch` over `src/lib/http.ts`, and bound strictly at the `bins/setjoind` HTTP edge (plain generated `serde` DTOs + conformance tests; zero OpenAPI proc-macros inside domain crates).
 
 - _Avoid_: spreading OpenAPI proc-macros (`utoipa`/`aide`) into `crates/domains/*`, using ConnectRPC or type-only exporters (`ts-rs`/`specta`) as the HTTP contract layer.
+
+## AgentGrant
+
+A single-user, revocable delegated credential binding an AI assistant or CLI client to one human user (`sub` = user, `act` = `{ grant_id, client_id }` per RFC 8693) under `ProtocolSurface::Agent` ([ARCH-039](docs/adr/ARCH-039-agent-access-door.md)). Effective rights are bounded live through [[PolicyGate]] by `user_permissions ∩ grant_scopes ∩ org_policy`, minted only by human step-up auth, defaulting to `read`-only, and excluding [[Guest account]]s and Org Admin in v1.
+
+- _Avoid_: **user impersonation** (masks agent vs. human attribution), **cross-user service accounts**, or conflating with Drive `drive_acl_grants` / `drive_export_grants` or `identity_entitlement_grants`.
+
+## PendingAgentAction
+
+A server-enforced, out-of-band human confirmation checkpoint created when an agent invokes any high-impact `*:act` tool (`send`, `delete`/`trash`, shared calendar mutation, Drive share/delete, Chat post/edit/delete). Holds an immutable canonical payload, SHA-256 digest, human preview, and short TTL, surfaced via MCP URL-mode elicitation (`-32042`) or `confirm_url` and resolvable only by Approve/Reject in a real human Setjoin UI session, which re-checks [[PolicyGate]] and executes at most once (`ARCH-039`).
+
+- _Avoid_: client-side or LLM-trusted confirmation prompts, or conflating with [[ScheduledAction]] (user-scheduled deferred intent).
