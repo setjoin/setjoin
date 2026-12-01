@@ -644,14 +644,6 @@ pub async fn run(action: &str, kind: &str, fault: Option<&str>) -> Result<(), Bo
                 .with_worker(setjoin_pg::WorkerPool::from_dsn_with(&db.dsn, 4, setjoin_pg::Timeouts { pool_wait: patient, create: patient, statement: patient }).map_err(|e| e.0)?),
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F08" && r["slice"] == "terms-remaining" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         // A rate-limit replay needs the front door's route budgets (Go's defaults); recording
         // leaves every budget to Go.
         let edge_limit = (!recording && burst(action, label).is_some()).then(|| {

@@ -1717,17 +1717,30 @@ fn to_domain_commands<K: KeySource + 'static>(
     })
 }
 
-pub struct JmapRoute<K: KeySource + 'static = jwks::Jwks>(pub Arc<JmapCommands<K>>);
+pub struct JmapRoute<K: KeySource + 'static = jwks::Jwks> {
+    pub commands: Arc<JmapCommands<K>>,
+    domain_cache: OnceLock<Arc<setjoin_jmap::http::JmapCommands<GatewayKeyAdapter<K>>>>,
+}
 
 impl<K: KeySource + 'static> JmapRoute<K> {
+    pub fn new(commands: Arc<JmapCommands<K>>) -> Self {
+        Self {
+            commands,
+            domain_cache: OnceLock::new(),
+        }
+    }
+
     fn domain(&self) -> setjoin_jmap::http::JmapRoute<GatewayKeyAdapter<K>> {
-        setjoin_jmap::http::JmapRoute(to_domain_commands(
-            &self.0,
-            String::new(),
-            Arc::new(std::sync::Mutex::new(None)),
-            Default::default(),
-            None,
-        ))
+        let cached = self.domain_cache.get_or_init(|| {
+            to_domain_commands(
+                &self.commands,
+                String::new(),
+                Arc::new(std::sync::Mutex::new(None)),
+                Default::default(),
+                None,
+            )
+        });
+        setjoin_jmap::http::JmapRoute(Arc::clone(cached))
     }
 }
 
@@ -1761,18 +1774,35 @@ pub mod presence {
     pub struct PresenceRoute<K: KeySource + 'static> {
         pub commands: Arc<JmapCommands<K>>,
         pub registry: setjoin_jmap::connections::ConnectionRegistry,
+        domain_cache: OnceLock<Arc<setjoin_jmap::http::JmapCommands<GatewayKeyAdapter<K>>>>,
     }
 
     impl<K: KeySource + 'static> PresenceRoute<K> {
-        fn domain(&self) -> setjoin_jmap::http::presence::PresenceRoute<GatewayKeyAdapter<K>> {
-            setjoin_jmap::http::presence::PresenceRoute {
-                commands: to_domain_commands(
+        pub fn new(
+            commands: Arc<JmapCommands<K>>,
+            registry: setjoin_jmap::connections::ConnectionRegistry,
+        ) -> Self {
+            Self {
+                commands,
+                registry,
+                domain_cache: OnceLock::new(),
+            }
+        }
+
+        pub(super) fn domain(
+            &self,
+        ) -> setjoin_jmap::http::presence::PresenceRoute<GatewayKeyAdapter<K>> {
+            let cached = self.domain_cache.get_or_init(|| {
+                to_domain_commands(
                     &self.commands,
                     String::new(),
                     Arc::new(std::sync::Mutex::new(None)),
                     Default::default(),
                     None,
-                ),
+                )
+            });
+            setjoin_jmap::http::presence::PresenceRoute {
+                commands: Arc::clone(cached),
                 registry: self.registry.clone(),
             }
         }
@@ -2070,5 +2100,35 @@ pub mod sse {
                 },
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod route_cache_tests {
+    use super::*;
+
+    #[test]
+    fn jmap_and_presence_routes_cache_domain_commands() {
+        let exec = AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).expect("lazy pool");
+        let commands = Arc::new(JmapCommands {
+            services: None,
+            exec: exec.clone(),
+            worker: None,
+            keys: jwks::Jwks::new("http://127.0.0.1:1/jwks".parse().unwrap()).unwrap(),
+            issuer: "mailserver".into(),
+            denylist: None,
+            tx_factory: TxFactory::new(exec),
+        });
+        let jmap_route = JmapRoute::new(commands.clone());
+        assert!(Arc::ptr_eq(&jmap_route.domain().0, &jmap_route.domain().0));
+
+        let presence_route = presence::PresenceRoute::new(
+            commands,
+            setjoin_jmap::connections::ConnectionRegistry::default(),
+        );
+        assert!(Arc::ptr_eq(
+            &presence_route.domain().commands,
+            &presence_route.domain().commands
+        ));
     }
 }

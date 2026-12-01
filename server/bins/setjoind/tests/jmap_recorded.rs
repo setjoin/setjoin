@@ -684,7 +684,7 @@ async fn execute_case(
     }));
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
-    let route_handler = JmapRoute(Arc::new(JmapCommands {
+    let route_handler = JmapRoute::new(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
         services: None,
         worker: None,

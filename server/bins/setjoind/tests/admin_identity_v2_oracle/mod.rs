@@ -622,14 +622,6 @@ async fn run_inner(action: &str, kind: &str) -> Result<(), BoxError> {
             inner: AdminIdentityV2Route { tx_factory: crate::common::tx_factory_with(&exec, &worker), exec, worker, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into(), secrets: setjoind::admin_identity_v2::SourceSecrets::new(secret_env).with_probe(Arc::new(setjoind::directory_sync::DirectoryProbe(setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e| e.0)?))) },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F01" && (r["slice"] == "idv2-sources" || r["slice"] == "idv2-transitions") {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,

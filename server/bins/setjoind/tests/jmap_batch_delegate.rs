@@ -129,7 +129,7 @@ async fn env(db: &Db) -> Env {
         "mail.test".into(),
         52_428_800,
     ));
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &Some(&worker)),
@@ -1415,7 +1415,7 @@ wave1_case!(wave2a_email_recovery_receipt_end_to_end, |e| {
         )
         .unwrap(),
     ));
-    let route = JmapRoute(Arc::new(JmapCommands {
+    let route = JmapRoute::new(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,
@@ -1799,7 +1799,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
 
     let mut services_no_store = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services_no_store.store = None;
-    let route_no_store = JmapRoute(Arc::new({
+    let route_no_store = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         let __tx_worker = Some(worker.clone());
         JmapCommands {
@@ -1869,7 +1869,7 @@ wave1_case!(wave2b_smime_attachments_and_decrypt_on_read, |e| {
     let mut services = JmapServices::new(worker.clone(), "mail.test".into(), 52_428_800);
     services.store = Some(store);
     services.decrypt_limiter = Some(Arc::new(Limiter::new(2, 60)));
-    let route = JmapRoute(Arc::new(JmapCommands {
+    let route = JmapRoute::new(Arc::new(JmapCommands {
         tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)),
         services: Some(Arc::new(services)),
         exec,

@@ -138,7 +138,7 @@ pub struct PlatformRoute<K: KeySource + 'static> {
     livekit: Option<crate::meet_livekit::LiveKit>,
     health: Arc<HealthState>,
     configuration: Option<Arc<crate::configuration::Runtime>>,
-    tx_factory: TxFactory,
+    pub(crate) tx_factory: TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformRoute<K> {
@@ -172,7 +172,7 @@ impl<K: KeySource + 'static> PlatformRoute<K> {
     }
     pub fn with_worker(mut self, worker: WorkerPool) -> Self {
         let app_pool = self.tx_factory.app_pool().clone();
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let groups = Arc::clone(self.tx_factory.group_resolver());
         self.tx_factory = TxFactory::with_admin_pool(app_pool, worker.admin_pool(), groups);
         self.worker = Some(worker);
         self
@@ -490,5 +490,50 @@ mod tests {
             verdict_to_public(&health::Verdict::Internal),
             setjoin_static::health::Outcome::Internal
         );
+    }
+
+    #[test]
+    fn with_worker_preserves_tx_factory_group_resolver() {
+        let app =
+            AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).expect("lazy app pool");
+        let worker = WorkerPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1)
+            .expect("lazy worker pool");
+        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app.clone()));
+        let tx_factory = TxFactory::with_group_resolver(app.clone(), groups.clone());
+        let keys = Arc::new(
+            crate::jmap::jwks::Jwks::new("http://127.0.0.1:1/jwks".parse().unwrap()).unwrap(),
+        );
+
+        let r_platform = PlatformRoute::new(app.clone(), keys.clone(), "iss".into())
+            .with_tx_factory(tx_factory.clone())
+            .with_worker(worker.clone());
+        assert!(Arc::ptr_eq(r_platform.tx_factory.group_resolver(), &groups));
+
+        let r_updates = crate::platform_updates::PlatformUpdatesRoute::new(
+            app.clone(),
+            keys.clone(),
+            "iss".into(),
+        )
+        .with_tx_factory(tx_factory.clone())
+        .with_worker(worker.clone());
+        assert!(Arc::ptr_eq(r_updates.tx_factory.group_resolver(), &groups));
+
+        let r_terms =
+            crate::platform_terms::PlatformTermsRoute::new(app.clone(), keys.clone(), "iss".into())
+                .with_tx_factory(tx_factory.clone())
+                .with_worker(worker.clone());
+        assert!(Arc::ptr_eq(r_terms.tx_factory.group_resolver(), &groups));
+
+        let r_settings =
+            crate::user_settings::UserSettingsRoute::new(app.clone(), keys.clone(), "iss".into())
+                .with_tx_factory(tx_factory.clone())
+                .with_worker(worker.clone());
+        assert!(Arc::ptr_eq(r_settings.tx_factory.group_resolver(), &groups));
+
+        let livekit = setjoin_meet::livekit::LiveKit::from_env();
+        let r_meet = crate::meet::MeetRoute::new(app, keys, "iss".into(), livekit)
+            .with_tx_factory(tx_factory)
+            .with_worker(worker);
+        assert!(Arc::ptr_eq(r_meet.tx_factory.group_resolver(), &groups));
     }
 }

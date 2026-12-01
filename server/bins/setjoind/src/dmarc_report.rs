@@ -136,7 +136,7 @@ impl DmarcReportStore for GatewayDmarcReportStore {
                 }
             };
             if rows.is_empty() {
-                let _ = tx.commit().await;
+                tx.commit().await.map_err(|e| e.message)?;
                 return Ok(None);
             }
             let mut out_rows = Vec::with_capacity(rows.len());
@@ -188,7 +188,7 @@ impl DmarcReportStore for GatewayDmarcReportStore {
                     source_ip,
                 });
             }
-            let _ = tx.commit().await;
+            tx.commit().await.map_err(|e| e.message)?;
             Ok(Some(DomainReportData {
                 policy_domain: org,
                 policy_pct: pct,
@@ -240,7 +240,12 @@ impl DmarcReportStore for GatewayDmarcReportStore {
                     .await;
                 match res {
                     Ok(_) => {
-                        let _ = tx.commit().await;
+                        if let Err(e) = tx.commit().await {
+                            eprintln!(
+                                "dmarc-report: cleanup delete commit failed for {domain}: {}",
+                                e.message
+                            );
+                        }
                     }
                     Err(_) => {
                         let _ = tx.rollback().await;

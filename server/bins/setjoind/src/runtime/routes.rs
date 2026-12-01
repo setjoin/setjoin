@@ -874,15 +874,13 @@ async fn build_with_keys<K: KeySource + 'static>(
         push.allowed_host = hostname;
     }
     let event_source = crate::jmap::sse::EventSourceRoute::new(&push);
-    let presence = crate::jmap::presence::PresenceRoute {
-        commands: commands.clone(),
-        registry: push.registry.clone(),
-    };
+    let presence =
+        crate::jmap::presence::PresenceRoute::new(commands.clone(), push.registry.clone());
     let mut table = table
         .with(event_source)
         .with(push)
         .with(presence)
-        .with(JmapRoute(commands));
+        .with(JmapRoute::new(commands));
     table = table
         .with(compliance)
         .with(chat_compliance)

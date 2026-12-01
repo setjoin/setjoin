@@ -181,8 +181,6 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
         let target=wire.as_ref().map(|w|w.dsn.as_str()).or_else(||commit_wire.as_ref().map(|(dsn,_)|dsn.as_str())).unwrap_or(app);
         let table=RouteTable::proxy_all().with(Probe{inner:setjoind::carddav::CardDavRoute::new(common::patient_exec(target,if cut.is_some(){1}else{4})?,std::sync::Arc::new(common::recovery_keys()),"mailserver".into()).with_worker(common::patient_worker(&db.dsn,4)?),mutant}).with_catchall(setjoind::catchall::CatchallRoute::new());
         let table=if recording {RouteTable::proxy_all()}else{table};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {if row["path"]=="/carddav/" {row["state"]=json!(if recording {"OFF"}else{"ON"});row["upstream"]=json!(if recording {"go-mail"}else{"local-rust"});}}
         let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoind::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
         let listener = setjoin_conformance::ports::listener().await;let address=listener.local_addr()?;
         drop(listener);

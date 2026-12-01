@@ -19,7 +19,7 @@ use crate::{
 use super::{hex_lower, random_bytes_16, request_id_for};
 
 /// Narrow database & reducer seam for recovery endpoints, keeping `WorkerPool`,
-/// `TxFactory`, and `UserPrincipal` inside `bins/gateway`.
+/// `TxFactory`, and `UserPrincipal` inside `bins/setjoind`.
 pub trait RecoveryDbStore: Send + Sync {
     fn read_item_for_commit<'a>(
         &'a self,

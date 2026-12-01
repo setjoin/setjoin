@@ -276,16 +276,6 @@ async fn exercise(
         },
         changed_status: mutant,
     };
-    let mut inventory: Value =
-        serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-    for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-        let io = r["family"] == "F05" && (r["path"] == p.pattern);
-        if io {
-            r["state"] = json!(if recording { "OFF" } else { "ON" });
-            r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-            r["oracle_commands"] = json!([""]);
-        }
-    }
     let gateway = Gateway::new(
         Config {
             upstream: go

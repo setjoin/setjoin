@@ -28,7 +28,7 @@ pub struct AttachmentAuthCheck {
 }
 
 /// Narrow database seam for `/mail-attachment/{sha256}`, keeping `WorkerPool`
-/// and `AppPool` inside `bins/gateway`.
+/// and `AppPool` inside `bins/setjoind`.
 pub trait AttachmentAuthStore: Send + Sync {
     fn check_device_and_revocation<'a>(
         &'a self,

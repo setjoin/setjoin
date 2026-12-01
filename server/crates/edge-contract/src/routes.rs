@@ -54,6 +54,47 @@ pub enum SubtreeKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateLimitBucket {
+    Admin,
+    Auth,
+    BookingRead,
+    BookingWrite,
+    LinkProtect,
+    MeetGuestRead,
+    MeetGuestWrite,
+    Recovery,
+    Setup,
+    Telemetry,
+}
+
+impl RateLimitBucket {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Admin => "adminLimit",
+            Self::Auth => "authLimit",
+            Self::BookingRead => "bookingReadLimit",
+            Self::BookingWrite => "bookingWriteLimit",
+            Self::LinkProtect => "linkProtectLimit",
+            Self::MeetGuestRead => "meetGuestReadLimit",
+            Self::MeetGuestWrite => "meetGuestWriteLimit",
+            Self::Recovery => "recoveryLimit",
+            Self::Setup => "setupLimit",
+            Self::Telemetry => "telemetryLimit",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteLimit {
+    /// Not part of the Go ServeMux golden middleware table (does not override subtree match).
+    Unset,
+    /// Explicitly registered in Go ServeMux without a route-specific limiter (`(none)` / `requireAuth`).
+    None,
+    /// Explicitly rate-limited bucket in Go ServeMux.
+    Bucket(RateLimitBucket),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EdgeRoute {
     pub method: &'static str,
     pub path: &'static str,
@@ -62,6 +103,8 @@ pub struct EdgeRoute {
     pub scope: RouteScope,
     pub subtree: SubtreeKind,
     pub auth_family: bool,
+    pub require_auth: bool,
+    pub rate_limit: RouteLimit,
 }
 
 impl EdgeRoute {
@@ -330,6 +373,36 @@ pub fn is_f21_auth_subtree(slash: &str) -> bool {
         && EDGE_ROUTES
             .iter()
             .any(|r| r.scope != RouteScope::AuthListener && r.auth_family && r.path == slash)
+}
+
+/// Reports whether `(method, path)` (already `/api`-stripped for mounted routes)
+/// matches any `EDGE_ROUTES` entry requiring session auth (`requireAuth`).
+pub fn requires_auth(method: &str, path: &str) -> bool {
+    EDGE_ROUTES.iter().any(|route| {
+        route.require_auth
+            && (route.method == "*"
+                || route.method == method
+                || (method == "HEAD" && route.method == "GET"))
+            && path_score(route.mux_path(), path).is_some()
+    })
+}
+
+/// Select the Go ServeMux rate-limit rule matching `(method, path)` from `EDGE_ROUTES`
+/// (including `RouteLimit::None` entries that override a less-specific limited subtree).
+pub fn route_limit(method: &str, path: &str) -> Option<RouteLimit> {
+    EDGE_ROUTES
+        .iter()
+        .filter_map(|route| {
+            if route.rate_limit == RouteLimit::Unset {
+                return None;
+            }
+            let m_score = method_score(route.method, method)?;
+            let mut score = path_score(route.mux_path(), path)?;
+            score.push(m_score);
+            Some((score, route.rate_limit))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, limit)| limit)
 }
 
 /// Reports whether `(method, path)` matches a SCIM subrouter route (after `/api` strip).

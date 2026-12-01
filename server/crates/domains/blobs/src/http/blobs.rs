@@ -22,7 +22,7 @@ use crate::{
 use super::{hex_lower, random_bytes_16, request_id_for};
 
 /// Narrow database & work-queue seam for `/api/blobs/{sha256}`, keeping `WorkerPool`
-/// and `TxFactory` inside `bins/gateway`.
+/// and `TxFactory` inside `bins/setjoind`.
 pub trait BlobHttpStore: Send + Sync {
     fn blob_owned<'a>(&'a self, hash: &'a str, user_id: i64) -> BoxFuture<'a, Result<bool, ()>>;
     fn enqueue_worm_arm<'a>(

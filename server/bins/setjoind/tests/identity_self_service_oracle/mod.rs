@@ -1070,14 +1070,6 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
             let active:i64=c.query_one("INSERT INTO migration_jobs(user_id,source_type,target_mailbox_id,status,created_at) VALUES($1,'ics',$2,'pending','2026-10-01T13:00:00Z') RETURNING id",&[&a.user,&a.mailbox]).await?.get(0);
             ids.push((active,"migration-active"));
         }
-        let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["sources"].as_array().is_some_and(|xs|xs.iter().any(|x|x.as_str().is_some_and(|s|s.starts_with("mailserver/")))) && r["path"] .as_str().unwrap_or("").starts_with("/auth/me/") {
-                r["state"]=json!(if recording{"OFF"}else{"ON"});
-                r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});
-                r["oracle_commands"]=json!([""]);
-            }
-        }
         let mut cut_task=None;
         let request_dsn=if let Some(cut)=commit_cut {
             let (dsn,task)=common::commit::commit_cut_proxy(db.app.as_deref().unwrap_or(&db.dsn),cut).await;

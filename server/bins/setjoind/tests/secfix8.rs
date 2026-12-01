@@ -303,15 +303,6 @@ async fn m365_connect_needs_a_real_public_host() -> Result<(), BoxError> {
                     runner: None,
                 }
             };
-            let mut inventory: serde_json::Value =
-                serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-            for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-                if r["family"] == "F05" && r["slice"] == "migration" {
-                    r["state"] = json!("ON");
-                    r["upstream"] = json!("local-rust");
-                    r["oracle_commands"] = json!([""]);
-                }
-            }
             let gateway = Gateway::new(
                 Config {
                     upstream: None,

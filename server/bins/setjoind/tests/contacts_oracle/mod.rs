@@ -548,13 +548,6 @@ async fn run_inner(route: &str, label: &str, mutant: bool) -> Result<(), BoxErro
             inner: ContactsRoute { tx_factory: crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>), exec, keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F17" && r["slice"] == "contacts" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,

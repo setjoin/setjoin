@@ -197,15 +197,6 @@ async fn lifecycle_events_are_delivered_by_rust_to_matching_subscriptions() -> R
             }
         })
         .await;
-        let mut inventory: serde_json::Value =
-            serde_json::from_str(include_str!("../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F01" && r["slice"] == "user-lifecycle" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: Some(format!("http://{go}").parse()?),

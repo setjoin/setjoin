@@ -63,24 +63,9 @@ fn routes(
     Ok((
         RouteTable::proxy_all()
             .with(ws)
-            .with(setjoind::jmap::presence::PresenceRoute {
-                commands,
-                registry: registry.clone(),
-            }),
+            .with(setjoind::jmap::presence::PresenceRoute::new(commands, registry.clone())),
         registry,
     ))
-}
-fn inventory() -> String {
-    let value: Value =
-        serde_json::from_str(include_str!("../../../gateway/route-inventory.json")).unwrap();
-    for path in ["/jmap/ws", "/chat/presence"] {
-        assert!(value["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|r| r["path"] == path && r["state"] == "ON" && r["upstream"] == "local-rust"));
-    }
-    value.to_string()
 }
 #[tokio::test]
 async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), BoxError> {

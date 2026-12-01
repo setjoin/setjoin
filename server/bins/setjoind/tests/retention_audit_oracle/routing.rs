@@ -205,15 +205,6 @@ pub async fn forwarding() -> Result<(), BoxError> {
             }
         })
         .await;
-        let mut inventory: Value =
-            serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            if r["family"] == "F04" && r["slice"] == "retention-audit" {
-                r["state"] = json!("ON");
-                r["upstream"] = json!("local-rust");
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: Some(format!("http://{upstream}").parse()?),

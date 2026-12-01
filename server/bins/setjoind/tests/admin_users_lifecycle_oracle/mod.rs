@@ -474,14 +474,6 @@ async fn run_inner(action: &str, kind: &str, fault: Option<&str>) -> Result<(), 
             } },
             changed_status: mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F01" && r["slice"] == "user-lifecycle" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let gateway = Gateway::new(
             Config {
                 upstream: go.as_ref().map(|g| format!("http://{}", g.address).parse()).transpose()?,

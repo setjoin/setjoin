@@ -121,19 +121,7 @@ pub(crate) fn protected(r: &Request<Body>) -> bool {
         .strip_prefix("/api/")
         .map(|s| format!("/{s}"))
         .unwrap_or_else(|| r.uri().path().to_owned());
-    include_str!("../../gateway/data/route_inventory.golden")
-        .lines()
-        .filter_map(|line| line.split_once('\t'))
-        .any(|(pattern, chain)| {
-            if !chain.split(" > ").any(|m| m == "requireAuth") {
-                return false;
-            }
-            let (method, pattern) = pattern.split_once(' ').unwrap_or(("*", pattern));
-            (method == "*"
-                || method == r.method().as_str()
-                || (method == "GET" && r.method() == Method::HEAD))
-                && crate::routes::path_score(pattern, &path).is_some()
-        })
+    setjoin_edge_contract::routes::requires_auth(r.method().as_str(), &path)
 }
 
 pub(crate) fn problem(

@@ -43,7 +43,10 @@ impl UserRisk {
                 return false;
             }
         };
-        let _ = tx.commit().await;
+        if let Err(e) = tx.commit().await {
+            eprintln!("user-risk: toggle check commit failed: {}", e.message);
+            return false;
+        }
         out
     }
 
@@ -85,7 +88,13 @@ impl UserRisk {
                     return;
                 }
             };
-            let _ = tx.commit().await;
+            if let Err(e) = tx.commit().await {
+                eprintln!(
+                    "user-risk cron: active-user query commit failed: {}",
+                    e.message
+                );
+                return;
+            }
             let ids: Vec<i64> = rows
                 .iter()
                 .filter_map(|r| r.try_get::<_, i64>(0).ok())

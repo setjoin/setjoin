@@ -257,7 +257,9 @@ impl StorageRuntimeStore for GatewayStorageRuntimeStore {
                     .await
                 {
                     Ok(_) => {
-                        let _ = tx.commit().await;
+                        if let Err(e) = tx.commit().await {
+                            eprintln!("platform-storage: scan_failed commit failed for {id}: {}", e.message);
+                        }
                     }
                     Err(_) => {
                         let _ = tx.rollback().await;
@@ -300,7 +302,12 @@ impl StorageRuntimeStore for GatewayStorageRuntimeStore {
             if let Ok(mut tx) = self.0.begin_read_write().await {
                 match tx.execute(sql, &params).await {
                     Ok(_) => {
-                        let _ = tx.commit().await;
+                        if let Err(e) = tx.commit().await {
+                            eprintln!(
+                                "platform-storage: scan_progress commit failed for {id}: {}",
+                                e.message
+                            );
+                        }
                     }
                     Err(_) => {
                         let _ = tx.rollback().await;

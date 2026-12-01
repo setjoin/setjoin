@@ -130,12 +130,14 @@ async fn env_with_denylist(
     let exec =
         setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).expect("pool");
     let component_only = denylist.is_some();
-    let route = JmapRoute(Arc::new({
+    let worker_db =
+        (!component_only).then(|| setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap());
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = exec.clone();
         JmapCommands {
-            tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
+            tx_factory: crate::common::tx_factory_with(&__tx_app, &worker_db.as_ref()),
             services: None,
-            worker: None,
+            worker: worker_db.clone(),
             denylist: denylist.clone(),
             exec: __tx_app,
             keys: jwks.clone(),
@@ -143,21 +145,21 @@ async fn env_with_denylist(
         }
     }));
     let mut routes = RouteTable::proxy_all().with(route);
-    let sessions = if component_only {
-        let dl = denylist.unwrap();
+    let sessions = if let Some(dl) = denylist {
         let gate = Arc::new(
-            setjoin_authz::policy_gate::PolicyGate::new(
-                setjoin_pg::AppPool::from_dsn(&db.dsn, 2).expect("worker pool"),
+            setjoin_authz::policy_gate::PolicyGate::from_tx_factory(
+                crate::common::tx_factory_with(&exec, &None::<setjoin_pg::WorkerPool>),
                 jwks,
                 "mailserver",
             )
             .with_denylist(Arc::new(setjoind::http_gate::WorkersDenylistView(dl)))
             .with_guest_allowlist(Arc::new(setjoind::http_gate::GatewayGuestAllowlist)),
         );
+        gate.engine().initialize().await;
         routes = routes.with_policy_gate(setjoind::http_gate::PolicyGateHttpAdapter::new(gate));
         None
     } else {
-        let worker_db = setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).unwrap();
+        let worker_db = worker_db.expect("worker pool when not component_only");
         let dl = Arc::new(setjoin_authz::session_denylist::SessionDenylist::new(
             worker_db.admin_pool(),
         ));
@@ -878,7 +880,7 @@ db_case!(unconfigured_legacy_keys_forward_whole_requests, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
@@ -980,7 +982,7 @@ db_case!(recorded_go_auth_responses_survive_deferral, |e| {
         let doc = doc.clone();
         Box::pin(async move { Ok(doc) })
     }));
-    let route = JmapRoute(Arc::new({
+    let route = JmapRoute::new(Arc::new({
         let __tx_app = e.exec.clone();
         JmapCommands {
             tx_factory: crate::common::tx_factory_with(&__tx_app, &None::<setjoin_pg::WorkerPool>),
@@ -1214,7 +1216,11 @@ db_case!(
         let took = t.elapsed();
         tx.rollback().await.unwrap();
         assert_eq!((status, hit), (503, false));
-        assert!(body.contains("service unavailable"), "{body}");
+        assert!(
+            body.contains("Service Unavailable")
+                && body.contains("Runtime access verification unavailable."),
+            "{body}"
+        );
         // The bound is 1 s in production; the DB-backed harness widens it for starved hosts.
         let bound = setjoin_authz::precheck_timeout() + std::time::Duration::from_secs(2);
         assert!(took < bound, "took {took:?}, bound {bound:?}");

@@ -43,7 +43,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 - Root rails apply unchanged: reducers own business authority until a command
   is switched; database rules R1–R4; never `SET ROLE` on a shared pool.
-- Driver (owner decision): `tokio-postgres` + `deadpool-postgres` with unnamed
+- Driver (owner decision): `tokio-postgres` + `deadpool` (`SetjoinManager`) with unnamed
   or simple statements, because `DB_DSN` is a PgBouncer transaction pool.
 - An unknown commit outcome never reports success; it returns the operation ID
   for lookup.
@@ -57,7 +57,7 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 
 - `python3 scripts/ci/report-gofree-oracle-coverage.py` measures per-handler coverage for golden replays (`-C instrument-coverage`, `llvm-tools`, DB-backed, no skip).
 - Route inventory goldens live in `bins/gateway/data/` (validated by `inventory_guard` and `scripts/guards/check-openapi-{coverage,visibility}.sh`).
-- Gateway `tests/proxy.rs` covers dispatch, direct `setjoin-auth` routing, and proxy metrics; `tests/startup.rs` checks startup, direct LISTEN, and graceful shutdown.
+- Gateway `bins/setjoind/tests/proxy.rs` covers dispatch, direct `setjoin-auth` routing, and proxy metrics; `bins/setjoind/tests/startup.rs` checks startup, direct LISTEN, and graceful shutdown.
 - `bash scripts/guards/check-server-rust.sh` — `cargo test --locked` across workspace, pilot, schema-simulation, and bench-mark-read (`SERVER_RUST_NEXTEST=1` for nextest; [DOX.md](DOX.md#parallel-full-lane-550)).
 - Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
 - Historical Go-deletion rehearsal (#141, retired `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)): [DOX.md](DOX.md#go-deletion-rehearsal-141); `scripts/dev/test-samlacs-mutants.py` stays in CI `roots` (`REQUIRE_DB=1`).

@@ -88,7 +88,7 @@ impl SpamTrainerStore for GatewaySpamTrainerStore {
                 };
             match saved {
                 Ok(0) => {
-                    let _ = tx.commit().await;
+                    tx.commit().await.map_err(|e| e.message)?;
                     Ok(false)
                 }
                 Ok(_) => {

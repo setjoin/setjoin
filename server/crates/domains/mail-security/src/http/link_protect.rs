@@ -17,7 +17,7 @@ pub type RefBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub const SAFE_BROWSING_ENDPOINT: &str = "https://safebrowsing.googleapis.com";
 
-/// Narrow DB port implemented in `bins/gateway` over `WorkerPool`.
+/// Narrow DB port implemented in `bins/setjoind` over `WorkerPool`.
 pub trait LinkProtectStore: Send + Sync {
     fn strict_mode(&self) -> RefBoxFuture<'_, Result<bool, ()>>;
     #[allow(clippy::too_many_arguments)]

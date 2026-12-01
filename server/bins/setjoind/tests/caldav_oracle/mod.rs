@@ -423,13 +423,6 @@ pub async fn run(route: &str, label: &str, mutant: Option<&'static str>) -> Resu
             }
         }
         let adapter=Probe {inner,mutant};
-        let mut inventory:Value=serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for row in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if row["path"]=="/caldav/" {
-                row["state"]=json!(if recording {"OFF"} else {"ON"});
-                row["upstream"]=json!(if recording {"go-mail"} else {"local-rust"});
-            }
-        }
         let gateway=Gateway::new(Config {upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoind::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter).with_catchall(setjoind::catchall::CatchallRoute::new()))?;
         let listener = setjoin_conformance::ports::listener().await;
         let address=listener.local_addr()?;

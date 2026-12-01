@@ -993,14 +993,6 @@ async fn run_inner(
             inner: ConditionalAccessRoute { tx_factory: crate::common::tx_factory_with(&exec, &Some(&worker)), exec, worker: Some(worker), keys: Arc::new(common::recovery_keys()), issuer: "mailserver".into() },
             changed_status: status_mutant,
         };
-        let mut inventory: Value = serde_json::from_str(include_str!("../../../gateway/route-inventory.json"))?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["family"] == "F03" && r["slice"] == "remaining"  {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let table=RouteTable::proxy_all().with(adapter);
         let table=if gate_mutant{table}else{table.with_policy_gate(setjoind::http_gate::PolicyGateHttpAdapter::new(gate))};
         let gateway = Gateway::new(

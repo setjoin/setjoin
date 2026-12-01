@@ -1770,7 +1770,7 @@ pub const FAMILY_CONTINUITY_CONTEXT_ISSUE: SqlContract = SqlContract {
     sql: "SELECT continuity_context_issue($1,$4::text::uuid)::text WHERE $2::bigint>0 AND $3::text<>''",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxReadWrite,
+    scope: SqlScope::MailboxAuditedRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };
@@ -1781,7 +1781,7 @@ pub const FAMILY_CONTINUITY_CLIENT_WITNESS_RECORD: SqlContract = SqlContract {
     sql: "SELECT continuity_client_witness_record($1,$4,$5::text::uuid,$6,$7,$8::text::timestamptz,$9::text::uuid)::text WHERE $2::bigint>0 AND $3::text<>''",
     params: &[Type::INT8, Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT, Type::INT8, Type::INT8, Type::TEXT, Type::TEXT],
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
-    scope: SqlScope::MailboxReadWrite,
+    scope: SqlScope::MailboxAuditedRead,
     rls_check: RlsCheck::PrepareAndExplain,
     audit: SqlAuditPosture::Standard,
 };

@@ -42,7 +42,7 @@ pub struct RequestContext<'a> {
     pub client_ip: IpAddr,
 }
 
-/// Narrow worker-credential port implemented by `bins/gateway` over `WorkerPool`.
+/// Narrow worker-credential port implemented by `bins/setjoind` over `WorkerPool`.
 pub trait MailSecurityWorkerPort: Send + Sync {
     fn worker_bool_command<'a>(
         &'a self,

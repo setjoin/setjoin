@@ -55,7 +55,7 @@ pub struct PlatformUpdatesRoute<K: KeySource + 'static> {
     recovery: Option<crate::platform_recovery_admin::RecoveryAdmin>,
     airgap: Option<Arc<setjoin_platform::airgap::Store>>,
     deploy: Option<Arc<setjoin_platform::deploy::Wizard>>,
-    tx_factory: TxFactory,
+    pub(crate) tx_factory: TxFactory,
 }
 
 impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
@@ -79,7 +79,7 @@ impl<K: KeySource + 'static> PlatformUpdatesRoute<K> {
     }
     pub fn with_worker(mut self, worker: WorkerPool) -> Self {
         let app_pool = self.tx_factory.app_pool().clone();
-        let groups = Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+        let groups = Arc::clone(self.tx_factory.group_resolver());
         self.tx_factory = TxFactory::with_admin_pool(app_pool, worker.admin_pool(), groups);
         self.worker = Some(worker);
         self
