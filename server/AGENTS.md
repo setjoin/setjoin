@@ -87,7 +87,7 @@ Conformance fixture boundaries: [contract](tests/conformance/DOX.md) (#266).
 F12 user channel scope and HTTP oracle: [Chat contract](crates/domains/chat/DOX.md#user-channel-scope-267) (#267).
 
 - `crates/domains/guests` (`setjoin-guests`, #272) — F11; [contract](crates/domains/guests/DOX.md).
-- `crates/domains/calendar` (`setjoin-calendar`, #296–#298/#426–#427) — F17 calendar, contacts, DAV and both workers, all ON; [contract](crates/domains/calendar/DOX.md).
+- `crates/domains/calendar` (`setjoin-calendar`, #296–#298/#426–#427/#684) — F17 calendar, contacts, DAV, booking mail & workers; [contract](crates/domains/calendar/DOX.md).
 - `crates/domains/drive` (`setjoin-drive`, #273) — F14 slices; [contract](crates/domains/drive/DOX.md).
 - `crates/domains/admin-identity` (`setjoin-admin-identity`, #277) — F01 six-slice map, users+roles slices; [contract](crates/domains/admin-identity/DOX.md).
 - `crates/domains/directory-sync` (`setjoin-directory-sync`, #283) — F02 AD+LDAP+SCIM; [contract](crates/domains/directory-sync/DOX.md).
@@ -100,8 +100,8 @@ Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/p
 - `crates/protocols/ldap` (`setjoin-ldap`, #342) — inbound GAL listener; [contract](crates/protocols/ldap/DOX.md).
 - `crates/protocols/imap` (`setjoin-imap`, #343–#345) — IMAP listener (all commands, shared threat admission #202); [contract](crates/protocols/imap/DOX.md).
 - `crates/domains/compliance` (`setjoin-compliance`, #289) — F04 eDiscovery, retention/audit and slice ownership; [contract](crates/domains/compliance/DOX.md).
-- `crates/domains/mail-security` (`setjoin-mail-security`, #320) — F06 Mail security: nine-slice map, quarantine; [contract](crates/domains/mail-security/DOX.md), per-slice detail in `slices/*.md`.
-- `crates/domains/platform` (`setjoin-platform`, #299) — F08 Platform: seven-slice map, system and features; [contract](crates/domains/platform/DOX.md).
+- `crates/domains/mail-security` (`setjoin-mail-security`, #320/#684) — F06 HTTP, workers & nine-slice map; [contract](crates/domains/mail-security/DOX.md), `slices/*.md`.
+- `crates/domains/platform` (`setjoin-platform`, #299/#684) — F08 HTTP, ACME/discovery/telemetry/webhooks & seven-slice map; [contract](crates/domains/platform/DOX.md).
 - `crates/domains/user-settings` (`setjoin-user-settings`, #306) — F19 User mail settings and profile: four-slice map (all ON); [contract](crates/domains/user-settings/DOX.md).
 - `crates/domains/conditional-access` (`setjoin-conditional-access`, #313) — F03 Conditional access: two-slice map, policy model, policies; [contract](crates/domains/conditional-access/DOX.md).
 - `crates/protocols/federation` (`setjoin-federation`, #346) — native socket-activated peer protocol and residue reaper; [contract](crates/protocols/federation/DOX.md).
@@ -116,7 +116,6 @@ Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query
 Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).
 - `crates/tls` (`setjoin-tls`, #413, #559, #560) — slim pure-`rustls` TLS transport, atomic PEM hot-reloading (`ReloadingPem`), and optional HTTP mTLS `PeerCertificate`; [contract](crates/tls/DOX.md).
 
-
 Shared HTTP runtime gates (`PolicyRuntime` / `PolicyGate`) and F03 evaluator (#187, #679/#680): [gateway contract](bins/gateway/runtime-access.DOX.md).
 
 Terminal HTTP denials and mailbox-less guest discovery (#188): [gateway](bins/gateway/DOX.md#terminal-shared-admission-406) and [authz](crates/authz/DOX.md#mailbox-less-http-guest-proof-406).
@@ -126,7 +125,6 @@ Mailbox-less user transaction scope (#188): [PG contract](crates/pg/DOX.md#mailb
 - `bins/release` (`setjoin-release`, #357) — CI-only release publisher; [contract](bins/release/DOX.md).
 - `bins/updater` (`setjoin-updater`, #358–#359) — privileged updater/recovery process; [contract](bins/updater/DOX.md), [security divergences](bins/updater/SECURITY.md).
 - `crates/threat` (`setjoin-threat`, #202) — shared auth runtime, protocol admission and fallible HTTP IP-rule lookup; [contract](crates/threat/DOX.md).
-
 
 - `crates/boot` (`setjoin-boot`, #415, #681) — pre-listener startup checks, `HostConfig`, internal auth path guard, `NotifyIntentDrain`; [contract](crates/boot/DOX.md).
 - `crates/http-wire` (`setjoin-http-wire`, #681) — shared HTTP `Problem`, JSON/HTML/query wire helpers, `hyper` response framing; [contract](crates/http-wire/DOX.md).

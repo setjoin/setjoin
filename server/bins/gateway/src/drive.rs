@@ -27,17 +27,12 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
             || (matches!(r.method().as_str(), "GET" | "HEAD")
                 && crate::routes::path_score("/api/me/sharing", r.uri().path()).is_some())
             || (r.method() == hyper::Method::POST
-                && crate::routes::path_score("/api/me/sharing/delegates", r.uri().path())
-                    .is_some())
+                && crate::routes::path_score("/api/me/sharing/delegates", r.uri().path()).is_some())
             || (r.method() == hyper::Method::DELETE
-                && crate::routes::path_score(
-                    "/api/me/sharing/delegates/{userId}",
-                    r.uri().path(),
-                )
-                .is_some())
-            || (r.method() == hyper::Method::PUT
-                && crate::routes::path_score("/api/me/sharing/default", r.uri().path())
+                && crate::routes::path_score("/api/me/sharing/delegates/{userId}", r.uri().path())
                     .is_some())
+            || (r.method() == hyper::Method::PUT
+                && crate::routes::path_score("/api/me/sharing/default", r.uri().path()).is_some())
             || (r.method() == hyper::Method::DELETE
                 && crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
                     .is_some())
@@ -51,8 +46,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 && crate::routes::path_score("/api/admin/sharing/users/{id}", r.uri().path())
                     .is_some())
             || (matches!(r.method().as_str(), "GET" | "HEAD")
-                && crate::routes::path_score("/api/admin/sharing/audit", r.uri().path())
-                    .is_some())
+                && crate::routes::path_score("/api/admin/sharing/audit", r.uri().path()).is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
@@ -114,9 +108,7 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                 else {
                     return problem(500, "database error", None, &c, id);
                 };
-                if crate::routes::path_score("/api/admin/sharing/audit", r.uri().path())
-                    .is_some()
-                {
+                if crate::routes::path_score("/api/admin/sharing/audit", r.uri().path()).is_some() {
                     let path = "/admin/sharing/audit";
                     let Some(proof) = sharing_admin_proof(&factory, &auth, &client_ip, false).await
                     else {
@@ -169,11 +161,8 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                     };
                 }
                 if r.method() == hyper::Method::DELETE
-                    && crate::routes::path_score(
-                        "/api/admin/sharing/defaults/{id}",
-                        r.uri().path(),
-                    )
-                    .is_some()
+                    && crate::routes::path_score("/api/admin/sharing/defaults/{id}", r.uri().path())
+                        .is_some()
                 {
                     let path = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path()))
                         .strip_prefix("/api")
@@ -343,11 +332,9 @@ impl<K: KeySource + 'static> Intercept for DriveRoute<K> {
                         r.uri().path().rsplit('/').next().unwrap_or(""),
                     ))
                     .into_owned();
-                    let is_default = crate::routes::path_score(
-                        "/api/me/sharing/default/{id}",
-                        r.uri().path(),
-                    )
-                    .is_some();
+                    let is_default =
+                        crate::routes::path_score("/api/me/sharing/default/{id}", r.uri().path())
+                            .is_some();
                     let Ok(grantee) = value.parse::<i64>() else {
                         return problem(
                             400,

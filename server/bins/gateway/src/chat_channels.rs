@@ -52,8 +52,7 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 && crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some())
             || (r.method() == Method::PATCH
-                && crate::routes::path_score("/api/chat/channels/{id}", r.uri().path())
-                    .is_some())
+                && crate::routes::path_score("/api/chat/channels/{id}", r.uri().path()).is_some())
             || (r.method() == Method::DELETE
                 && crate::routes::path_score(
                     "/api/chat/channels/{id}/members/{userId}",
@@ -65,11 +64,8 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             || (r.method() == Method::POST
                 && crate::routes::path_score("/api/chat/dm/federated", r.uri().path()).is_some())
             || (r.method() == Method::POST
-                && crate::routes::path_score(
-                    "/api/chat/channels/{id}/federation",
-                    r.uri().path(),
-                )
-                .is_some())
+                && crate::routes::path_score("/api/chat/channels/{id}/federation", r.uri().path())
+                    .is_some())
             || (r.method() == Method::POST
                 && crate::routes::path_score(
                     "/api/chat/channels/{id}/federation/invite",
@@ -619,11 +615,8 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if matches!(*r.method(), Method::GET | Method::HEAD)
-                && crate::routes::path_score(
-                    "/api/chat/channels/{id}/federation",
-                    r.uri().path(),
-                )
-                .is_some()
+                && crate::routes::path_score("/api/chat/channels/{id}/federation", r.uri().path())
+                    .is_some()
             {
                 match setjoin_chat::channels::federation_enabled(&factory).await {
                     Ok(true) => {}
@@ -755,11 +748,8 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
                 );
             }
             if r.method() == Method::POST
-                && crate::routes::path_score(
-                    "/api/chat/channels/{id}/federation",
-                    r.uri().path(),
-                )
-                .is_some()
+                && crate::routes::path_score("/api/chat/channels/{id}/federation", r.uri().path())
+                    .is_some()
             {
                 match setjoin_chat::channels::federation_enabled(&factory).await {
                     Ok(true) if !local_domain.is_empty() => {}
@@ -1001,24 +991,20 @@ impl<K: KeySource + 'static> Intercept for ChannelRoute<K> {
             let roster =
                 crate::routes::path_score("/api/chat/channels/{id}/members", r.uri().path())
                     .is_some();
-            let search = crate::routes::path_score(
-                "/api/chat/channels/{id}/members/search",
-                r.uri().path(),
-            )
-            .is_some();
-            let pins = crate::routes::path_score("/api/chat/channels/{id}/pins", r.uri().path())
-                .is_some();
+            let search =
+                crate::routes::path_score("/api/chat/channels/{id}/members/search", r.uri().path())
+                    .is_some();
+            let pins =
+                crate::routes::path_score("/api/chat/channels/{id}/pins", r.uri().path()).is_some();
             let readers =
                 crate::routes::path_score("/api/chat/channels/{id}/readers", r.uri().path())
                     .is_some();
             let messages =
                 crate::routes::path_score("/api/chat/channels/{id}/messages", r.uri().path())
                     .is_some();
-            let since = crate::routes::path_score(
-                "/api/chat/channels/{id}/messages/since",
-                r.uri().path(),
-            )
-            .is_some();
+            let since =
+                crate::routes::path_score("/api/chat/channels/{id}/messages/since", r.uri().path())
+                    .is_some();
             let changes =
                 crate::routes::path_score("/api/chat/channels/{id}/changes", r.uri().path())
                     .is_some();

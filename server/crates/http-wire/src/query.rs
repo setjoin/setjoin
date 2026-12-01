@@ -126,6 +126,74 @@ pub fn query_param_bytes(query: &str, name: &str) -> Option<Vec<u8>> {
     None
 }
 
+/// `strconv.Atoi`/`ParseInt` with the error ignored: syntax errors give 0 and
+/// range errors saturate.
+pub fn atoi(text: &str) -> i64 {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match digits.parse::<i64>() {
+        Ok(n) if negative => -n,
+        Ok(n) => n,
+        Err(_) if negative => i64::MIN,
+        Err(_) => i64::MAX,
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    (b as char).to_digit(16).map(|d| d as u8)
+}
+
+fn format_uuid_bytes(b: &[u8; 16]) -> String {
+    let h: Vec<String> = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        h[0..4].concat(),
+        h[4..6].concat(),
+        h[6..8].concat(),
+        h[8..10].concat(),
+        h[10..16].concat()
+    )
+}
+
+/// Go `uuid.Parse`-compatible parser (`36`, `urn:uuid:`, `{...}`, or 32-hex).
+pub fn parse_uuid(s: &str) -> Option<String> {
+    let mut s = s.as_bytes();
+    match s.len() {
+        36 => {}
+        45 => {
+            if !s[..9].eq_ignore_ascii_case(b"urn:uuid:") {
+                return None;
+            }
+            s = &s[9..];
+        }
+        38 => s = &s[1..],
+        32 => {
+            let mut bytes = [0u8; 16];
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = hex_nibble(s[i * 2])? << 4 | hex_nibble(s[i * 2 + 1])?;
+            }
+            return Some(format_uuid_bytes(&bytes));
+        }
+        _ => return None,
+    }
+    if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (i, x) in [0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34]
+        .into_iter()
+        .enumerate()
+    {
+        bytes[i] = hex_nibble(s[x])? << 4 | hex_nibble(s[x + 1])?;
+    }
+    Some(format_uuid_bytes(&bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -152,5 +220,13 @@ mod tests {
         assert_eq!(decode_query_component_strict("a+b%20c"), Ok("a b c".into()));
         assert_eq!(decode_query_component_strict("%zz"), Err(()));
         assert_eq!(unescape_percent("a%2Fb%zz"), b"a/b%zz".to_vec());
+        assert_eq!(atoi("42"), 42);
+        assert_eq!(atoi("-99999999999999999999"), i64::MIN);
+        assert_eq!(atoi("bad"), 0);
+        assert_eq!(
+            parse_uuid("urn:uuid:01020304-0506-0708-090A-0B0C0D0E0F10").as_deref(),
+            Some("01020304-0506-0708-090a-0b0c0d0e0f10")
+        );
+        assert_eq!(parse_uuid("not-a-uuid"), None);
     }
 }

@@ -179,37 +179,7 @@ pub(crate) fn qencode(value: &str) -> String {
     out.push_str("?=");
     out
 }
-pub(crate) fn quoted_printable(text: &str) -> String {
-    let mut out = String::new();
-    let mut column = 0;
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            out.push_str("\r\n");
-            column = 0;
-            i += 2;
-            continue;
-        }
-        let trailing =
-            matches!(b, b' ' | b'\t') && matches!(bytes.get(i + 1), None | Some(b'\r' | b'\n'));
-        let piece =
-            if ((33..=126).contains(&b) && b != b'=') || (matches!(b, b' ' | b'\t') && !trailing) {
-                (b as char).to_string()
-            } else {
-                format!("={b:02X}")
-            };
-        if column + piece.len() > 75 {
-            out.push_str("=\r\n");
-            column = 0
-        }
-        out.push_str(&piece);
-        column += piece.len();
-        i += 1;
-    }
-    out
-}
+pub(crate) use setjoin_http_wire::quoted_printable;
 pub fn expiry(value: &str) -> Option<String> {
     let t = value.parse::<jiff::Timestamp>().ok()?;
     let mut out = t

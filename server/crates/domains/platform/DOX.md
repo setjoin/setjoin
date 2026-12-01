@@ -1,8 +1,7 @@
 # Platform (F08, #299)
 
 `setjoin-platform` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`,
-`schema`) and no other family crate. The gateway adapter `bins/gateway/src/platform.rs`
-translates HTTP; business authority stays in reducers. The actor and mailbox come from the
+`schema`) and no other family crate. Deepened in `#684`: HTTP handlers (`src/http/{mod,input,airgap,deploy,jobs,recovery_admin,updates,upgrades,webhooks,terms/*}.rs`) and services/workers (`acme`, `discovery`, `health_alerts`, `secevents`, `setup_control`, `storage_runtime`, `telemetry`, `webhook`) live here behind narrow port traits, while `bins/gateway/src/{platform*,acme,discovery,health_alerts,secevents,setup_control,telemetry,webhook}.rs` are thin gateway adapters; business authority stays in reducers. The actor and mailbox come from the
 sealed auth context; path ids and bodies name targets and never grant authority. Later
 Platform slices (webhooks #302, config/reload #414, TLS #413 and the rest) add modules here
 and arms to the adapter's action table; they reuse `authority`, `console_denied`, `scope`,

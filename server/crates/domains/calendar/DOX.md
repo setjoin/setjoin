@@ -4,7 +4,7 @@
 depends on it. Slice 1 (`calendar-booking`, #296) holds the booking pages, the
 batch free/busy query and the webcal subscription list/delete/create; slice 2
 (`contacts`, #297) is the contacts CSV/vCard import and export; CalDAV/CardDAV
-(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices. The booking adapter is `bins/gateway/src/calendar.rs`.
+(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices. Deepened in `#684`: HTTP handlers (`src/http/{mod,calendar,contacts,contacts_csv,contacts_vcard,caldav/*,carddav/*}.rs`), `src/booking_mail.rs`, and worker runners (`src/worker/{booking_expiry,subscription_sync}.rs`) live here behind narrow ports (`CalendarBookingPort`, `CardDavGalPort`, `BookingMailObjectStore`, `BookingMailQueue`, `BookingExpiryStore`, `SubscriptionSyncStore`), while `bins/gateway/src/{calendar,caldav,carddav,contacts,booking_mail,booking_worker,subscription_sync}.rs` are thin adapters and `bins/gateway/src/dav_auth.rs` remains shared with `drive_native.rs`.
 
 ## Contract
 

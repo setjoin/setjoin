@@ -233,6 +233,76 @@ where
     plain_response(status, format!("{detail}\n"), scheme, request_id)
 }
 
+/// Extract a valid BCP-47 tag from `Accept-Language`, defaulting to `"en"`.
+pub fn accept_language(headers: &HeaderMap) -> String {
+    let tag = headers
+        .get("accept-language")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(|v| v.split([',', ';']).next().unwrap_or("").trim().to_owned());
+    let ok = |t: &str| {
+        let mut parts = t.split('-');
+        let first = parts.next().unwrap_or("");
+        (1..=8).contains(&first.len())
+            && first.bytes().all(|b| b.is_ascii_alphabetic())
+            && parts
+                .all(|p| (1..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+    };
+    match tag {
+        Some(t) if ok(&t) => t,
+        _ => "en".into(),
+    }
+}
+
+/// 503 Problem response with `x-operation-id` for `CommandOutcome::Unknown`.
+pub fn unknown_outcome<E>(
+    operation_hex: &str,
+    scheme: &str,
+    request_id: &str,
+) -> Response<BoxBody<Bytes, E>>
+where
+    E: Send + Sync + 'static,
+{
+    let mut response = bare_problem(503, "operation outcome unknown", scheme, request_id);
+    if let Ok(value) = HeaderValue::from_str(operation_hex) {
+        response.headers_mut().insert("x-operation-id", value);
+    }
+    response
+}
+
+/// RFC 2045 quoted-printable encoding for text/plain and text/calendar email parts.
+pub fn quoted_printable(text: &str) -> String {
+    let mut out = String::new();
+    let mut column = 0;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            out.push_str("\r\n");
+            column = 0;
+            i += 2;
+            continue;
+        }
+        let trailing =
+            matches!(b, b' ' | b'\t') && matches!(bytes.get(i + 1), None | Some(b'\r' | b'\n'));
+        let piece =
+            if ((33..=126).contains(&b) && b != b'=') || (matches!(b, b' ' | b'\t') && !trailing) {
+                (b as char).to_string()
+            } else {
+                format!("={b:02X}")
+            };
+        if column + piece.len() > 75 {
+            out.push_str("=\r\n");
+            column = 0;
+        }
+        out.push_str(&piece);
+        column += piece.len();
+        i += 1;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

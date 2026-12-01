@@ -11,6 +11,7 @@
 pub mod certificate;
 pub mod dlp;
 pub mod dmarc;
+pub mod http;
 pub mod quarantine;
 pub mod queue;
 pub mod received;
@@ -21,6 +22,7 @@ pub mod sql;
 pub mod threat;
 pub mod tls;
 pub mod trace;
+pub mod worker;
 
 pub use sql::SQL_CONTRACTS;
 

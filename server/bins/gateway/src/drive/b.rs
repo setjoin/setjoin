@@ -23,8 +23,7 @@ pub(super) async fn handle<K: KeySource + 'static>(
     store: Option<Arc<crate::recovery_worker::S3Store>>,
 ) -> Response<Body> {
     let scope = if *r.method() == hyper::Method::GET
-        && crate::routes::path_score("/api/drive/versions/{id}/content", r.uri().path())
-            .is_some()
+        && crate::routes::path_score("/api/drive/versions/{id}/content", r.uri().path()).is_some()
     {
         crate::deny::Scope::DriveUser
     } else {

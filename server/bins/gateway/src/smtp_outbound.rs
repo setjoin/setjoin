@@ -53,7 +53,7 @@ pub async fn from_environment() -> Result<Option<setjoin_smtp::outbound::Outboun
         hostname,
     )
     .with_transport_security(security);
-    let keys = crate::link_protect::TokenKeys::from_env();
+    let keys = crate::link_protect::token_keys_from_env();
     let worker = worker.with_forward_transform(std::sync::Arc::new(ForwardPreparation(keys)));
     worker
         .initialize_transport()

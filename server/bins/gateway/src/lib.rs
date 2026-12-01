@@ -500,7 +500,8 @@ async fn handle(
             .await;
     }
     // Request-line unescape runs before CSRF and edge rate limiting.
-    if route.is_some_and(|r| r.target == RouteTarget::LocalRust) && shared.routes.find(&req).is_some()
+    if route.is_some_and(|r| r.target == RouteTarget::LocalRust)
+        && shared.routes.find(&req).is_some()
     {
         if let Some(response) = rtc::bad_escape_check(&req) {
             return response;
@@ -563,7 +564,8 @@ async fn handle(
             if !skip_outer_guest
                 && (path.starts_with("/api/")
                     || (auth_path
-                        && (route.is_some() || unmatched::slash_redirect(&req, identity.proto).is_some()))
+                        && (route.is_some()
+                            || unmatched::slash_redirect(&req, identity.proto).is_some()))
                     || concrete
                     || legacy)
             {
@@ -704,9 +706,7 @@ async fn handle(
                     }
                     Err(_) => proxy::status(StatusCode::BAD_GATEWAY, "auth authority error\n"),
                 };
-                if !auth_listener
-                    && route.is_some_and(|r| r.is_pinned_and_mounted())
-                {
+                if !auth_listener && route.is_some_and(|r| r.is_pinned_and_mounted()) {
                     jmap::reply::security_headers(response.headers_mut(), identity.proto);
                     response
                         .headers_mut()
@@ -718,9 +718,7 @@ async fn handle(
             return match &shared.rust_auth_upstream {
                 Some(upstream) => {
                     let mut response = upstream.forward(req, &identity).await;
-                    if !auth_listener
-                        && route.is_some_and(|r| r.is_pinned_and_mounted())
-                    {
+                    if !auth_listener && route.is_some_and(|r| r.is_pinned_and_mounted()) {
                         jmap::reply::security_headers(response.headers_mut(), identity.proto);
                         response
                             .headers_mut()
@@ -870,15 +868,11 @@ pub mod admin_sod;
 pub mod blob_retention;
 pub mod health_alerts;
 pub mod platform;
-mod platform_airgap;
-mod platform_deploy;
-mod platform_input;
 pub mod platform_jobs;
 mod platform_recovery_admin;
 pub mod platform_storage;
 pub mod platform_terms;
 pub mod platform_updates;
-mod platform_upgrades;
 pub mod platform_webhooks;
 pub mod webhook;
 
@@ -888,9 +882,6 @@ pub mod caldav;
 pub mod calendar;
 pub mod carddav;
 pub mod contacts;
-pub mod contacts_csv;
-pub mod contacts_vcard;
-pub mod ics;
 mod ssrf;
 pub mod subscription_sync;
 mod unmatched;
@@ -902,13 +893,8 @@ mod conditional_access_more;
 pub mod devices;
 pub mod directory_sync;
 pub mod link_protect;
-pub mod link_protect_pages;
 pub mod mail_security;
-pub mod mail_security_dlp;
-pub mod mail_security_input;
 pub mod mail_security_smime;
-pub mod mail_security_spam;
-pub mod mail_security_threat;
 pub mod mail_security_tls;
 pub mod mail_security_trace;
 pub mod mail_workers;

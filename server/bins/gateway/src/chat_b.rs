@@ -27,8 +27,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
         }
 
         if matches!(*r.method(), Method::GET | Method::HEAD)
-            && crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path())
-                .is_some()
+            && crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some()
         {
             return true;
         }
@@ -46,8 +45,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
         }
 
         if r.method() == Method::DELETE
-            && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path())
-                .is_some()
+            && crate::routes::path_score("/api/chat/scheduled/{actionId}", r.uri().path()).is_some()
         {
             return true;
         }
@@ -80,8 +78,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 && crate::routes::path_score("/api/chat/messages/{id}/save", r.uri().path())
                     .is_some())
             || (matches!(*r.method(), Method::PATCH | Method::DELETE)
-                && crate::routes::path_score("/api/chat/messages/{id}", r.uri().path())
-                    .is_some())
+                && crate::routes::path_score("/api/chat/messages/{id}", r.uri().path()).is_some())
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
@@ -250,8 +247,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path())
-                    .is_some()
+                && crate::routes::path_score("/api/chat/polls/{id}/vote", r.uri().path()).is_some()
             {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
@@ -285,8 +281,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                 };
             }
             if r.method() == Method::POST
-                && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path())
-                    .is_some()
+                && crate::routes::path_score("/api/chat/polls/{id}/close", r.uri().path()).is_some()
             {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
@@ -307,9 +302,7 @@ impl<K: KeySource + 'static> Intercept for ChatBRoute<K> {
                     }
                 };
             }
-            if crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path())
-                .is_some()
-            {
+            if crate::routes::path_score("/api/chat/polls/{id}/results", r.uri().path()).is_some() {
                 let path = instance.as_str();
                 let Some(poll) = r.uri().path().split('/').nth(4).and_then(|s| {
                     String::from_utf8(crate::routes::unescape(s))

@@ -355,7 +355,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         tx_factory: tx_factory.clone(),
     };
-    let mut trace_config = crate::mail_security_trace::TraceConfig::from_settings(settings);
+    let mut trace_config = crate::mail_security_trace::trace_config_from_settings(settings);
     if let Some(listen_addr) = http_listen_addr.as_deref() {
         trace_config = trace_config.with_jmap_base(
             &crate::mail_security_trace::jmap_base_from_listen_addr(listen_addr),

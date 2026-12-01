@@ -1,8 +1,7 @@
 # Mail security (F06, #320..#328)
 
 `setjoin-mail-security` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`, `sql-catalog`, `mime`, `spam`, `certificates`)
-and no other family crate. The gateway adapter `bins/gateway/src/mail_security.rs`
-translates HTTP (one `Intercept`, a method/pattern `action()` table, a `gate()` per route);
+and no other family crate. Deepened in `#684`: HTTP handlers (`src/http/{mod,input,dlp,link_protect,link_protect_pages,smime,spam,threat,tls,trace}.rs`) and workers (`src/worker/{mod,dmarc_report,smime_trust,spam_trainer}.rs`) live here behind `MailSecurityWorkerPort` and worker-store traits, while `bins/gateway/src/{mail_security*,link_protect,dmarc_report,smime_trust,spam_trainer}.rs` are thin adapters (with `Intercept` dispatch and `WorkerPool` wiring);
 business authority stays in reducers. The actor and mailbox come from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
 `TxFactory`; path ids, query strings and bodies name targets and never grant authority.

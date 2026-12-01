@@ -64,8 +64,7 @@ impl EdiscoveryMatch {
         let delete = get && *method == Method::DELETE;
         let associate = *method == Method::POST && path == "/api/admin/ediscovery/cases/associate";
         let close = *method == Method::POST
-            && crate::routes::path_score("/api/admin/ediscovery/cases/{id}/close", path)
-                .is_some();
+            && crate::routes::path_score("/api/admin/ediscovery/cases/{id}/close", path).is_some();
         let hold = *method == Method::POST && path == "/api/admin/ediscovery/hold";
         let release = *method == Method::POST && path == "/api/admin/ediscovery/release";
         let export =
@@ -366,8 +365,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     }
                 }
             } else if search {
-                let bytes =
-                    crate::routes::unescape(r.uri().path().split('/').nth(4).unwrap_or(""));
+                let bytes = crate::routes::unescape(r.uri().path().split('/').nth(4).unwrap_or(""));
                 let target = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
@@ -592,8 +590,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                     Err(_) => problem(500, "database error", &c, &id),
                 }
             } else {
-                let part =
-                    crate::routes::unescape(r.uri().path().split('/').nth(5).unwrap_or(""));
+                let part = crate::routes::unescape(r.uri().path().split('/').nth(5).unwrap_or(""));
                 let target = std::str::from_utf8(&part)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok());

@@ -40,8 +40,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
         ]
         .iter()
         .any(|(m, p)| {
-            method == *m
-                && crate::routes::path_score(&format!("/api{p}"), r.uri().path()).is_some()
+            method == *m && crate::routes::path_score(&format!("/api{p}"), r.uri().path()).is_some()
         })
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
