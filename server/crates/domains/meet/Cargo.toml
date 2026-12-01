@@ -11,4 +11,18 @@ setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-http-wire = { path = "../../http-wire" }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+flate2 = "=1.1.9"
+getrandom = "=0.2.17"
+hmac = "=0.12.1"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "=0.1.21", features = ["client-legacy", "http1", "http2", "tokio"] }
+jiff = "=0.2.39"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "gzip", "json"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.145", features = ["raw_value"] }
 sha2 = "=0.10.9"
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }

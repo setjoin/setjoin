@@ -1,9 +1,6 @@
 # Meet and RTC (F13, #285–#288)
 
-One family crate (`setjoin-meet`); only foundation dependencies. Frozen Go is the
-oracle (ARCH-029/030). LiveKit, Egress, Valkey and the ASR bot are peripherals:
-never authority stores, and recorded only against fake endpoints. HTTP lives in
-gateway `src/meet.rs`; external paths are mounted at `/api`.
+One family crate (`setjoin-meet`); only foundation dependencies (`#683` deepened HTTP handlers `http/{mod,b,c}.rs`, LiveKit/Egress/ASR peripheral client `livekit.rs`, `/rtc` proxy `rtc.rs`, and reconcile worker `worker.rs` into `setjoin-meet` using `setjoin-http-wire`, `setjoin_contracts::go_quote`, and injected port traits `PublicMeetExecutor`, `MeetWorkerStore`, `MeetObjectStore`). Frozen Go is the oracle (ARCH-029/030). LiveKit, Egress, Valkey and the ASR bot are peripherals: never authority stores, and recorded only against fake endpoints. Thin gateway admission/pool/supervisor adapters live in `bins/gateway/src/{meet,meet_worker,rtc}.rs` (`meet_livekit.rs` is a re-export stub); external paths are mounted at `/api`.
 
 ## Disjoint inventory slices (all 51 F13 registrations)
 
@@ -62,8 +59,8 @@ No accepted divergences. No workers move; Go's meet worker keeps running.
 
 ## Sub-router-a (#286)
 
-The twelve `sub-router-a` routes default ON (kill switches unchanged). Gateway
-`src/meet_livekit.rs` holds the peripherals: HS256 join tokens (the sole grant
+The twelve `sub-router-a` routes default ON (kill switches unchanged). `setjoin_meet::livekit`
+(`bins/gateway/src/meet_livekit.rs` re-export) holds the peripherals: HS256 join tokens (the sole grant
 builder; `u:` identities capped at 60 s, `canUpdateOwnMetadata` pinned false),
 JSON twirp calls to RoomService/Egress (`CreateRoom`, `RemoveParticipant`,
 `DeleteRoom`, `StopEgress`) and webhook verification. A peripheral call only
@@ -98,7 +95,7 @@ malformed sibling field is 200, Go answers 401).
 
 The seventeen `sub-router-b` routes default ON: recording and captions start/stop,
 the eleven presentation routes (prepare to revoke plus the checkpoint read) and annotation commit/read.
-Gateway `src/meet_b.rs` holds them (a child module of `meet.rs`); the crate only adds
+`setjoin_meet::http::b` (`src/meet.rs` adapter) holds them; the crate only adds
 reducer calls (no new reducer). Flag gates run before the path parses: recording
 `feature.meet_recording` + `feature.drive`, captions `feature.meet_captions`, new-intent
 presentation verbs and annotation commit `feature.meet_document_presentation` +
@@ -136,7 +133,7 @@ separate asrbot binary (#356, upstream `go-asrbot`, never promoted here) and the
 catch-alls (`/meet`, `/meet/`, `/rtc`, `/rtc/`) stay OFF like every other family's
 catch-all: Go's mux answers anything unmatched, and `/rtc` is the SFU signal proxy.
 
-Gateway `src/meet_c.rs` (a child of `meet.rs`). Local capture: all four are new intent
+`setjoin_meet::http::c` (`src/meet.rs` adapter, using `setjoin_contracts::go_quote` + `setjoin_http_wire::go_escape`, zero cross-domain deps). Local capture: all four are new intent
 behind `feature.meet_local_recording` (OFF is a plain 404 before the path parses); the
 two reads are never flag-gated. Lease, heartbeat and stop are one receipted reducer call
 each (`meeting_local_capture_lease_*`, family `F13`); register validates the descriptor

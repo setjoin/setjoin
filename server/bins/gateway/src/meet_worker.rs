@@ -1,54 +1,65 @@
-//! `meet-reconcile` (#410): the Meet reconcile sweep, mirroring frozen Go's
-//! `meet.Worker` (`mailserver/internal/meet/worker*.go`) leg for leg on the
-//! worker credential. Every tick runs, in Go's order:
+//! Thin gateway adapter for `meet-reconcile` (#410).
 //!
-//! 1. the unconditional drain legs (never gated on a feature flag): recording
-//!    reconcile (DB-only legs, then the ListEgress legs when Egress is
-//!    enabled), recording ingest and staging reaper (object store), semantic
-//!    package sweep, semantic export queue, Drive-History emitter and the
-//!    local-capture lease expirer;
-//! 2. only when `feature.meet` is ON and LiveKit is configured: lobby expiry,
-//!    `ListRooms` (a failure ends the tick), ended-room and closed-breakout
-//!    `DeleteRoom` retries, breakout presence healing, the lost-webhook GC and
-//!    the captions healer.
-//!
-//! Writes are the same single statements or reducer calls Go issues; the one
-//! multi-statement transaction (recording ingest) is Go's own. The semantic
-//! export composer is nil in production Go, so a claimed export always
-//! completes failed with Go's fixed reason. The grace map of breakout absences
-//! is process-local, as in Go. Start it with `RUST_WORKERS_ON=meet-reconcile`
-//! only together with `GO_WORKERS_OFF=meet-reconcile`.
+//! All reconcile orchestration lives in `setjoin_meet::worker`; this module
+//! implements [`MeetWorkerStore`] and [`MeetObjectStore`] over `WorkerPool`
+//! and `S3Store`.
 use crate::{meet_livekit::LiveKit, recovery_worker::S3Store};
-use setjoin_pg::{Param, Row, Type, WorkerPool};
-use sha2::{Digest, Sha256};
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    sync::Mutex,
-    time::Duration,
+use setjoin_meet::worker::{
+    BoxFuture, BreakoutAssignment, CaptionsMeeting, IngestCandidate, MeetObjectStore,
+    MeetReconcileRunner, MeetWorkerStore, OpenBreakout, OrphanedCaptionsSession,
+    ReconcileRecording, SemanticExportCandidate, SemanticExportClaim, SemanticPending,
+    StaleLiveMeeting,
 };
+use setjoin_pg::{Param, Row, Type, WorkerPool};
+use std::future::Future;
 
-pub const NAME: &str = "meet-reconcile";
-/// Go's `workerInterval`.
-pub const INTERVAL: Duration = Duration::from_secs(60);
-const REQUESTED_GRACE: i64 = 120;
-const MAX_INGEST_ATTEMPTS: i32 = 5;
-const STAGING_KEEP_FAILED: i64 = 7 * 24 * 3600;
-const STALE_WINDOW_SECS: i64 = 600;
-const CAPTIONS_GRACE: f64 = 60.0;
-const BATCH: i64 = 16;
-const CHUNK: u64 = 4 * 1024 * 1024;
+pub use setjoin_meet::worker::{INTERVAL, NAME};
 
 pub struct MeetReconcile {
     pub pool: WorkerPool,
     pub livekit: LiveKit,
-    pub store: Option<S3Store>,
-    absent: Mutex<HashMap<String, (i64, String)>>,
+    runner: MeetReconcileRunner<GatewayMeetWorkerStore, GatewayMeetObjectStore>,
 }
 
-fn warn(what: &str, error: impl std::fmt::Display) {
-    eprintln!("meet worker: {what}: {error}");
+struct GatewayMeetObjectStore(S3Store);
+
+impl MeetObjectStore for GatewayMeetObjectStore {
+    fn stat_size<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<u64>, String>> {
+        Box::pin(self.0.stat_size(key))
+    }
+    fn read_range<'a>(
+        &'a self,
+        key: &'a str,
+        offset: u64,
+        len: u64,
+    ) -> BoxFuture<'a, Result<Vec<u8>, String>> {
+        Box::pin(self.0.read_range(key, offset, len))
+    }
+    fn put_temp<'a>(&'a self, key: &'a str, bytes: &'a [u8]) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.put_temp(key, bytes))
+    }
+    fn remove<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            use crate::recovery_worker::ObjectStore as _;
+            self.0.remove(key).await
+        })
+    }
+    fn promote<'a>(
+        &'a self,
+        temp_key: &'a str,
+        canonical_key: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(self.0.promote(temp_key, canonical_key))
+    }
+    fn list_with_modified<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<(String, i64)>, String>> {
+        Box::pin(self.0.list_with_modified(prefix))
+    }
 }
+
+struct GatewayMeetWorkerStore(WorkerPool);
 
 fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
     match err.sqlstate.as_deref() {
@@ -57,19 +68,10 @@ fn format_pg_error(err: setjoin_pg::StatementFailure) -> String {
     }
 }
 
-impl MeetReconcile {
-    pub fn new(pool: WorkerPool, livekit: LiveKit, store: Option<S3Store>) -> Self {
-        Self {
-            pool,
-            livekit,
-            store,
-            absent: Mutex::new(HashMap::new()),
-        }
-    }
-
+impl GatewayMeetWorkerStore {
     async fn query_ro(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
         let mut tx = self
-            .pool
+            .0
             .begin_repeatable_read_only()
             .await
             .map_err(format_pg_error)?;
@@ -85,11 +87,7 @@ impl MeetReconcile {
     }
 
     async fn query_rw(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, String> {
-        let mut tx = self
-            .pool
-            .begin_read_write()
-            .await
-            .map_err(format_pg_error)?;
+        let mut tx = self.0.begin_read_write().await.map_err(format_pg_error)?;
         let rows = match tx.query(sql, params).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -100,983 +98,777 @@ impl MeetReconcile {
         tx.commit().await.map_err(format_pg_error)?;
         Ok(rows)
     }
+}
 
-    pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
-        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + INTERVAL, INTERVAL);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tokio::pin!(stop);
-        loop {
-            tokio::select! {biased; _ = &mut stop => return, _ = ticks.tick() => {}}
-            tokio::select! {biased; _ = &mut stop => return, _ = self.tick() => {}}
-        }
+impl MeetWorkerStore for GatewayMeetWorkerStore {
+    fn meet_enabled(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false)",
+                    &[],
+                )
+                .await?;
+            Ok(rows.first().is_some_and(|r| r.get::<_, bool>(0)))
+        })
     }
 
-    /// One sweep. Public: the oracle drives exactly one tick.
-    pub async fn tick(&self) {
-        self.reconcile_recordings().await;
-        if self.store.is_some() {
-            self.ingest_recordings().await;
-            self.reap_staging().await;
-        }
-        self.sweep_semantic_packages().await;
-        self.drain_semantic_exports().await;
-        self.emit_drive_history().await;
-        match self
-            .query_rw("SELECT meeting_local_capture_lease_expire(50)", &[])
-            .await
-        {
-            Ok(_) => {}
-            Err(e) => warn("local-capture lease expiry failed", e),
-        }
-        let enabled = match self
-            .query_ro(
-                "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.meet'),false)",
-                &[],
+    fn expire_local_capture_leases(&self, batch: i32) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT meeting_local_capture_lease_expire($1)",
+                &[(&batch, Type::INT4)],
             )
             .await
-        {
-            Ok(rows) => rows.first().is_some_and(|r| r.get::<_, bool>(0)),
-            Err(_) => false,
-        };
-        if !enabled || !self.livekit.configured() {
-            return;
-        }
-        if let Err(e) = self.query_rw("SELECT meeting_requests_expire()", &[]).await {
-            warn("lobby expiry failed", e);
-        }
-        let live: HashSet<String> = match self.livekit.list_rooms().await {
-            Ok(rooms) => rooms.into_iter().collect(),
-            Err(()) => return warn("ListRooms failed", "twirp"),
-        };
-        self.retry_delete(
-            &live,
-            "ended-room",
-            "SELECT room_name::text FROM meetings WHERE state = 'ended' AND ended_at > now() - interval '24 hours'",
-        )
-        .await;
-        self.retry_delete(
-            &live,
-            "breakout child-room",
-            "SELECT b.room_name::text FROM meeting_breakouts b JOIN meetings m ON m.id = b.meeting_id \
-             WHERE (b.state = 'closed' AND b.closed_at > now() - interval '24 hours') \
-                OR (m.state = 'ended' AND m.ended_at > now() - interval '24 hours')",
-        )
-        .await;
-        self.reconcile_breakout_presence().await;
-        self.gc_lost_webhooks(&live).await;
-        self.reconcile_captions().await;
+            .map(|_| ())
+        })
     }
 
-    async fn retry_delete(&self, live: &HashSet<String>, what: &str, sql: &str) {
-        let rows = match self.query_ro(sql, &[]).await {
-            Ok(r) => r,
-            Err(e) => return warn(&format!("{what} query failed"), e),
-        };
-        for row in rows {
-            let room: String = row.get(0);
-            if !live.contains(&room) {
-                continue;
-            }
-            if self.livekit.delete_room(&room).await.is_err() {
-                warn(&format!("{what} DeleteRoom retry failed"), &room);
-            }
-        }
+    fn expire_lobby_requests(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw("SELECT meeting_requests_expire()", &[])
+                .await
+                .map(|_| ())
+        })
     }
 
-    // ---- recordings -----------------------------------------------------
+    fn list_ended_meeting_rooms(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT room_name::text FROM meetings WHERE state = 'ended' AND ended_at > now() - interval '24 hours'",
+                    &[],
+                )
+                .await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
 
-    async fn reconcile_recordings(&self) {
-        if let Err(e) = self
-            .query_rw(
+    fn list_closed_breakout_rooms(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT b.room_name::text FROM meeting_breakouts b JOIN meetings m ON m.id = b.meeting_id \
+                     WHERE (b.state = 'closed' AND b.closed_at > now() - interval '24 hours') \
+                        OR (m.state = 'ended' AND m.ended_at > now() - interval '24 hours')",
+                    &[],
+                )
+                .await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    fn flip_ended_recordings_stopping(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
                 "UPDATE meeting_recordings r SET state = 'stopping' FROM meetings m \
                  WHERE m.id = r.meeting_id AND m.state = 'ended' \
                    AND (r.state = 'active' OR (r.state = 'requested' AND r.egress_id IS NOT NULL))",
                 &[],
             )
             .await
-        {
-            warn("ended-residue flip failed", e);
-        }
-        if let Err(e) = self
-            .query_rw(
+            .map(|_| ())
+        })
+    }
+
+    fn fail_unbound_stopping_recordings(&self) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
                 "UPDATE meeting_recordings SET state = 'failed', stopped_at = COALESCE(stopped_at, now()), \
                         error = COALESCE(error, 'stopping with no egress binding (wedge-4 sweep)') \
                  WHERE state = 'stopping' AND egress_id IS NULL",
                 &[],
             )
             .await
-        {
-            warn("wedge-4 sweep failed", e);
-        }
-        match self
-            .query_ro(
-                "SELECT id FROM meeting_recordings WHERE state = 'requested' AND egress_id IS NULL \
-                 AND started_at < now() - make_interval(secs => $1::int)",
-                &[(&(REQUESTED_GRACE as i32), Type::INT4)],
-            )
-            .await
-        {
-            Err(e) => return warn("stale-requested query failed", e),
-            Ok(rows) => {
-                for row in rows {
-                    let id: i64 = row.get(0);
-                    if let Err(e) = self
-                        .query_rw(
-                            "SELECT meeting_recording_bind_egress($1, NULL, NULL, false, \
-                             'egress start never bound (gateway crash before StartRoomComposite)')",
-                            &[(&id, Type::INT8)],
-                        )
-                        .await
-                    {
-                        warn("stale-requested fail-mark failed", e);
-                    }
-                }
-            }
-        }
-        if self.livekit.egress() {
-            self.reconcile_egress().await;
-        }
+            .map(|_| ())
+        })
     }
 
-    async fn reconcile_egress(&self) {
-        let live = match self.livekit.list_egress().await {
-            Ok(l) => l,
-            Err(()) => return warn("ListEgress failed", "twirp"),
-        };
-        let active: HashSet<&str> = live.iter().filter(|e| e.1).map(|e| e.0.as_str()).collect();
-        let rows = match self
-            .query_ro(
-                "SELECT r.id, r.state, r.egress_id, r.staging_key, m.room_name::text \
-                 FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
-                 WHERE r.state IN ('active', 'stopping') AND r.egress_id IS NOT NULL \
-                   AND r.started_at < now() - make_interval(secs => $1::int)",
-                &[(&(REQUESTED_GRACE as i32), Type::INT4)],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("reconcile query failed", e),
-        };
-        let mut known = HashSet::new();
-        for row in &rows {
-            let (id, state, egress): (i64, String, String) = (row.get(0), row.get(1), row.get(2));
-            let staging: Option<String> = row.get(3);
-            let room: String = row.get(4);
-            known.insert(egress.clone());
-            if state == "stopping" && active.contains(egress.as_str()) {
-                if self.livekit.stop_egress(&egress).await.is_err() {
-                    warn("retry StopEgress failed", &egress);
-                }
-            } else if !active.contains(egress.as_str()) {
-                let Some(key) = staging else { continue };
-                let size = match &self.store {
-                    Some(s) => s.stat_size(&key).await.ok().flatten(),
-                    None => None,
-                };
-                let info = match size {
-                    Some(n) => format!(
-                        r#"{{"status":"EGRESS_COMPLETE","fileResults":[{{"size":"{n}"}}]}}"#
-                    ),
-                    None => r#"{"status":"EGRESS_FAILED","error":"egress vanished from ListEgress; no staging object found"}"#.to_owned(),
-                };
-                if let Err(e) = self
-                    .query_rw(
-                        "SELECT meeting_recording_event($1::text::uuid, $2, 'egress_ended', $3::jsonb)",
-                        &[(&room, Type::TEXT), (&egress, Type::TEXT), (&info, Type::TEXT)],
-                    )
-                    .await
-                {
-                    warn(&format!("synthetic egress_ended failed for recording {id}"), e);
-                }
-            }
-        }
-        let now_ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as i64);
-        for (id, is_active, started) in &live {
-            if !is_active || known.contains(id) {
-                continue;
-            }
-            if *started != 0 && now_ns - started < REQUESTED_GRACE * 1_000_000_000 {
-                continue;
-            }
-            if self.livekit.stop_egress(id).await.is_err() {
-                warn("belt StopEgress failed", id);
-            }
-        }
-    }
-
-    async fn ingest_recordings(&self) {
-        let rows = match self
-            .query_ro(
-                "SELECT r.id, r.meeting_id, m.owner_user_id, r.staging_key, r.ingest_attempts, m.title, \
-                        (extract(epoch FROM r.started_at) * 1000000)::int8 \
-                 FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
-                 WHERE r.state = 'pending_ingest' AND r.staging_key IS NOT NULL",
-                &[],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("ingest-candidate query failed", e),
-        };
-        for row in rows {
-            let id: i64 = row.get(0);
-            let (meeting, owner): (i64, i64) = (row.get(1), row.get(2));
-            let key: String = row.get(3);
-            let attempts: i32 = row.get(4);
-            let title: String = row.get(5);
-            let started: i64 = row.get(6);
-            if attempts >= MAX_INGEST_ATTEMPTS {
-                if let Err(e) = self
-                    .query_rw(
-                        "UPDATE meeting_recordings SET state='failed', \
-                         error = 'ingest failed after '||ingest_attempts||' attempts: '||COALESCE(error,'') \
-                         WHERE id = $1 AND state = 'pending_ingest'",
-                        &[(&id, Type::INT8)],
-                    )
-                    .await
-                {
-                    warn("ingest exhaustion mark-failed failed", e);
-                }
-                continue;
-            }
-            if let Err(e) = self
-                .query_rw(
-                    "UPDATE meeting_recordings SET ingest_attempts = ingest_attempts + 1 WHERE id = $1",
-                    &[(&id, Type::INT8)],
-                )
-                .await
-            {
-                warn("ingest attempt-count bump failed", e);
-                continue;
-            }
-            if let Err(error) = self
-                .ingest_one(id, meeting, owner, &key, &title, started)
-                .await
-            {
-                warn("ingest failed", &error);
-                if let Err(e) = self
-                    .query_rw(
-                        "UPDATE meeting_recordings SET error = $2 WHERE id = $1",
-                        &[(&id, Type::INT8), (&error, Type::TEXT)],
-                    )
-                    .await
-                {
-                    warn("ingest error-record failed", e);
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn ingest_one(
+    fn list_stale_requested_recordings(
         &self,
-        id: i64,
-        meeting: i64,
-        owner: i64,
-        key: &str,
-        title: &str,
-        started_micros: i64,
-    ) -> Result<(), String> {
-        let store = self.store.as_ref().ok_or("no object store")?;
-        let space: i64 = self
-            .query_rw("SELECT meeting_space_ensure($1)", &[(&meeting, Type::INT8)])
-            .await?
-            .first()
-            .ok_or("no space")?
-            .get(0);
-        let size = store
-            .stat_size(key)
-            .await?
-            .ok_or_else(|| "The specified key does not exist.".to_owned())?;
-        let mut whole = Sha256::new();
-        let mut manifest: Vec<(String, u64)> = Vec::new();
-        let mut total = 0u64;
-        let mut at = 0u64;
-        while at < size {
-            let len = CHUNK.min(size - at);
-            let block = store.read_range(key, at, len).await?;
-            at += len;
-            whole.update(&block);
-            let sha = hex(&Sha256::digest(&block));
-            let mut random = [0u8; 16];
-            random.copy_from_slice(&crate::jmap::random().ok_or("random unavailable")?);
-            let temp = format!("tmp/upload/{}", hex(&random));
-            store.put_temp(&temp, &block).await?;
-            let committed = self
-                .commit_chunk(store, owner, space, &temp, &sha, block.len() as i32)
-                .await;
-            {
-                use crate::recovery_worker::ObjectStore as _;
-                let _ = store.remove(&temp).await;
-            }
-            committed?;
-            total += block.len() as u64;
-            manifest.push((sha, block.len() as u64));
-        }
-        let manifest_json = if manifest.is_empty() {
-            "null".to_owned()
-        } else {
-            let items: Vec<String> = manifest
-                .iter()
-                .map(|(s, n)| format!(r#"{{"sha256":"{s}","size":{n}}}"#))
-                .collect();
-            format!("[{}]", items.join(","))
-        };
-        let started = jiff::Timestamp::from_microsecond(started_micros)
-            .map_err(|_| "bad start time")?
-            .to_zoned(jiff::tz::TimeZone::system());
-        let name = format!(
-            "Recording \u{2014} {title} \u{2014} {} (#{id}).mp4",
-            started.strftime("%Y-%m-%d %H:%M")
-        );
-        let mut tx = self
-            .pool
-            .begin_read_write()
+        grace_secs: i32,
+    ) -> BoxFuture<'_, Result<Vec<i64>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT id FROM meeting_recordings WHERE state = 'requested' AND egress_id IS NULL \
+                     AND started_at < now() - make_interval(secs => $1::int)",
+                    &[(&grace_secs, Type::INT4)],
+                )
+                .await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    fn bind_egress_failed<'a>(
+        &'a self,
+        recording_id: i64,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT meeting_recording_bind_egress($1, NULL, NULL, false, $2)",
+                &[(&recording_id, Type::INT8), (&reason, Type::TEXT)],
+            )
             .await
-            .map_err(format_pg_error)?;
-        let outcome = async {
-            let node: i64 = tx
-                .query(
-                    "SELECT drive_node_create($1, $2, NULL, 'file', $3, 'video/mp4')",
-                    &[
-                        (&owner, Type::INT8),
-                        (&space, Type::INT8),
-                        (&name, Type::TEXT),
-                    ],
+            .map(|_| ())
+        })
+    }
+
+    fn list_reconcilable_recordings(
+        &self,
+        grace_secs: i32,
+    ) -> BoxFuture<'_, Result<Vec<ReconcileRecording>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT r.id, r.state, r.egress_id, r.staging_key, m.room_name::text \
+                     FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
+                     WHERE r.state IN ('active', 'stopping') AND r.egress_id IS NOT NULL \
+                       AND r.started_at < now() - make_interval(secs => $1::int)",
+                    &[(&grace_secs, Type::INT4)],
                 )
-                .await
-                .map_err(format_pg_error)?
-                .first()
-                .ok_or("no node")?
-                .get(0);
-            let whole_hex = hex(&whole.clone().finalize());
-            let total = total as i64;
-            let put: String = tx
-                .query(
-                    "SELECT drive_file_put_version($1, $2, $3, $4, 'video/mp4', NULL, $5::jsonb, \
-                     'meeting recording ingest', 'meet-egress')::text",
-                    &[
-                        (&owner, Type::INT8),
-                        (&node, Type::INT8),
-                        (&whole_hex, Type::TEXT),
-                        (&total, Type::INT8),
-                        (&manifest_json, Type::TEXT),
-                    ],
-                )
-                .await
-                .map_err(format_pg_error)?
-                .first()
-                .ok_or("no version")?
-                .get(0);
-            let version = serde_json::from_str::<serde_json::Value>(&put)
-                .map_err(|e| e.to_string())?["versionId"]
-                .as_i64()
-                .unwrap_or(0);
-            tx.query(
-                "SELECT meeting_recording_ingested($1, $2, $3)",
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| ReconcileRecording {
+                    id: r.get(0),
+                    state: r.get(1),
+                    egress_id: r.get(2),
+                    staging_key: r.get(3),
+                    room_name: r.get(4),
+                })
+                .collect())
+        })
+    }
+
+    fn record_egress_ended<'a>(
+        &'a self,
+        room: &'a str,
+        egress_id: &'a str,
+        info_json: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT meeting_recording_event($1::text::uuid, $2, 'egress_ended', $3::jsonb)",
                 &[
-                    (&id, Type::INT8),
-                    (&node, Type::INT8),
-                    (&version, Type::INT8),
+                    (&room, Type::TEXT),
+                    (&egress_id, Type::TEXT),
+                    (&info_json, Type::TEXT),
                 ],
             )
             .await
-            .map_err(format_pg_error)?;
-            Ok::<(), String>(())
-        }
-        .await;
-        match outcome {
-            Ok(()) => tx.commit().await.map_err(format_pg_error)?,
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
-            }
-        }
-        use crate::recovery_worker::ObjectStore as _;
-        if store.remove(key).await.is_err() {
-            warn("staging delete failed (reaper will retry)", key);
-        }
-        Ok(())
+            .map(|_| ())
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn commit_chunk(
-        &self,
-        store: &S3Store,
+    fn list_ingest_candidates(&self) -> BoxFuture<'_, Result<Vec<IngestCandidate>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT r.id, r.meeting_id, m.owner_user_id, r.staging_key, r.ingest_attempts, m.title, \
+                            (extract(epoch FROM r.started_at) * 1000000)::int8 \
+                     FROM meeting_recordings r JOIN meetings m ON m.id = r.meeting_id \
+                     WHERE r.state = 'pending_ingest' AND r.staging_key IS NOT NULL",
+                    &[],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| IngestCandidate {
+                    id: r.get(0),
+                    meeting_id: r.get(1),
+                    owner_user_id: r.get(2),
+                    staging_key: r.get(3),
+                    ingest_attempts: r.get(4),
+                    title: r.get(5),
+                    started_micros: r.get(6),
+                })
+                .collect())
+        })
+    }
+
+    fn mark_recording_ingest_exhausted(&self, id: i64) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "UPDATE meeting_recordings SET state='failed', \
+                 error = 'ingest failed after '||ingest_attempts||' attempts: '||COALESCE(error,'') \
+                 WHERE id = $1 AND state = 'pending_ingest'",
+                &[(&id, Type::INT8)],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn bump_ingest_attempts(&self, id: i64) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "UPDATE meeting_recordings SET ingest_attempts = ingest_attempts + 1 WHERE id = $1",
+                &[(&id, Type::INT8)],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn set_recording_error<'a>(
+        &'a self,
+        id: i64,
+        error: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "UPDATE meeting_recordings SET error = $2 WHERE id = $1",
+                &[(&id, Type::INT8), (&error, Type::TEXT)],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn ensure_meeting_space(&self, meeting_id: i64) -> BoxFuture<'_, Result<i64, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_rw(
+                    "SELECT meeting_space_ensure($1)",
+                    &[(&meeting_id, Type::INT8)],
+                )
+                .await?;
+            rows.first()
+                .map(|r| r.get(0))
+                .ok_or_else(|| "no space".to_owned())
+        })
+    }
+
+    fn commit_drive_chunk<'a>(
+        &'a self,
+        store: &'a dyn MeetObjectStore,
         owner: i64,
         space: i64,
-        temp: &str,
-        sha: &str,
+        temp_key: &'a str,
+        sha256: &'a str,
         size: i32,
-    ) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin_read_write_bounded_with(
-                Duration::from_secs(15),
-                Some(Duration::from_secs(8)),
-                Some(Duration::from_secs(3)),
-            )
-            .await
-            .map_err(format_pg_error)?;
-        let outcome = async {
-            let scope: String = tx
-                .query(
-                    "SELECT drive_chunk_upload_require($1, $2)",
-                    &[(&owner, Type::INT8), (&space, Type::INT8)],
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut tx = self
+                .0
+                .begin_read_write_bounded_with(
+                    std::time::Duration::from_secs(15),
+                    Some(std::time::Duration::from_secs(8)),
+                    Some(std::time::Duration::from_secs(3)),
                 )
                 .await
-                .map_err(format_pg_error)?
-                .first()
-                .ok_or("no scope")?
-                .get(0);
-            tx.query(
-                "SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))",
-                &[(&scope, Type::TEXT), (&sha.to_owned(), Type::TEXT)],
-            )
-            .await
-            .map_err(format_pg_error)?;
-            store.promote(temp, &format!("drive/{scope}/{sha}")).await?;
-            tx.query(
-                "SELECT drive_chunk_register($1, $2, $3, $4)",
-                &[(&owner, Type::INT8), (&space, Type::INT8), (&sha.to_owned(), Type::TEXT), (&size, Type::INT4)],
-            )
-            .await
-            .map_err(format_pg_error)?;
-            Ok::<(), String>(())
-        }
-        .await;
-        match outcome {
-            Ok(()) => tx.commit().await.map_err(format_pg_error),
-            Err(e) => {
-                let _ = tx.rollback().await;
-                Err(e)
+                .map_err(format_pg_error)?;
+            let outcome = async {
+                let scope: String = tx
+                    .query(
+                        "SELECT drive_chunk_upload_require($1, $2)",
+                        &[(&owner, Type::INT8), (&space, Type::INT8)],
+                    )
+                    .await
+                    .map_err(format_pg_error)?
+                    .first()
+                    .ok_or("no scope")?
+                    .get(0);
+                tx.query(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))",
+                    &[(&scope, Type::TEXT), (&sha256.to_owned(), Type::TEXT)],
+                )
+                .await
+                .map_err(format_pg_error)?;
+                store.promote(temp_key, &format!("drive/{scope}/{sha256}")).await?;
+                tx.query(
+                    "SELECT drive_chunk_register($1, $2, $3, $4)",
+                    &[
+                        (&owner, Type::INT8),
+                        (&space, Type::INT8),
+                        (&sha256.to_owned(), Type::TEXT),
+                        (&size, Type::INT4),
+                    ],
+                )
+                .await
+                .map_err(format_pg_error)?;
+                Ok::<(), String>(())
             }
-        }
+            .await;
+            match outcome {
+                Ok(()) => tx.commit().await.map_err(format_pg_error),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        })
     }
 
-    async fn reap_staging(&self) {
-        let Some(store) = &self.store else { return };
-        let objects = match store.list_with_modified("meet-egress/").await {
-            Ok(o) => o,
-            Err(e) => return warn("staging list failed", e),
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        use crate::recovery_worker::ObjectStore as _;
-        for (key, modified) in objects {
-            let rows = match self
+    fn ingest_drive_version<'a>(
+        &'a self,
+        owner: i64,
+        space: i64,
+        recording_id: i64,
+        name: &'a str,
+        whole_sha256: &'a str,
+        total_bytes: i64,
+        manifest_json: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let mut tx = self.0.begin_read_write().await.map_err(format_pg_error)?;
+            let outcome = async {
+                let node: i64 = tx
+                    .query(
+                        "SELECT drive_node_create($1, $2, NULL, 'file', $3, 'video/mp4')",
+                        &[(&owner, Type::INT8), (&space, Type::INT8), (&name, Type::TEXT)],
+                    )
+                    .await
+                    .map_err(format_pg_error)?
+                    .first()
+                    .ok_or("no node")?
+                    .get(0);
+                let put: String = tx
+                    .query(
+                        "SELECT drive_file_put_version($1, $2, $3, $4, 'video/mp4', NULL, $5::jsonb, \
+                         'meeting recording ingest', 'meet-egress')::text",
+                        &[
+                            (&owner, Type::INT8),
+                            (&node, Type::INT8),
+                            (&whole_sha256, Type::TEXT),
+                            (&total_bytes, Type::INT8),
+                            (&manifest_json, Type::TEXT),
+                        ],
+                    )
+                    .await
+                    .map_err(format_pg_error)?
+                    .first()
+                    .ok_or("no version")?
+                    .get(0);
+                let version = serde_json::from_str::<serde_json::Value>(&put)
+                    .map_err(|e| e.to_string())?["versionId"]
+                    .as_i64()
+                    .unwrap_or(0);
+                tx.query(
+                    "SELECT meeting_recording_ingested($1, $2, $3)",
+                    &[
+                        (&recording_id, Type::INT8),
+                        (&node, Type::INT8),
+                        (&version, Type::INT8),
+                    ],
+                )
+                .await
+                .map_err(format_pg_error)?;
+                Ok::<(), String>(())
+            }
+            .await;
+            match outcome {
+                Ok(()) => tx.commit().await.map_err(format_pg_error),
+                Err(e) => {
+                    let _ = tx.rollback().await;
+                    Err(e)
+                }
+            }
+        })
+    }
+
+    fn recording_state_by_staging_key<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let rows = self
                 .query_ro(
                     "SELECT state FROM meeting_recordings WHERE staging_key = $1",
                     &[(&key, Type::TEXT)],
                 )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    warn("staging lookup failed", e);
-                    continue;
-                }
-            };
-            let old = now - modified > STAGING_KEEP_FAILED;
-            let remove = match rows.first().map(|r| r.get::<_, String>(0)) {
-                None => old,
-                Some(s) if s == "ready" => true,
-                Some(s) if s == "failed" => old,
-                Some(_) => false,
-            };
-            if remove && store.remove(&key).await.is_err() {
-                warn("staging reap failed", &key);
-            }
-        }
+                .await?;
+            Ok(rows.first().map(|r| r.get(0)))
+        })
     }
 
-    // ---- semantic recordings -------------------------------------------
-
-    async fn sweep_semantic_packages(&self) {
-        let rows = match self
-            .query_ro(
-                "SELECT id, deletion_generation FROM meeting_semantic_recordings \
-                 WHERE package_state = 'DELETE_PENDING' ORDER BY id LIMIT $1",
-                &[(&BATCH, Type::INT8)],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("semantic delete-pending query failed", e),
-        };
-        for row in rows {
-            let (id, generation): (i64, i64) = (row.get(0), row.get(1));
-            self.sweep_one_package(id, generation).await;
-        }
+    fn list_semantic_delete_pending(
+        &self,
+        limit: i64,
+    ) -> BoxFuture<'_, Result<Vec<SemanticPending>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT id, deletion_generation FROM meeting_semantic_recordings \
+                     WHERE package_state = 'DELETE_PENDING' ORDER BY id LIMIT $1",
+                    &[(&limit, Type::INT8)],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| SemanticPending {
+                    id: r.get(0),
+                    generation: r.get(1),
+                })
+                .collect())
+        })
     }
 
-    async fn sweep_one_package(&self, id: i64, generation: i64) {
-        let children = match self
-            .query_ro(
-                "SELECT child FROM meeting_semantic_children WHERE recording_id = $1 AND NOT released ORDER BY child",
-                &[(&id, Type::INT8)],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("semantic children query failed", e),
-        };
-        for row in children {
-            let child: String = row.get(0);
-            let out = self
+    fn list_unreleased_semantic_children(
+        &self,
+        recording_id: i64,
+    ) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT child FROM meeting_semantic_children WHERE recording_id = $1 AND NOT released ORDER BY child",
+                    &[(&recording_id, Type::INT8)],
+                )
+                .await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    fn release_semantic_child<'a>(
+        &'a self,
+        recording_id: i64,
+        child: &'a str,
+        generation: i64,
+    ) -> BoxFuture<'a, Result<Option<bool>, String>> {
+        Box::pin(async move {
+            let rows = self
                 .query_rw(
                     "WITH receipt AS (SELECT meeting_semantic_child_release($1, $2, $3) AS r) \
                      SELECT (receipt.r->>'heldBeforeRelease')::boolean, (receipt.r->>'alreadyReleased')::boolean FROM receipt",
-                    &[(&id, Type::INT8), (&child, Type::TEXT), (&generation, Type::INT8)],
+                    &[(&recording_id, Type::INT8), (&child, Type::TEXT), (&generation, Type::INT8)],
                 )
-                .await;
-            match out {
-                Err(e) => return warn("child release failed", e),
-                Ok(rows) => {
-                    let held: Option<bool> = rows.first().and_then(|r| r.get(0));
-                    if held == Some(true) {
-                        return;
-                    }
-                }
-            }
-        }
-        if let Err(e) = self
-            .query_rw(
-                "SELECT meeting_semantic_package_finalize($1, $2)",
-                &[(&id, Type::INT8), (&generation, Type::INT8)],
-            )
-            .await
-        {
-            warn("package finalize failed", e);
-        }
+                .await?;
+            Ok(rows.first().and_then(|r| r.get(0)))
+        })
     }
 
-    async fn drain_semantic_exports(&self) {
-        let rows = match self
-            .query_ro(
-                "SELECT e.recording_id, e.generation FROM meeting_semantic_exports e \
-                 WHERE e.state IN ('pending', 'composing') \
-                   AND (e.state = 'pending' OR e.claimed_at IS NULL OR e.claimed_at < now() - interval '10 minutes') \
-                 ORDER BY e.recording_id, e.generation LIMIT $1",
-                &[(&BATCH, Type::INT8)],
+    fn finalize_semantic_package(
+        &self,
+        recording_id: i64,
+        generation: i64,
+    ) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT meeting_semantic_package_finalize($1, $2)",
+                &[(&recording_id, Type::INT8), (&generation, Type::INT8)],
             )
             .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("semantic export query failed", e),
-        };
-        for row in rows {
-            let (id, generation): (i64, i64) = (row.get(0), row.get(1));
-            let claim = match self
+            .map(|_| ())
+        })
+    }
+
+    fn list_semantic_export_candidates(
+        &self,
+        limit: i64,
+    ) -> BoxFuture<'_, Result<Vec<SemanticExportCandidate>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT e.recording_id, e.generation FROM meeting_semantic_exports e \
+                     WHERE e.state IN ('pending', 'composing') \
+                       AND (e.state = 'pending' OR e.claimed_at IS NULL OR e.claimed_at < now() - interval '10 minutes') \
+                     ORDER BY e.recording_id, e.generation LIMIT $1",
+                    &[(&limit, Type::INT8)],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| SemanticExportCandidate {
+                    recording_id: r.get(0),
+                    generation: r.get(1),
+                })
+                .collect())
+        })
+    }
+
+    fn claim_semantic_export(
+        &self,
+        recording_id: i64,
+        generation: i64,
+    ) -> BoxFuture<'_, Result<SemanticExportClaim, String>> {
+        Box::pin(async move {
+            let rows = self
                 .query_rw(
                     "WITH claim AS (SELECT meeting_semantic_export_claim($1, $2) AS r) \
                      SELECT (claim.r->>'claimable')::boolean, COALESCE((claim.r->>'exhausted')::boolean, false) FROM claim",
-                    &[(&id, Type::INT8), (&generation, Type::INT8)],
+                    &[(&recording_id, Type::INT8), (&generation, Type::INT8)],
                 )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    warn("export claim failed", e);
-                    continue;
-                }
-            };
-            let claimable: bool = claim.first().and_then(|r| r.get(0)).unwrap_or(false);
-            let exhausted: bool = claim.first().map(|r| r.get(1)).unwrap_or(false);
-            let reason = if !claimable {
-                if !exhausted {
-                    continue;
-                }
-                "exportCompositionFailed: export composition attempts exhausted"
-            } else {
-                "exportCompositionFailed: no qualified composition provider (server audio is evidence-pending)"
-            };
+                .await?;
+            Ok(SemanticExportClaim {
+                claimable: rows.first().and_then(|r| r.get(0)).unwrap_or(false),
+                exhausted: rows.first().map(|r| r.get(1)).unwrap_or(false),
+            })
+        })
+    }
+
+    fn complete_semantic_export<'a>(
+        &'a self,
+        recording_id: i64,
+        generation: i64,
+        reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
             let zero = 0i64;
-            if let Err(e) = self
-                .query_rw(
-                    "SELECT meeting_semantic_export_complete($1, $2, $3, $4, $5, NULLIF($6, ''))",
-                    &[
-                        (&id, Type::INT8),
-                        (&generation, Type::INT8),
-                        (&false, Type::BOOL),
-                        (&zero, Type::INT8),
-                        (&zero, Type::INT8),
-                        (&reason.to_owned(), Type::TEXT),
-                    ],
+            self.query_rw(
+                "SELECT meeting_semantic_export_complete($1, $2, $3, $4, $5, NULLIF($6, ''))",
+                &[
+                    (&recording_id, Type::INT8),
+                    (&generation, Type::INT8),
+                    (&false, Type::BOOL),
+                    (&zero, Type::INT8),
+                    (&zero, Type::INT8),
+                    (&reason.to_owned(), Type::TEXT),
+                ],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn list_drive_history_candidates<'a>(
+        &'a self,
+        kind: &'a str,
+        limit: i64,
+    ) -> BoxFuture<'a, Result<Vec<i64>, String>> {
+        Box::pin(async move {
+            let sql = match kind {
+                "recording.stopped" => {
+                    "SELECT r.id FROM meeting_semantic_recordings r WHERE r.rec_state = 'stopped' \
+                     AND NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'recording.stopped' AND h.source_id = r.id) \
+                     ORDER BY r.id LIMIT $1"
+                }
+                "annotation.committed" => {
+                    "SELECT a.id FROM meeting_presentation_annotations a \
+                     WHERE NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'annotation.committed' AND h.source_id = a.id) \
+                     ORDER BY a.id LIMIT $1"
+                }
+                "presentation.pinned" => {
+                    "SELECT p.id FROM meeting_presentations p \
+                     WHERE NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'presentation.pinned' AND h.source_id = p.id) \
+                     ORDER BY p.id LIMIT $1"
+                }
+                other => return Err(format!("unknown history kind: {other}")),
+            };
+            let rows = self.query_ro(sql, &[(&limit, Type::INT8)]).await?;
+            Ok(rows.into_iter().map(|r| r.get(0)).collect())
+        })
+    }
+
+    fn emit_drive_history<'a>(
+        &'a self,
+        kind: &'a str,
+        source_id: i64,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT drive_meet_history_emit($1, $2)",
+                &[(&kind.to_owned(), Type::TEXT), (&source_id, Type::INT8)],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn list_open_breakouts(&self) -> BoxFuture<'_, Result<Vec<OpenBreakout>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT b.id, b.meeting_id, b.room_name::text, m.room_name::text FROM meeting_breakouts b \
+                     JOIN meetings m ON m.id = b.meeting_id WHERE b.state = 'open' AND m.state = 'live'",
+                    &[],
                 )
-                .await
-            {
-                warn("export completion failed", e);
-            }
-        }
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| OpenBreakout {
+                    id: r.get(0),
+                    meeting_id: r.get(1),
+                    room_name: r.get(2),
+                    main_room_name: r.get(3),
+                })
+                .collect())
+        })
     }
 
-    async fn emit_drive_history(&self) {
-        for (kind, sql) in [
-            (
-                "recording.stopped",
-                "SELECT r.id FROM meeting_semantic_recordings r WHERE r.rec_state = 'stopped' \
-                 AND NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'recording.stopped' AND h.source_id = r.id) \
-                 ORDER BY r.id LIMIT $1",
-            ),
-            (
-                "annotation.committed",
-                "SELECT a.id FROM meeting_presentation_annotations a \
-                 WHERE NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'annotation.committed' AND h.source_id = a.id) \
-                 ORDER BY a.id LIMIT $1",
-            ),
-            (
-                "presentation.pinned",
-                "SELECT p.id FROM meeting_presentations p \
-                 WHERE NOT EXISTS (SELECT 1 FROM drive_meet_history_events h WHERE h.source_kind = 'presentation.pinned' AND h.source_id = p.id) \
-                 ORDER BY p.id LIMIT $1",
-            ),
-        ] {
-            let rows = match self.query_ro(sql, &[(&BATCH, Type::INT8)]).await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn("drive-history candidate query failed", e);
-                    continue;
-                }
-            };
-            for row in rows {
-                let id: i64 = row.get(0);
-                if let Err(e) = self
-                    .query_rw(
-                        "SELECT drive_meet_history_emit($1, $2)",
-                        &[(&kind.to_owned(), Type::TEXT), (&id, Type::INT8)],
-                    )
-                    .await
-                {
-                    warn("drive-history emit refused", e);
-                }
-            }
-        }
+    fn list_active_breakout_assignments(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<BreakoutAssignment>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT meeting_id, identity, breakout_id FROM meeting_participants \
+                     WHERE role = 'member' AND left_at IS NULL AND banned_at IS NULL \
+                       AND meeting_id IN (SELECT DISTINCT meeting_id FROM meeting_breakouts WHERE state = 'open')",
+                    &[],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| BreakoutAssignment {
+                    meeting_id: r.get(0),
+                    identity: r.get(1),
+                    breakout_id: r.get(2),
+                })
+                .collect())
+        })
     }
 
-    // ---- live legs -------------------------------------------------------
-
-    async fn reconcile_breakout_presence(&self) {
-        let children = match self
-            .query_ro(
-                "SELECT b.id, b.meeting_id, b.room_name::text, m.room_name::text FROM meeting_breakouts b \
-                 JOIN meetings m ON m.id = b.meeting_id WHERE b.state = 'open' AND m.state = 'live'",
-                &[],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("breakout open-rooms query failed", e),
-        };
-        let candidates: HashSet<i64> = children.iter().map(|r| r.get::<_, i64>(1)).collect();
-        self.sweep_stale_absent(&candidates).await;
-        if children.is_empty() {
-            return;
-        }
-        let assignments = match self
-            .query_ro(
-                "SELECT meeting_id, identity, breakout_id FROM meeting_participants \
-                 WHERE role = 'member' AND left_at IS NULL AND banned_at IS NULL \
-                   AND meeting_id IN (SELECT DISTINCT meeting_id FROM meeting_breakouts WHERE state = 'open')",
-                &[],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("breakout assignments query failed", e),
-        };
-        let mut main_room: HashMap<i64, String> = HashMap::new();
-        let mut kids: HashMap<i64, Vec<String>> = HashMap::new();
-        let mut room_by_id: HashMap<i64, String> = HashMap::new();
-        for r in &children {
-            let (id, meeting): (i64, i64) = (r.get(0), r.get(1));
-            let (room, main): (String, String) = (r.get(2), r.get(3));
-            main_room.insert(meeting, main);
-            kids.entry(meeting).or_default().push(room.clone());
-            room_by_id.insert(id, room);
-        }
-        let mut presence: HashMap<i64, HashMap<String, Vec<String>>> = HashMap::new();
-        // Go ranges a map here; the order only matters for which room's
-        // ListParticipants call comes first, never for the effects.
-        let mut meetings: Vec<_> = main_room.iter().collect();
-        meetings.sort();
-        for (meeting, main) in meetings {
-            let mut p: HashMap<String, Vec<String>> = HashMap::new();
-            let mut rooms = vec![main.clone()];
-            rooms.extend(kids.get(meeting).cloned().unwrap_or_default());
-            for room in rooms {
-                match self.livekit.list_participants(&room).await {
-                    Ok(ids) => {
-                        for id in ids {
-                            p.entry(id).or_default().push(room.clone());
-                        }
-                    }
-                    Err(()) => warn("breakout ListParticipants failed", &room),
-                }
-            }
-            presence.insert(*meeting, p);
-        }
-        for a in assignments {
-            let (meeting, identity): (i64, String) = (a.get(0), a.get(1));
-            let breakout: Option<i64> = a.get(2);
-            let assigned = match breakout {
-                None => main_room.get(&meeting).cloned().unwrap_or_default(),
-                Some(b) => match room_by_id.get(&b) {
-                    Some(r) => r.clone(),
-                    None => continue,
-                },
-            };
-            let key = format!("{meeting}/{identity}");
-            let rooms = presence
-                .get(&meeting)
-                .and_then(|p| p.get(&identity))
-                .cloned()
-                .unwrap_or_default();
-            if rooms.is_empty() {
-                self.mark_absent_or_stamp(key, meeting, identity).await;
-                continue;
-            }
-            self.absent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-            for room in rooms {
-                if room != assigned
-                    && self
-                        .livekit
-                        .remove_participant(&room, &identity)
-                        .await
-                        .is_err()
-                {
-                    warn("breakout presence-heal RemoveParticipant failed", &room);
-                }
-            }
-        }
-    }
-
-    async fn mark_absent_or_stamp(&self, key: String, meeting: i64, identity: String) {
-        let seen = self
-            .absent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&key);
-        if !seen {
-            self.absent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, (meeting, identity));
-            return;
-        }
-        match self
-            .query_rw(
+    fn mark_participant_left<'a>(
+        &'a self,
+        meeting_id: i64,
+        identity: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
                 "UPDATE meeting_participants SET left_at = now() WHERE meeting_id = $1 AND identity = $2 AND left_at IS NULL",
-                &[(&meeting, Type::INT8), (&identity, Type::TEXT)],
+                &[(&meeting_id, Type::INT8), (&identity, Type::TEXT)],
             )
             .await
-        {
-            Ok(_) => {
-                self.absent.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-            }
-            Err(e) => warn("breakout absence left_at stamp failed", e),
-        }
+            .map(|_| ())
+        })
     }
 
-    async fn sweep_stale_absent(&self, candidates: &HashSet<i64>) {
-        let stale: Vec<(String, (i64, String))> = self
-            .absent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|(_, (meeting, _))| !candidates.contains(meeting))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (key, (meeting, identity)) in stale {
-            let rows = match self
+    fn meeting_room_name(&self, meeting_id: i64) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let rows = self
                 .query_ro(
                     "SELECT room_name::text FROM meetings WHERE id = $1",
-                    &[(&meeting, Type::INT8)],
+                    &[(&meeting_id, Type::INT8)],
                 )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    warn(
-                        "absent-sweep meetings query failed, retaining entry for retry",
-                        e,
-                    );
-                    continue;
-                }
-            };
-            let Some(row) = rows.first() else {
-                self.absent
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&key);
-                continue;
-            };
-            let main: String = row.get(0);
-            let present = match self.livekit.list_participants(&main).await {
-                Ok(p) => p,
-                Err(()) => {
-                    warn(
-                        "absent-sweep ListParticipants failed, retaining entry for retry",
-                        &main,
-                    );
-                    continue;
-                }
-            };
-            if !present.contains(&identity) {
-                if let Err(e) = self
-                    .query_rw(
-                        "UPDATE meeting_participants SET left_at = now() WHERE meeting_id = $1 AND identity = $2 AND left_at IS NULL",
-                        &[(&meeting, Type::INT8), (&identity, Type::TEXT)],
-                    )
-                    .await
-                {
-                    warn("absent-sweep left_at stamp failed, retaining entry for retry", e);
-                    continue;
-                }
-            }
-            self.absent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&key);
-        }
+                .await?;
+            Ok(rows.first().map(|r| r.get(0)))
+        })
     }
 
-    async fn gc_lost_webhooks(&self, live: &HashSet<String>) {
-        let rows = match self
-            .query_ro(
-                "SELECT m.id, m.room_name::text FROM meetings m WHERE m.state = 'live' \
-                 AND NOT EXISTS (SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.left_at IS NULL) \
-                 AND GREATEST(m.created_at, \
-                      COALESCE((SELECT max(joined_at) FROM meeting_participants WHERE meeting_id = m.id), '-infinity'), \
-                      COALESCE((SELECT max(left_at) FROM meeting_participants WHERE meeting_id = m.id), '-infinity') \
-                    ) < now() - make_interval(secs => $1::int)",
-                &[(&(STALE_WINDOW_SECS as i32), Type::INT4)],
-            )
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("lost-webhook query failed", e),
-        };
-        for row in rows {
-            let room: String = row.get(1);
-            if live.contains(&room) {
-                continue;
-            }
-            if let Err(e) = self
-                .query_rw(
-                    "SELECT meeting_participant_event($1::text::uuid, 'room_finished')",
-                    &[(&room, Type::TEXT)],
+    fn list_stale_live_meetings(
+        &self,
+        stale_window_secs: i32,
+    ) -> BoxFuture<'_, Result<Vec<StaleLiveMeeting>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT m.id, m.room_name::text FROM meetings m WHERE m.state = 'live' \
+                     AND NOT EXISTS (SELECT 1 FROM meeting_participants p WHERE p.meeting_id = m.id AND p.left_at IS NULL) \
+                     AND GREATEST(m.created_at, \
+                          COALESCE((SELECT max(joined_at) FROM meeting_participants WHERE meeting_id = m.id), '-infinity'), \
+                          COALESCE((SELECT max(left_at) FROM meeting_participants WHERE meeting_id = m.id), '-infinity') \
+                        ) < now() - make_interval(secs => $1::int)",
+                    &[(&stale_window_secs, Type::INT4)],
                 )
-                .await
-            {
-                warn("room_finished ingest failed", e);
-            }
-        }
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| StaleLiveMeeting {
+                    id: r.get(0),
+                    room_name: r.get(1),
+                })
+                .collect())
+        })
     }
 
-    async fn reconcile_captions(&self) {
-        let sessions = if self.livekit.captions_configured() {
-            match self.livekit.captions_status().await {
-                Ok(s) => s,
-                Err(()) => return warn("captions Status failed", "asrbot"),
-            }
-        } else {
-            Vec::new()
-        };
-        let live: HashSet<&String> = sessions.iter().collect();
-        // Leg a: a captionsOn row the bot no longer lists, past the grace.
-        let rows = match self
-            .query_ro(
-                "SELECT id, room_name::text, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
-                 FROM meetings WHERE COALESCE((settings->>'captionsOn')::boolean, false) = true",
-                &[],
+    fn emit_room_finished<'a>(&'a self, room: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT meeting_participant_event($1::text::uuid, 'room_finished')",
+                &[(&room, Type::TEXT)],
             )
             .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("captions crashed-session query failed", e),
-        };
-        let now = now_secs();
-        let mut stale = Vec::new();
-        for row in &rows {
-            let (id, room): (i64, String) = (row.get(0), row.get(1));
-            let since: Option<f64> = row.get(2);
-            // #215: tolerate NULL captionsSince instead of aborting the leg for all meetings.
-            if !live.contains(&room) && since.is_none_or(|s| now - s > CAPTIONS_GRACE) {
-                stale.push(id);
-            }
-        }
-        for id in stale {
-            if let Err(e) = self
-                .query_rw(
-                    "UPDATE meetings SET settings = jsonb_set(settings, '{captionsOn}', 'false') \
-                     WHERE id = $1 AND COALESCE((settings->>'captionsOn')::boolean, false) = true",
-                    &[(&id, Type::INT8)],
+            .map(|_| ())
+        })
+    }
+
+    fn list_meetings_with_captions_on(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<CaptionsMeeting>, String>> {
+        Box::pin(async move {
+            let rows = self
+                .query_ro(
+                    "SELECT id, room_name::text, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
+                     FROM meetings WHERE COALESCE((settings->>'captionsOn')::boolean, false) = true",
+                    &[],
                 )
-                .await
-            {
-                warn("captions crashed-session flag-off failed", e);
-                continue;
-            }
-            let bot = format!("cc:{id}");
-            if let Err(e) = self
-                .query_rw(
-                    "SELECT notify_meet_state($1, 'captions_state', jsonb_build_object('on', false, 'botIdentity', $2::text))",
-                    &[(&id, Type::INT8), (&bot, Type::TEXT)],
-                )
-                .await
-            {
-                warn("captions crashed-session push failed", e);
-            }
-        }
-        // Leg b: sessions of meetings no longer captioning, or ended.
-        if sessions.is_empty() {
-            return;
-        }
-        let rows = match self
-            .query_ro(
-                "SELECT id, room_name::text, state, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
-                 FROM meetings WHERE room_name::text = ANY($1::text[]) \
-                 AND (COALESCE((settings->>'captionsOn')::boolean, false) = false OR state = 'ended')",
-                &[(&sessions, Type::TEXT_ARRAY)],
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| CaptionsMeeting {
+                    id: r.get(0),
+                    room_name: r.get(1),
+                    since: r.get(2),
+                })
+                .collect())
+        })
+    }
+
+    fn clear_captions_flag(&self, meeting_id: i64) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "UPDATE meetings SET settings = jsonb_set(settings, '{captionsOn}', 'false') \
+                 WHERE id = $1 AND COALESCE((settings->>'captionsOn')::boolean, false) = true",
+                &[(&meeting_id, Type::INT8)],
             )
             .await
-        {
-            Ok(r) => r,
-            Err(e) => return warn("captions orphaned-session query failed", e),
-        };
-        let mut orphans = Vec::new();
-        for row in &rows {
-            let (room, state): (String, String) = (row.get(1), row.get(2));
-            let since: Option<f64> = row.get(3);
-            orphans.push((room, state, since));
-        }
-        for (room, state, since) in orphans {
-            if self.livekit.captions_stop(&room).await.is_err() {
-                warn("captions retry-Stop failed", &room);
-            }
-            if state == "ended"
-                && since.is_none_or(|s| now_secs() - s > CAPTIONS_GRACE)
-                && self.livekit.delete_room(&room).await.is_err()
-            {
-                warn("captions ended-meeting DeleteRoom backstop failed", &room);
-            }
-        }
+            .map(|_| ())
+        })
+    }
+
+    fn notify_captions_off<'a>(
+        &'a self,
+        meeting_id: i64,
+        bot_identity: &'a str,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.query_rw(
+                "SELECT notify_meet_state($1, 'captions_state', jsonb_build_object('on', false, 'botIdentity', $2::text))",
+                &[(&meeting_id, Type::INT8), (&bot_identity, Type::TEXT)],
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn list_orphaned_captions_sessions<'a>(
+        &'a self,
+        rooms: &'a [String],
+    ) -> BoxFuture<'a, Result<Vec<OrphanedCaptionsSession>, String>> {
+        Box::pin(async move {
+            let owned: Vec<String> = rooms.to_vec();
+            let rows = self
+                .query_ro(
+                    "SELECT id, room_name::text, state, extract(epoch FROM (settings->>'captionsSince')::timestamptz)::float8 \
+                     FROM meetings WHERE room_name::text = ANY($1::text[]) \
+                     AND (COALESCE((settings->>'captionsOn')::boolean, false) = false OR state = 'ended')",
+                    &[(&owned, Type::TEXT_ARRAY)],
+                )
+                .await?;
+            Ok(rows
+                .into_iter()
+                .map(|r| OrphanedCaptionsSession {
+                    room_name: r.get(1),
+                    state: r.get(2),
+                    since: r.get(3),
+                })
+                .collect())
+        })
     }
 }
 
-fn now_secs() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
-}
+impl MeetReconcile {
+    pub fn new(pool: WorkerPool, livekit: LiveKit, store: Option<S3Store>) -> Self {
+        let runner = MeetReconcileRunner::new(
+            GatewayMeetWorkerStore(pool.clone()),
+            livekit.clone(),
+            store.map(GatewayMeetObjectStore),
+        );
+        Self {
+            pool,
+            livekit,
+            runner,
+        }
+    }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    pub async fn run_until(self, stop: impl Future<Output = ()> + Send) {
+        self.runner.run_until(stop).await;
+    }
+
+    /// One sweep. Public: the oracle drives exactly one tick.
+    pub async fn tick(&self) {
+        self.runner.tick().await;
+    }
 }

@@ -142,7 +142,16 @@ pub(crate) async fn response(
                 if !key.is_empty() {
                     match &store {
                         Some(store) => {
-                            if let Err(err) = store.compliance_copy(&key, &mut w).await {
+                            let copy = async {
+                                let mut response = store.blob_object(&key).await?;
+                                while let Some(chunk) =
+                                    response.chunk().await.map_err(|e| e.to_string())?
+                                {
+                                    w.write(chunk).await?;
+                                }
+                                Ok::<(), String>(())
+                            };
+                            if let Err(err) = copy.await {
                                 w.fail(err).await;
                                 return;
                             }
