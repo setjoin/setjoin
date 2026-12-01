@@ -92,10 +92,10 @@ if [[ "${1:-}" == "--self-test" ]]; then
     exit 1
   fi
 
-  mkdir -p "$tmp/bins/gateway/src" "$tmp/crates"
+  mkdir -p "$tmp/bins/setjoind/src" "$tmp/crates"
 
   # (b) New un-allowlisted file must fail.
-  cat >"$tmp/bins/gateway/src/rogue_worker.rs" <<'EOF'
+  cat >"$tmp/bins/setjoind/src/rogue_worker.rs" <<'EOF'
 fn rogue() {
     let _ = WorkerDatabase::from_dsns("postgres://x", None);
 }
@@ -104,11 +104,11 @@ EOF
     echo "check-worker-supervisor --self-test: FAILED (planted new file violation was not caught)" >&2
     exit 1
   fi
-  rm -f "$tmp/bins/gateway/src/rogue_worker.rs"
+  rm -f "$tmp/bins/setjoind/src/rogue_worker.rs"
 
   # (c) Two calls on a SINGLE line in a synthetic allowlisted file (ceiling 1) must fail.
-  ALLOWLIST=("bins/gateway/src/telemetry.rs:1")
-  cat >"$tmp/bins/gateway/src/telemetry.rs" <<'EOF'
+  ALLOWLIST=("bins/setjoind/src/telemetry.rs:1")
+  cat >"$tmp/bins/setjoind/src/telemetry.rs" <<'EOF'
 fn two_on_one_line() { let _ = (WorkerDatabase::from_dsns("postgres://x", None), WorkerDatabase::from_dsns("postgres://y", None)); }
 EOF
   if run_check "$tmp" >/dev/null 2>&1; then
@@ -117,7 +117,7 @@ EOF
   fi
 
   # (d) Exact ceiling passes cleanly.
-  cat >"$tmp/bins/gateway/src/telemetry.rs" <<'EOF'
+  cat >"$tmp/bins/setjoind/src/telemetry.rs" <<'EOF'
 fn one() { let _ = WorkerDatabase::from_dsns("postgres://x", None); }
 EOF
   if ! run_check "$tmp" >/dev/null 2>&1; then

@@ -228,7 +228,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/mailboxes.rs::execute_foreign",
+    "secure_test": "bins/setjoind/tests/mailboxes.rs::execute_foreign",
     "mutant": "sql:purge-execute-no-reach"
   },
   {
@@ -240,7 +240,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/mailboxes.rs::execute_foreign",
+    "secure_test": "bins/setjoind/tests/mailboxes.rs::execute_foreign",
     "mutant": "sql:purge-execute-no-reach"
   },
   {

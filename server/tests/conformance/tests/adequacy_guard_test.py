@@ -1085,8 +1085,8 @@ class CoverageScheduler(unittest.TestCase):
     def test_groups_come_from_the_nextest_group_config(self):
         module = self.module()
         groups = module.load_serial_groups(ROOT)
-        self.assertEqual(groups["setjoin-gateway::suite_serial_tls"], groups["setjoin-tls::suite_serial_tls"])
-        self.assertEqual(groups["setjoin-gateway::suite_serial_drain"], groups["setjoin-gateway::suite_serial_mailsec_jmap"])
+        self.assertEqual(groups["setjoind::suite_serial_tls"], groups["setjoin-tls::suite_serial_tls"])
+        self.assertEqual(groups["setjoind::suite_serial_drain"], groups["setjoind::suite_serial_mailsec_jmap"])
         suite = {"cases": [{"replay": {"package": "setjoin-auth", "target": "suite_serial_auth_1", "test": "t"}},
                            {"replay": {"package": "setjoin-auth", "target": "suite_serial_auth_2", "test": "t"}},
                            {"replay": {"package": "setjoin-auth", "target": "no_such_binary", "test": "t"}}]}
@@ -1161,7 +1161,7 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
         self.assertEqual(printed.returncode, 0, printed.stderr)
         tokens = printed.stdout.split()
         self.assertTrue(tokens and all(token in ("-p", "--test") or not token.startswith("-") for token in tokens))
-        self.assertIn("setjoin-gateway", tokens)
+        self.assertIn("setjoind", tokens)
         self.assertIn("suite_serial_mailsec_jmap", tokens)
 
 

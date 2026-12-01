@@ -5,7 +5,7 @@
 # source, ban and advisory policy, the recorded-oracle floor, selected replay/mutant tests,
 # and per-route Rust coverage (Python 3.11+, cargo-deny 0.19.0, llvm-tools).
 # Runs every server-rust Cargo root with `cargo test --locked`:
-#   1. server/                        — workspace: bins/gateway (front door,
+#   1. server/                        — workspace: bins/setjoind (unified front door,
 #                                            fake-upstream proxy tests), authz, contracts,
 #                                            db, domains/jmap, domains/recording, pg, push, schema,
 #                                            sql-catalog (#541), tests/conformance (DB-backed parity
@@ -24,7 +24,7 @@
 # A failing, ignored, or non-compiling test, a stale lockfile, or a root that
 # runs zero tests is red. schema-simulation and bench-mark-read have no external
 # dependencies and always run --offline. The workspace (setjoin-pg: tokio-postgres + deadpool-postgres;
-# setjoin-gateway: hyper + hyper-util + tokio) and
+# setjoind: hyper + hyper-util + tokio) and
 # the pilot run --offline when their locked dependencies are already in the
 # cargo cache; otherwise each fetches the exact locked versions once
 # (`cargo fetch --locked`) and then tests --offline. setjoin-pg's DB-backed

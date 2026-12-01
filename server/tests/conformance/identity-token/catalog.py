@@ -32,8 +32,8 @@ for route in inv['routes']:
 drive=[]
 for p in sorted((corpus/'goldens').glob('drive-native-*.json')):
     kind=p.stem.removeprefix('drive-native-')
-    drive.append(dict(kind=kind if kind in {'success','cross-tenant','invalid-input'} else 'edge',golden=p.relative_to(root).as_posix(),replay=dict(package='setjoin-gateway',target='drive_native_token',test=p.stem.replace('-','_'))))
-rows.append(dict(listener='gateway',method='POST',path='/drive/native-token',family='F14',cases=drive,mutant=dict(name='status',package='setjoin-gateway',target='drive_native_token',test='drive_native_status_mutant'),handler_sources=['server/bins/gateway/src/drive_native.rs','server/crates/domains/identity/src/drive_token.rs']))
+    drive.append(dict(kind=kind if kind in {'success','cross-tenant','invalid-input'} else 'edge',golden=p.relative_to(root).as_posix(),replay=dict(package='setjoind',target='drive_native_token',test=p.stem.replace('-','_'))))
+rows.append(dict(listener='gateway',method='POST',path='/drive/native-token',family='F14',cases=drive,mutant=dict(name='status',package='setjoind',target='drive_native_token',test='drive_native_status_mutant'),handler_sources=['server/bins/setjoind/src/drive_native.rs','server/crates/domains/identity/src/drive_token.rs']))
 keys={(r['listener'],r['method'],r['path'],r['family'],r.get('command','')) for r in rows}
 cat['routes']=[r for r in cat['routes'] if (r['listener'],r['method'],r['path'],r['family'],r.get('command','')) not in keys]+rows
 inventory.write_text(json.dumps(inv,indent=2)+'\n');catalog.write_text(json.dumps(cat,indent=2)+'\n')

@@ -7,19 +7,165 @@
 //! pre-bind schema verification, hardened systemd socket activation +
 //! `sd_notify`, and a unified 30-second concurrent graceful shutdown drain.
 
+pub mod acme;
+pub mod activation;
+pub mod assist;
+pub mod attachment;
+pub mod auth_admin;
+pub mod blob_cleanup;
+mod blob_content;
+pub mod blob_gc;
+pub mod blobs;
+pub mod catchall;
+pub mod cert_monitor;
+pub mod chat;
+pub mod chat_b;
+pub mod chat_channels;
+pub mod chat_unfurl;
+pub mod chat_workers;
+pub mod cron_catalog;
+pub mod dav_auth;
+mod deny;
+pub mod directory_sync_workers;
+pub mod dmarc_report;
+pub mod drive;
+pub mod drive_workers;
+pub mod f15;
+pub mod f16;
+pub mod forwarded;
+mod guest_allowlist;
+pub mod http_gate;
+pub mod http_limits;
+pub mod imap_runtime;
+#[cfg(test)]
+pub mod inventory;
+pub mod jmap;
+pub mod mdm_notify;
+pub mod meet;
+pub mod meet_livekit;
+pub mod meet_worker;
+pub mod metrics;
+pub mod notify_drain;
+pub mod office;
+pub mod office_provider;
+pub mod offline;
+pub mod oidc_namespace;
+pub mod push_drain;
+pub mod secevents;
+pub mod setup_control;
+pub use setjoin_http_wire::problem;
+pub mod admin_access_reviews;
+pub mod admin_identity;
+mod admin_identity_input;
+pub mod admin_identity_v2;
+pub mod admin_identity_v2_upgrade;
+pub mod admin_job_workers;
+pub mod admin_org_policies;
+pub mod admin_scope_sets;
+pub mod admin_sod;
+mod admin_users_csv;
+pub mod admin_users_lifecycle;
+mod approval_pages;
+pub mod approvals;
+pub mod blob_retention;
+pub mod booking_mail;
+pub mod booking_worker;
+pub mod caldav;
+pub mod calendar;
+pub mod carddav;
+pub mod chat_compliance;
+mod chat_compliance_export;
+pub mod compliance;
+mod compliance_export;
+pub mod conditional_access;
+mod conditional_access_more;
+/// Layered operator configuration and native reload.
+pub mod configuration;
+pub mod contacts;
+pub mod devices;
+pub mod directory_sync;
+mod directory_sync_input;
+pub mod discovery;
+pub mod drive_native;
+pub mod exchange;
+pub mod exchange_deletion;
+pub mod federation_typing;
+mod gateway;
+mod guest_mail;
+pub mod guest_worker;
+pub mod guests;
+mod guests_input;
+pub mod health_alerts;
+mod identity_migration;
+pub mod identity_self_service;
+mod identity_smime;
+pub mod link_protect;
+pub mod mail_security;
+pub mod mail_security_smime;
+pub mod mail_security_tls;
+pub mod mail_security_trace;
+pub mod mail_workers;
+pub mod mailbox_io;
+pub mod mailboxes;
+pub mod migration;
+pub mod migration_runner;
+pub mod platform;
+pub mod platform_jobs;
+mod platform_recovery_admin;
+pub mod platform_storage;
+pub mod platform_terms;
+pub mod platform_updates;
+pub mod platform_webhooks;
+pub mod proxy;
+pub mod recovery;
+pub mod recovery_begin;
+pub mod recovery_finalize;
+pub mod recovery_worker;
+pub mod retention_audit;
+pub mod routes;
+pub mod rtc;
+pub mod rules;
+pub mod runtime;
+pub mod scim;
+pub mod search_facade;
+pub mod served_stats;
+pub mod smime_trust;
+pub mod smtp_events;
+pub mod smtp_outbound;
+pub mod smtp_runtime;
+pub mod spam_trainer;
+mod ssrf;
+pub mod subscription_sync;
+pub mod supervisor;
+pub mod surface;
+pub mod telemetry;
+pub mod tls_rpt;
+pub mod tls_runtime;
+pub mod translate;
+mod unmatched;
+pub mod user_risk_worker;
+pub mod user_settings;
+pub mod webhook;
+pub mod workers;
+
+pub use forwarded::{ClientIdentity, TrustedProxies};
+pub use gateway::{Body, BoxError, Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
+pub use proxy::Upstream;
+pub use routes::{BoxFuture, Intercept, RequestContext, RouteTable};
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::activation::{Activated, SdNotify};
+use crate::configuration::{Runtime as ConfigRuntime, Settings};
+use crate::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
 use setjoin_auth::{AuthServer, InProcessAuthAuthority};
 use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
 use setjoin_authz::legacy_jwt::LegacyKeys;
 use setjoin_boot::Subsystems;
-use setjoin_gateway::activation::{Activated, SdNotify};
-use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
-use setjoin_gateway::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
 use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -159,7 +305,7 @@ pub fn run_cli() -> ExitCode {
 
     // Release N+1 (#560): refuse retired built-in ACME env vars BEFORE std::env::vars(),
     // boot, DB pools, ListenHub, or any listener bind.
-    if let Some(error) = setjoin_gateway::acme::retirement_error_from_env() {
+    if let Some(error) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
@@ -199,7 +345,7 @@ pub fn run_cli() -> ExitCode {
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
     // never Tokio's own epoll/eventfd and any refusal closes every descriptor
     // with zero `accept()` calls.
-    let captured = match setjoin_gateway::activation::capture_from_env() {
+    let captured = match crate::activation::capture_from_env() {
         Ok(captured) => captured,
         Err(err) => {
             eprintln!("setjoind: {err}");
@@ -788,7 +934,9 @@ pub async fn run_subsystems(
         drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         extra_tasks: extra_tasks.take(),
         boot_posture,
-        always_run_notify_drain: subsystems.workers,
+        always_run_notify_drain: subsystems.workers
+            && !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
+                && crate::runtime::workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
         enable_work_queue: false,
         use_schedule_leases: subsystems.workers,
         require_worker_bypassrls: subsystems.workers,

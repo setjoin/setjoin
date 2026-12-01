@@ -143,7 +143,7 @@ fn settings_validation_allows_edge_smx_without_private_keys_and_requires_them_on
     env.insert("MINIO_ACCESS_KEY".into(), "minio".into());
     env.insert("MINIO_SECRET_KEY".into(), "miniosecret".into());
     env.insert("CRYPTO_ALGORITHM_PROFILE".into(), "smx".into());
-    let settings = setjoin_gateway::configuration::Settings::parse("", &env).unwrap();
+    let settings = setjoind::configuration::Settings::parse("", &env).unwrap();
 
     let edge = setjoin_boot::Subsystems {
         http: true,

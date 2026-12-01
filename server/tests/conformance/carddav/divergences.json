@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/carddav.rs::edge_gal_query_hidden_manager",
+    "secure_test": "bins/setjoind/tests/carddav.rs::edge_gal_query_hidden_manager",
     "mutant": "gal-manager-disclosed"
   },
   {
@@ -18,7 +18,7 @@
     "reviewer": "owner 2026-11-14",
     "reviewed": true,
     "review": "owner ruling 2026-11-14 (#355a): DAV Basic accepts app passwords only",
-    "secure_test": "bins/gateway/tests/carddav.rs::basic_account_password_refused"
+    "secure_test": "bins/setjoind/tests/carddav.rs::basic_account_password_refused"
   },
   {
     "baseline": "goldens/get-success.json",

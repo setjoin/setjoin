@@ -500,7 +500,7 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
 ## Deepening A2.2: Live `PolicyGate` Cutover (#679)
 
 - **`policy_runtime::PolicyRuntime` (`crates/authz/src/policy_runtime.rs`)** adds `build_with_pools`
-  (sharing `AppPool`, `AdminWorkerPool`, and `ListenHub` in `setjoin-gateway`), `subscribe_group_resolver_to_hub`
+  (sharing `AppPool`, `AdminWorkerPool`, and `ListenHub` in `setjoind`, replacing retired `setjoin-gateway`), `subscribe_group_resolver_to_hub`
   (attaching `setjoin-auth`'s `GroupResolver` to `setjoind`'s single shared `ListenHub`), and shared
   `pre_auth_read`.
 - **`policy_gate::PolicyGate` (`crates/authz/src/policy_gate.rs`)** supports:

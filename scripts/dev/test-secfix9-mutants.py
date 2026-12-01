@@ -23,7 +23,7 @@ root = repo / "server"
 if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
-GW = ("setjoin-gateway", "setjoin_gateway", "SETJOIN_SECFIX3_MUTANT", "suite_serial_platform", "secfix9")
+GW = ("setjoind", "setjoind", "SETJOIN_SECFIX3_MUTANT", "suite_serial_platform", "secfix9")
 # mutant id -> (spec, test name)
 MUTANTS = {
     "m365-aux-mailbox-as-calendar": (GW, "legacy_calendar_projection_writes_only_the_target_mailboxs_own_calendar"),

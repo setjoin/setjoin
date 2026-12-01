@@ -100,11 +100,10 @@ cleanly).
 
 - `host_config::HostConfig`: single YAML (`SETJOIN_CONFIG` via `serde-saphyr` +
   `defaults.json`) and environment loader + subsystem-gated validator shared by
-  `setjoin-gateway`, `setjoin-auth`, and `setjoind` (provides both `Settings`
+  `setjoin-auth` and `setjoind` (replacing retired `setjoin-gateway`) (provides both `Settings`
   key/boolean/projection/validation APIs and `lookup_env_or_yaml`).
 - `internal_path::{normalize_auth_path, is_internal_only_auth_path}`: canonical
   percent-decoded, slash-collapsed, case-insensitive check blocking internal
   auth endpoints (`/auth/scim/disable`, `/admin/reload`) on public HTTP listeners.
 - `notify_drain::NotifyIntentDrain`: canonical `WorkerPool` drain + 24h
-  `PRUNE_STALE` reaper shared by `setjoin-gateway`, `setjoin-auth`, and
-  `setjoind` (tested live in `tests/notify_drain.rs`).
+  `PRUNE_STALE` reaper shared by `setjoin-auth` and `setjoind` (replacing retired `setjoin-gateway`) (tested live in `tests/notify_drain.rs`).

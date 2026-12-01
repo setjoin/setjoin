@@ -131,7 +131,7 @@ def check_platform_listener_route(root, route, executable):
         receipt = (f"GOLDEN-REPLAY: {first[0]} {route['path']} :: {first[1]}"
                    if test == "control_socket_matches_recorded_go"
                    else "GOLDEN-REPLAY: control socket :: hardening")
-        item = ({"package": "setjoin-gateway", "target": target, "test": test}, receipt)
+        item = ({"package": "setjoind", "target": target, "test": test}, receipt)
         if item not in executable:
             executable.append(item)
 

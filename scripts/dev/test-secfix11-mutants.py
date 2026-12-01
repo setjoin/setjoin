@@ -4,7 +4,7 @@ airgap upload review of #455, storage read routes review of #537) in an explicit
 build and require the secure-behaviour tests to reject it; then require the same build without
 a mutant, and the ordinary build, to pass them.
 
-Mutants: feature `oracle-mutants` (setjoin-platform and setjoin-gateway), selected by
+Mutants: feature `oracle-mutants` (setjoin-platform and setjoind), selected by
 SETJOIN_SECFIX3_MUTANT (setjoin_contracts::mutants). Needs REQUIRE_DB=1, the assigned
 disposable DSNs (TEST_DB_DSN, DB_DSN, DB_APP_DSN, ...), psql and
 GOFREE_AIRGAP_FIXTURE_ROOT=/dev/shm (set here when unset). Optional argv: mutant ids to rerun.
@@ -22,11 +22,11 @@ os.environ.setdefault("GOFREE_AIRGAP_FIXTURE_ROOT", "/dev/shm")
 
 # (package, cargo target args, optional submodule prefix)
 LIB = ("setjoin-platform", ["--lib"], "")
-NEW = ("setjoin-gateway", ["--test", "suite_serial_platform"], "secfix11::")
-DEPLOY = ("setjoin-gateway", ["--test", "suite_serial_platform"], "platform_deploy::")
-AIRGAP = ("setjoin-gateway", ["--test", "suite_serial_platform"], "platform_airgap::")
-STORAGE = ("setjoin-gateway", ["--test", "suite_serial_platform"], "platform_storage_runtime::")
-JOBS = ("setjoin-gateway", ["--test", "suite_serial_platform"], "platform_jobs_storage::")
+NEW = ("setjoind", ["--test", "suite_serial_platform"], "secfix11::")
+DEPLOY = ("setjoind", ["--test", "suite_serial_platform"], "platform_deploy::")
+AIRGAP = ("setjoind", ["--test", "suite_serial_platform"], "platform_airgap::")
+STORAGE = ("setjoind", ["--test", "suite_serial_platform"], "platform_storage_runtime::")
+JOBS = ("setjoind", ["--test", "suite_serial_platform"], "platform_jobs_storage::")
 SCOPE = (NEW, "scoped_system_upgrade_cannot_deploy_or_upload")
 MUTANTS = {
     "upgrade-scoped-grant-deploy-start": [SCOPE, (DEPLOY, "start_scoped")],

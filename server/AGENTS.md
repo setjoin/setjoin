@@ -2,14 +2,14 @@
 
 ## Purpose
 
-Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) remain business authority; each request has one writer. The primary server binary was renamed from `setjoin-gateway` to `setjoin-server` in `#142` (Cargo package name `setjoin-gateway` and systemd unit name `setjoin-gateway.service` remain unchanged until Wave 1 `#544`). JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
+Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go server deleted in `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md), closing the migration phase of [ARCH-028](../docs/adr/ARCH-028-rust-replaces-go-reducers-stay.md)). PL/pgSQL reducers (`sql/reducers/`, `sql/auth/reducers/`) remain business authority; each request has one writer. In `#685`, the retired `setjoin-gateway` library surface moved into `setjoind` (`bins/setjoind`, shipping `setjoin-server`/`setjoin-auth` shims; systemd unit `setjoin-gateway.service` unchanged). JMAP ignores its retired pilot flags; see the [family contract](crates/domains/jmap/DOX.md).
 [DOX.md](DOX.md) is the detailed provenance, startup/protocol contract, and qualification reference for the workspace (deployment/installer contracts live in [`deploy/AGENTS.md`](../deploy/AGENTS.md)).
 
 ## Layout and ownership
 
 - `Cargo.toml` — workspace (resolver 2, edition 2021, `rust-version` 1.97.1):
-  - `bins/gateway` (Cargo package `setjoin-gateway`, binary `setjoin-server`, #220/#142, [ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md))
-    — Canonical Rust server front door and protocol/HTTP host (systemd unit `setjoin-gateway.service` unchanged): [contract](bins/gateway/DOX.md). Compile-time `EdgeContract` / `RouteTable` dispatch (runtime `Inventory` retired in `#682`), auth upstream (`setjoin-auth`), protocols (HTTP/h2c/HTTPS, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and background workers (built-in ACME and Go ticket rotation retired in `#560`).
+  - `bins/setjoind` (`setjoind`, `setjoin-server`/`setjoin-auth` shims, #543/#685, [ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md))
+    — Unified front door, router composition, 4 subsystems (`http`,`auth`,`protocols`,`workers`), `WorkerSupervisor`, `ListenHub`: [contract](bins/setjoind/DOX.md), [gateway contract](bins/gateway/DOX.md). `bins/gateway/` holds `route-inventory.json` & `data/`.
   - `bins/asrbot` (`setjoin-asrbot`, #356) — Rust `asrbotd`, the Meet captions room bot: [contract](bins/asrbot/DOX.md).
   - `crates/authz` (`setjoin-authz`) — shared `authorize` chain; [contract](crates/authz/DOX.md#shared-authorize-chain-moved-verbatim-from-server-rustagentsmd-385).
   - `crates/contracts` (`setjoin-contracts`) — typed command/authority
@@ -62,9 +62,9 @@ Canonical Rust server workspace for Setjoin (Go-free spec `#25` completed; Go se
 - Oracle adequacy gate and coverage: [DOX.md](DOX.md#oracle-adequacy).
 - Historical Go-deletion rehearsal (#141, retired `#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)): [DOX.md](DOX.md#go-deletion-rehearsal-141); `scripts/dev/test-samlacs-mutants.py` stays in CI `roots` (`REQUIRE_DB=1`).
 - `setjoin-pg` DB tests (`crates/pg/tests/db_scope.rs`) require `TEST_DB_DSN`/`DB_DSN`, `DB_APP_DSN` (`setjoin_app`), and `DB_WORKER_DSN` (`setjoin_worker`, Release N+1 `#547`); absent → `SETJOIN-PG-DB-SKIP`, `REQUIRE_DB=1` → FAIL.
-- `crates/pg/tests/workers.rs` and `bins/gateway/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
+- `crates/pg/tests/workers.rs` and `bins/setjoind/tests/workers.rs` cover cron/interval scheduling, locks, cancellation, and denylist oracle.
 - Conformance, JMAP DB tests, guard self-test, gateway coverage, RP07/stalled-read, and image qualification: [DOX.md](DOX.md#conformance-and-jmap-db-tests), [DOX.md](DOX.md#verification-detail), [DOX.md](DOX.md#manual-evidence-and-image-qualification).
-- `bins/gateway/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.
+- `bins/setjoind/tests/jmap_db.rs` verifies shared authz ignores request-supplied identity/scope and enforces guest belts.
 
 - `bins/mailctl` — operator CLI, backups and process oracles: [contract](bins/mailctl/DOX.md) (#352–#355).
 - `crates/push` (`setjoin-push`) — shared push transports; [contract](crates/push/DOX.md) (#354).
@@ -111,7 +111,6 @@ Go list handlers that ignore Rows.Err: see the [iterated-read contract](crates/p
 Typed worker error projection: [PG contract](crates/pg/DOX.md#typed-worker-query-failures-348).
 
 - `bins/auth` (`setjoin-auth`, #112) — standalone identity HTTP process with fail-closed native HTTP IP-rule admission; [contract](bins/auth/DOX.md).
-- `bins/setjoind` (#543) — unified binary (`--subsystems`), `AuthAuthority`, `ListenHub`, strict schema refusal; [contract](bins/setjoind/DOX.md).
 - `crates/domains/identity` (`setjoin-identity`, #112) — F21 login/session/token, MFA and connector slices; [contract](crates/domains/identity/DOX.md).
 Authentication-time user transactions: [pg contract](crates/pg/DOX.md#authentication-time-user-transactions-112).
 - `crates/tls` (`setjoin-tls`, #413, #559, #560) — slim pure-`rustls` TLS transport, atomic PEM hot-reloading (`ReloadingPem`), and optional HTTP mTLS `PeerCertificate`; [contract](crates/tls/DOX.md).
@@ -139,7 +138,7 @@ Shared Go UUID identifiers (#455): [contracts](crates/contracts/DOX.md#go-uuid-i
 - `crates/certificates` — shared Go certificate/PEM profile and recipient trust cache; [contract](crates/certificates/DOX.md).
 
 - `crates/calendar-format` — shared Go calendar parser; [contract](crates/calendar-format/DOX.md).
-- `crates/workqueue` (`setjoin-workqueue`, #548/#549/#681) — durable WorkQueue, `WorkHeartbeatGuard`, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated); [contract](crates/workqueue/DOX.md). `bins/gateway/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
-- `SyncWakeupHub` (`bins/gateway/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
+- `crates/workqueue` (`setjoin-workqueue`, #548/#549/#681) — durable WorkQueue, `WorkHeartbeatGuard`, `worker_schedules` leases, DLQ (`operator`), privileged `worker` (family-isolated); [contract](crates/workqueue/DOX.md). `bins/setjoind/src/supervisor/` owns `WorkerSupervisor`, boot `BYPASSRLS`, WORM arming, drain-then-retire.
+- `SyncWakeupHub` (`bins/setjoind/src/jmap/sync_hub.rs`, #552), `chat_changes` (`#553`), IMAP CONDSTORE/QRESYNC (`#554`): [gateway DOX](bins/gateway/DOX.md), [IMAP DOX](crates/protocols/imap/DOX.md).
 - `crates/search` (`setjoin-search`, #556/#557/#558) — foundation two-tier search, pure-MIT `tantivy` + extraction/indexing + PG re-auth/eDiscovery/purge compaction/HA RPC; [contract](crates/search/DOX.md).
 - `crates/edge-contract` (`setjoin-edge-contract`, #561, #682) — edge-only plain `serde` DTOs generated from `contracts/edge/openapi/edge.v1.yaml` plus compile-time `routes::EDGE_ROUTES` dispatch metadata (zero OpenAPI proc-macros; `scripts/guards/check-openapi-proc-macro-ban.sh` + `scripts/guards/check-edge-contract-drift.sh`); [contract](crates/edge-contract/DOX.md).

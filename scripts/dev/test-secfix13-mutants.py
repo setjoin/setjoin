@@ -25,7 +25,7 @@ if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
 RP = ("setjoin-auth", "setjoin_auth", "SETJOIN_SECFIX13_MUTANT", "suite_serial_auth_3", "rp_secfix13")
-GW = ("setjoin-gateway", "setjoin_gateway", "SETJOIN_SECFIX3_MUTANT", "suite_misc", "secfix13")
+GW = ("setjoind", "setjoind", "SETJOIN_SECFIX3_MUTANT", "suite_misc", "secfix13")
 # mutant id -> (spec, test name)
 MUTANTS = {
     "sql:rp-settle-rewrites-email": (RP, "an_idp_asserted_address_never_rewrites_the_linked_account_email"),
@@ -106,7 +106,7 @@ finally:
 GW_CORPUS = root / "tests/conformance/identity-self-service"
 RP_CORPUS = root / "tests/conformance/identity-rp"
 REGEN = [
-    ("setjoin-gateway", "suite_admin", "identity_self_service::migration_test_imap_success", {"SECFIX3_WRITE_SECURITY": "1"}, GW_CORPUS),
+    ("setjoind", "suite_admin", "identity_self_service::migration_test_imap_success", {"SECFIX3_WRITE_SECURITY": "1"}, GW_CORPUS),
     ("setjoin-auth", "suite_serial_auth_3", "rp_oracle::link_success", {"SECFIX8_WRITE_SECURITY": "1", "SECFIX8_WRITE_ONLY": "link-success"}, RP_CORPUS),
 ]
 if not only or "regeneration" in only:

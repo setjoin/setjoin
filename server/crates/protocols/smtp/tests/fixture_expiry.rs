@@ -36,5 +36,8 @@ fn recorded_dkim_signatures_do_not_expire_within_a_decade() {
             }
         }
     }
-    assert!(checked > 20, "expected the recorded DKIM vectors, saw {checked}");
+    assert!(
+        checked > 20,
+        "expected the recorded DKIM vectors, saw {checked}"
+    );
 }

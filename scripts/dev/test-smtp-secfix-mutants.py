@@ -15,7 +15,7 @@ if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
 SMTP = ("setjoin-smtp", "SETJOIN_SMTP_MUTANT")
-MAILSEC = ("setjoin-gateway", "SETJOIN_MAILSEC_MUTANT")
+MAILSEC = ("setjoind", "SETJOIN_MAILSEC_MUTANT")
 # (crate, env var, mutant id, test target, test name)
 MUTANTS = [
     (*SMTP, "dkim-ignore-expiry", "secfix_inbound", "dkim_honours_signature_expiry"),

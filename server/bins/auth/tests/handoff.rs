@@ -279,7 +279,7 @@ async fn spy() -> Result<
                                     .header("content-type", "application/json")
                                     .body(body(
                                         include_bytes!(
-                                            "../../gateway/tests/golden/go-threat-blocked.json"
+                                            "../../setjoind/tests/golden/go-threat-blocked.json"
                                         )
                                         .as_slice(),
                                     ))
