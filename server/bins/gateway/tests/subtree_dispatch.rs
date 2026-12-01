@@ -19,7 +19,7 @@ impl Intercept for Loose {
     }
 }
 
-async fn boot(inventory: &serde_json::Value, routes: RouteTable) -> std::net::SocketAddr {
+async fn boot(routes: RouteTable) -> std::net::SocketAddr {
     let upstream =
         common::fake_upstream(|_| async { panic!("legacy Go upstream must never be reached") })
             .await;
@@ -32,8 +32,6 @@ async fn boot(inventory: &serde_json::Value, routes: RouteTable) -> std::net::So
         },
         routes,
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -47,7 +45,7 @@ fn bundled() -> serde_json::Value {
 
 #[tokio::test]
 async fn bare_spa_subtree_paths_never_reach_a_loosely_matching_adapter() {
-    let address = boot(&bundled(), RouteTable::proxy_all().with(Loose)).await;
+    let address = boot(RouteTable::proxy_all().with(Loose)).await;
     for (method, path) in [
         ("GET", "/chat/x"),
         ("GET", "/drive/x"),
@@ -75,7 +73,7 @@ async fn bare_spa_subtree_paths_never_reach_a_loosely_matching_adapter() {
 #[tokio::test]
 async fn concrete_rows_beside_a_subtree_row_keep_their_adapter() {
     // `GET /api/meet` is the concrete F13 row (not the `/meet` subtree row) and stays native.
-    let address = boot(&bundled(), RouteTable::proxy_all().with(Loose)).await;
+    let address = boot(RouteTable::proxy_all().with(Loose)).await;
     let response = common::send(
         address,
         Request::get("/api/meet").body(common::full("")).unwrap(),
@@ -93,20 +91,10 @@ async fn rolled_back_f15_f16_requests_count_under_their_owning_family() {
             row["upstream"] = "go-mail".into();
         }
     }
-    let rejected = Gateway::new(
-        Config {
-            upstream: None,
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
-            edge_limit: None,
-        },
-        RouteTable::proxy_all(),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string());
+    let rejected = common::inventory::Inventory::parse(&inventory.to_string());
     assert!(rejected.is_err(), "OFF/go-mail F15/F16 inventory must be rejected");
 
-    let address = boot(&bundled(), RouteTable::proxy_all()).await;
+    let address = boot(RouteTable::proxy_all()).await;
     for path in [
         "/api/blobs/abc",
         "/api/recovery/incidents",

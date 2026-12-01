@@ -721,3 +721,21 @@ fn con02_infrastructure_catalog_exact_and_local() {
     );
     assert_eq!(InfrastructureStatement::ChunkLock.sql(),"SELECT pg_advisory_xact_lock(hashtextextended('drive-chunk:' || $1::text || ':' || $2::text, 0))");
 }
+
+#[test]
+fn go_time_public_seam_parses_formats_and_bridges_jiff() {
+    let parsed = crate::go_time::parse_rfc3339("2026-02-03T04:05:06.5+02:30").unwrap();
+    assert_eq!(
+        crate::go_time::format_rfc3339_nano(&parsed),
+        "2026-02-03T04:05:06.5+02:30"
+    );
+    assert_eq!(
+        parsed.to_rfc3339_opts(crate::go_time::SecondsFormat::Millis, true),
+        "2026-02-03T04:05:06.500+02:30"
+    );
+    let (dt, offset, ts) =
+        crate::go_time::parse_rfc3339_jiff("2026-02-03T04:05:06.5+02:30").unwrap();
+    assert_eq!(dt.year(), 2026);
+    assert_eq!(offset.seconds(), 9000);
+    assert_eq!(ts, parsed.utc());
+}

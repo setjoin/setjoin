@@ -130,8 +130,8 @@ async fn run(route: &str, case: &str, mutation: Option<&str>) -> Result<(), comm
  let adapter=setjoin_gateway::office::OfficeRoute::new(setjoin_pg::AppPool::from_dsn(&command_dsn,4).map_err(|e|e.0)?,Some(Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?)));
  let adapter=if let Some(provider)=&provider{adapter.with_proof(setjoin_gateway::office_provider::ProofVerifier::with_address(office_provider::address(provider)?))}else{adapter};
  let table=if recording{RouteTable::proxy_all()}else if mutation==Some("status"){RouteTable::proxy_all().with(ChangedStatus(adapter))}else{RouteTable::proxy_all().with(adapter)};
- let mut inventory:Value=serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F15"{r["state"]="ON".into();r["upstream"]="local-rust".into();}}
- let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?.with_inventory(&inventory.to_string())?;
+ let mut inventory:Value=serde_json::from_str(crate::common::inventory::BUNDLED)?;for r in inventory["routes"].as_array_mut().unwrap(){if r["family"]=="F15"{r["state"]="ON".into();r["upstream"]="local-rust".into();}}
+ let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},table)?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let task=tokio::spawn(gateway.serve(listener));
  let(mut method,pattern)=match route{"get"=>("GET","/office/wopi/files/{id}/contents"),"lock"=>("POST","/office/wopi/files/{id}"),"put"=>("POST","/office/wopi/files/{id}/contents"),_=>("GET","/office/wopi/files/{id}")};
  if case=="head"{method="HEAD";}

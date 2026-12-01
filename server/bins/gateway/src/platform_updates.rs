@@ -223,14 +223,14 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<Action> {
         .iter()
         .copied()
         .chain(console)
-        .filter(|(ok, pattern, _)| *ok && crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(ok, pattern, _)| *ok && crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, action)| action)
 }
 
 /// Go sees the `/api`-stripped request path, decoded.
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.strip_prefix("/api").unwrap_or(path),
     ))
 }

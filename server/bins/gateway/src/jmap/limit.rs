@@ -122,7 +122,7 @@ impl EdgeLimit {
                 let slug = path.split('/').nth(3).unwrap_or_default();
                 let mut key = ip.to_string().into_bytes();
                 key.push(b'|');
-                key.extend(crate::inventory::unescape(slug));
+                key.extend(crate::routes::unescape(slug));
                 self.meet_write.allow_key(&key, now)
             }
             Some("setupLimit") => self.setup.allow(ip, now),
@@ -152,33 +152,7 @@ fn env_limiter(name: &str, default: u64, window_secs: u64) -> Limiter {
 
 /// SCIM registrations are outside mailserverd's main middleware golden.
 fn scim_route(method: &hyper::Method, path: &str) -> bool {
-    static RULES: OnceLock<Vec<(String, String)>> = OnceLock::new();
-    let rules = RULES.get_or_init(|| {
-        let inventory: serde_json::Value = serde_json::from_str(crate::inventory::BUNDLED)
-            .expect("bundled inventory is validated at gateway startup");
-        inventory["routes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                row["sources"].as_array().is_some_and(|sources| {
-                    sources
-                        .iter()
-                        .any(|source| source == "mailserver/internal/scim/server.go")
-                })
-            })
-            .filter_map(|row| Some((row["method"].as_str()?.into(), row["path"].as_str()?.into())))
-            .collect()
-    });
-    let path = if path.starts_with("/api/") {
-        &path[4..]
-    } else {
-        path
-    };
-    rules.iter().any(|(m, pattern)| {
-        (m == method.as_str() || (method == hyper::Method::HEAD && m == "GET"))
-            && crate::inventory::path_score(pattern, path).is_some()
-    })
+    setjoin_edge_contract::routes::is_scim_route(method.as_str(), path)
 }
 
 /// Select the middleware of the actual Go ServeMux match, including routes
@@ -211,7 +185,7 @@ fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
                 } else {
                     return None;
                 };
-                let mut score = crate::inventory::path_score(pattern, path)?;
+                let mut score = crate::routes::path_score(pattern, path)?;
                 score.push(method_score);
                 Some((score, *bucket))
             })
@@ -232,7 +206,7 @@ fn route_bucket(method: &hyper::Method, path: &str) -> Option<&'static str> {
     // isPinnedPath in Go reads URL.Path (decoded), while ServeMux matches
     // escaped segments. Decode only for the root pin check; select must keep
     // segment boundaries so an escaped slash cannot create a different route.
-    let decoded = crate::inventory::unescape(path);
+    let decoded = crate::routes::unescape(path);
     if pinned.into_iter().any(|prefix| {
         decoded == prefix.as_bytes()
             || decoded

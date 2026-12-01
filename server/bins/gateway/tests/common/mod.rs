@@ -16,6 +16,8 @@ pub mod problem_bytes;
 pub mod recovery;
 pub mod s3;
 pub mod webhook_receiver;
+#[path = "../../src/inventory.rs"]
+pub mod inventory;
 
 use std::convert::Infallible;
 use std::future::Future;

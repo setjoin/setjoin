@@ -229,7 +229,7 @@ pub async fn request_fault(
  let adapter=ApprovalsRoute{exec,worker_exec,keys:Arc::new(super::recovery_keys()),issuer:"mailserver".into(),secret:b"blobs1-test-jwt-secret-for-recording".to_vec(),tx_factory};
  let mut inventory:Value=serde_json::from_str(include_str!("../../route-inventory.json"))?;
  for r in inventory["routes"].as_array_mut().ok_or("routes")?{if r["family"]=="F10"{r["state"]=json!(if recording{"OFF"}else{"ON"});r["upstream"]=json!(if recording{"go-mail"}else{"local-rust"});r["oracle_commands"]=json!([""]);}}
- let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(super::approval_probe::Probe{inner:adapter,changed_status:mutant}))?.with_inventory(&inventory.to_string())?;
+ let g=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(super::approval_probe::Probe{inner:adapter,changed_status:mutant}))?;
  let socket=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let addr=socket.local_addr()?;let server=tokio::spawn(g.serve(socket));
  let path=if action.starts_with("email-"){format!("/approvals/email/{}",if kind=="invalid"{"bad".into()}else{email_token.replace('\r',"%0D").replace('\n',"%0A")})}else if kind=="invalid" {format!("/api/me/approvals/not-id/{action}")}else{format!("/api/me/approvals/{request}/{action}")};
  if kind=="repeat" {

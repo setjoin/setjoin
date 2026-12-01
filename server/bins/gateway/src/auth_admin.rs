@@ -48,12 +48,12 @@ fn is_bare(path: &str) -> bool {
     let rest = strip_api_mount(path);
     !rest.ends_with('/')
         && rest.split('/').count() == 3
-        && crate::inventory::path_score("/auth/admin/", &format!("{rest}/")).is_some()
+        && crate::routes::path_score("/auth/admin/", &format!("{rest}/")).is_some()
 }
 
 fn is_impersonate(method: &Method, rest: &str) -> bool {
     *method == Method::POST
-        && crate::inventory::path_score("/auth/admin/users/{id}/impersonate", rest).is_some()
+        && crate::routes::path_score("/auth/admin/users/{id}/impersonate", rest).is_some()
 }
 
 fn matches_request(method: &Method, path: &str) -> bool {
@@ -61,11 +61,11 @@ fn matches_request(method: &Method, path: &str) -> bool {
     if is_impersonate(method, rest) {
         return false;
     }
-    is_bare(path) || crate::inventory::path_score("/auth/admin/", rest).is_some()
+    is_bare(path) || crate::routes::path_score("/auth/admin/", rest).is_some()
 }
 
 fn segment_path(path: &str) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(strip_api_mount(path)))
+    crate::guests_input::go_utf8(&crate::routes::unescape(strip_api_mount(path)))
 }
 
 fn redirect_location(r: &Request<Body>) -> String {

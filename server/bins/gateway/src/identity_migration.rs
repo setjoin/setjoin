@@ -87,19 +87,19 @@ const PRIVATE_POLICY:&str="migration private-network policy is administrator-own
 
 pub(crate) fn matches(r: &Request<Body>) -> bool {
     (*r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/test-imap", r.uri().path()).is_some())
+        && crate::routes::path_score("/auth/me/migration/test-imap", r.uri().path()).is_some())
         || (*r.method() == Method::POST
-            && crate::inventory::path_score("/auth/me/migration/upload", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/migration/upload", r.uri().path()).is_some())
         || (*r.method() == Method::POST
-            && crate::inventory::path_score("/auth/me/migration/pause", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/migration/pause", r.uri().path()).is_some())
         || (*r.method() == Method::POST
-            && crate::inventory::path_score("/auth/me/migration/cancel", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/migration/cancel", r.uri().path()).is_some())
         || (*r.method() == Method::POST
-            && crate::inventory::path_score("/auth/me/migration/resume", r.uri().path()).is_some())
+            && crate::routes::path_score("/auth/me/migration/resume", r.uri().path()).is_some())
         || matches!(
             *r.method(),
             Method::GET | Method::HEAD | Method::DELETE | Method::POST
-        ) && crate::inventory::path_score("/auth/me/migration", r.uri().path()).is_some()
+        ) && crate::routes::path_score("/auth/me/migration", r.uri().path()).is_some()
 }
 
 async fn upload_form(r: &mut Request<Body>) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), ()> {
@@ -148,7 +148,7 @@ pub(crate) async fn handle(
     runner: Option<&crate::migration::Runner>,
 ) -> Response<Body> {
     if r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/test-imap", r.uri().path()).is_some()
+        && crate::routes::path_score("/auth/me/migration/test-imap", r.uri().path()).is_some()
     {
         let Ok(input) = crate::admin_identity_input::first::<ImapInput>(
             &mut r,
@@ -197,7 +197,7 @@ pub(crate) async fn handle(
         return crate::jmap::reply::response(body, c.identity.proto, id);
     }
     if r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/upload", r.uri().path()).is_some()
+        && crate::routes::path_score("/auth/me/migration/upload", r.uri().path()).is_some()
     {
         let job = crate::admin_identity_input::query(r.uri(), "job_id")
             .and_then(|text| text.parse::<i64>().ok());
@@ -235,7 +235,7 @@ pub(crate) async fn handle(
         );
     }
     if r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/pause", r.uri().path()).is_some()
+        && crate::routes::path_score("/auth/me/migration/pause", r.uri().path()).is_some()
     {
         let Some(job) =
             setjoin_identity::self_service::migration_pause_job(factory, principal).await
@@ -254,7 +254,7 @@ pub(crate) async fn handle(
         return response;
     }
     if r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/cancel", r.uri().path()).is_some()
+        && crate::routes::path_score("/auth/me/migration/cancel", r.uri().path()).is_some()
     {
         let Some(job) =
             setjoin_identity::self_service::migration_cancel_job(factory, principal).await
@@ -273,7 +273,7 @@ pub(crate) async fn handle(
         return response;
     }
     if r.method() == Method::POST
-        && crate::inventory::path_score("/auth/me/migration/resume", r.uri().path()).is_some()
+        && crate::routes::path_score("/auth/me/migration/resume", r.uri().path()).is_some()
     {
         let Some(job) =
             setjoin_identity::self_service::migration_paused_job(factory, principal).await

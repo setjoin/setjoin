@@ -58,13 +58,13 @@ struct EdiscoveryMatch {
 impl EdiscoveryMatch {
     fn from(method: &Method, path: &str) -> Self {
         let list = path == "/api/admin/ediscovery/cases";
-        let get = crate::inventory::path_score("/api/admin/ediscovery/cases/{id}", path).is_some();
+        let get = crate::routes::path_score("/api/admin/ediscovery/cases/{id}", path).is_some();
         let create = list && *method == Method::POST;
         let update = get && *method == Method::PUT;
         let delete = get && *method == Method::DELETE;
         let associate = *method == Method::POST && path == "/api/admin/ediscovery/cases/associate";
         let close = *method == Method::POST
-            && crate::inventory::path_score("/api/admin/ediscovery/cases/{id}/close", path)
+            && crate::routes::path_score("/api/admin/ediscovery/cases/{id}/close", path)
                 .is_some();
         let hold = *method == Method::POST && path == "/api/admin/ediscovery/hold";
         let release = *method == Method::POST && path == "/api/admin/ediscovery/release";
@@ -72,7 +72,7 @@ impl EdiscoveryMatch {
             matches!(*method, Method::GET | Method::HEAD) && path == "/api/admin/ediscovery/export";
         let start = *method == Method::POST && path == "/api/admin/ediscovery/search";
         let search = matches!(*method, Method::GET | Method::HEAD)
-            && crate::inventory::path_score("/api/admin/ediscovery/{id}", path).is_some()
+            && crate::routes::path_score("/api/admin/ediscovery/{id}", path).is_some()
             && !list
             && !export;
         Self {
@@ -367,7 +367,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 }
             } else if search {
                 let bytes =
-                    crate::inventory::unescape(r.uri().path().split('/').nth(4).unwrap_or(""));
+                    crate::routes::unescape(r.uri().path().split('/').nth(4).unwrap_or(""));
                 let target = std::str::from_utf8(&bytes)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok())
@@ -593,7 +593,7 @@ impl<K: KeySource + 'static> Intercept for ComplianceRoute<K> {
                 }
             } else {
                 let part =
-                    crate::inventory::unescape(r.uri().path().split('/').nth(5).unwrap_or(""));
+                    crate::routes::unescape(r.uri().path().split('/').nth(5).unwrap_or(""));
                 let target = std::str::from_utf8(&part)
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok());
@@ -778,7 +778,7 @@ pub(crate) fn pointer<T: serde::de::DeserializeOwned>(
     Ok(value)
 }
 fn case_id(r: &Request<Body>) -> Option<i64> {
-    let part = crate::inventory::unescape(r.uri().path().split('/').nth(5)?);
+    let part = crate::routes::unescape(r.uri().path().split('/').nth(5)?);
     std::str::from_utf8(&part)
         .ok()?
         .parse::<i64>()

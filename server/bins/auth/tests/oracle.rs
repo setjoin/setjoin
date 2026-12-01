@@ -100,21 +100,6 @@ async fn gateway(
     record: Option<String>,
     default_inventory: bool,
 ) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    if record.is_some() || !default_inventory {
-        inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["listener"] == "auth");
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if record.is_some() {
-                "go-auth"
-            } else {
-                "rust-auth"
-            });
-        }
-    }
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
@@ -127,8 +112,7 @@ async fn gateway(
         RouteTable::proxy_all(),
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
+    .with_auth_listener(!default_inventory);
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
     } else {

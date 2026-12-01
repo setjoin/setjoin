@@ -717,3 +717,56 @@ fn conditional_access_slice_ownership_is_exhaustive_and_disjoint() {
     assert_eq!(counts, BTreeMap::from([("policies", 8), ("remaining", 27)]));
     assert_eq!(keys.len(), 35);
 }
+
+#[test]
+fn edge_contract_routes_match_bundled_inventory_and_explicit_aliases() {
+    use setjoin_edge_contract::routes::{EdgeRoute, RouteScope, RouteTarget, EDGE_ROUTES};
+    use std::collections::BTreeMap;
+
+    let inventory: serde_json::Value =
+        serde_json::from_str(include_str!("../route-inventory.json")).unwrap();
+    let mut expected: BTreeMap<(&str, &str, &str), RouteTarget> = BTreeMap::new();
+    for route in inventory["routes"].as_array().unwrap() {
+        let listener = route["listener"].as_str().unwrap();
+        if !matches!(listener, "gateway" | "auth") {
+            continue;
+        }
+        let target = match route["upstream"].as_str().unwrap() {
+            "rust-auth" => RouteTarget::RustAuth,
+            "local-rust" => RouteTarget::LocalRust,
+            other => panic!("unexpected upstream {other} in bundled inventory"),
+        };
+        expected.insert(
+            (
+                listener,
+                route["method"].as_str().unwrap(),
+                route["path"].as_str().unwrap(),
+            ),
+            target,
+        );
+    }
+    expected.insert(
+        ("auth", "POST", "/auth/oidc/op/complete"),
+        RouteTarget::RustAuth,
+    );
+    expected.insert(
+        ("gateway", "GET", "/chat/channels/{id}/changes"),
+        RouteTarget::LocalRust,
+    );
+
+    let actual: BTreeMap<(&str, &str, &str), RouteTarget> = EDGE_ROUTES
+        .iter()
+        .map(|r: &EdgeRoute| {
+            let listener = if r.scope == RouteScope::AuthListener {
+                "auth"
+            } else {
+                "gateway"
+            };
+            ((listener, r.method, r.mux_path()), r.target)
+        })
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "EDGE_ROUTES drifted from route-inventory.json"
+    );
+}

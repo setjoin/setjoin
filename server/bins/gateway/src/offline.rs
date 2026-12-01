@@ -89,8 +89,8 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     ];
     table
         .iter()
-        .filter(|(ok, p, _)| *ok && crate::inventory::path_score(p, path).is_some())
-        .max_by_key(|(_, p, _)| crate::inventory::path_score(p, path))
+        .filter(|(ok, p, _)| *ok && crate::routes::path_score(p, path).is_some())
+        .max_by_key(|(_, p, _)| crate::routes::path_score(p, path))
         .map(|(_, _, a)| *a)
 }
 async fn read_body(r: &mut Request<Body>, cap: usize) -> Option<Vec<u8>> {

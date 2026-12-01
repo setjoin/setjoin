@@ -154,12 +154,12 @@ pub async fn kill_switch() -> Result<(), BoxError> {
   let adapter={ let __tx_app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn),1).map_err(|e|e.0)?; let __tx_worker = setjoin_pg::WorkerPool::from_dsn(&db.dsn,1).map_err(|e|e.0)?; setjoin_gateway::chat_compliance::ChatComplianceRoute { tx_factory: crate::common::tx_factory_with(&__tx_app, &__tx_worker),exec: __tx_app,worker: __tx_worker,database:setjoin_pg::WorkerPool::from_dsn(&db.dsn, 2).map_err(|e|e.0)?,store:None,keys:std::sync::Arc::new(common::recovery_keys()),issuer:"mailserver".into()} };
   let gateway=Gateway::new(Config{upstream:Some(format!("http://{upstream}").parse()?),trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
   if off {
-   if gateway.with_inventory(&inventory.to_string()).is_ok(){return Err("OFF/go-mail F04 chat-compliance inventory should have been rejected".into());}
+   if crate::common::inventory::Inventory::parse(&inventory.to_string()).is_ok(){return Err("OFF/go-mail F04 chat-compliance inventory should have been rejected".into());}
    if !calls.lock().unwrap().is_empty(){return Err("rejected inventory reached Go".into());}
    golden::compare(&before,&snapshot(&owner,actor.mailbox,true).await?)?;
    continue;
   }
-  let gateway=gateway.with_inventory(&inventory.to_string())?.with_enabled(!global);
+  let gateway=gateway.with_enabled(!global);
   let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
   let bytes=b"{\n\"original\":true,\"opaque\":\"\xff\"\n}".to_vec();
   let go:Value=serde_json::from_str(include_str!("../golden/go-auth-responses.json"))?;

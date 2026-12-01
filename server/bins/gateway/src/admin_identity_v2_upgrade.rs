@@ -90,8 +90,8 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     };
     table
         .iter()
-        .filter(|(pattern, _)| crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(pattern, _)| crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, action)| *action)
 }
 
@@ -246,7 +246,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2UpgradeRoute<K> {
             };
             let path = r.uri().path().to_owned();
             let go_path = path.strip_prefix("/api").unwrap_or(&path).to_owned();
-            let go_path = crate::guests_input::go_utf8(&crate::inventory::unescape(&go_path));
+            let go_path = crate::guests_input::go_utf8(&crate::routes::unescape(&go_path));
             let query = r.uri().query().unwrap_or("").to_owned();
             // `r.URL.Query()` is read before the gate by the shadow handler's key check
             // only; every route resolves its query lazily below.

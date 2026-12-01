@@ -133,7 +133,7 @@ async fn bundled_directory_sync_is_native_and_both_kill_switches_forward() -> Re
                         "GATEWAY_ENABLED",
                         if mode == "all-go" { "false" } else { "true" },
                     )
-                    .env("GATEWAY_ROUTE_INVENTORY", &inventory.0)
+                    .envs((mode == "routes-off").then_some(("GATEWAY_ROUTE_INVENTORY", &inventory.0)))
                     .envs((mode != "ad-disabled").then_some(("AD_SYNC_ENABLED", "true")))
                     .env("DB_DSN", db.app_dsn())
                     .env("DB_WORKER_DSN", db.worker_dsn())

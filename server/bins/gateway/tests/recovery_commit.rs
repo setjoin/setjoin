@@ -129,7 +129,7 @@ async fn run_case(case: &str, mutant: bool) -> Result<(), common::BoxError> {
         let mut inventory:serde_json::Value=serde_json::from_str(include_str!("../route-inventory.json"))?;
         let entry=inventory["routes"].as_array_mut().unwrap().iter_mut().find(|e|e["method"]=="POST" && e["path"]=="/recovery/uploads/{sessionId}/items/{itemId}/commit").unwrap();entry["state"]="ON".into();entry["upstream"]="local-rust".into();
         let routes=if recording {RouteTable::proxy_all()} else if mutant {RouteTable::proxy_all().with(ChangedStatus(route))} else {RouteTable::proxy_all().with(route)};
-        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?.with_inventory(&inventory.to_string())?;
+        let gateway=Gateway::new(Config{upstream:oracle.as_ref().map(|o|format!("http://{}",o.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
         let caller=if case=="foreign" {foreign.user} else {account.user};let target=if case=="invalid" {"not-a-uuid"} else {&session};
         let before=common::recovery::rows(&owner,&session,account.mailbox).await?;let mut notifications=db.listen("mail_recovery_incident_changed").await?;let mut responses=Vec::new();

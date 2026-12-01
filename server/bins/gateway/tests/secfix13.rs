@@ -133,8 +133,7 @@ impl World {
                 edge_limit: None,
             },
             RouteTable::proxy_all().with(route),
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         Ok((address, tokio::spawn(gateway.serve(listener))))

@@ -149,7 +149,7 @@ async fn run(kill: bool, rollback: bool) -> Result<(), BoxError> {
         }
         let rollback_file = dir.join(format!("gofree-meet2-rollback-{}.json", a.user));
         if rollback {
-            let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+            let mut inventory: Value = serde_json::from_str(crate::common::inventory::BUNDLED)?;
             for row in inventory["routes"].as_array_mut().unwrap() {
                 if row["family"] == "F13" && row["slice"] == "sub-router-a" {
                     row["state"] = "OFF".into();

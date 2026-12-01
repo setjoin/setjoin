@@ -92,7 +92,7 @@ async fn deferred_batch_forwards_whole_before_any_native_write() -> Result<(), B
     let result=async {
         let batch=json!({"@type":"Request","id":"deferred","using":["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail","urn:ietf:params:jmap:submission"],"methodCalls":[["Email/set",{"accountId":a.mailbox.to_string(),"update":{a.two_labels.to_string():{"keywords":{"$seen":true}}}},"write"],["EmailSubmission/set",{"accountId":a.mailbox.to_string(),"#create":{"resultOf":"write","name":"Email/set","path":"/created"}},"later"]]}).to_string();
         let (routes,_)=routes(&db)?;
-        let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(10),edge_limit:None},routes)?.with_inventory(&inventory())?;
+        let gateway=Gateway::new(Config{upstream:None,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:Duration::from_secs(10),edge_limit:None},routes)?;
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;
         let (stop,stopped)=tokio::sync::oneshot::channel();let server=tokio::spawn(gateway.serve_until(listener,async{let _=stopped.await;}));
         let result=async {
@@ -131,7 +131,7 @@ async fn merged_mailbox_and_submission_batch_keeps_created_ids() -> Result<(), B
             trusted_proxies: TrustedProxies::parse("")?,
             upstream_header_timeout: Duration::from_secs(10),
             edge_limit: None,
-        }, routes)?.with_inventory(&inventory())?;
+        }, routes)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -207,8 +207,7 @@ async fn shared_registry_evicts_only_matching_sockets_and_shutdown_closes_all(
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -282,8 +281,7 @@ async fn legacy_algorithm_shapes_are_verified_natively_never_forwarded() -> Resu
             edge_limit: None,
         },
         routes,
-    )?
-    .with_inventory(&inventory())?;
+    )?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let server = tokio::spawn(gateway.serve(listener));
@@ -439,8 +437,7 @@ async fn per_frame_revocation_closes_websocket_with_policy_instead_of_dropping(
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -528,8 +525,7 @@ async fn non_guest_chat_entitlement_denial_blocks_ws_presence() -> Result<(), Bo
                 edge_limit: None,
             },
             routes,
-        )?
-        .with_inventory(&inventory())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));

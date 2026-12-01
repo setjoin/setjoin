@@ -77,9 +77,6 @@ fn req_ctx() -> RequestContext {
             client_ip: "127.0.0.1".parse().unwrap(),
             proto: "http",
         },
-        // Unreachable port: proves zero Go forwarding occurs on any test case.
-        upstream: setjoin_gateway::proxy::Upstream::new("http://127.0.0.1:9".parse().unwrap())
-            .unwrap(),
     }
 }
 

@@ -73,22 +73,6 @@ async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
     gateway_mode(auth, record, false).await
 }
 async fn gateway_mode(auth: std::net::SocketAddr, record: Option<String>, public: bool) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| public || r["listener"] == "auth");
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|r| r["slice"].as_str().is_some_and(|s| s == "federation-saml"))
-    {
-        if record.is_some() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
@@ -101,8 +85,7 @@ async fn gateway_mode(auth: std::net::SocketAddr, record: Option<String>, public
         RouteTable::proxy_all(),
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
+    .with_auth_listener(!public);
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
     } else {

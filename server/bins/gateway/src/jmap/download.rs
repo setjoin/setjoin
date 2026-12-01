@@ -27,8 +27,8 @@ impl<K: KeySource> JmapCommands<K> {
         let primary_mailbox = auth.mailbox_optional().map(|m| m.get());
         let segments = req.uri().path()[15..].split('/').collect::<Vec<_>>();
         let account =
-            String::from_utf8_lossy(&crate::inventory::unescape(segments[0])).into_owned();
-        let hash = String::from_utf8_lossy(&crate::inventory::unescape(segments[1])).into_owned();
+            String::from_utf8_lossy(&crate::routes::unescape(segments[0])).into_owned();
+        let hash = String::from_utf8_lossy(&crate::routes::unescape(segments[1])).into_owned();
         // Owner-approved security fix 2026-11-05 (#478): ownership is decided before the blob
         // metadata is read, so a foreign hash and an unknown hash both answer 404 (frozen Go
         // answered 403 for a known foreign hash, an existence oracle).
@@ -85,7 +85,7 @@ impl<K: KeySource> JmapCommands<K> {
         let attachment = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
             .find(|(k, _)| k == "type")
             .is_some_and(|(_, v)| v == "application/octet-stream");
-        let name = sanitize(crate::inventory::unescape(segments[2]));
+        let name = sanitize(crate::routes::unescape(segments[2]));
         let mut disposition = if attachment {
             b"attachment; filename=\"".to_vec()
         } else {

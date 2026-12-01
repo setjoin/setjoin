@@ -61,10 +61,10 @@ impl GoTime {
 }
 
 /// Parse strict RFC 3339 text into `(civil DateTime, fixed Offset, UTC Timestamp)`.
-pub(crate) fn parse_rfc3339_jiff(
+pub fn parse_rfc3339_jiff(
     raw: &str,
 ) -> Option<(jiff::civil::DateTime, jiff::tz::Offset, Timestamp)> {
-    let parts = setjoin_contracts::rfc3339::parse_strict(raw)?;
+    let parts = crate::rfc3339::parse_strict(raw)?;
     let offset = jiff::tz::Offset::from_seconds(parts.offset_secs).ok()?;
     let dt = jiff::civil::DateTime::new(
         parts.year,

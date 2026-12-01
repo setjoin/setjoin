@@ -30,7 +30,7 @@ fn spawn(
     go: std::net::SocketAddr,
     keys: std::net::SocketAddr,
     db: &Db,
-    inventory: &std::path::Path,
+    _inventory: &std::path::Path,
     enabled: bool,
     workers: &[(&str, &str)],
 ) -> Result<Process, BoxError> {
@@ -42,7 +42,6 @@ fn spawn(
         .env("GATEWAY_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_AUTH_UPSTREAM", format!("http://{go}"))
         .env("GATEWAY_ENABLED", if enabled { "true" } else { "false" })
-        .env("GATEWAY_ROUTE_INVENTORY", inventory)
         .env("DB_DSN", db.app_dsn())
         .env("DB_WORKER_DSN", db.worker_dsn())
         .env("DB_DIRECT_DSN", &db.dsn)

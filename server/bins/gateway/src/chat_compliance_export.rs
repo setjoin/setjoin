@@ -469,8 +469,8 @@ async fn archive(
 }
 
 fn coverage_time(raw: &str) -> Result<String, String> {
-    let time = crate::go_time::parse_rfc3339(raw)?;
-    let mut text = time.to_rfc3339_opts(crate::go_time::SecondsFormat::Nanos, true);
+    let time = setjoin_contracts::go_time::parse_rfc3339(raw)?;
+    let mut text = time.to_rfc3339_opts(setjoin_contracts::go_time::SecondsFormat::Nanos, true);
     if let Some(dot) = text.find('.') {
         let end = dot + 10;
         let fraction = text[dot + 1..end].trim_end_matches('0').to_owned();

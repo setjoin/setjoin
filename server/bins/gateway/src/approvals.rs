@@ -73,7 +73,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     crate::jmap::random().unwrap_or([0; 16]),
                 );
                 let token =
-                    String::from_utf8_lossy(&crate::inventory::unescape(token)).into_owned();
+                    String::from_utf8_lossy(&crate::routes::unescape(token)).into_owned();
                 let Some(cap) = setjoin_approvals::email::Capability::verify(&token, &secret, now)
                 else {
                     return html(400, crate::approval_pages::BAD.into(), &c, id);
@@ -348,7 +348,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                     };
                 }
                 if let Some(target) = policy_target(r.uri().path()) {
-                    let Some(id) = String::from_utf8(crate::inventory::unescape(target))
+                    let Some(id) = String::from_utf8(crate::routes::unescape(target))
                         .ok()
                         .and_then(|s| s.parse::<i64>().ok())
                     else {
@@ -591,7 +591,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                 };
             }
             if let Some(target) = decision_target(r.uri().path()) {
-                let id = String::from_utf8(crate::inventory::unescape(target))
+                let id = String::from_utf8(crate::routes::unescape(target))
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok());
                 let Some(id) = id else {
@@ -816,7 +816,7 @@ impl<K: KeySource + 'static> Intercept for ApprovalsRoute<K> {
                 };
             }
             if let Some(target) = cancel_target(r.uri().path()) {
-                let id = String::from_utf8(crate::inventory::unescape(target))
+                let id = String::from_utf8(crate::routes::unescape(target))
                     .ok()
                     .and_then(|s| s.parse::<i64>().ok());
                 let Some(id) = id else {

@@ -1324,15 +1324,13 @@ async fn part_b_rollbacks_and_deferred_routes_preserve_requests() -> Result<(), 
         )?;
         let gateway = if mode == "inventory" {
             assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
+                common::inventory::Inventory::parse(&inventory.to_string()).is_err(),
                 "OFF/go-mail F12 sub-router-b inventory must be rejected"
             );
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
             continue;
         } else {
-            gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(mode != "global")
+            gateway.with_enabled(mode != "global")
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

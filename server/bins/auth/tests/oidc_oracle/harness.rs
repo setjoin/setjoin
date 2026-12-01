@@ -78,21 +78,6 @@ async fn gateway_mode(
     public: bool,
     mutant: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| public || r["listener"] == "auth");
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|r| r["slice"].as_str().is_some_and(|s| s == "federation-op"))
-    {
-        if record.is_some(){
-            r["state"]=json!("OFF");let namespace=r["listener"]=="gateway"&&matches!(r["path"].as_str(),Some("/oauth"|"/oauth/"|"/authorize/"));r["upstream"]=json!(if namespace{"go-mail"}else{"go-auth"});
-        }
-    }
     let gw = Gateway::new(
         setjoin_gateway::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
@@ -105,8 +90,7 @@ async fn gateway_mode(
         RouteTable::proxy_all().with(NamespaceMutation(mutant)),
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
+    .with_auth_listener(!public);
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
     } else {

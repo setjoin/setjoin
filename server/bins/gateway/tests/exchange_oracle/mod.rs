@@ -376,7 +376,7 @@ pub async fn run(action: &str, kind: &str) -> Result<(), BoxError> {
  signer:Some(std::sync::Arc::new(setjoin_mailboxes::exchange_artifact::ReceiptSigner::from_pkcs8(&[&[0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20][..],&[0x22;32]].concat(),"blobs1-test-continuity")?)),
  store:if storage.is_some(){Some(std::sync::Arc::new(setjoin_gateway::recovery_worker::S3Store::new(&format!("http://{s3}"),"mailblobs","test-access","test-secret")?))}else{None},master:"22".repeat(32),profile:setjoin_mailboxes::exchange_artifact::Profile::parse(&fx.profile),
  }},changed};
- let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?.with_inventory(&inventory.to_string())?;
+ let gateway=Gateway::new(Config{upstream:go.as_ref().map(|g|format!("http://{}",g.address).parse()).transpose()?,trusted_proxies:TrustedProxies::parse("")?,upstream_header_timeout:setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,edge_limit:None},RouteTable::proxy_all().with(adapter))?;
  let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;let address=listener.local_addr()?;let server=tokio::spawn(gateway.serve(listener));
  let before=snapshot(&c,&fx,action,&p.body).await?;
  let mut notify_a=db.listen("exchange_assessment").await?;let mut notify_b=db.listen("exchange_assessment_changed").await?;

@@ -759,7 +759,7 @@ async fn run(mode: Mode) -> Result<(), BoxError> {
         }
         let rollback_file = dir.join(format!("gofree-meet5-rollback-{tag}.json"));
         if mode == Mode::Rollback {
-            let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
+            let mut inventory: Value = serde_json::from_str(crate::common::inventory::BUNDLED)?;
             let mut flipped = 0;
             for row in inventory["routes"].as_array_mut().unwrap() {
                 if row["family"] == "F13"

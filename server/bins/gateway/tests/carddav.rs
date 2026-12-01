@@ -590,8 +590,7 @@ mod basic_tests {
                 edge_limit: None,
             },
             table,
-        )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(gateway.serve(listener));

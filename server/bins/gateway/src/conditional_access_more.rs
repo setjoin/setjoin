@@ -140,9 +140,9 @@ pub(crate) fn action(method: &Method, path: &str) -> Option<More> {
     ];
     rows.iter()
         .filter(|(ok, pattern, _)| {
-            *ok && !pattern.is_empty() && crate::inventory::path_score(pattern, path).is_some()
+            *ok && !pattern.is_empty() && crate::routes::path_score(pattern, path).is_some()
         })
-        .max_by_key(|(_, pattern, _)| crate::inventory::path_score(pattern, path))
+        .max_by_key(|(_, pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, _, what)| *what)
 }
 

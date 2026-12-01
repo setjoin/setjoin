@@ -258,14 +258,14 @@ fn action(method: &Method, path: &str) -> Option<Action> {
     };
     table
         .iter()
-        .filter(|(pattern, _)| crate::inventory::path_score(pattern, path).is_some())
-        .max_by_key(|(pattern, _)| crate::inventory::path_score(pattern, path))
+        .filter(|(pattern, _)| crate::routes::path_score(pattern, path).is_some())
+        .max_by_key(|(pattern, _)| crate::routes::path_score(pattern, path))
         .map(|(_, action)| *action)
 }
 
 /// Go's `r.PathValue`: the percent-decoded segment at `index` of the full path.
 pub(crate) fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.split('/').nth(index).unwrap_or(""),
     ))
 }
@@ -321,7 +321,7 @@ impl<K: KeySource + 'static> Intercept for AdminIdentityV2Route<K> {
             };
             let path = r.uri().path().to_owned();
             let go_path = path.strip_prefix("/api").unwrap_or(&path).to_owned();
-            let go_path = crate::guests_input::go_utf8(&crate::inventory::unescape(&go_path));
+            let go_path = crate::guests_input::go_utf8(&crate::routes::unescape(&go_path));
             // Go's audited route guard: `RequirePermAudited` (users.read, audit.read),
             // `RequireAnyPermAudited` (the Auth console set) or
             // `RequireAnyPermissionSetAudited` (the job access sets).

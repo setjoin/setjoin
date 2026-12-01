@@ -9,7 +9,7 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
     if !matches!(*r.method(), Method::GET | Method::HEAD) {
         return plain(r, c, 404, "404 page not found\n");
     }
-    let decoded = String::from_utf8_lossy(&crate::inventory::unescape(r.uri().path())).into_owned();
+    let decoded = String::from_utf8_lossy(&crate::routes::unescape(r.uri().path())).into_owned();
     let Some(mut path) = website::contained(&decoded) else {
         return plain(r, c, 404, "404 page not found\n");
     };

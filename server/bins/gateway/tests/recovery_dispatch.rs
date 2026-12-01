@@ -44,8 +44,6 @@ async fn recovery_api_mount_does_not_transfer_the_bare_spa_path() {
         },
         RouteTable::proxy_all().with(Local),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -61,23 +59,13 @@ async fn recovery_api_mount_does_not_transfer_the_bare_spa_path() {
     }
     task.abort();
 
-    // Post-#359: OFF/go-mail inventory entries are rejected at startup.
+    // Post-#359: OFF/go-mail inventory entries are rejected by Inventory::parse.
     let mut literal = original_entry();
     literal["path"] = "/api/recovery/incidents".into();
     literal["state"] = "OFF".into();
     literal["upstream"] = "go-mail".into();
     inventory["routes"].as_array_mut().unwrap().push(literal);
-    let rejected = Gateway::new(
-        Config {
-            upstream: Some(format!("http://{upstream}").parse().unwrap()),
-            trusted_proxies: TrustedProxies::parse("").unwrap(),
-            upstream_header_timeout: setjoin_gateway::proxy::DEFAULT_HEADER_TIMEOUT,
-            edge_limit: None,
-        },
-        RouteTable::proxy_all().with(Local),
-    )
-    .unwrap()
-    .with_inventory(&inventory.to_string());
+    let rejected = common::inventory::Inventory::parse(&inventory.to_string());
     assert!(rejected.is_err(), "OFF/go-mail inventory row must be rejected");
 }
 
@@ -123,8 +111,6 @@ async fn blob_download_api_mount_preserves_the_bare_spa_path() {
         },
         RouteTable::proxy_all().with(Local),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

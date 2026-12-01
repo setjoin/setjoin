@@ -351,7 +351,7 @@ fn canonical_positive(text: &str) -> Option<i64> {
 }
 
 fn segment(path: &str, index: usize) -> String {
-    crate::guests_input::go_utf8(&crate::inventory::unescape(
+    crate::guests_input::go_utf8(&crate::routes::unescape(
         path.split('/').nth(index).unwrap_or(""),
     ))
 }

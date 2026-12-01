@@ -193,18 +193,18 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
         crate::identity_migration::matches(r)
             || crate::identity_smime::matches(r)
             || (matches!(*r.method(), Method::GET | Method::HEAD)
-                && (crate::inventory::path_score("/auth/me/org-chart", path).is_some()
-                    || crate::inventory::path_score("/auth/me/webhooks", path).is_some()
-                    || crate::inventory::path_score("/auth/me/mailtips", path).is_some()))
+                && (crate::routes::path_score("/auth/me/org-chart", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks", path).is_some()
+                    || crate::routes::path_score("/auth/me/mailtips", path).is_some()))
             || (*r.method() == Method::POST
-                && (crate::inventory::path_score("/auth/me/dlp-check", path).is_some()
-                    || crate::inventory::path_score("/auth/me/read-receipt", path).is_some()))
+                && (crate::routes::path_score("/auth/me/dlp-check", path).is_some()
+                    || crate::routes::path_score("/auth/me/read-receipt", path).is_some()))
             || (matches!(*r.method(), Method::GET | Method::HEAD | Method::POST)
-                && (crate::inventory::path_score("/auth/me/app-passwords", path).is_some()
-                    || crate::inventory::path_score("/auth/me/webhooks", path).is_some()))
+                && (crate::routes::path_score("/auth/me/app-passwords", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks", path).is_some()))
             || (*r.method() == Method::DELETE
-                && (crate::inventory::path_score("/auth/me/app-passwords/{id}", path).is_some()
-                    || crate::inventory::path_score("/auth/me/webhooks/{id}", path).is_some()))
+                && (crate::routes::path_score("/auth/me/app-passwords/{id}", path).is_some()
+                    || crate::routes::path_score("/auth/me/webhooks/{id}", path).is_some()))
     }
     fn admits_member(&self, headers: hyper::HeaderMap, scheme: &'static str) -> BoxFuture<bool> {
         let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
@@ -270,7 +270,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                 return crate::identity_smime::handle(&factory, &principal, r, &c, id, operation)
                     .await;
             }
-            if crate::inventory::path_score("/auth/me/webhooks/{id}", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/webhooks/{id}", r.uri().path()).is_some() {
                 // Frozen Go ignores ParseInt's error (including saturation).
                 let target = crate::admin_identity_input::atoi(&crate::mailboxes::segment(
                     r.uri().path(),
@@ -293,7 +293,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     CommandOutcome::Unknown { operation } => unknown_outcome(operation, &c, &id),
                 };
             }
-            if crate::inventory::path_score("/auth/me/webhooks", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/webhooks", r.uri().path()).is_some() {
                 if r.method() == Method::POST {
                     // `requireWebhookCap` runs after auth and before the handler reads the body.
                     match setjoin_identity::self_service::webhook_count(&factory, &principal).await {
@@ -385,7 +385,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     Err(_) => bare(500, "database error", &c, &id),
                 };
             }
-            if crate::inventory::path_score("/auth/me/read-receipt", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/read-receipt", r.uri().path()).is_some() {
                 let Ok(input) =
                     crate::admin_identity_input::first::<ReadReceiptBody>(&mut r, body_cap()).await
                 else {
@@ -422,7 +422,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                     _ => bare(500, "database error", &c, &id),
                 };
             }
-            if crate::inventory::path_score("/auth/me/mailtips", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/mailtips", r.uri().path()).is_some() {
                 let recipients =
                     crate::admin_identity_input::query(r.uri(), "recipients").unwrap_or_default();
                 let from = crate::admin_identity_input::query(r.uri(), "from").unwrap_or_default();
@@ -465,7 +465,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                 .await;
                 return crate::jmap::reply::response(body, c.identity.proto, id);
             }
-            if crate::inventory::path_score("/auth/me/org-chart", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/org-chart", r.uri().path()).is_some() {
                 let mut target = principal.user().get();
                 if let Some(raw) =
                     crate::admin_identity_input::query(r.uri(), "userId").filter(|s| !s.is_empty())
@@ -554,7 +554,7 @@ impl<K: KeySource + 'static> Intercept for IdentitySelfServiceRoute<K> {
                 );
                 return crate::jmap::reply::response(body, c.identity.proto, id);
             }
-            if crate::inventory::path_score("/auth/me/dlp-check", r.uri().path()).is_some() {
+            if crate::routes::path_score("/auth/me/dlp-check", r.uri().path()).is_some() {
                 use setjoin_identity::self_service as db;
                 match db::advisory_enabled(&factory, "feature.dlp").await {
                     Ok(false) => {

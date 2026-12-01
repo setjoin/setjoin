@@ -250,15 +250,13 @@ async fn both_kill_switches_return_every_route_to_go() -> Result<(), BoxError> {
         )?;
         let gateway = if mode == "inventory" {
             assert!(
-                gateway.with_inventory(&inventory.to_string()).is_err(),
+                common::inventory::Inventory::parse(&inventory.to_string()).is_err(),
                 "OFF/go-mail F20/F22 inventory must be rejected"
             );
             assert!(seen.lock().unwrap().is_empty());
             continue;
         } else {
-            gateway
-                .with_inventory(&inventory.to_string())?
-                .with_enabled(false)
+            gateway.with_enabled(false)
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

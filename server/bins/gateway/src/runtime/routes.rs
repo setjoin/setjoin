@@ -53,7 +53,7 @@ pub async fn build(
     settings: &crate::configuration::Settings,
     deps: RouteDeps,
 ) -> Result<(RouteTable, Option<EdgeLimit>), String> {
-    let table = RouteTable::proxy_all().with(crate::oidc_namespace::Namespace);
+    let table = RouteTable::new().with(crate::oidc_namespace::Namespace);
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     let limit = env("CORE_RATE_LIMIT")
         .and_then(|v| v.parse::<i64>().ok())

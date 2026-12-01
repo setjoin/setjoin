@@ -41,7 +41,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
         .iter()
         .any(|(m, p)| {
             method == *m
-                && crate::inventory::path_score(&format!("/api{p}"), r.uri().path()).is_some()
+                && crate::routes::path_score(&format!("/api{p}"), r.uri().path()).is_some()
         })
     }
     fn admits_member(&self, h: hyper::HeaderMap, s: &'static str) -> BoxFuture<bool> {
@@ -70,7 +70,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
             }
             let id = crate::jmap::reply::request_id(r.headers().get("x-request-id"), nonce);
             let mount = r.uri().path().split('/').nth(1).unwrap_or("");
-            if mount != "api" && crate::inventory::unescape(mount) == b"api" {
+            if mount != "api" && crate::routes::unescape(mount) == b"api" {
                 let mut reply = crate::jmap::reply::response(
                     "404 page not found\n".into(),
                     c.identity.proto,
@@ -83,7 +83,7 @@ impl<K: KeySource + 'static> Intercept for ChatComplianceRoute<K> {
                 );
                 return reply;
             }
-            let decoded = crate::chat::go_utf8(&crate::inventory::unescape(r.uri().path()));
+            let decoded = crate::chat::go_utf8(&crate::routes::unescape(r.uri().path()));
             let path = decoded.strip_prefix("/api").unwrap_or(&decoded).to_owned();
             let verdict =
                 crate::deny::admit(&exec, &keys, &issuer, &r, crate::deny::Scope::Member).await;
@@ -591,7 +591,7 @@ fn search_input(f: &crate::chat::Fields) -> Result<serde_json::Value, &'static s
                 && value.as_bytes().get(4) == Some(&b'-')
                 && value.as_bytes().get(7) == Some(&b'-')
                 && value.parse::<jiff::civil::Date>().is_ok();
-            if crate::go_time::parse_rfc3339(&value).is_err() && !bare {
+            if setjoin_contracts::go_time::parse_rfc3339(&value).is_err() && !bare {
                 return Err(detail);
             }
             query[key] = serde_json::json!(value);

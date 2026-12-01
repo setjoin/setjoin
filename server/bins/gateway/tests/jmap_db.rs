@@ -440,7 +440,10 @@ impl setjoin_gateway::Intercept for AuthContextProbe {
             )
             .await
             else {
-                return ctx.upstream.forward(req, &ctx.identity).await;
+                return hyper::Response::builder()
+                    .status(502)
+                    .body(full("bad gateway\n"))
+                    .unwrap();
             };
             let identity = auth.context();
             let body = json!({

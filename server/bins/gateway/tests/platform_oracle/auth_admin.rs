@@ -252,15 +252,6 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
             inner: AuthAdminRoute::new(exec.clone(), Arc::new(common::recovery_keys()), "mailserver".into()),
             changed_status: mutant,
         };
-        let mut inventory: Value =
-            serde_json::from_str(setjoin_gateway::inventory::BUNDLED)?;
-        for r in inventory["routes"].as_array_mut().ok_or("routes")? {
-            if r["listener"] == "gateway" && r["path"] == "/auth/admin/" {
-                r["state"] = json!(if recording { "OFF" } else { "ON" });
-                r["upstream"] = json!(if recording { "go-mail" } else { "local-rust" });
-                r["oracle_commands"] = json!([""]);
-            }
-        }
         let edge_limit = (!recording && case.burst.is_some()).then(|| {
             setjoin_gateway::jmap::limit::EdgeLimit::new(
                 setjoin_gateway::jmap::limit::Limiter::new(100_000, 60),
@@ -293,8 +284,7 @@ pub async fn run(label: &str, mutant: bool) -> Result<(), BoxError> {
                 edge_limit,
             },
             table,
-        )?
-        .with_inventory(&inventory.to_string())?;
+        )?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(gateway.serve(listener));
@@ -527,7 +517,6 @@ pub async fn verify_routing_and_guest() -> Result<(), BoxError> {
             },
             table,
         )?
-        .with_inventory(setjoin_gateway::inventory::BUNDLED)?
         .with_rust_auth_upstream(format!("http://{rust_auth}").parse()?)?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;

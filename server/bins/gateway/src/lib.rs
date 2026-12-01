@@ -47,6 +47,7 @@ pub mod f16;
 pub mod forwarded;
 pub mod http_limits;
 pub mod imap_runtime;
+#[cfg(test)]
 pub mod inventory;
 pub mod jmap;
 pub mod mdm_notify;
@@ -122,10 +123,9 @@ pub struct Config {
 }
 
 struct Shared {
-    upstream: Upstream,
     rust_auth_upstream: Option<Upstream>,
     auth_authority: Option<Arc<dyn setjoin_authz::auth_authority::AuthAuthority>>,
-    inventory: inventory::Inventory,
+    auth_listener: bool,
     go_proxies: Arc<metrics::GoProxies>,
     upstream_header_timeout: Duration,
     trusted: Arc<std::sync::RwLock<TrustedProxies>>,
@@ -144,17 +144,12 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
-        let upstream = match config.upstream {
-            Some(uri) => Upstream::new(uri)?,
-            None => Upstream::disabled(),
-        }
-        .with_header_timeout(config.upstream_header_timeout);
+        let _ = config.upstream;
         Ok(Self {
             shared: Arc::new(Shared {
-                upstream,
                 rust_auth_upstream: None,
                 auth_authority: None,
-                inventory: inventory::Inventory::parse(inventory::BUNDLED)?,
+                auth_listener: false,
                 go_proxies: Arc::new(metrics::GoProxies::default()),
                 upstream_header_timeout: config.upstream_header_timeout,
                 trusted: Arc::new(std::sync::RwLock::new(config.trusted_proxies)),
@@ -235,12 +230,12 @@ impl Gateway {
         self
     }
 
-    /// Load reviewed transfer decisions (also used by recording/rehearsal tools).
-    pub fn with_inventory(mut self, json: &str) -> Result<Self, String> {
+    /// Direct auth-listener test mode (disables outer gateway CSRF wrapper).
+    pub fn with_auth_listener(mut self, auth_only: bool) -> Self {
         Arc::get_mut(&mut self.shared)
             .expect("new gateway is unshared")
-            .inventory = inventory::Inventory::parse(json)?;
-        Ok(self)
+            .auth_listener = auth_only;
+        self
     }
 
     /// Deprecated no-op: legacy Go proxy-all kill switch has been retired (#359).
@@ -475,13 +470,15 @@ async fn handle(
     if secure {
         identity.proto = "https";
     }
-    let route = shared.inventory.find(req.method(), req.uri().path());
+    use setjoin_edge_contract::routes::{match_mux, RouteTarget, SubtreeKind};
+    let route = shared
+        .routes
+        .match_edge(req.method(), req.uri().path(), shared.auth_listener);
     let auth_path = unmatched::is_auth_path(req.uri().path());
     // Direct authserver recordings retain its per-route CSRF ordering/headers.
-    // Gateway traffic, including both auth upstreams, has mailserver's outer CSRF.
-    let auth_listener = shared.inventory.auth_only();
-    let auth_target = route.map_or(auth_path, |r| r.target == inventory::Target::RustAuth);
-    let go_mail = shared.upstream.clone();
+    // Gateway traffic has the front-door outer CSRF gate.
+    let auth_listener = shared.auth_listener;
+    let auth_target = route.map_or(auth_path, |r| r.target == RouteTarget::RustAuth);
     if req.uri().path() == HEALTH_PATH || req.uri().path() == PUBLIC_HEALTHZ_PATH {
         return match *req.method() {
             Method::GET | Method::HEAD => proxy::status(StatusCode::OK, "ok\n"),
@@ -502,9 +499,8 @@ async fn handle(
         return search_facade::handle_internal_search_rpc(shared.search_runtime.as_deref(), req)
             .await;
     }
-    // Go's net/http request-line unescape runs before CSRF and edge rate limiting.
-    if route.is_some_and(|r| r.target == inventory::Target::LocalRust)
-        && shared.routes.find(&req).is_some()
+    // Request-line unescape runs before CSRF and edge rate limiting.
+    if route.is_some_and(|r| r.target == RouteTarget::LocalRust) && shared.routes.find(&req).is_some()
     {
         if let Some(response) = rtc::bad_escape_check(&req) {
             return response;
@@ -512,9 +508,7 @@ async fn handle(
     }
     let mut csrf_verified = false;
     // Owner-approved security fix 2026-11-05 (#491): the global CSRF gate runs
-    // before the over-budget branch. An over-budget request that is not answered
-    // here used to skip it entirely (and the later gate only runs without an edge
-    // limiter), so a cross-site mutation reached the routes unchecked.
+    // before the over-budget branch.
     if shared.edge_limit.is_some()
         && !auth_listener
         && !setjoin_contracts::mutants::on("csrf-after-over-budget")
@@ -528,35 +522,28 @@ async fn handle(
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        // Go's coreLimit answers every over-budget request with its own 429 (#357).
         if !limit.limiter.allow(identity.client_ip, now) {
             return jmap::limit::rate_limited(req.headers().get("x-request-id"));
         } else {
-            // Go mailserver's global CSRF gate runs before route-specific buckets.
-            // Rejections are final before any route bucket or authentication.
             if !auth_listener && setjoin_contracts::mutants::on("csrf-after-over-budget") {
                 if let Some(response) = csrf_denial(&req, &identity) {
                     return response;
                 }
                 csrf_verified = true;
             }
-            // Go's net/http request-line unescape and ServeMux canonicalization precede buildRootDispatch's belt.
-            if route.is_some_and(|r| r.target == inventory::Target::LocalRust)
+            if route.is_some_and(|r| r.target == RouteTarget::LocalRust)
                 && shared.routes.find(&req).is_some()
             {
                 let ctx = RequestContext {
                     identity: identity.clone(),
-                    upstream: go_mail.clone(),
                 };
                 if let Some(response) = rtc::pre_admission_check(&req, &ctx) {
                     return response;
                 }
             }
-            // ServeMux canonicalization precedes buildRootDispatch's belt.
-            if shared.routes.catchall && shared.inventory.root_on() {
+            if shared.routes.catchall {
                 let ctx = RequestContext {
                     identity: identity.clone(),
-                    upstream: go_mail.clone(),
                 };
                 if let Some(response) = catchall::root_redirect(&req, &ctx) {
                     return response;
@@ -567,23 +554,16 @@ async fn handle(
                 .find(&req)
                 .is_some_and(|h| h.skips_outer_guest_belt(&req));
             let path = req.uri().path();
-            let concrete = route.is_some_and(|r| r.path != "/" && r.path != "/api/");
+            let concrete =
+                route.is_some_and(|r| !matches!(r.subtree, SubtreeKind::Root | SubtreeKind::Api));
             let legacy = !matches!(*req.method(), Method::GET | Method::HEAD)
-                && (shared
-                    .inventory
-                    .go_match(req.method(), path, None)
-                    .is_some()
-                    || shared
-                        .inventory
-                        .go_match(req.method(), &format!("{path}/"), None)
-                        .is_some());
+                && (match_mux(req.method().as_str(), path, None).is_some()
+                    || match_mux(req.method().as_str(), &format!("{path}/"), None).is_some());
             // Auth proxy entries and slash-redirect subtree targets are gated too; ordinary SPA GETs and genuinely unclaimed `/auth/*` fallback paths are not.
             if !skip_outer_guest
                 && (path.starts_with("/api/")
                     || (auth_path
-                        && (route.is_some()
-                            || unmatched::slash_redirect(&shared.inventory, &req, identity.proto)
-                                .is_some()))
+                        && (route.is_some() || unmatched::slash_redirect(&req, identity.proto).is_some()))
                     || concrete
                     || legacy)
             {
@@ -616,34 +596,20 @@ async fn handle(
                     }
                 }
             }
-            // SCIM registration is pinned at startup after the YAML/env merge,
-            // as Go does. A disabled registration falls through to the root mux
-            // (404 without a website, the SPA with one).
             if limit.scim_disabled(req.method(), req.uri().path())
-                && route.is_some_and(|r| r.target == inventory::Target::LocalRust)
+                && route.is_some_and(|r| r.target == RouteTarget::LocalRust)
             {
                 if let Some(fallback) = shared.routes.mux_fallback() {
-                    return fallback
-                        .handle(
-                            req,
-                            RequestContext {
-                                identity,
-                                upstream: go_mail,
-                            },
-                        )
-                        .await;
+                    return fallback.handle(req, RequestContext { identity }).await;
                 }
                 return surface::unregistered(&req, identity.proto);
             }
-            // Go's guest belt precedes the route limit and may deliberately
-            // answer 404. A local adapter may prove membership through its
-            // verified precheck; unresolved callers remain with Go.
             if limit.has_route_limit(req.method(), req.uri().path())
-                && !route.is_some_and(|r| r.target == inventory::Target::RustAuth)
+                && !route.is_some_and(|r| r.target == RouteTarget::RustAuth)
                 && shared.routes.policy_gate.is_none()
                 && may_carry_guest_token(req.headers())
             {
-                let admitted = if route.is_some_and(|r| r.target == inventory::Target::LocalRust) {
+                let admitted = if route.is_some_and(|r| r.target == RouteTarget::LocalRust) {
                     match shared.routes.find(&req) {
                         Some(adapter) => {
                             adapter
@@ -656,9 +622,6 @@ async fn handle(
                     false
                 };
                 if !admitted {
-                    // D-357a-1: without the deployment verifier (no DB_DSN, or a custom
-                    // embedding) Go's guest belt cannot run here; fail closed with
-                    // guestgate's lookup-failure answer (middleware.go:75).
                     return http_gate::problem(
                         req.headers(),
                         &identity,
@@ -684,50 +647,37 @@ async fn handle(
         }
         csrf_verified = true;
     }
-    if shared.routes.catchall && shared.inventory.root_on() {
+    if shared.routes.catchall {
         let ctx = RequestContext {
             identity: identity.clone(),
-            upstream: go_mail.clone(),
         };
         if let Some(reply) = catchall::root_redirect(&req, &ctx) {
             return reply;
         }
     }
-    // #357/#378: an `/auth/*` spelling no inventory row claims is answered by frozen
-    // Go's pinned-API root mux (slash redirect, else SPA/404), never by Go auth. This
-    // runs after CSRF, both budgets and admission, exactly as Go's root dispatch does.
-    if route.is_none() && auth_path && shared.inventory.root_on() {
+    // #357/#378: an `/auth/*` spelling no route claims is answered by the pinned-API
+    // root mux (slash redirect, else SPA/404), never by auth.
+    if route.is_none() && auth_path {
         if let Some(fallback) = shared.routes.mux_fallback() {
-            if let Some(reply) = unmatched::slash_redirect(&shared.inventory, &req, identity.proto)
-            {
+            if let Some(reply) = unmatched::slash_redirect(&req, identity.proto) {
                 return reply;
             }
-            return fallback
-                .handle(
-                    req,
-                    RequestContext {
-                        identity,
-                        upstream: go_mail,
-                    },
-                )
-                .await;
+            return fallback.handle(req, RequestContext { identity }).await;
         }
     }
     let target = route.map_or(
         if auth_path {
-            inventory::Target::RustAuth
+            RouteTarget::RustAuth
         } else {
-            inventory::Target::LocalRust
+            RouteTarget::LocalRust
         },
         |r| r.target,
     );
     // Qualified auth routes reach the configured AuthAuthority or setjoin-auth upstream.
     match target {
-        inventory::Target::RustAuth => {
-            if route.is_some_and(|r| {
-                r.target == inventory::Target::RustAuth
-                    && inventory::Inventory::is_pinned_and_mounted(r)
-            }) {
+        RouteTarget::RustAuth => {
+            if route.is_some_and(|r| r.target == RouteTarget::RustAuth && r.is_pinned_and_mounted())
+            {
                 strip_api_prefix(&mut req);
             }
             if !auth_listener && is_internal_only_auth_path(req.uri().path()) {
@@ -754,7 +704,8 @@ async fn handle(
                     }
                     Err(_) => proxy::status(StatusCode::BAD_GATEWAY, "auth authority error\n"),
                 };
-                if !auth_listener && route.is_some_and(inventory::Inventory::is_pinned_and_mounted)
+                if !auth_listener
+                    && route.is_some_and(|r| r.is_pinned_and_mounted())
                 {
                     jmap::reply::security_headers(response.headers_mut(), identity.proto);
                     response
@@ -768,7 +719,7 @@ async fn handle(
                 Some(upstream) => {
                     let mut response = upstream.forward(req, &identity).await;
                     if !auth_listener
-                        && route.is_some_and(inventory::Inventory::is_pinned_and_mounted)
+                        && route.is_some_and(|r| r.is_pinned_and_mounted())
                     {
                         jmap::reply::security_headers(response.headers_mut(), identity.proto);
                         response
@@ -784,19 +735,18 @@ async fn handle(
                 ),
             };
         }
-        inventory::Target::LocalRust => {}
+        RouteTarget::LocalRust => {}
     }
-    // The wildcard subtree rows (F22 `/` and `/api/`; F12 `/chat/`, F14 `/drive/`, F13
-    // `/meet` and `/meet/`) belong to the catch-all alone: a request only they claim (a bare
-    // SPA path, or a route rolled back to Go whose inventory row keeps its registration
-    // path) must not reach a concrete adapter that merely matches it (#421, #472).
-    let adapter = if route.is_some_and(inventory::Inventory::is_subtree_row) {
+    // The wildcard subtree rows (`/`, `/api/`, `/chat/`, `/drive/`, `/meet`, `/meet/`)
+    // belong to the catch-all alone: a request only they claim must not reach a
+    // loosely matching concrete adapter (#421, #472).
+    let adapter = if route.is_some_and(|r| r.is_subtree()) {
         shared.routes.find_catchall(&req)
     } else {
         shared.routes.find(&req)
     };
     let check_protected = crate::http_gate::protected(&req)
-        && route.is_some_and(|r| r.path != "/" && r.path != "/api/");
+        && route.is_some_and(|r| !matches!(r.subtree, SubtreeKind::Root | SubtreeKind::Api));
     match adapter {
         Some(route) => {
             // RequireAuth + 9-stage PolicyGate admission in a single pass.
@@ -816,7 +766,6 @@ async fn handle(
                     };
                     let ctx = RequestContext {
                         identity: identity.clone(),
-                        upstream: go_mail.clone(),
                     };
                     match policy_gate
                         .admit_http(&mut req, &ctx, surface, needs_session)
@@ -830,20 +779,14 @@ async fn handle(
                     }
                 }
             }
-            let ctx = RequestContext {
-                identity,
-                upstream: go_mail,
-            };
+            let ctx = RequestContext { identity };
             if let Some(facade) = &shared.search_facade {
                 req.extensions_mut().insert(Arc::clone(facade));
             }
             route.handle(req, ctx).await
         }
         None => {
-            let ctx = RequestContext {
-                identity,
-                upstream: go_mail,
-            };
+            let ctx = RequestContext { identity };
             catchall::root_redirect(&req, &ctx).unwrap_or_else(|| catchall::not_found(&req, &ctx))
         }
     }
@@ -947,7 +890,6 @@ pub mod carddav;
 pub mod contacts;
 pub mod contacts_csv;
 pub mod contacts_vcard;
-mod go_time;
 pub mod ics;
 mod ssrf;
 pub mod subscription_sync;
