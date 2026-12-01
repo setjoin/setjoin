@@ -34,48 +34,7 @@ fn external(path: &str) -> String {
 }
 
 /// Go's `url.ParseQuery`: pairs in order, bad pairs dropped, and whether any was.
-fn parse_query(raw: Option<&str>) -> (Vec<(String, String)>, bool) {
-    fn unquote(text: &str) -> Option<String> {
-        let bytes = text.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'%' => {
-                    let hex = |b: Option<&u8>| b.and_then(|b| (*b as char).to_digit(16));
-                    let (a, b) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2)));
-                    out.push((a? * 16 + b?) as u8);
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                b => {
-                    out.push(b);
-                    i += 1;
-                }
-            }
-        }
-        Some(crate::guests_input::go_utf8(&out))
-    }
-    let (mut pairs, mut bad) = (Vec::new(), false);
-    for pair in raw.unwrap_or("").split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        if pair.contains(';') {
-            bad = true;
-            continue;
-        }
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        match (unquote(key), unquote(value)) {
-            (Some(key), Some(value)) => pairs.push((key, value)),
-            _ => bad = true,
-        }
-    }
-    (pairs, bad)
-}
+use setjoin_http_wire::parse_query;
 
 fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     pairs
@@ -152,13 +111,7 @@ impl Out<'_> {
     }
     /// Go's `httputil.WriteError`.
     fn bare(&self, status: u16, detail: &str) -> Response<Body> {
-        let mut r = self.ok(Problem::new(status, detail).body());
-        *r.status_mut() = hyper::StatusCode::from_u16(status).expect("status");
-        r.headers_mut().insert(
-            "content-type",
-            hyper::header::HeaderValue::from_static("application/problem+json"),
-        );
-        r
+        setjoin_http_wire::bare_problem(status, detail, self.c.identity.proto, &self.id)
     }
     fn download(&self, content_type: &'static str, filename: &str, body: String) -> Response<Body> {
         let mut r = self.ok(body);

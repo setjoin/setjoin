@@ -558,12 +558,7 @@ fn plain(r: &Request<Body>, c: &RequestContext, status: u16, body: &str) -> Resp
         r.headers().get("x-request-id"),
         crate::jmap::random().unwrap_or([0; 16]),
     );
-    let mut response = crate::jmap::reply::response(body.into(), c.identity.proto, id);
-    *response.status_mut() = StatusCode::from_u16(status).expect("HTTP status");
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-    response
+    setjoin_http_wire::plain_response(status, body.into(), c.identity.proto, &id)
 }
 
 #[cfg(test)]

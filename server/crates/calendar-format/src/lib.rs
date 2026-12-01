@@ -693,15 +693,7 @@ fn recurrence_dates(line: &str) -> Vec<i64> {
         .collect()
 }
 
-fn go_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("string JSON")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+use setjoin_http_wire::go_string;
 /// Frozen Go ParseITIP: duplicate METHOD rejects; the first VEVENT is used.
 pub fn parse_itip(data: &str) -> Result<(String, Event), &'static str> {
     let (mut method, mut seen, mut inside, mut lines) = (String::new(), false, false, Vec::new());

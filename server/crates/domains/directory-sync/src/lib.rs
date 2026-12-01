@@ -106,17 +106,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json output: HTML escapes applied, RawMessage fields compacted.
-pub fn go_json(value: &Value) -> String {
-    go_escape(&serde_json::to_string(value).unwrap_or_else(|_| "null".into())) + "\n"
-}
-
-pub fn go_escape(text: &str) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+pub use setjoin_http_wire::{go_escape, go_json};
 
 fn compact(text: &str) -> String {
     let (mut out, mut quoted, mut escaped) = (String::with_capacity(text.len()), false, false);

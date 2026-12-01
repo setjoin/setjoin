@@ -1162,17 +1162,7 @@ fn rfc3339(raw: &str) -> Option<String> {
 
 // ---- Go-compatible response encoding ------------------------------------
 
-fn go_string(value: &str) -> String {
-    let encoded = serde_json::to_string(value).unwrap();
-    go_escape(&encoded)
-}
-fn go_escape(text: &str) -> String {
-    text.replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+use setjoin_http_wire::{go_escape, go_string};
 /// `json.Marshal` of a `json.RawMessage`: whitespace outside strings removed.
 fn go_compact(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

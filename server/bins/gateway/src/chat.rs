@@ -487,26 +487,14 @@ pub(crate) fn problem(
     c: &RequestContext,
     request_id: String,
 ) -> Response<Body> {
-    let status = StatusCode::from_u16(status).unwrap();
-    let raw = go_problem_json(
-        "about:blank",
-        crate::problem::title(status.as_u16()),
-        status.as_u16(),
+    setjoin_http_wire::instance_problem(
+        status,
         detail,
         path,
-        None,
-    );
-    let mut response = crate::jmap::reply::response(raw, c.identity.proto, request_id);
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        "content-type",
-        hyper::header::HeaderValue::from_static("application/problem+json"),
-    );
-    response.headers_mut().insert(
-        "content-language",
-        hyper::header::HeaderValue::from_static("en"),
-    );
-    response
+        Some("en"),
+        c.identity.proto,
+        &request_id,
+    )
 }
 
 fn rejected(

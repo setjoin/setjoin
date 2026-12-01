@@ -371,26 +371,7 @@ impl Inventory {
     }
 }
 
-pub(crate) fn unescape(segment: &str) -> Vec<u8> {
-    let bytes = segment.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(a), Some(b)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push((a * 16 + b) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
+pub(crate) use setjoin_http_wire::unescape_percent as unescape;
 
 pub(crate) fn path_score(pattern: &str, path: &str) -> Option<Vec<u8>> {
     // CONNECT authority form has an empty URL path; Go's root fallback still owns it.

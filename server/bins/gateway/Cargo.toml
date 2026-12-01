@@ -29,7 +29,6 @@ negotiate-auth = "=0.4.0"
 setjoin-threat = { path = "../../crates/threat" }
 setjoin-boot = { path = "../../crates/boot" }
 setjoin-tls = { path = "../../crates/tls" }
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 setjoin-mime = { path = "../../crates/mime" }
 scraper = { version = "=0.29.0", default-features = false, features = ["deterministic"] }
 html-escape = "=0.3.0"
@@ -79,6 +78,7 @@ setjoin-blobs = { path = "../../crates/domains/blobs" }
 # Mark-read route (#215): the Rust command and its scoped executor. The driver
 # is reached only through setjoin-pg; the gateway links none directly.
 setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-http-wire = { path = "../../crates/http-wire" }
 setjoin-db = { path = "../../crates/db" }
 setjoin-jmap = { path = "../../crates/domains/jmap" }
 setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }

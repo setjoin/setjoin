@@ -1276,10 +1276,7 @@ fn policy_target(path: &str) -> Option<&str> {
         .filter(|s| !s.is_empty() && !s.contains('/') && *s != "reorder")
 }
 fn no_content(c: &RequestContext, id: String) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::no_content(c.identity.proto, &id)
 }
 fn unknown(
     operation: setjoin_contracts::ids::OperationId,

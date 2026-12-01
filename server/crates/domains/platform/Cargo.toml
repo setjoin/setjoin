@@ -13,6 +13,7 @@ oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-pg = { path = "../../pg" }
 setjoin-schema = { path = "../../schema" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }

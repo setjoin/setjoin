@@ -635,10 +635,7 @@ fn text_field(bytes: &[u8], name: &str) -> Result<String, ()> {
 }
 
 fn no_content(c: &RequestContext, id: String) -> Response<Body> {
-    let mut response = crate::jmap::reply::response(String::new(), c.identity.proto, id);
-    *response.status_mut() = hyper::StatusCode::NO_CONTENT;
-    response.headers_mut().remove("content-type");
-    response
+    setjoin_http_wire::no_content(c.identity.proto, &id)
 }
 fn uuid(raw: &[u8]) -> Option<String> {
     let s = match raw.len() {

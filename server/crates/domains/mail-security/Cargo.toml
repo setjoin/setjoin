@@ -17,6 +17,7 @@ setjoin-authz = { path = "../../authz" }
 setjoin-config-secret = { path = "../../config-secret" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-mime = { path = "../../mime" }

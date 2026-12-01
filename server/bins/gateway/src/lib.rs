@@ -57,7 +57,7 @@ pub mod metrics;
 pub mod office;
 pub mod office_provider;
 pub mod offline;
-pub mod problem;
+pub use setjoin_http_wire::problem;
 pub mod proxy;
 pub mod recovery;
 pub mod recovery_begin;
@@ -863,47 +863,7 @@ fn strip_api_prefix(req: &mut Request<Body>) {
     }
 }
 
-fn is_internal_only_auth_path(raw: &str) -> bool {
-    let mut decoded = Vec::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = |b: u8| match b {
-                b'0'..=b'9' => Some(b - b'0'),
-                b'a'..=b'f' => Some(b - b'a' + 10),
-                b'A'..=b'F' => Some(b - b'A' + 10),
-                _ => None,
-            };
-            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                decoded.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        decoded.push(bytes[i]);
-        i += 1;
-    }
-    let decoded = String::from_utf8_lossy(&decoded);
-    let mut collapsed = String::with_capacity(decoded.len());
-    let mut prev_slash = false;
-    for ch in decoded.chars() {
-        if ch == '/' {
-            if !prev_slash {
-                collapsed.push('/');
-            }
-            prev_slash = true;
-        } else {
-            collapsed.push(ch);
-            prev_slash = false;
-        }
-    }
-    while collapsed.len() > 1 && collapsed.ends_with('/') {
-        collapsed.pop();
-    }
-    collapsed.eq_ignore_ascii_case("/auth/scim/disable")
-        || collapsed.eq_ignore_ascii_case("/admin/reload")
-}
+use setjoin_boot::is_internal_only_auth_path;
 
 fn csrf_denial(req: &Request<Body>, identity: &ClientIdentity) -> Option<Response<Body>> {
     if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS)

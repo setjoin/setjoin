@@ -1010,25 +1010,7 @@ fn query(r: &Request<Body>, key: &str) -> Option<String> {
     }
     None
 }
-fn decode_query(value: &str) -> Option<String> {
-    let mut out = Vec::new();
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => out.push(b' '),
-            b'%' => {
-                let hi = (*bytes.get(i + 1)? as char).to_digit(16)?;
-                let lo = (*bytes.get(i + 2)? as char).to_digit(16)?;
-                out.push((hi * 16 + lo) as u8);
-                i += 2
-            }
-            b => out.push(b),
-        }
-        i += 1;
-    }
-    Some(go_utf8(&out))
-}
+use setjoin_http_wire::decode_query_component as decode_query;
 
 #[path = "drive_core.rs"]
 pub mod core;

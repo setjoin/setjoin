@@ -2,13 +2,7 @@
 use crate::{Body, RequestContext};
 use hyper::Response;
 pub(crate) fn plain(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let mut response =
-        crate::jmap::reply::response(format!("{detail}\n"), c.identity.proto, id.to_owned());
-    *response.status_mut() = hyper::StatusCode::from_u16(status).expect("fixed airgap status");
-    response
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
-    response
+    setjoin_http_wire::plain_line(status, detail, c.identity.proto, id)
 }
 
 use futures_util::StreamExt;

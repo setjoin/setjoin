@@ -1019,13 +1019,4 @@ impl Drop for OwnedTemporary {
         let _ = std::fs::remove_file(&self.0);
     }
 }
-pub(crate) fn go_json(value: &serde_json::Value) -> String {
-    let value = serde_json::to_string(value).expect("JSON value");
-    value
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-        + "\n"
-}
+pub(crate) use setjoin_http_wire::go_json;

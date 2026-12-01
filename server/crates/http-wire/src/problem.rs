@@ -1,10 +1,15 @@
-//! The one `httputil.Problem` encoder every Rust family uses (#364, #394).
+//! The one `httputil.Problem` encoder every Rust family uses (#364, #394, #681).
 //!
 //! Go writes a problem with `json.Encoder` from a struct, so the bytes have a
 //! fixed key order (`type,title,status,detail,instance,invalid-params,
 //! remediation,remediation_tou_id,code,retryable,holderId`), HTML-escaped
 //! strings and a trailing newline. The title defaults to Go's
 //! `http.StatusText`, which differs from hyper's table for 413, 414 and 416.
+
+use bytes::Bytes;
+use http_body_util::{combinators::BoxBody, BodyExt, Full};
+
+use crate::gojson::go_escape;
 
 /// Go's `http.StatusText` (net/http/status.go, Go 1.26); empty when unknown.
 pub fn title(status: u16) -> &'static str {
@@ -92,13 +97,7 @@ pub const KEY_ORDER: [&str; 11] = [
 
 /// A JSON string as `encoding/json` writes it (HTML escapes included).
 pub fn go_string(value: &str) -> String {
-    serde_json::to_string(value)
-        .expect("string JSON")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    go_escape(&serde_json::to_string(value).expect("string JSON"))
 }
 
 /// Frozen JMAP's ProblemDetails projection. Its struct omits an empty detail
@@ -198,12 +197,47 @@ impl<'a> Problem<'a> {
     }
 }
 
-/// Replace a response's body (keeps the status and headers it carries).
-pub fn set_body(response: &mut hyper::Response<crate::Body>, text: String) {
-    use http_body_util::BodyExt;
-    *response.body_mut() = http_body_util::Full::new(bytes::Bytes::from(text))
+/// Build an infallible `BoxBody` from string or byte content.
+pub fn full_body<E>(text: impl Into<Bytes>) -> BoxBody<Bytes, E> {
+    Full::new(text.into())
         .map_err(|never| match never {})
-        .boxed();
+        .boxed()
+}
+
+/// Replace a response's body (keeps the status and headers it carries).
+pub fn set_body<E>(response: &mut hyper::Response<BoxBody<Bytes, E>>, text: String) {
+    *response.body_mut() = full_body(text);
+}
+
+/// `shared/middleware.denyJSON` uses a sorted map, unlike `httputil.Problem`.
+/// Preserve that distinct frozen wire contract for credential-route CSRF.
+pub fn middleware(status: u16, title: &str, detail: &str) -> String {
+    format!(
+        "{{\"detail\":{},\"status\":{status},\"title\":{},\"type\":\"about:blank\"}}\n",
+        go_string(detail),
+        go_string(title)
+    )
+}
+
+/// `shared/middleware.denyJSONRemediation` is a sorted map, and always carries
+/// remediation (including the empty string). It is distinct from Problem.
+pub fn runtime_block(detail: &str, remediation: &str, terms_id: i64) -> String {
+    let mut body = format!(
+        "{{\"detail\":{},\"remediation\":{}",
+        go_string(detail),
+        go_string(remediation)
+    );
+    if terms_id != 0 {
+        body += &format!(",\"remediation_tou_id\":{terms_id}");
+    }
+    body + ",\"status\":403,\"title\":\"access_blocked\",\"type\":\"about:blank\"}\n"
+}
+
+pub fn runtime_binding() -> String {
+    format!(
+        "{{\"code\":\"dpop_admission\",\"detail\":{},\"status\":401,\"title\":\"token_binding_failed\",\"type\":\"about:blank\"}}\n",
+        go_string("Token binding verification failed.")
+    )
 }
 
 #[cfg(test)]
@@ -223,7 +257,6 @@ mod tests {
                 .ok()
                 .and_then(|s| s.canonical_reason());
             if let (Some(h), "") = (hyper, title(code)) {
-                // Go simply has no text for these (e.g. 306, 509).
                 assert!(matches!(code, 306 | 509), "Go lacks {code} ({h})");
             }
         }
@@ -253,32 +286,20 @@ mod tests {
             "{\"type\":\"https://setjoin.com/problems/reducer/bz192\",\"title\":\"Conflict\",\"status\":409,\"detail\":\"a\\u003cb\\u0026c\",\"instance\":\"/p\",\"remediation\":\"retry\",\"code\":\"BZ192\",\"retryable\":false,\"holderId\":7}\n"
         );
     }
-}
 
-/// shared/middleware.denyJSON uses a sorted map, unlike httputil.Problem.
-/// Preserve that distinct frozen wire contract for credential-route CSRF.
-pub fn middleware(status: u16, title: &str, detail: &str) -> String {
-    format!(
-        "{{\"detail\":{},\"status\":{status},\"title\":{},\"type\":\"about:blank\"}}\n",
-        go_string(detail),
-        go_string(title)
-    )
-}
-
-/// `shared/middleware.denyJSONRemediation` is a sorted map, and always carries
-/// remediation (including the empty string). It is distinct from Problem.
-pub fn runtime_block(detail: &str, remediation: &str, terms_id: i64) -> String {
-    let mut body = format!(
-        "{{\"detail\":{},\"remediation\":{}",
-        go_string(detail),
-        go_string(remediation)
-    );
-    if terms_id != 0 {
-        body += &format!(",\"remediation_tou_id\":{terms_id}");
+    #[test]
+    fn middleware_and_runtime_problems_keep_sorted_wire_format() {
+        assert_eq!(
+            middleware(403, "csrf_failed", "CSRF validation failed"),
+            "{\"detail\":\"CSRF validation failed\",\"status\":403,\"title\":\"csrf_failed\",\"type\":\"about:blank\"}\n"
+        );
+        assert_eq!(
+            runtime_block("a<b", "", 42),
+            "{\"detail\":\"a\\u003cb\",\"remediation\":\"\",\"remediation_tou_id\":42,\"status\":403,\"title\":\"access_blocked\",\"type\":\"about:blank\"}\n"
+        );
+        assert_eq!(
+            runtime_binding(),
+            "{\"code\":\"dpop_admission\",\"detail\":\"Token binding verification failed.\",\"status\":401,\"title\":\"token_binding_failed\",\"type\":\"about:blank\"}\n"
+        );
     }
-    body + ",\"status\":403,\"title\":\"access_blocked\",\"type\":\"about:blank\"}\n"
-}
-
-pub fn runtime_binding() -> String {
-    format!("{{\"code\":\"dpop_admission\",\"detail\":{},\"status\":401,\"title\":\"token_binding_failed\",\"type\":\"about:blank\"}}\n",go_string("Token binding verification failed."))
 }

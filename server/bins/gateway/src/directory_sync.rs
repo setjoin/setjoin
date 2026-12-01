@@ -794,10 +794,7 @@ fn fail(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Bod
     r
 }
 fn no_content(c: &RequestContext, id: &str) -> Response<Body> {
-    let mut r = crate::jmap::reply::response(String::new(), c.identity.proto, id.to_owned());
-    *r.status_mut() = hyper::StatusCode::NO_CONTENT;
-    r.headers_mut().remove("content-type");
-    r
+    setjoin_http_wire::no_content(c.identity.proto, id)
 }
 
 /// The identity-admin family's runtime projection of an AD/LDAP source as the

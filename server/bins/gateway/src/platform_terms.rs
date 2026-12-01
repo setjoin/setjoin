@@ -55,9 +55,7 @@ impl Env<'_> {
         response
     }
     pub fn no_content(&self) -> Response<Body> {
-        let mut response = self.reply(String::new(), 204);
-        response.headers_mut().remove("content-type");
-        response
+        setjoin_http_wire::no_content(self.c.identity.proto, self.id)
     }
     /// Go's `httputil.WriteProblem` with a bare status and detail.
     pub fn problem(&self, status: u16, detail: &str) -> Response<Body> {

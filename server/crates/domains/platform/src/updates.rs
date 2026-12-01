@@ -134,7 +134,12 @@ pub async fn devices(
         .await?;
     let mut entries = Vec::with_capacity(rows.len());
     for r in &rows {
-        let opt = |i: usize| r.try_get::<_, Option<String>>(i).ok().flatten().unwrap_or_default();
+        let opt = |i: usize| {
+            r.try_get::<_, Option<String>>(i)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
         entries.push(format!(
             "{{\"id\":{},\"name\":{},\"platform\":{},\"os_version\":{},\"app_version\":{},\"last_seen\":{},\"status\":\"up_to_date\"}}",
             r.try_get::<_, i64>(0).map_err(|_| invalid())?,

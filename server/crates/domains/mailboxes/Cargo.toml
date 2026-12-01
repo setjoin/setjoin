@@ -11,6 +11,7 @@ setjoin-mime = { path = "../../mime" }
 setjoin-authz = { path = "../../authz" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
 base64 = "=0.22.1"

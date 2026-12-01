@@ -808,20 +808,11 @@ fn render(
 
 /// Go's `WriteProblemStatus`: a minimal problem, empty instance, no language.
 fn bare(status: u16, detail: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    render(
-        status,
-        crate::problem::Problem::new(status, detail).body(),
-        false,
-        c,
-        id,
-    )
+    setjoin_http_wire::bare_problem(status, detail, c.identity.proto, id)
 }
 /// Go's `WriteProblem` with a bare status and detail.
 fn problem(status: u16, detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
-    let body = crate::problem::Problem::new(status, detail)
-        .instance(path)
-        .body();
-    render(status, body, true, c, id)
+    setjoin_http_wire::instance_problem(status, detail, path, Some("en"), c.identity.proto, id)
 }
 /// Go's `NewConflictProblem`.
 fn conflict(detail: &str, path: &str, c: &RequestContext, id: &str) -> Response<Body> {
