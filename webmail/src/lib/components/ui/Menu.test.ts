@@ -1,5 +1,8 @@
 // webmail/src/lib/components/ui/Menu.test.ts
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import Menu from './Menu.svelte';
@@ -108,5 +111,15 @@ describe('Menu', () => {
 		expect(screen.getByRole('menuitem', { name: 'Rename' }).className).not.toContain(
 			'menu__item--destructive'
 		);
+	});
+
+	it('wires semantic pressed and destructive state tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Menu.svelte'), 'utf-8');
+		expect(src).toMatch(/\.menu-trigger:active/);
+		expect(src).toMatch(/\.menu__item:active/);
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--danger-bg)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

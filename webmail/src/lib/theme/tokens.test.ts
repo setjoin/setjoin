@@ -60,12 +60,13 @@ describe('setjoin theme tokens', () => {
 		expect(colorsCss).toMatch(/--indigo-600:\s*#4A50D0/);
 	});
 
-	it('no backdrop-filter or blur() anywhere in theme css', () => {
+	it('no backdrop-filter, blur(), or press-scale transforms anywhere in theme css', () => {
 		const entries = Object.entries(themeCssFiles);
 		expect(entries.length).toBeGreaterThanOrEqual(6);
 		for (const [f, css] of entries) {
 			expect(css, `${f} must not use backdrop-filter`).not.toMatch(/backdrop-filter/);
 			expect(css, `${f} must not use blur(`).not.toMatch(/blur\(/);
+			expect(css, `${f} must not use transform: scale`).not.toMatch(/transform:\s*scale/);
 		}
 	});
 
@@ -313,4 +314,127 @@ describe('tag palette is complete in BOTH themes', () => {
 			);
 		}
 	});
+});
+
+const INTERACTIVE_STATE_TOKENS = [
+	'--surface-hover',
+	'--surface-pressed',
+	'--surface-active',
+	'--surface-selected',
+	'--surface-selected-hover',
+	'--surface-selected-active',
+	'--surface-disabled',
+	'--border-default',
+	'--border-strong',
+	'--border-hover',
+	'--border-active',
+	'--border-disabled',
+	'--border-accent',
+	'--accent',
+	'--accent-hover',
+	'--accent-active',
+	'--accent-solid-hover',
+	'--accent-solid-active',
+	'--accent-subtle',
+	'--accent-subtle-hover',
+	'--accent-subtle-active',
+	'--accent-fg-on-subtle',
+	'--danger-solid',
+	'--danger-hover',
+	'--danger-active',
+	'--control-track',
+	'--control-track-hover',
+	'--control-track-active'
+] as const;
+
+describe('semantic interactive state tokens (light + dark)', () => {
+	for (const token of INTERACTIVE_STATE_TOKENS) {
+		it(`light & dark resolve ${token} to a valid hex color`, () => {
+			expect(resolve(token, lightDecls)).toMatch(/^#[0-9a-fA-F]{6}$/);
+			expect(resolve(token, darkDecls)).toMatch(/^#[0-9a-fA-F]{6}$/);
+		});
+	}
+
+	for (const [themeName, decls] of [
+		['light', lightDecls],
+		['dark', darkDecls]
+	] as const) {
+		describe(`${themeName} theme WCAG AA interactive contrast`, () => {
+			const page = resolve('--surface-page', decls);
+			const card = resolve('--surface-card', decls);
+
+			// 1. Text/foreground on neutral interactive beds >= 4.5:1
+			for (const fgToken of ['--text-primary', '--text-secondary']) {
+				for (const bgToken of ['--surface-hover', '--surface-pressed', '--surface-active']) {
+					it(`${fgToken} on ${bgToken} is >= 4.5:1`, () => {
+						expect(contrast(resolve(fgToken, decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+					});
+				}
+			}
+
+			// 2. Accent foreground on selected & subtle interactive beds >= 4.5:1
+			for (const bgToken of [
+				'--surface-selected',
+				'--surface-selected-hover',
+				'--surface-selected-active',
+				'--accent-subtle',
+				'--accent-subtle-hover',
+				'--accent-subtle-active'
+			]) {
+				it(`--accent-fg-on-subtle on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--accent-fg-on-subtle', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 3. Accent text/links on page & card >= 4.5:1
+			for (const fgToken of ['--text-accent', '--accent-hover', '--accent-active']) {
+				it(`${fgToken} on --surface-page and --surface-card is >= 4.5:1`, () => {
+					expect(contrast(resolve(fgToken, decls), page)).toBeGreaterThanOrEqual(4.5);
+					expect(contrast(resolve(fgToken, decls), card)).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 4. Inverse text on solid accent & danger interactive beds >= 4.5:1
+			for (const bgToken of [
+				'--accent',
+				'--accent-solid-hover',
+				'--accent-solid-active',
+				'--danger-solid',
+				'--danger-hover',
+				'--danger-active'
+			]) {
+				it(`--text-inverse on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--text-inverse', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 5. Danger text on danger subtle & neutral hover beds >= 4.5:1
+			for (const bgToken of ['--danger-bg', '--surface-hover']) {
+				it(`--danger-fg on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--danger-fg', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 6. Non-text UI borders & control tracks >= 3.0:1 (WCAG 1.4.11)
+			for (const uiToken of [
+				'--border-hover',
+				'--border-active',
+				'--control-track',
+				'--control-track-hover',
+				'--control-track-active'
+			]) {
+				it(`${uiToken} vs --surface-card and --surface-page is >= 3.0:1`, () => {
+					expect(contrast(resolve(uiToken, decls), card)).toBeGreaterThanOrEqual(3.0);
+					expect(contrast(resolve(uiToken, decls), page)).toBeGreaterThanOrEqual(3.0);
+				});
+			}
+
+			// 7. Switch thumb (--text-inverse) vs off control tracks >= 3.0:1
+			for (const trackToken of ['--control-track', '--control-track-hover', '--control-track-active']) {
+				it(`--text-inverse thumb on ${trackToken} is >= 3.0:1`, () => {
+					expect(contrast(resolve('--text-inverse', decls), resolve(trackToken, decls))).toBeGreaterThanOrEqual(3.0);
+				});
+			}
+		});
+	}
 });

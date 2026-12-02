@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
 import Button from './Button.svelte';
@@ -53,5 +56,18 @@ describe('Button', () => {
 		const span = container.querySelector('.sj-btn__icon');
 		expect(span).not.toBeNull();
 		expect(span!.querySelector('svg')).not.toBeNull();
+	});
+
+	it('wires semantic hover/active/danger tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Button.svelte'), 'utf-8');
+		expect(src).toContain('var(--accent-solid-hover)');
+		expect(src).toContain('var(--accent-solid-active)');
+		expect(src).toContain('var(--surface-hover)');
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--danger-hover)');
+		expect(src).toContain('var(--danger-active)');
+		expect(src).toMatch(/\.sj-btn--danger:active:not\(:disabled\)/);
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

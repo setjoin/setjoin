@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import Switch from './Switch.svelte';
 
@@ -50,5 +53,20 @@ describe('Switch', () => {
 		await fireEvent.click(input);
 		expect(input.checked).toBe(false);
 		expect(onchange).not.toHaveBeenCalled();
+	});
+
+	it('wires semantic track/thumb/hover/active tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'Switch.svelte'),
+			'utf-8'
+		);
+		expect(src).toContain('var(--control-track)');
+		expect(src).toContain('var(--control-track-hover)');
+		expect(src).toContain('var(--control-track-active)');
+		expect(src).toContain('var(--text-inverse)');
+		expect(src).toContain('var(--accent-solid-hover)');
+		expect(src).toContain('var(--accent-solid-active)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

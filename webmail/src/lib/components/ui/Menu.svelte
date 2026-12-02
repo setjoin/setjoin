@@ -157,6 +157,9 @@
 	.menu-trigger:hover {
 		background: var(--surface-hover);
 	}
+	.menu-trigger:active {
+		background: var(--surface-pressed);
+	}
 	.menu-trigger:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
@@ -198,6 +201,9 @@
 	.menu__item:hover {
 		background: var(--surface-hover);
 	}
+	.menu__item:active {
+		background: var(--surface-pressed);
+	}
 	.menu__item:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
@@ -205,5 +211,13 @@
 	}
 	.menu__item--destructive {
 		color: var(--danger-fg);
+	}
+	.menu__item--destructive:hover,
+	.menu__item--destructive:focus-visible {
+		background: var(--danger-bg);
+	}
+	.menu__item--destructive:active {
+		background: var(--danger-solid);
+		color: var(--text-inverse);
 	}
 </style>

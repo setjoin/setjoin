@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import Radio from './Radio.svelte';
 
@@ -38,5 +41,21 @@ describe('Radio', () => {
 		const { container } = render(Radio, { label: 'Hourly', name: 'interval', value: '1h', checked: true });
 		expect(container.querySelector('.radio__circle')).not.toBeNull();
 		expect(container.querySelector('.radio__circle--on')).not.toBeNull();
+	});
+
+	it('wires semantic hover/active/disabled tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'Radio.svelte'),
+			'utf-8'
+		);
+		expect(src).toContain('var(--border-hover)');
+		expect(src).toContain('var(--border-active)');
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--surface-disabled)');
+		expect(src).toContain('var(--border-disabled)');
+		expect(src).toContain('var(--accent-solid-hover)');
+		expect(src).toContain('var(--accent-solid-active)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });
