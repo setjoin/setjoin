@@ -17,7 +17,7 @@
 	import { subscribeGuestChatEvents } from '$lib/chat/guestEventSource';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createChatChannelSyncAdapter } from '$lib/sync/webmail/adapters/chatOnline';
-	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, Tooltip, showToast } from '$lib/components/ui';
+	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, Tooltip, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import ChannelList from './ChannelList.svelte';
@@ -39,6 +39,7 @@
 
 	let loading = $state(true);
 	let bannerError = $state('');
+	let presenceByUserId = $state<Record<number, LocalPresence>>({});
 
 	function errorMessage(e: unknown): string {
 		if (e instanceof chatApi.ChatError && e.detail) return e.detail;
@@ -577,6 +578,7 @@
 				onSelectSaved={openSaved}
 				onSelectThreads={openThreads}
 				onSearch={(q) => openSearch(null, q)}
+				onPresenceChange={(next) => (presenceByUserId = next)}
 			/>
 			<!-- svelte-ignore a11y_no_static_element_interactions -->
 			<div
@@ -715,6 +717,7 @@
 						channelId={conv.channelId}
 						roster={activeRoster}
 						selfUserId={chatStore.selfUserId}
+						{presenceByUserId}
 						onOpenThread={(id) => {
 							openThreadId = id;
 							showPinsPanel = false;
@@ -746,6 +749,7 @@
 							? t('chat.federation.removed.composerNote')
 							: undefined}
 						noAttachments={!!activeConversation.federatedRoomId}
+						{presenceByUserId}
 						onClose={() => (openThreadId = null)}
 					/>
 				</div>

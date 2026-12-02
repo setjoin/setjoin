@@ -102,7 +102,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **Badge** (`Badge.svelte`) — status pill. Two modes: (1) semantic label — props `variant` (neutral / success / warning / danger / info / accent), `dot` (6px status dot), `label`; colors from token triples per variant; (2) count pill — prop `count` (number); renders in mono font on `--accent` background; values >99 display as `99+`. Height 20px, full-radius. CSS class: `.badge`.
 
-- **Avatar** (`Avatar.svelte` + `avatarHash.ts`) — round avatar. Props: `name` (display name), `src` (photo URL), `size` (sm=24px / md=32px / lg=40px / xl=64px). Without `src`: shows 1–2-letter initials from `avatarInitials(name)` on a deterministic background hue from `avatarHue(name)`. Algorithm: Java-style 31× hash with `| 0` signed 32-bit overflow, modulo 8 hues. The hash algorithm is cross-client stable — do not change it. Font size is 38% of avatar diameter. CSS class: `.avatar`.
+- **Avatar** (`Avatar.svelte` + `avatarHash.ts` + `presence.ts` + `PresenceBadge.svelte`) — round avatar. Props: `name` (display name), `src` (photo URL), `size` (sm=24px / md=32px / lg=40px / xl=64px), `presence` (optional 5-state intra-org `LocalPresence`), `federated` (boolean, fail-closed omission), `external` (boolean, fail-closed omission). Without `src`: shows 1–2-letter initials from `avatarInitials(name)` on a deterministic background hue from `avatarHue(name)`. Algorithm: Java-style 31× hash with `| 0` signed 32-bit overflow, modulo 8 hues. The hash algorithm is cross-client stable — do not change it. Font size is 38% of avatar diameter. When `resolveLocalPresence({ presence, federated, external })` returns a valid state, renders an `aria-hidden` non-focusable `PresenceBadge` with a distinct geometric SVG glyph per state plus localized accessible label on `.avatar`, using semantic tokens and `@media (forced-colors: active)` rules; structurally omits presence badge DOM when `federated` or `external` is true. CSS class: `.avatar`, `.avatar__presence`.
 
 - **Card** (`Card.svelte`) — content container. Props: `title` (header text), `flush` (removes body padding), `actions` (Snippet for header right-side controls), `children` (required body Snippet). Renders header only when `title` or `actions` is provided. CSS class: `.card`.
 
@@ -149,6 +149,8 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 - **`types.ts`** — shared vocabulary: `ButtonVariant` (`primary|secondary|ghost|danger`), `ButtonSize` (`sm|md|lg`), `IconButtonVariant` (`ghost|outline`), `IconButtonSize` (`sm|md`), `FieldSize` (`md|lg`), `SelectOption` (`{value,label}`), `normalizeOptions(options)` (coerces string[] to `SelectOption[]`).
 
 - **`avatarHash.ts`** — `AVATAR_HUES` (8 CSS var references), `avatarHash(s)` (Java-style 31× hash, `| 0` signed overflow), `avatarHue(name)`, `avatarInitials(name)`. Algorithm is cross-client stable; do not change.
+
+- **`presence.ts`** — `LocalPresence` (`available|busy|dnd|away|offline`), `LOCAL_PRESENCE_META` (i18n keys, CSS modifier classes, and glyph identifiers), and `resolveLocalPresence()` fail-closed federation/external omission guard.
 
 - **`datetime.ts`** — `TimeSlot` interface, `buildTimeSlots()` (48 half-hour slots), `combineDateTime(dateStr, timeStr)` (returns `Date | null`; validates calendar rollover), `isFuture(d, now?)`, `toDateStr(d)` (`"YYYY-MM-DD"`), `toTimeSlot(d)` (nearest half-hour at or before).
 

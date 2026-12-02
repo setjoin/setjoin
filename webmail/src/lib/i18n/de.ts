@@ -6611,6 +6611,13 @@ const de: Record<string, string> = {
   "loading.tasks": "Aufgaben werden geladen…",
   "loading.drive": "Dateien werden geladen…",
   "loading.admin": "Datensätze werden geladen…",
+
+  // ── Organisationsinterne lokale Präsenz ──
+  "presence.available": "Verfügbar",
+  "presence.busy": "Beschäftigt",
+  "presence.dnd": "Bitte nicht stören",
+  "presence.away": "Abwesend",
+  "presence.offline": "Offline",
 };
 
 export default de;

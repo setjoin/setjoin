@@ -6415,6 +6415,13 @@ const en: Record<string, string> = {
   "loading.tasks": "Loading tasks…",
   "loading.drive": "Loading files…",
   "loading.admin": "Loading records…",
+
+  // ── Intra-org local presence ──
+  "presence.available": "Available",
+  "presence.busy": "Busy",
+  "presence.dnd": "Do not disturb",
+  "presence.away": "Away",
+  "presence.offline": "Offline",
 };
 
 export default en;

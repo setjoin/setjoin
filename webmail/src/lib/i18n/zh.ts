@@ -6063,6 +6063,13 @@ const zh: Record<string, string> = {
   "loading.tasks": "正在加载任务…",
   "loading.drive": "正在加载文件…",
   "loading.admin": "正在加载记录…",
+
+  // ── 组织内本地在线状态 ──
+  "presence.available": "可用",
+  "presence.busy": "忙碌",
+  "presence.dnd": "请勿打扰",
+  "presence.away": "离开",
+  "presence.offline": "离线",
 };
 
 export default zh;
