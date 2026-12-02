@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
 import MailSidebar from './MailSidebar.svelte';
 import type { Mailbox } from '$lib/types/jmap';
@@ -376,5 +379,15 @@ describe('MailSidebar data-tour anchor', () => {
 			onNewTag: () => {},
 		});
 		expect(container.querySelector('button[data-tour="compose"]')).toBeTruthy();
+	});
+
+	it('aligns desktop sidebar collapse threshold to 1280px/1279px (matching global.css 3-tier shell)', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'MailSidebar.svelte'),
+			'utf-8',
+		);
+		expect(src).toMatch(/@media\s*\(min-width:\s*1280px\)/);
+		expect(src).toMatch(/@media\s*\(max-width:\s*1279px\)/);
+		expect(src).not.toMatch(/@media\s*\((min-width:\s*1024px|max-width:\s*1023px)\)/);
 	});
 });

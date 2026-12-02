@@ -368,16 +368,16 @@
 		flex: none;
 	}
 
-	/* Desktop: fixed width (mail-kit §3) */
-	@media (min-width: 1024px) {
+	/* Desktop: fixed width (mail-kit §3, DESIGN_PATTERNS.md §3.1) */
+	@media (min-width: 1280px) {
 		.sj-mail-sidebar {
 			width: var(--sidebar-width); /* 232px */
 			display: flex;
 		}
 	}
 
-	/* Hidden below 1024px (drawer variant) */
-	@media (max-width: 1023px) {
+	/* Hidden below 1280px (drawer variant) */
+	@media (max-width: 1279px) {
 		.sj-mail-sidebar {
 			display: none;
 		}

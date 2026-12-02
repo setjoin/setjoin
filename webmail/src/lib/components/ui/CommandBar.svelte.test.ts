@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
-import { tick } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
 import CommandBar from './CommandBar.svelte';
 import type { CommandBarItem } from './commandBar';
@@ -203,6 +203,67 @@ describe('CommandBar', () => {
 		await fireEvent.click(moreBtn);
 		await tick();
 		expect(screen.getByRole('menuitem', { name: 'Print' })).toBeInTheDocument();
+	});
+
+	it('renders popover snippets for overflowed items inside .sj-cmdbar__overflow when activated', async () => {
+		let open = false;
+		const snoozePopover = createRawSnippet(() => ({
+			render: () => '<div role="dialog" data-testid="overflow-popover">Snooze picker</div>'
+		}));
+		const buildItems = (showPopover: boolean): CommandBarItem[] => [
+			{ id: 'archive', label: 'Archive', kind: 'button', priority: 10, width: 80, onclick: vi.fn() },
+			{
+				id: 'snooze',
+				label: 'Snooze',
+				kind: 'icon',
+				priority: 1,
+				width: 26,
+				expanded: showPopover,
+				popover: showPopover ? snoozePopover : undefined,
+				onclick: () => {
+					open = true;
+				}
+			}
+		];
+
+		const { container, rerender } = render(CommandBar, {
+			props: {
+				label: 'Message actions',
+				items: buildItems(false),
+				overflowItems: [
+					{
+						id: 'extra-pop',
+						label: 'Extra popover',
+						kind: 'icon',
+						popover: createRawSnippet(() => ({
+							render: () => '<div data-testid="explicit-overflow-popover">Extra</div>'
+						}))
+					}
+				],
+				maxVisibleWidth: 100
+			}
+		});
+
+		const overflowContainer = container.querySelector('.sj-cmdbar__overflow');
+		expect(overflowContainer).not.toBeNull();
+		expect(screen.getByTestId('explicit-overflow-popover')).toBeInTheDocument();
+
+		const moreBtn = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(moreBtn);
+		await tick();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Snooze' }));
+		expect(open).toBe(true);
+
+		await rerender({
+			label: 'Message actions',
+			items: buildItems(true),
+			maxVisibleWidth: 100
+		});
+		await tick();
+
+		const dialog = screen.getByTestId('overflow-popover');
+		expect(dialog).toBeInTheDocument();
+		expect(dialog.closest('.sj-cmdbar__overflow')).not.toBeNull();
 	});
 
 	it('uses semantic tokens only, forced-colors rules, and zero press-scale', () => {

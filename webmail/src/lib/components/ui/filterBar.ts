@@ -10,7 +10,6 @@ export interface FilterChip {
 
 export type FilterFocusTarget =
 	| { kind: 'chip'; index: number }
-	| { kind: 'clear-all' }
 	| { kind: 'fallback' };
 
 /**

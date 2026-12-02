@@ -249,4 +249,55 @@ describe('Threats page — structured FilterBar chips & multi-facet FilterDrawer
 		expect(document.activeElement).toBe(searchInput);
 		expect(document.activeElement?.tagName).not.toBe('BODY');
 	});
+
+	it('clears active filters and pending debounce when switching views', async () => {
+		const fetchSpy = makeFetchMock([makeThreatRow()], 1);
+		vi.stubGlobal('fetch', fetchSpy);
+
+		const { container } = await renderAsUser(ThreatsPage, {}, { isAdmin: true });
+		await waitFor(() => {
+			expect(countThreatCalls(fetchSpy.mock.calls)).toBe(1);
+		});
+
+		const filterBar = container.querySelector('[data-filter-bar="true"]') as HTMLElement;
+		const searchInput = within(filterBar).getByPlaceholderText('Filter by IP, host, rule…') as HTMLInputElement;
+
+		// Apply Risk + Window via drawer, and type a pending debounced query
+		await fireEvent.click(within(filterBar).getByRole('button', { name: /Filters/i }));
+		const drawer = screen.getByRole('dialog', { name: 'Filter threat flows' });
+		await fireEvent.change(within(drawer).getByLabelText('Risk'), { target: { value: 'High' } });
+		await fireEvent.input(within(drawer).getByLabelText('Search'), { target: { value: '198.51.100.7' } });
+		await fireEvent.change(within(drawer).getByLabelText('Window'), { target: { value: '24h' } });
+		await fireEvent.click(within(drawer).getByRole('button', { name: 'Apply filters' }));
+
+		await waitFor(() => {
+			expect(countThreatCalls(fetchSpy.mock.calls)).toBe(2);
+		});
+		expect(within(filterBar).getByText('Risk: High')).toBeTruthy();
+		expect(within(filterBar).getByText('Search: 198.51.100.7')).toBeTruthy();
+		expect(within(filterBar).getByText('Window: Last 24h')).toBeTruthy();
+
+		// Type additional inline text (pending debounce) and immediately switch tabs
+		await fireEvent.input(searchInput, { target: { value: 'pending-query' } });
+		await fireEvent.click(screen.getByRole('tab', { name: 'Lockouts' }));
+
+		await waitFor(() => {
+			const urls = threatUrls(fetchSpy.mock.calls);
+			expect(urls.some((u) => u.includes('/admin/threat/lockouts'))).toBe(true);
+		});
+
+		const latestLockoutUrl = threatUrls(fetchSpy.mock.calls).filter((u) => u.includes('/lockouts')).at(-1) ?? '';
+		expect(latestLockoutUrl).not.toContain('risk=');
+		expect(latestLockoutUrl).not.toContain('q=');
+		expect(latestLockoutUrl).not.toContain('since=');
+		expect(searchInput.value).toBe('');
+		expect(within(filterBar).queryByText(/Risk:/i)).toBeNull();
+		expect(within(filterBar).queryByText(/Search:/i)).toBeNull();
+		expect(within(filterBar).queryByText(/Window:/i)).toBeNull();
+
+		// Ensure cancelled debounce does not fire late
+		await new Promise((r) => setTimeout(r, 350));
+		const finalLockoutUrl = threatUrls(fetchSpy.mock.calls).filter((u) => u.includes('/lockouts')).at(-1) ?? '';
+		expect(finalLockoutUrl).not.toContain('q=');
+	});
 });

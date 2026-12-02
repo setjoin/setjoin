@@ -47,6 +47,8 @@
   --switch-track-height: 18px;
   --switch-thumb-size: 14px;
   --switch-thumb-inset: 2px;
+  --presence-badge-sm: 10px;
+  --presence-badge-lg: 14px;
   --sidebar-width: 232px;
   --drawer-width-compact: 360px;
   --drawer-width-wide: 480px;

@@ -58,4 +58,59 @@ describe('directory page', () => {
 		render(DirectoryPage);
 		expect(await screen.findByText('Failed to load directory. Please try again.')).toBeTruthy();
 	});
+
+	it('wires live presence lookup on directory page and omits external/federated members', async () => {
+		directoryMembers.mockResolvedValueOnce({
+			list: [
+				{
+					id: '7',
+					displayName: 'Alice Intra',
+					email: 'alice@corp.local',
+					firstName: 'Alice',
+					lastName: 'Intra',
+					phone: null,
+					jobTitle: 'Engineer',
+					department: 'Engineering',
+					isManager: false,
+					avatar: null,
+				},
+				{
+					id: '8',
+					displayName: 'External Partner',
+					email: 'partner@external.test',
+					firstName: 'External',
+					lastName: 'Partner',
+					phone: null,
+					jobTitle: null,
+					department: null,
+					isManager: false,
+					avatar: null,
+					external: true,
+				},
+			],
+			total: 2,
+			offset: 0,
+		});
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async (input: RequestInfo | URL) => {
+				const url = String(input);
+				if (url.includes('/api/chat/presence')) {
+					expect(url).toContain('userIds=7');
+					expect(url).not.toContain('8');
+					return { ok: true, status: 200, json: async () => ({ '7': true }) };
+				}
+				return { ok: true, status: 200, json: async () => ({}) };
+			}),
+		);
+
+		const { container } = render(DirectoryPage);
+		await fireEvent.click(await screen.findByText('Engineering'));
+		await screen.findByText('Alice Intra');
+
+		await vi.waitFor(() => {
+			expect(container.querySelector('[data-presence="available"]')).not.toBeNull();
+		});
+		expect(container.querySelectorAll('[data-presence]')).toHaveLength(1);
+	});
 });

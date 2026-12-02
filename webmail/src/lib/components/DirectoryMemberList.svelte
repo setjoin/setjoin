@@ -3,6 +3,7 @@
 <script lang="ts">
 	import type { DirectoryMember, DirectoryMembersResponse } from '$lib/stores/directory';
 	import { directoryMembers } from '$lib/stores/directory';
+	import { getPresence } from '$lib/chat/api';
 	import { Avatar, Pagination, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { normalizeAddresses, addressKindKey } from '$lib/utils/directoryAddresses';
@@ -19,21 +20,58 @@
 	let total = $state(0);
 	let offset = $state(0);
 	let loading = $state(false);
+	let fetchedPresence = $state<Record<string, LocalPresence>>({});
+	let loadSeq = 0;
 
 	const limit = 50;
 	const page = $derived(Math.floor(offset / limit) + 1);
 
+	async function hydratePresence(list: DirectoryMember[], seq: number) {
+		const ids = list
+			.filter(
+				(m) =>
+					!m.external &&
+					!m.federated &&
+					m.presence == null &&
+					presenceByMemberId[m.id] === undefined &&
+					/^\d+$/.test(m.id),
+			)
+			.map((m) => Number(m.id))
+			.filter((id) => id > 0);
+		if (ids.length === 0) return;
+		try {
+			const map = await getPresence(ids);
+			if (seq !== loadSeq || !map || typeof map !== 'object') return;
+			const next: Record<string, LocalPresence> = {};
+			for (const [id, online] of Object.entries(map)) {
+				if (typeof online === 'boolean') {
+					next[id] = online ? 'available' : 'offline';
+				}
+			}
+			fetchedPresence = next;
+		} catch {
+			// Best-effort presence lookup — offline/unauthenticated environments never fail directory rendering.
+		}
+	}
+
 	async function load() {
 		if (!departmentId) return;
+		const seq = ++loadSeq;
 		loading = true;
+		fetchedPresence = {};
 		try {
 			const res: DirectoryMembersResponse = await directoryMembers(departmentId, offset, limit);
+			if (seq !== loadSeq) return;
 			members = res.list;
 			total = res.total;
+			void hydratePresence(res.list, seq);
 		} catch {
+			if (seq !== loadSeq) return;
 			members = [];
 		} finally {
-			loading = false;
+			if (seq === loadSeq) {
+				loading = false;
+			}
 		}
 	}
 
@@ -60,7 +98,7 @@
 					name={m.displayName}
 					src={m.avatar?.blobId ? `/api/blobs/${m.avatar.blobId}` : ''}
 					size="lg"
-					presence={!m.external && !m.federated ? (m.presence ?? presenceByMemberId[m.id] ?? null) : null}
+					presence={!m.external && !m.federated ? (m.presence ?? presenceByMemberId[m.id] ?? fetchedPresence[m.id] ?? null) : null}
 					external={Boolean(m.external)}
 					federated={Boolean(m.federated)}
 				/>

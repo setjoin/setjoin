@@ -12,6 +12,7 @@
 	import { onDestroy } from 'svelte';
 	import type { Conversation } from '$lib/chat/api';
 	import * as chatApi from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import { createPresencePoller } from '$lib/chat/presencePoller';
 	import { Badge, IconButton, Input, LOCAL_PRESENCE_META, resolveLocalPresence, type LocalPresence } from '$lib/components/ui';
 	import PresenceBadge from '$lib/components/ui/PresenceBadge.svelte';
@@ -120,12 +121,7 @@
 	}
 
 	function isFederatedOrExternal(c: Conversation): boolean {
-		return !!(
-			c.federatedPeerDomain ||
-			c.federatedRemoteId ||
-			c.federatedRoomId ||
-			c.hasExternalMembers
-		);
+		return isFederatedConversation(c) || !!c.hasExternalMembers;
 	}
 
 	async function pollPresence() {
@@ -161,7 +157,7 @@
 
 	function conversationPresence(c: Conversation): LocalPresence | undefined {
 		if (c.kind === 'channel') return undefined;
-		const federated = !!(c.federatedPeerDomain || c.federatedRemoteId || c.federatedRoomId);
+		const federated = isFederatedConversation(c);
 		const external = !!c.hasExternalMembers;
 		if (federated || external) {
 			return resolveLocalPresence({ presence: null, federated, external });
