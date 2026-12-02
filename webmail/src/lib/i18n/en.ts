@@ -3968,6 +3968,17 @@ const en: Record<string, string> = {
   "risk.reset_done": "Risk reset for {email}.",
   "risk.reset_failed": "Couldn't reset risk. Try again.",
   "risk.reset_announce": "Risk reset for {email}.",
+  "risk.bulk_reset_action": "Reset selected",
+  "risk.bulk_reset_page_title": "Reset risk for {count} selected users?",
+  "risk.bulk_reset_page_body":
+    "This clears the current score and signals for the {count} selected users and marks those accounts remediated. The next scorer run can re-flag them if the behaviour repeats.",
+  "risk.bulk_reset_all_title": "Reset risk for all {count} matching users?",
+  "risk.bulk_reset_all_body":
+    "This clears the current score and signals for all {count} matching users across all pages and marks those accounts remediated. The next scorer run can re-flag them if the behaviour repeats.",
+  "risk.bulk_reset_confirm": "Reset {count} users",
+  "risk.bulk_reset_done": "Risk reset for {count} users.",
+  "risk.bulk_reset_announce": "Risk reset for {count} users.",
+  "risk.table_label": "User risk table",
   "common.list_sep": ", ",
 
   // ── Terms of Use acceptance gate (CA-3b T12) ──
@@ -6415,6 +6426,17 @@ const en: Record<string, string> = {
   "loading.tasks": "Loading tasks…",
   "loading.drive": "Loading files…",
   "loading.admin": "Loading records…",
+
+  // ── Enterprise Table batch selection (#737) ──
+  "table.selectAllPage": "Select all rows on this page",
+  "table.selectRow": "Select row {label}",
+  "table.scrollRegion": "Data table",
+  "table.batch.toolbar": "Batch actions",
+  "table.batch.selectedCount": "{count} selected",
+  "table.batch.cancel": "Cancel",
+  "table.crossPagePrompt": "All {pageCount} items on this page are selected.",
+  "table.crossPageAction": "Select all {totalCount} matching items",
+  "table.crossPageSelected": "All {totalCount} matching items selected.",
 };
 
 export default en;

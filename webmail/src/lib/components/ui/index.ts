@@ -45,8 +45,14 @@ export { formatRange, pageCount } from './pagination';
 export { default as DateTimePicker } from './DateTimePicker.svelte';
 export { buildTimeSlots, combineDateTime, isFuture, toDateStr, toTimeSlot } from './datetime';
 export { default as Table } from './Table.svelte';
-export { nextSort, ariaSort } from './table';
-export type { TableColumn, SortDir } from './table';
+export {
+	nextSort,
+	ariaSort,
+	computeSelectAllState,
+	toggleRowSelection,
+	togglePageSelection,
+} from './table';
+export type { TableColumn, SortDir, SelectionScope, SelectAllState } from './table';
 
 // — Controls (part 5) —
 export { default as Slider } from './Slider.svelte';
