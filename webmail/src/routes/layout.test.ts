@@ -13,12 +13,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
-import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
+import { applyTheme } from '$lib/theme/apply';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Import the layout under test
 import Layout from './+layout.svelte';
@@ -42,6 +46,7 @@ function setHash(hash = '') {
 function resetStores() {
 	authenticated.set(false);
 	user.set(null);
+	impersonating.set(false);
 	authInitializing.set(true);
 	authResolution.set({ state: 'probing', attempt: 0 });
 	jmapSession.set(null);
@@ -77,6 +82,9 @@ function setGuestAuthenticated() {
 beforeEach(() => {
 	resetStores();
 	localStorage.removeItem('locale');
+	localStorage.removeItem('sj-theme');
+	localStorage.removeItem('theme-mode');
+	delete document.documentElement.dataset.theme;
 	mockGoto.mockClear();
 	// Default: unauthenticated, on inbox
 	setPathname('/inbox');
@@ -567,5 +575,140 @@ describe('appTitle / activeApp topbar label', () => {
 		await waitFor(() => {
 			expect(container.querySelector('.sj-topbar-title')?.textContent).toBe('Drive');
 		});
+	});
+
+	it('localizes the Admin topbar title in zh and en (#693)', async () => {
+		setPathname('/admin');
+		setLocale('zh');
+		setAuthenticated(true);
+		const { container } = render(Layout);
+		await waitFor(() => {
+			expect(container.querySelector('.sj-topbar-title')?.textContent).toBe('管理');
+		});
+	});
+});
+
+// ── Theme toggle persistence & sync (#693) ───────────────────────────────────
+
+describe('theme toggle persistence and sync (#693)', () => {
+	it('toggling from AppRail persists sj-theme, never writes theme-mode, and updates dataset.theme', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText } = render(Layout);
+
+		const darkBtn = getByLabelText('Dark mode');
+		await fireEvent.click(darkBtn);
+
+		expect(document.documentElement.dataset.theme).toBe('dark');
+		expect(localStorage.getItem('sj-theme')).toBe('dark');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+
+		const lightBtn = getByLabelText('Light mode');
+		await fireEvent.click(lightBtn);
+
+		expect(document.documentElement.dataset.theme).toBeUndefined();
+		expect(localStorage.getItem('sj-theme')).toBe('light');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+	});
+
+	it('toggling from GlobalDrawer persists sj-theme and stays in sync with rail', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText, getByRole } = render(Layout);
+
+		await fireEvent.click(getByLabelText('Menu'));
+		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawerThemeBtn = within(drawer).getByRole('button', { name: 'Dark mode' });
+		await fireEvent.click(drawerThemeBtn);
+
+		expect(document.documentElement.dataset.theme).toBe('dark');
+		expect(localStorage.getItem('sj-theme')).toBe('dark');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+		expect(getByLabelText('Light mode')).toBeTruthy();
+	});
+
+	it('syncs rail theme state when applyTheme() is called externally (e.g. from Appearance settings)', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText } = render(Layout);
+
+		expect(getByLabelText('Dark mode')).toBeTruthy();
+		applyTheme('dark');
+
+		await waitFor(() => {
+			expect(getByLabelText('Light mode')).toBeTruthy();
+		});
+	});
+});
+
+describe('shell styling contracts (#693)', () => {
+	const layoutSrc = readFileSync(
+		join(dirname(fileURLToPath(import.meta.url)), '+layout.svelte'),
+		'utf-8'
+	);
+
+	it('.sj-impersonation-exit:hover uses --warning-fg-on-solid over --warning-solid', () => {
+		expect(layoutSrc).toMatch(
+			/\.sj-impersonation-exit:hover\s*\{[^}]*background:\s*var\(--warning-solid\);[^}]*color:\s*var\(--warning-fg-on-solid\);/s
+		);
+	});
+
+	it('.sj-shell uses 100dvh and env(safe-area-inset-bottom, 0)', () => {
+		expect(layoutSrc).toMatch(
+			/\.sj-shell\s*\{[^}]*height:\s*100dvh;[^}]*padding-bottom:\s*env\(safe-area-inset-bottom,\s*0\);/s
+		);
+	});
+
+	it('.sj-skip-link is visually hidden until focused', () => {
+		expect(layoutSrc).toMatch(/\.sj-skip-link\s*\{[^}]*position:\s*absolute;/s);
+		expect(layoutSrc).toMatch(/\.sj-skip-link:focus[^{]*\{[^}]*box-shadow:\s*var\(--focus-ring\);/s);
+	});
+});
+
+describe('skip-to-main-content link (#693)', () => {
+	it('is the first focusable control in the authenticated shell even when impersonating', () => {
+		setPathname('/inbox');
+		impersonating.set(true);
+		setAuthenticated();
+		const { container } = render(Layout);
+
+		const focusables = container.querySelectorAll<HTMLElement>(
+			'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+		);
+		expect(focusables.length).toBeGreaterThan(0);
+		const first = focusables[0];
+		expect(first.tagName).toBe('A');
+		expect(first.classList.contains('sj-skip-link')).toBe(true);
+		expect(first.getAttribute('href')).toBe('#main-content');
+		expect(first.textContent?.trim()).toBe('Skip to content');
+	});
+
+	it('moves focus to #main-content (tabindex="-1") when activated', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { container } = render(Layout);
+
+		const skipLink = container.querySelector('a.sj-skip-link') as HTMLAnchorElement;
+		const main = container.querySelector('main#main-content') as HTMLElement;
+		expect(skipLink).toBeTruthy();
+		expect(main).toBeTruthy();
+		expect(main.getAttribute('tabindex')).toBe('-1');
+
+		await fireEvent.click(skipLink);
+		expect(document.activeElement).toBe(main);
+	});
+
+	it('localizes skip link text across zh and de', () => {
+		setPathname('/inbox');
+		setAuthenticated();
+
+		setLocale('zh');
+		const zhRender = render(Layout);
+		expect(zhRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('跳到内容');
+		zhRender.unmount();
+
+		setLocale('de');
+		const deRender = render(Layout);
+		expect(deRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('Zum Inhalt springen');
 	});
 });

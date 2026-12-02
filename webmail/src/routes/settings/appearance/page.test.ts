@@ -1,6 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import AppearancePage from './+page.svelte';
+import { applyTheme } from '$lib/theme/apply';
+import { setLocale } from '$lib/i18n';
 
 function stubMatchMedia(matches: boolean) {
 	vi.stubGlobal(
@@ -15,10 +17,15 @@ function stubMatchMedia(matches: boolean) {
 
 beforeEach(() => {
 	localStorage.clear();
+	setLocale('en');
 	delete document.documentElement.dataset.theme;
 	delete document.documentElement.dataset.density;
 	document.documentElement.classList.remove('dark', 'light');
 	stubMatchMedia(false);
+});
+
+afterEach(() => {
+	setLocale('en');
 });
 
 describe('appearance settings — theme', () => {
@@ -92,5 +99,44 @@ describe('appearance settings — density', () => {
 		await fireEvent.click(screen.getByText('Comfortable'));
 		expect(document.documentElement.dataset.density).toBeUndefined();
 		expect(localStorage.getItem('density')).toBe('comfortable');
+	});
+});
+
+describe('appearance settings — external theme sync (#693)', () => {
+	it('updates active theme button when applyTheme() is called from rail/drawer', async () => {
+		render(AppearancePage);
+		const darkBtn = screen.getByText('Dark').closest('button')!;
+		const systemBtn = screen.getByText('System').closest('button')!;
+		expect(systemBtn.getAttribute('aria-pressed')).toBe('true');
+		expect(darkBtn.getAttribute('aria-pressed')).toBe('false');
+
+		applyTheme('dark');
+
+		await waitFor(() => {
+			expect(darkBtn.getAttribute('aria-pressed')).toBe('true');
+			expect(systemBtn.getAttribute('aria-pressed')).toBe('false');
+		});
+	});
+});
+
+describe('appearance settings — i18n density & descriptions (#693)', () => {
+	it('renders localized density labels and descriptions in zh', () => {
+		setLocale('zh');
+		render(AppearancePage);
+		expect(screen.getByText('舒适')).toBeTruthy();
+		expect(screen.getByText('紧凑')).toBeTruthy();
+		expect(screen.getByText('界面密度')).toBeTruthy();
+		expect(screen.queryByText('Comfortable')).toBeNull();
+		expect(screen.queryByText('Compact')).toBeNull();
+	});
+
+	it('renders localized density labels and descriptions in de', () => {
+		setLocale('de');
+		render(AppearancePage);
+		expect(screen.getByText('Komfortabel')).toBeTruthy();
+		expect(screen.getByText('Kompakt')).toBeTruthy();
+		expect(screen.getByText('Dichte')).toBeTruthy();
+		expect(screen.queryByText('Comfortable')).toBeNull();
+		expect(screen.queryByText('Compact')).toBeNull();
 	});
 });
