@@ -280,13 +280,23 @@ fn envelope(
     Ok(codec.encrypt(&format!("identity_source.{}", s.key), plain.as_bytes())?)
 }
 
+fn timestamp_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 18
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && (s.ends_with('Z') || s.ends_with("+00:00"))
+}
+
 /// Run-specific values replaced by stable names.
 fn mask(v: &mut Value, domain: &str) {
     match v {
         Value::String(s) => {
             *s = s.replace(domain, "host-a.test");
-            if s.starts_with("2026-") && s.len() > 18 && (s.ends_with('Z') || s.ends_with("+00:00"))
-            {
+            if timestamp_like(s) {
                 *s = "<timestamp>".into();
             }
         }

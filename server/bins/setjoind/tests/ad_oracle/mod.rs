@@ -601,16 +601,23 @@ async fn run_inner(
     result
 }
 
+fn timestamp_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 18
+        && b[..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+        && (s.ends_with('Z') || s.ends_with("+00:00"))
+}
+
 /// Deterministic names for run-specific values inside a snapshot.
 fn fixup(v: &mut Value, domain: &str) {
     match v {
         Value::String(s) => {
             *s = s.replace(domain, "host-a.test");
-            if s.starts_with("2026-")
-                && s.len() > 18
-                && (s.ends_with('Z') || s.ends_with("+00:00"))
-                && !s.starts_with("2026-10-01")
-            {
+            if timestamp_like(s) && !s.starts_with("2026-10-01") {
                 *s = "<timestamp>".into();
             }
         }
