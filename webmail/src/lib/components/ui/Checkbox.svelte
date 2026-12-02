@@ -139,4 +139,32 @@
 		background: var(--surface-disabled);
 		border-color: var(--border-disabled);
 	}
+
+	@media (forced-colors: active) {
+		.sj-check__box {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-check input:focus-visible + .sj-check__box {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-check--on .sj-check__box {
+			forced-color-adjust: none;
+			background: Highlight;
+			border-color: Highlight;
+			color: HighlightText;
+		}
+		.sj-check--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.sj-check--disabled .sj-check__box {
+			forced-color-adjust: none;
+			background: Canvas;
+			border-color: GrayText;
+			color: GrayText;
+		}
+	}
 </style>

@@ -130,4 +130,31 @@
 		background: var(--surface-selected-active);
 		color: var(--accent-fg-on-subtle);
 	}
+
+	@media (forced-colors: active) {
+		.sj-iconbtn {
+			border-color: ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-iconbtn:hover:not(:disabled) {
+			border-color: Highlight;
+		}
+		.sj-iconbtn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-iconbtn--active:not(:disabled) {
+			forced-color-adjust: none;
+			background: Highlight;
+			color: HighlightText;
+			border-color: Highlight;
+		}
+		.sj-iconbtn:disabled {
+			opacity: 1;
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+		}
+	}
 </style>

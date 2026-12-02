@@ -1,4 +1,5 @@
-import { expect, test, type Page } from './fixtures/test';
+import { expect, test, type Locator, type Page } from './fixtures/test';
+import AxeBuilder from '@axe-core/playwright';
 
 const NOW = '2026-08-02T00:00:00Z';
 
@@ -342,5 +343,89 @@ test.describe('Design system coarse-pointer touch floor @admin', () => {
 		await page.goto('/drive');
 		await expect(page.locator('.fl-row__main').first()).toBeVisible();
 		expect((await measureRect(page, '.fl-row__main')).height).toBeGreaterThanOrEqual(44);
+	});
+});
+
+const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
+const FAILING_IMPACTS = new Set(['critical', 'serious', 'moderate']);
+
+async function expectNoForcedColorsAxeViolations(page: Page, label: string) {
+	const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
+	const violations = results.violations.filter(
+		(v) => v.impact !== undefined && v.impact !== null && FAILING_IMPACTS.has(v.impact),
+	);
+	expect(
+		violations,
+		`Forced-colors axe violations (${label}):\n${JSON.stringify(violations, null, 2)}`,
+	).toEqual([]);
+}
+
+async function expectVisibleForcedColorsFocus(page: Page, target: Locator) {
+	await page.keyboard.press('Shift');
+	await target.focus();
+	await expect(target).toBeFocused();
+	const outline = await target.evaluate((el) => {
+		const cs = getComputedStyle(el);
+		return {
+			outlineStyle: cs.outlineStyle,
+			outlineWidth: cs.outlineWidth,
+			focusVisible: el.matches(':focus-visible'),
+		};
+	});
+	expect(outline.focusVisible).toBe(true);
+	expect(outline.outlineStyle).not.toBe('none');
+	expect(outline.outlineWidth).not.toBe('0px');
+}
+
+test.describe('Forced Colors (#734) @admin', () => {
+	test.use({
+		storageState: { cookies: [], origins: [] },
+		reducedMotion: 'reduce',
+		serviceWorkers: 'block',
+	});
+
+	test('mocked shell, admin, and form controls pass axe-core and preserve visible focus outlines under forced-colors: active', async ({
+		page,
+		allowExpectedErrors,
+	}) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await page.emulateMedia({ forcedColors: 'active' });
+		await installShellMocks(page, 'comfortable');
+
+		await page.goto('/admin/threats');
+		await expect(page.locator('.sj-table tbody tr').first()).toBeVisible();
+
+		const isForcedColors = await page.evaluate(
+			() => window.matchMedia('(forced-colors: active)').matches,
+		);
+		expect(isForcedColors).toBe(true);
+
+		await expectNoForcedColorsAxeViolations(page, '/admin/threats (forced-colors)');
+
+		await expectVisibleForcedColorsFocus(page, page.locator('.sbitem').first());
+		await expectVisibleForcedColorsFocus(page, page.locator('.tab').first());
+		await expectVisibleForcedColorsFocus(page, page.locator('.sj-input').first());
+		await expectVisibleForcedColorsFocus(page, page.locator('.sj-table__sort').first());
+
+		const inputBorder = await page.locator('.sj-input').first().evaluate((el) => {
+			const cs = getComputedStyle(el);
+			return { style: cs.borderTopStyle, width: cs.borderTopWidth };
+		});
+		expect(inputBorder.style).not.toBe('none');
+		expect(inputBorder.width).not.toBe('0px');
+
+		await page.goto('/admin/user-risk');
+		await expect(page.locator('.sj-select').first()).toBeVisible();
+		await expectNoForcedColorsAxeViolations(page, '/admin/user-risk (forced-colors)');
+		await expectVisibleForcedColorsFocus(page, page.locator('.sj-select').first());
+
+		await page.goto('/admin/roles');
+		await expect(page.locator('.sj-btn--md').first()).toBeVisible();
+		await expectNoForcedColorsAxeViolations(page, '/admin/roles (forced-colors)');
+		await expectVisibleForcedColorsFocus(page, page.locator('.sj-btn--md').first());
 	});
 });

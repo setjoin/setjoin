@@ -203,4 +203,17 @@
 		font-size: var(--text-2xs);
 		line-height: 1.4;
 	}
+
+	@media (forced-colors: active) {
+		.tooltip {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.tooltip__kbd {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+	}
 </style>

@@ -104,4 +104,11 @@
 		color: var(--danger-fg);
 		margin: var(--space-2) 0 0;
 	}
+
+	@media (forced-colors: active) {
+		.cd-message,
+		.cd-error {
+			color: CanvasText;
+		}
+	}
 </style>

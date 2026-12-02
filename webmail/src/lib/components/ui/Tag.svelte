@@ -131,4 +131,26 @@
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
+
+	@media (forced-colors: active) {
+		.tag {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.tag__dot {
+			forced-color-adjust: none;
+			border: 1px solid CanvasText;
+			background: Highlight;
+		}
+		.tag__x {
+			opacity: 1;
+			color: ButtonText;
+		}
+		.tag__body:focus-visible,
+		.tag__x:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
 </style>

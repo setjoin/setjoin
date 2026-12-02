@@ -17,6 +17,7 @@ const typographyCss = read('typography.css');
 const globalCss = read('global.css');
 const baseCss = read('base.css');
 const spacingCss = read('spacing.css');
+const forcedColorsCss = read('forced-colors.css');
 const appCss = read('../../app.css');
 const appHtml = read('../../app.html');
 
@@ -28,6 +29,7 @@ const themeCssFiles: Record<string, string> = {
 	'global.css': globalCss,
 	'base.css': baseCss,
 	'spacing.css': spacingCss,
+	'forced-colors.css': forcedColorsCss,
 };
 
 describe('setjoin theme tokens', () => {
@@ -97,8 +99,8 @@ describe('setjoin theme tokens', () => {
 		expect(stack.indexOf('"Noto Sans CJK SC"')).toBeLessThan(stack.indexOf('"Setjoin Noto SC Fallback"'));
 	});
 
-	it('global.css imports the five theme files and keeps a11y rules', () => {
-		for (const f of ['fonts.css', 'fonts-cjk.generated.css', 'colors.css', 'typography.css', 'spacing.css', 'base.css']) {
+	it('global.css imports the theme files and keeps a11y rules', () => {
+		for (const f of ['fonts.css', 'fonts-cjk.generated.css', 'colors.css', 'typography.css', 'spacing.css', 'base.css', 'forced-colors.css']) {
 			expect(globalCss, `global.css must import ${f}`).toContain(`@import './${f}'`);
 		}
 		expect(globalCss).toContain('.sr-only');

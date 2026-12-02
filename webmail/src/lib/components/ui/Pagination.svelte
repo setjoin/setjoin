@@ -127,4 +127,35 @@
 		opacity: 0.5;
 		cursor: not-allowed;
 	}
+
+	@media (forced-colors: active) {
+		.sj-pagination__range,
+		.sj-pagination__label {
+			color: CanvasText;
+		}
+		.sj-pagination__select {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-pagination__btn {
+			border-color: ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-pagination__btn:hover:not(:disabled) {
+			border-color: Highlight;
+		}
+		.sj-pagination__select:focus-visible,
+		.sj-pagination__btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-pagination__btn:disabled {
+			opacity: 1;
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+		}
+	}
 </style>

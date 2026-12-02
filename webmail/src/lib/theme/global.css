@@ -8,6 +8,7 @@
 @import './typography.css';
 @import './spacing.css';
 @import './base.css';
+@import './forced-colors.css';
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
