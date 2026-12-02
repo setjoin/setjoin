@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Avatar } from '$lib/components/ui';
+	import { Avatar, Tooltip } from '$lib/components/ui';
 	import Icon, { type IconName } from '$lib/components/Icon.svelte';
 	import type { AppId } from '$lib/types/jmap';
 	import { GUEST_APPS, RAIL_APPS, RAIL_ADMIN } from '$lib/nav/navConfig';
@@ -70,21 +70,22 @@
 	{#each visibleApps as app (app.id)}
 		{@const isActive = activeApp === app.id}
 		{@const label = appLabel(app.id)}
-		<button
-			class="sj-rail-btn"
-			class:sj-rail-btn--active={isActive}
-			aria-label={label}
-			title={label}
-			aria-current={isActive ? 'page' : undefined}
-			onclick={() => onNavigate(app.path)}
-		>
-			<span class="sj-rail-app-icon">
-				<Icon name={app.icon} size={18} strokeWidth={1.75} />
-				{#if (appBadges?.[app.id] ?? 0) > 0}
-					<span class="sj-rail-badge" aria-label="{appBadges![app.id]} pending">{(appBadges![app.id] ?? 0) > 99 ? '99+' : appBadges![app.id]}</span>
-				{/if}
-			</span>
-		</button>
+		<Tooltip text={label}>
+			<button
+				class="sj-rail-btn"
+				class:sj-rail-btn--active={isActive}
+				aria-label={label}
+				aria-current={isActive ? 'page' : undefined}
+				onclick={() => onNavigate(app.path)}
+			>
+				<span class="sj-rail-app-icon">
+					<Icon name={app.icon} size={18} strokeWidth={1.75} />
+					{#if (appBadges?.[app.id] ?? 0) > 0}
+						<span class="sj-rail-badge" aria-label="{appBadges![app.id]} pending">{(appBadges![app.id] ?? 0) > 99 ? '99+' : appBadges![app.id]}</span>
+					{/if}
+				</span>
+			</button>
+		</Tooltip>
 	{/each}
 
 	<!-- Admin section (only when adminConsoles is non-empty) -->
@@ -93,16 +94,17 @@
 		{#each visibleAdmin as admin (admin.id)}
 			{@const isActive = activeApp === admin.id}
 			{@const label = adminLabel(admin.id)}
-			<button
-				class="sj-rail-btn"
-				class:sj-rail-btn--active={isActive}
-				aria-label={label}
-				title={label}
-				aria-current={isActive ? 'page' : undefined}
-				onclick={() => onNavigate(admin.path)}
-			>
-				<Icon name={admin.icon} size={18} strokeWidth={1.75} />
-			</button>
+			<Tooltip text={label}>
+				<button
+					class="sj-rail-btn"
+					class:sj-rail-btn--active={isActive}
+					aria-label={label}
+					aria-current={isActive ? 'page' : undefined}
+					onclick={() => onNavigate(admin.path)}
+				>
+					<Icon name={admin.icon} size={18} strokeWidth={1.75} />
+				</button>
+			</Tooltip>
 		{/each}
 	{/if}
 
@@ -111,39 +113,42 @@
 
 	<!-- Theme toggle (only when handler provided) -->
 	{#if onToggleTheme}
-		<button
-			class="sj-rail-btn"
-			aria-label={themeLabel}
-			title={themeLabel}
-			onclick={onToggleTheme}
-		>
-			<Icon name={themeIcon} size={18} strokeWidth={1.75} />
-		</button>
+		<Tooltip text={themeLabel}>
+			<button
+				class="sj-rail-btn"
+				aria-label={themeLabel}
+				onclick={onToggleTheme}
+			>
+				<Icon name={themeIcon} size={18} strokeWidth={1.75} />
+			</button>
+		</Tooltip>
 	{/if}
 
 	{#if !guestSession}
 		<!-- Settings is a member surface; guest self-service is intentionally absent in G2. -->
-		<button
-			class="sj-rail-btn"
-			class:sj-rail-btn--active={activeApp === 'settings'}
-			aria-label={t('app.settings')}
-			title={t('app.settings')}
-			aria-current={activeApp === 'settings' ? 'page' : undefined}
-			onclick={() => onNavigate('/settings')}
-		>
-			<Icon name="Settings" size={18} strokeWidth={1.75} />
-		</button>
+		<Tooltip text={t('app.settings')}>
+			<button
+				class="sj-rail-btn"
+				class:sj-rail-btn--active={activeApp === 'settings'}
+				aria-label={t('app.settings')}
+				aria-current={activeApp === 'settings' ? 'page' : undefined}
+				onclick={() => onNavigate('/settings')}
+			>
+				<Icon name="Settings" size={18} strokeWidth={1.75} />
+			</button>
+		</Tooltip>
 	{/if}
 
 	<!-- Avatar / sign-out -->
-	<button
-		class="sj-rail-avatar-btn"
-		aria-label={t('shell.sign_out')}
-		title="{userEmail} — {t('shell.sign_out').toLowerCase()}"
-		onclick={onSignOut}
-	>
-		<Avatar name={userName} size="md" />
-	</button>
+	<Tooltip text="{userEmail} — {t('shell.sign_out').toLowerCase()}">
+		<button
+			class="sj-rail-avatar-btn"
+			aria-label={t('shell.sign_out')}
+			onclick={onSignOut}
+		>
+			<Avatar name={userName} size="md" />
+		</button>
+	</Tooltip>
 
 	<!-- P14: a guest's own self-marker — so a guest always knows it is a guest. -->
 	{#if guestSession}

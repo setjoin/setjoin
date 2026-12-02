@@ -16,6 +16,7 @@ import { get } from 'svelte/store';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
 import { touRemediation } from '$lib/stores/touRemediation';
+import { showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
@@ -710,5 +711,40 @@ describe('skip-to-main-content link (#693)', () => {
 		setLocale('de');
 		const deRender = render(Layout);
 		expect(deRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('Zum Inhalt springen');
+	});
+});
+
+// ── Root Toast mount & shell inset (A2 #694) ────────────────────────────────
+
+describe('Root Toast mount', () => {
+	beforeEach(() => {
+		clearToasts();
+	});
+
+	afterEach(() => {
+		clearToasts();
+	});
+
+	it('mounts Toast with live regions on public unauthenticated routes without shell rail inset', async () => {
+		setPathname('/book/alice');
+		setUnauthenticated();
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
+		expect(container.querySelector('[aria-live="polite"]')).toBeTruthy();
+		expect(container.querySelector('[aria-live="assertive"]')).toBeTruthy();
+		expect(container.querySelector('.sj-layout-root--shell')).toBeNull();
+
+		showToast('Booking confirmed');
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain('Booking confirmed');
+		});
+	});
+
+	it('applies the shell rail-inset class when the authenticated shell is mounted', () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
+		expect(container.querySelector('.sj-layout-root--shell')).toBeTruthy();
 	});
 });

@@ -187,7 +187,9 @@ describe('PresentationStage — presenter surface', () => {
 	it('the temporary-ink tool advertises its ephemerality before first use', async () => {
 		const { store } = await mountedStage({});
 		const ink = screen.getByTestId('stage-ink');
-		expect(ink.getAttribute('title')).toContain('not saved');
+		expect(ink.hasAttribute('title')).toBe(false);
+		await fireEvent.focusIn(ink);
+		await vi.waitFor(() => expect(screen.getByRole('tooltip').textContent).toContain('not saved'));
 		await fireEvent.click(ink);
 		expect(store.inkTool).toBe(true);
 		expect(screen.getByRole('note').textContent).toContain('not saved');

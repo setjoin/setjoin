@@ -6,7 +6,7 @@
 
 	import { user } from '$lib/stores/auth';
 	import PimShell from '$lib/components/PimShell.svelte';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import RecurrenceEditor from '$lib/components/calendar/RecurrenceEditor.svelte';
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
@@ -1223,20 +1223,28 @@
 							label={cal.name}
 						/>
 						{#if sub}
-							<span class="cal-sub-icon" title={t('calendar.subscribe.subscribed_title')}>
-								<Icon name="Globe" size={14} />
-							</span>
+							<Tooltip text={t('calendar.subscribe.subscribed_title')}>
+								<span class="cal-sub-icon">
+									<Icon name="Globe" size={14} />
+								</span>
+							</Tooltip>
 							{#if sub.lastStatus === 'error'}
-								<span class="cal-sub-dot cal-sub-dot--error" title={sub.lastError || t('calendar.subscribe.status_error')}></span>
+								<Tooltip text={sub.lastError || t('calendar.subscribe.status_error')}>
+									<span class="cal-sub-dot cal-sub-dot--error"></span>
+								</Tooltip>
 							{:else if sub.lastStatus === 'partial'}
-								<span class="cal-sub-dot cal-sub-dot--partial" title={sub.lastError || t('calendar.subscribe.status_partial')}></span>
+								<Tooltip text={sub.lastError || t('calendar.subscribe.status_partial')}>
+									<span class="cal-sub-dot cal-sub-dot--partial"></span>
+								</Tooltip>
 							{/if}
 							<span class="cal-sub-synced">{formatSyncedAgo(sub.lastFetchAt)}</span>
 							<IconButton label={t('calendar.subscribe.unsubscribe')} variant="ghost" size="sm" onclick={() => unsubscribeCalendar(sub.id, cal.name)}>
 								<Icon name="X" size={14} />
 							</IconButton>
 						{:else if cal.isShared || cal.isReadOnly}
-							<span class="cal-badge" title={t('calendar.open_shared.readonly')}>{t('calendar.open_shared.shared_badge')}</span>
+							<Tooltip text={t('calendar.open_shared.readonly')}>
+								<span class="cal-badge">{t('calendar.open_shared.shared_badge')}</span>
+							</Tooltip>
 						{:else}
 							<IconButton label={t('calendar.share.open')} variant="ghost" size="sm" onclick={() => openShareFor(cal.id, cal.name)}>
 								<Icon name="Users" size={14} />

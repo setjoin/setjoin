@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { t } from '$lib/i18n';
 	import { goto } from '$app/navigation';
-	import { Button, Card, showToast, Toast } from '$lib/components/ui';
+	import { Button, Card, showToast } from '$lib/components/ui';
 	import { requestTour } from '$lib/onboarding/tour.svelte';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 
@@ -153,8 +153,6 @@
 		<Button onclick={replayTour}>{t('onboarding.replay')}</Button>
 	</Card>
 </div>
-
-<Toast />
 
 <style>
 	.sj-appearance-page {

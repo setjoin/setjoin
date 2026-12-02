@@ -25,6 +25,8 @@ export type { TabItem } from './Tabs.svelte';
 export { default as SidebarItem } from './SidebarItem.svelte';
 export { default as Menu } from './Menu.svelte';
 export { default as Tooltip } from './Tooltip.svelte';
+export { computeTooltipPosition } from './tooltipPosition';
+export type { TooltipPosition, TooltipRect, TooltipSize, TooltipViewport } from './tooltipPosition';
 export { default as Resizer } from './Resizer.svelte';
 export { default as SplitPane } from './SplitPane.svelte';
 

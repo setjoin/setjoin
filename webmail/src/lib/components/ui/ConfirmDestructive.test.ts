@@ -1,6 +1,11 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import ConfirmDestructive from './ConfirmDestructive.svelte';
+
+const uiDir = dirname(fileURLToPath(import.meta.url));
 
 function props(overrides: Partial<Record<string, unknown>> = {}) {
 	return {
@@ -69,5 +74,33 @@ describe('ConfirmDestructive', () => {
 		await rerender(props({ open: false }));
 		await rerender(props({ open: true }));
 		expect((screen.getByText('Destroy', { selector: 'button' }) as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('submits on Enter when typed matches confirmWord and not busy, and ignores Enter otherwise', async () => {
+		const onConfirm = vi.fn();
+		const { rerender } = render(ConfirmDestructive, props({ onConfirm }));
+		const input = screen.getByLabelText(/type DESTROY to confirm/i);
+
+		await fireEvent.input(input, { target: { value: 'DESTR' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onConfirm).not.toHaveBeenCalled();
+
+		await fireEvent.input(input, { target: { value: 'DESTROY' } });
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+
+		await rerender(props({ onConfirm, busy: true }));
+		await fireEvent.keyDown(input, { key: 'Enter' });
+		expect(onConfirm).toHaveBeenCalledTimes(1);
+	});
+
+	it('renders error text at --text-sm floor with --danger-fg', () => {
+		render(ConfirmDestructive, props({ error: 'Confirmation failed' }));
+		expect(screen.getByRole('alert')).toHaveTextContent('Confirmation failed');
+		const src = readFileSync(join(uiDir, 'ConfirmDestructive.svelte'), 'utf-8');
+		const errBlock = src.match(/\.cd-error\s*\{[^}]*\}/)?.[0] ?? '';
+		expect(errBlock).toContain('--text-sm');
+		expect(errBlock).toContain('--danger-fg');
+		expect(errBlock).not.toContain('--text-danger');
 	});
 });
