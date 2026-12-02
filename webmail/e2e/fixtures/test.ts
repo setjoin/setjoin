@@ -1,5 +1,4 @@
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import {
 	test as base,
 	expect,
@@ -22,7 +21,7 @@ import {
 } from './error-guard';
 import { WORKER_USERS, workerAuthFile } from './test-data';
 
-const WEBMAIL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+// Derive webmail root from Playwright's project testDir (<webmail>/e2e) to stay CJS/ESM neutral.
 
 export interface WorkerUser {
 	index: number;
@@ -115,7 +114,8 @@ export const test = base.extend<FailClosedFixtures>({
 	storageState: async ({ storageState }, use, testInfo) => {
 		if (testInfo.project.name === 'user-parallel' && !isExplicitEmptyStorageState(storageState)) {
 			const entry = WORKER_USERS[testInfo.parallelIndex % WORKER_USERS.length];
-			await use(join(WEBMAIL_ROOT, workerAuthFile(entry.index)));
+			const webmailRoot = dirname(testInfo.project.testDir);
+			await use(join(webmailRoot, workerAuthFile(entry.index)));
 			return;
 		}
 		await use(storageState);

@@ -157,7 +157,7 @@ export function createErrorGuard(): ErrorGuard {
 	const trackedRules: TrackedExpectedErrorRule[] = [];
 	const violations: ErrorGuardViolation[] = [];
 	const matchedHttpStatuses = new Set<number>();
-	let sawBootstrap401 = false;
+	let pendingBootstrap401ConsoleErrors = 0;
 
 	function findAndHitRule(predicate: (rule: ExpectedErrorRule) => boolean): boolean {
 		const candidates = trackedRules.filter((entry) => predicate(entry.rule));
@@ -194,7 +194,7 @@ export function createErrorGuard(): ErrorGuard {
 
 		onResponse(event: ResponseEvent): void {
 			if (event.status === 401 && BOOTSTRAP_PROBE_RE.test(event.url)) {
-				sawBootstrap401 = true;
+				pendingBootstrap401ConsoleErrors += 1;
 			}
 			if (event.status >= 400) {
 				const matched = findAndHitRule(
@@ -250,10 +250,17 @@ export function createErrorGuard(): ErrorGuard {
 				const status = Number(syntheticMatch[1]);
 				if (matchedHttpStatuses.has(status)) return;
 				if (status === 401) {
-					const allowedBootstrap = event.locationUrl
-						? BOOTSTRAP_PROBE_RE.test(event.locationUrl)
-						: sawBootstrap401;
-					if (allowedBootstrap) return;
+					if (event.locationUrl) {
+						if (BOOTSTRAP_PROBE_RE.test(event.locationUrl)) {
+							if (pendingBootstrap401ConsoleErrors > 0) {
+								pendingBootstrap401ConsoleErrors -= 1;
+							}
+							return;
+						}
+					} else if (pendingBootstrap401ConsoleErrors > 0) {
+						pendingBootstrap401ConsoleErrors -= 1;
+						return;
+					}
 				}
 			}
 

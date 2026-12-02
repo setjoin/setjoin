@@ -3,8 +3,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { PHASES, flattenPlaywrightReport } from './playwright-report.mjs';
 
-export const PHASES = ['main', 'user-parallel', 'ca', 'csp', 'onboarding', 'meet'];
+export { PHASES };
 const TARGET_RUNTIME_MS = 35 * 60 * 1000;
 
 function readOptionalJson(filePath) {
@@ -49,45 +50,21 @@ function summarizePhase(phase, reportPath, verdictPhase, timingData) {
 		};
 	}
 
-	let expected = 0;
+	const tests = flattenPlaywrightReport(parsed.data, { allowEmpty: true });
+	const expected = tests.length;
 	let passed = 0;
 	let skipped = 0;
 	let failed = 0;
 	let retryFlakes = 0;
 	let fallbackDurationMs = 0;
 
-	const visitSuites = (suites = []) => {
-		for (const suite of suites) {
-			for (const spec of suite.specs ?? []) {
-				for (const testCase of spec.tests ?? []) {
-					expected += 1;
-					const results = Array.isArray(testCase.results) ? testCase.results : [];
-					const attempts = results.map((result) => result.status);
-					for (const result of results) {
-						if (typeof result.duration === 'number' && Number.isFinite(result.duration)) {
-							fallbackDurationMs += result.duration;
-						}
-					}
-					const status = attempts.includes('passed')
-						? 'passed'
-						: attempts.length > 0 && attempts.every((attempt) => attempt === 'skipped')
-							? 'skipped'
-							: 'failed';
-					if (status === 'passed') passed += 1;
-					else if (status === 'skipped') skipped += 1;
-					else failed += 1;
-
-					const hadBadAttemptBeforePass =
-						status === 'passed' && attempts.some((attempt) => attempt !== 'passed' && attempt !== 'skipped');
-					if (results.length > 1 || hadBadAttemptBeforePass) {
-						retryFlakes += 1;
-					}
-				}
-			}
-			visitSuites(suite.suites);
-		}
-	};
-	visitSuites(parsed.data?.suites);
+	for (const testCase of tests) {
+		fallbackDurationMs += testCase.durationMs;
+		if (testCase.status === 'passed') passed += 1;
+		else if (testCase.status === 'skipped') skipped += 1;
+		else failed += 1;
+		if (testCase.retryFlake) retryFlakes += 1;
+	}
 
 	const durationMs =
 		timingMs !== null
