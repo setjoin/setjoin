@@ -45,7 +45,7 @@ mkdir -p "$RESULTS"
 
 verify_reports() {
   node "$WEBMAIL/e2e/scripts/check-complete-browser-evidence.mjs" \
-    "$RESULTS/main.json" "$RESULTS/ca.json" "$RESULTS/meet.json" \
+    "$RESULTS/main.json" "$RESULTS/user-parallel.json" "$RESULTS/ca.json" "$RESULTS/meet.json" \
     "$RESULTS/onboarding.json" "$RESULTS/csp.json" "$RESULTS/verdict.json" "$MANIFEST"
 }
 
@@ -101,7 +101,11 @@ run_pw() {
 echo "==> [browser-complete] ordinary stack + default matrix"
 start_stack ordinary
 E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/main.json" \
-  run_pw npx playwright test
+  run_pw npx playwright test --workers=1 --project=chromium --project=admin-chromium
+
+echo "==> [browser-complete] worker-isolated parallel user matrix"
+E2E_SERVER="$BASE" E2E_CSP_REQUIRE_GATEWAY_HEADER=1 PLAYWRIGHT_JSON_OUTPUT_FILE="$RESULTS/user-parallel.json" \
+  run_pw npx playwright test --workers="${E2E_PARALLEL_WORKERS:-3}" --project=user-parallel
 
 echo "==> [browser-complete] conditional-access/device live matrix"
 E2E_SERVER="$BASE" E2E_CA_LIVE=1 MAILCTL_BIN="$MAILCTL_BIN" \

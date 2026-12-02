@@ -35,6 +35,10 @@ function fixture() {
       { file: 'plain.spec.ts', line: 20, column: 1, title: 'plain pass', project: 'chromium', status: 'passed' },
       { file: 'plain.spec.ts', line: 20, column: 1, title: 'plain pass', project: 'admin-chromium', status: 'passed' },
     ],
+    'user-parallel': [
+      { file: 'parallel.spec.ts', line: 15, column: 1, title: 'parallel pass', project: 'user-parallel', status: 'passed' },
+      { file: 'parallel.spec.ts', line: 25, column: 1, title: 'parallel second pass', project: 'user-parallel', status: 'passed' },
+    ],
     ca: [{ file: 'mail.spec.ts', line: 10, column: 1, title: 'same title', project: 'chromium', status: 'passed' }],
     meet: [{ file: 'meet.spec.ts', line: 30, column: 1, title: 'meet pass', project: 'chromium', status: 'passed' }],
     onboarding: [{ file: 'onboarding.spec.ts', line: 40, column: 1, title: 'boot pass', project: 'onboarding-chromium', status: 'passed' }],
@@ -77,7 +81,31 @@ function run(fixtureData, overrides = {}) {
 
 test('complete-browser evidence accepts the exact source/project inventory', () => {
   const data = fixture();
-  assert.equal(run(data).status, 'pass');
+  const verdict = run(data);
+  assert.equal(verdict.status, 'pass');
+  assert.equal(verdict.phases['user-parallel'].expected, 2);
+  assert.equal(verdict.phases['user-parallel'].passed, 2);
+  assert.equal(verdict.phases['user-parallel'].skipped, 0);
+});
+
+test('mutant: removing one listed user-parallel case is rejected instead of producing a narrowed green', () => {
+  const data = fixture();
+  const narrowed = data.cases['user-parallel'].slice(1);
+  assert.throws(
+    () => run(data, { 'user-parallel': narrowed }),
+    /does not match the source\/project inventory.*missing/s,
+  );
+});
+
+test('mutant: a skipped user-parallel case is rejected fail-closed', () => {
+  const data = fixture();
+  const skipped = data.cases['user-parallel'].map((item, idx) =>
+    idx === 0 ? { ...item, status: 'skipped' } : item,
+  );
+  assert.throws(
+    () => run(data, { 'user-parallel': skipped }),
+    /user-parallel phase unexpectedly skipped tests/,
+  );
 });
 
 test('mutant: removing one listed case is rejected instead of producing a narrowed green', () => {

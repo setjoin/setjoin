@@ -18,13 +18,14 @@ Cartesian product.
 
 ## Canonical phases
 
-| Phase        | Authority exercised                               | Main contracts                                                                                     |
-| ------------ | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `main`       | Seeded gateway, authserver, PostgreSQL, SeaweedFS | User/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health        |
-| `ca`         | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
-| `csp`        | Production static build                           | Hash-only script CSP and bootability                                                               |
-| `onboarding` | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
-| `meet`       | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
+| Phase           | Authority exercised                               | Main contracts                                                                                     |
+| --------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
+| `user-parallel` | Seeded gateway, authserver, PostgreSQL (4 workers)| Worker-isolated (`e2e-w0`..`e2e-w3`) stateless/self-seeding user CRUD & network resilience         |
+| `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
+| `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
+| `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
+| `meet`          | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
 
 Run all phases and verify their cross-phase skip ledger:
 
@@ -50,6 +51,7 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Admin             | domain/user sad path, approval CRUD/decisions, policy apply job, LDAP network/redaction, identity/updater durable states                                                                                                                                                                                               |
 | Layout/a11y       | login structure, app routes, tour focus/Escape/replay, EN/ZH × light/dark × 360/768/1024/1440, narrow sheets                                                                                                                                                                                                           |
 | Runtime           | cold/warm/compressed, CacheStorage boundary, `/health`, `/ready`, CSP, isolated cleanup/repeatability                                                                                                                                                                                                                  |
+| Network resilience | `network-resilience.spec.ts` (`@user-parallel`): mid-save `internetdisconnected` drop + input preservation + retry/reload persistence, slow-network deferred-Promise duplicate-submit locking (single POST), mid-compose `401` session expiration redirect + same-user `sj-401-draft-recovery` restore + cross-user purge |
 
 `admin-route-matrix.spec.ts` derives its cases from the canonical admin console
 catalog and opens every registered admin route (52 at the current catalog

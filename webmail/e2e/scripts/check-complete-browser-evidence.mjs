@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MANIFEST = path.resolve(SCRIPT_DIR, '..', 'browser-complete-coverage.json');
-const PHASES = ['main', 'ca', 'meet', 'onboarding', 'csp'];
+const PHASES = ['main', 'user-parallel', 'ca', 'meet', 'onboarding', 'csp'];
 
 function fail(message) {
   throw new Error(message);
@@ -236,7 +236,7 @@ export function verifyCompleteBrowserEvidence({ reportPaths, manifestPath = DEFA
     compareInventory(phase, reports[phase], expected[phase], manifest.phases[phase]);
     assertStatuses(phase, reports[phase]);
   }
-  for (const phase of ['ca', 'meet', 'onboarding', 'csp']) {
+  for (const phase of ['user-parallel', 'ca', 'meet', 'onboarding', 'csp']) {
     const skipped = reports[phase].filter((test) => test.status === 'skipped');
     if (skipped.length > 0) {
       fail(`${phase} phase unexpectedly skipped tests: ${JSON.stringify(skipped, null, 2)}`);
@@ -267,17 +267,33 @@ export function verifyCompleteBrowserEvidence({ reportPaths, manifestPath = DEFA
 }
 
 function cli() {
-  const [mainPath, caPath, meetPath, onboardingPath, cspPath, verdictPath, manifestPath = DEFAULT_MANIFEST] = process.argv.slice(2);
-  if (![mainPath, caPath, meetPath, onboardingPath, cspPath].every(Boolean)) {
+  const [
+    mainPath,
+    userParallelPath,
+    caPath,
+    meetPath,
+    onboardingPath,
+    cspPath,
+    verdictPath,
+    manifestPath = DEFAULT_MANIFEST,
+  ] = process.argv.slice(2);
+  if (![mainPath, userParallelPath, caPath, meetPath, onboardingPath, cspPath].every(Boolean)) {
     process.stderr.write(
-      'usage: check-complete-browser-evidence.mjs MAIN.json CA.json MEET.json ONBOARDING.json CSP.json [VERDICT.json] [MANIFEST.json]\n',
+      'usage: check-complete-browser-evidence.mjs MAIN.json USER_PARALLEL.json CA.json MEET.json ONBOARDING.json CSP.json [VERDICT.json] [MANIFEST.json]\n',
     );
     process.exitCode = 2;
     return;
   }
   try {
     verifyCompleteBrowserEvidence({
-      reportPaths: { main: mainPath, ca: caPath, meet: meetPath, onboarding: onboardingPath, csp: cspPath },
+      reportPaths: {
+        main: mainPath,
+        'user-parallel': userParallelPath,
+        ca: caPath,
+        meet: meetPath,
+        onboarding: onboardingPath,
+        csp: cspPath,
+      },
       manifestPath,
       verdictPath,
     });
