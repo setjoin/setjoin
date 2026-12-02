@@ -127,6 +127,51 @@ describe('e2e fail-closed error guard', () => {
 		expect(() => login401.assertClean()).toThrow(/console/i);
 	});
 
+	it('consumes bootstrap 401 allowance 1-to-1 and fails closed on a second unrelated 401 console error', () => {
+		// Case 1: /auth/me 401 + 1 correlated console error (with locationUrl) consumes the allowance,
+		// so a subsequent unrelated 401 console error without locationUrl fails closed.
+		const afterLocated = createErrorGuard();
+		afterLocated.onResponse({ status: 401, url: 'http://localhost:8080/auth/me', method: 'GET' });
+		afterLocated.onConsole({
+			type: 'error',
+			text: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
+			locationUrl: 'http://localhost:8080/auth/me',
+		});
+		expect(() => afterLocated.assertClean()).not.toThrow();
+
+		afterLocated.onConsole({
+			type: 'error',
+			text: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
+		});
+		expect(() => afterLocated.assertClean()).toThrow(/console/i);
+
+		// Case 2: /auth/me 401 + 1 unlocated console error consumes the allowance,
+		// so a second unlocated 401 console error fails closed.
+		const afterUnlocated = createErrorGuard();
+		afterUnlocated.onResponse({ status: 401, url: 'http://localhost:8080/auth/me', method: 'GET' });
+		afterUnlocated.onConsole({
+			type: 'error',
+			text: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
+		});
+		expect(() => afterUnlocated.assertClean()).not.toThrow();
+
+		afterUnlocated.onConsole({
+			type: 'error',
+			text: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
+		});
+		expect(() => afterUnlocated.assertClean()).toThrow(/console/i);
+
+		// Case 3: /auth/me 401 followed by a 401 console error with a non-bootstrap locationUrl fails closed.
+		const nonBootstrapLocation = createErrorGuard();
+		nonBootstrapLocation.onResponse({ status: 401, url: 'http://localhost:8080/auth/me', method: 'GET' });
+		nonBootstrapLocation.onConsole({
+			type: 'error',
+			text: 'Failed to load resource: the server responded with a status of 401 (Unauthorized)',
+			locationUrl: 'http://localhost:8080/api/private',
+		});
+		expect(() => nonBootstrapLocation.assertClean()).toThrow(/console/i);
+	});
+
 	it('fails on unexpected console.error unless matched by a consoleError rule', () => {
 		const failing = createErrorGuard();
 		failing.onConsole({ type: 'error', text: 'Svelte hydration mismatch' });

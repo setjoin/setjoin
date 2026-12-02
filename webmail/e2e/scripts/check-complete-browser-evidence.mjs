@@ -4,10 +4,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { PHASES, flattenPlaywrightReport } from './playwright-report.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_MANIFEST = path.resolve(SCRIPT_DIR, '..', 'browser-complete-coverage.json');
-const PHASES = ['main', 'user-parallel', 'ca', 'meet', 'onboarding', 'csp'];
 
 function fail(message) {
   throw new Error(message);
@@ -28,42 +28,8 @@ function normalizeFile(file) {
   return String(file).replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
-function flattenReport(report, { listed = false } = {}) {
-  const tests = [];
-  const visit = (suites = []) => {
-    for (const suite of suites) {
-      for (const spec of suite.specs ?? []) {
-        for (const test of spec.tests ?? []) {
-          const attempts = (test.results ?? []).map((result) => result.status);
-          const status = listed
-            ? 'listed'
-            : attempts.includes('passed')
-              ? 'passed'
-              : attempts.length > 0 && attempts.every((attempt) => attempt === 'skipped')
-                ? 'skipped'
-                : 'failed';
-          tests.push({
-            file: normalizeFile(spec.file),
-            line: Number(spec.line ?? 0),
-            column: Number(spec.column ?? 0),
-            title: spec.title,
-            project: test.projectName ?? test.projectId,
-            status,
-            attempts,
-            id: test.id ?? spec.id,
-          });
-        }
-      }
-      visit(suite.suites);
-    }
-  };
-  visit(report.suites);
-  if (tests.length === 0) fail('Playwright report contains no tests');
-  return tests;
-}
-
 export function readTests(file) {
-  return flattenReport(readJSON(file, 'Playwright report'));
+  return flattenPlaywrightReport(readJSON(file, 'Playwright report'));
 }
 
 function testKey(test) {
@@ -109,7 +75,7 @@ function expectedInventoryPath(manifestPath, configuredPath) {
 
 function readExpectedInventory(phase, config, manifestPath) {
   const inventoryPath = expectedInventoryPath(manifestPath, config.inventory);
-  if (inventoryPath) return flattenReport(readJSON(inventoryPath, `${phase} expected inventory`), { listed: true });
+  if (inventoryPath) return flattenPlaywrightReport(readJSON(inventoryPath, `${phase} expected inventory`), { listed: true });
 
   if (!Array.isArray(config.listArgs) || config.listArgs.length === 0) {
     fail(`${phase} manifest entry must provide listArgs or inventory`);
@@ -133,7 +99,7 @@ function readExpectedInventory(phase, config, manifestPath) {
   if (result.status !== 0) {
     fail(`${phase} Playwright --list failed (exit ${result.status}): ${(result.stderr || result.stdout).trim()}`);
   }
-  return flattenReport(parsePlaywrightJSON(result.stdout, phase), { listed: true });
+  return flattenPlaywrightReport(parsePlaywrightJSON(result.stdout, phase), { listed: true });
 }
 
 function validateManifest(manifest, manifestPath) {
@@ -236,7 +202,7 @@ export function verifyCompleteBrowserEvidence({ reportPaths, manifestPath = DEFA
     compareInventory(phase, reports[phase], expected[phase], manifest.phases[phase]);
     assertStatuses(phase, reports[phase]);
   }
-  for (const phase of ['user-parallel', 'ca', 'meet', 'onboarding', 'csp']) {
+  for (const phase of PHASES.filter((name) => name !== 'main')) {
     const skipped = reports[phase].filter((test) => test.status === 'skipped');
     if (skipped.length > 0) {
       fail(`${phase} phase unexpectedly skipped tests: ${JSON.stringify(skipped, null, 2)}`);

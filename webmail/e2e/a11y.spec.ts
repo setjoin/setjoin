@@ -137,6 +137,26 @@ const USER_ROUTES: readonly UserRouteCase[] = [
   { rail: 'Settings', path: '/settings', url: /\/settings/ },
 ];
 
+async function waitForAppCapability(
+  page: Page,
+  appId: string,
+  expected: boolean,
+): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const res = await page.request.get('/.well-known/jmap');
+        if (!res.ok()) return null;
+        const body = (await res.json()) as {
+          effectiveCapabilities?: { apps?: Record<string, boolean> };
+        };
+        return body.effectiveCapabilities?.apps?.[appId] ?? null;
+      },
+      { timeout: 10000 },
+    )
+    .toBe(expected);
+}
+
 // Authenticated user shell: each core app route renders in both light and dark
 // themes without bouncing to login, preserves its URL and shell landmarks, and
 // passes WCAG AA axe checks. Default-OFF capability apps (e.g. Chat, Meet) are
@@ -151,19 +171,7 @@ test.describe('Accessibility basics (authenticated user routes) @user', () => {
     const { appId, featureKey } = flippedApp;
     flippedApp = null;
     await setFeature(request, adminToken, featureKey, false);
-    await expect
-      .poll(
-        async () => {
-          const res = await page.request.get('/.well-known/jmap');
-          if (!res.ok()) return null;
-          const body = (await res.json()) as {
-            effectiveCapabilities?: { apps?: Record<string, boolean> };
-          };
-          return body.effectiveCapabilities?.apps?.[appId] ?? null;
-        },
-        { timeout: 10000 },
-      )
-      .toBe(false);
+    await waitForAppCapability(page, appId, false);
   });
 
   for (const app of USER_ROUTES) {
@@ -183,19 +191,7 @@ test.describe('Accessibility basics (authenticated user routes) @user', () => {
             adminToken = await apiToken(request, TEST_USERS.admin.email, TEST_USERS.admin.password);
             await setFeature(request, adminToken, app.featureKey, true);
             flippedApp = { appId: app.appId, featureKey: app.featureKey };
-            await expect
-              .poll(
-                async () => {
-                  const res = await page.request.get('/.well-known/jmap');
-                  if (!res.ok()) return false;
-                  const body = (await res.json()) as {
-                    effectiveCapabilities?: { apps?: Record<string, boolean> };
-                  };
-                  return body.effectiveCapabilities?.apps?.[app.appId!] === true;
-                },
-                { timeout: 10000 },
-              )
-              .toBe(true);
+            await waitForAppCapability(page, app.appId, true);
           }
         }
 

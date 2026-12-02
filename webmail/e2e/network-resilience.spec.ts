@@ -2,7 +2,10 @@ import {
   test,
   expect,
   type APIRequestContext,
+  type Locator,
   type Page,
+  type Request,
+  type Response,
   type Route,
 } from './fixtures/test';
 import { TEST_USERS } from './fixtures/test-data';
@@ -13,6 +16,43 @@ import {
 } from './helpers';
 
 const isJmapUrl = (url: URL) => url.pathname === '/jmap';
+const isTaskSetRequest = (req: Request) =>
+  isJmapUrl(new URL(req.url())) &&
+  req.method() === 'POST' &&
+  (req.postData() ?? '').includes('Task/set');
+
+async function openNewTaskModal(
+  page: Page,
+  title: string,
+  description: string,
+): Promise<Locator> {
+  await page.goto('/tasks');
+  await expect(page.getByRole('button', { name: 'New task' })).toBeVisible({
+    timeout: 15000,
+  });
+  await page.getByRole('button', { name: 'New task' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New task' });
+  await expect(dialog).toBeVisible({ timeout: 10000 });
+  await dialog.getByLabel('Title').fill(title);
+  await dialog.getByLabel('Description').fill(description);
+  return dialog;
+}
+
+function waitForTaskSetResponse(page: Page, timeout = 15000): Promise<Response> {
+  return page.waitForResponse((res) => isTaskSetRequest(res.request()), {
+    timeout,
+  });
+}
+
+async function extractCreatedTaskId(ack: Response): Promise<string> {
+  expect(ack.status()).toBe(200);
+  const ackBody = (await ack.json()) as {
+    methodResponses?: Array<[string, { created?: Record<string, { id: string }> }]>;
+  };
+  const createdId = ackBody.methodResponses?.[0]?.[1]?.created?.k1?.id;
+  expect(createdId).toBeTruthy();
+  return createdId!;
+}
 
 async function destroyTasksViaApi(
   request: APIRequestContext,
@@ -168,25 +208,11 @@ test.describe('Network resilience @user-parallel', () => {
     const description = `Preserved offline body ${workerUser.index}-${ts}`;
 
     await loginAs(page, workerUser.email, workerUser.password);
-    await page.goto('/tasks');
-    await expect(page.getByRole('button', { name: 'New task' })).toBeVisible({
-      timeout: 15000,
-    });
-
-    await page.getByRole('button', { name: 'New task' }).click();
-    const dialog = page.getByRole('dialog', { name: 'New task' });
-    await expect(dialog).toBeVisible({ timeout: 10000 });
-    await dialog.getByLabel('Title').fill(title);
-    await dialog.getByLabel('Description').fill(description);
+    const dialog = await openNewTaskModal(page, title, description);
 
     let abortedOnce = false;
     const abortHandler = async (route: Route) => {
-      const req = route.request();
-      if (
-        !abortedOnce &&
-        req.method() === 'POST' &&
-        (req.postData() ?? '').includes('Task/set')
-      ) {
+      if (!abortedOnce && isTaskSetRequest(route.request())) {
         abortedOnce = true;
         await route.abort('internetdisconnected');
         return;
@@ -203,23 +229,9 @@ test.describe('Network resilience @user-parallel', () => {
 
     await page.unroute(isJmapUrl, abortHandler);
 
-    const ackPromise = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === '/jmap' &&
-        res.request().method() === 'POST' &&
-        (res.request().postData() ?? '').includes('Task/set'),
-      { timeout: 10000 },
-    );
+    const ackPromise = waitForTaskSetResponse(page, 10000);
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
-    const ack = await ackPromise;
-    expect(ack.status()).toBe(200);
-
-    const ackBody = (await ack.json()) as {
-      methodResponses?: Array<[string, { created?: Record<string, { id: string }> }]>;
-    };
-    const createdId = ackBody.methodResponses?.[0]?.[1]?.created?.k1?.id;
-    expect(createdId).toBeTruthy();
-    createdTaskIds.push(createdId!);
+    createdTaskIds.push(await extractCreatedTaskId(await ackPromise));
 
     await expect(dialog).toBeHidden({ timeout: 10000 });
     await expect(page.locator('.task-card', { hasText: title })).toBeVisible({
@@ -247,16 +259,7 @@ test.describe('Network resilience @user-parallel', () => {
     const description = `Single submit body ${workerUser.index}-${ts}`;
 
     await loginAs(page, workerUser.email, workerUser.password);
-    await page.goto('/tasks');
-    await expect(page.getByRole('button', { name: 'New task' })).toBeVisible({
-      timeout: 15000,
-    });
-
-    await page.getByRole('button', { name: 'New task' }).click();
-    const dialog = page.getByRole('dialog', { name: 'New task' });
-    await expect(dialog).toBeVisible({ timeout: 10000 });
-    await dialog.getByLabel('Title').fill(title);
-    await dialog.getByLabel('Description').fill(description);
+    const dialog = await openNewTaskModal(page, title, description);
 
     let postCount = 0;
     let markInFlight!: () => void;
@@ -269,11 +272,7 @@ test.describe('Network resilience @user-parallel', () => {
     });
 
     const slowHandler = async (route: Route) => {
-      const req = route.request();
-      if (
-        req.method() === 'POST' &&
-        (req.postData() ?? '').includes('Task/set')
-      ) {
+      if (isTaskSetRequest(route.request())) {
         postCount += 1;
         markInFlight();
         await mutationGate;
@@ -284,13 +283,7 @@ test.describe('Network resilience @user-parallel', () => {
     };
     await page.route(isJmapUrl, slowHandler);
 
-    const ackPromise = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === '/jmap' &&
-        res.request().method() === 'POST' &&
-        (res.request().postData() ?? '').includes('Task/set'),
-      { timeout: 15000 },
-    );
+    const ackPromise = waitForTaskSetResponse(page, 15000);
 
     await dialog.getByRole('button', { name: 'Save', exact: true }).click();
     await inFlight;
@@ -306,14 +299,7 @@ test.describe('Network resilience @user-parallel', () => {
     releaseMutation();
     await page.unroute(isJmapUrl, slowHandler);
 
-    const ack = await ackPromise;
-    expect(ack.status()).toBe(200);
-    const ackBody = (await ack.json()) as {
-      methodResponses?: Array<[string, { created?: Record<string, { id: string }> }]>;
-    };
-    const createdId = ackBody.methodResponses?.[0]?.[1]?.created?.k1?.id;
-    expect(createdId).toBeTruthy();
-    createdTaskIds.push(createdId!);
+    createdTaskIds.push(await extractCreatedTaskId(await ackPromise));
 
     expect(postCount).toBe(1);
     await expect(dialog).toBeHidden({ timeout: 10000 });
