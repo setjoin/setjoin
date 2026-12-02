@@ -262,7 +262,7 @@ describe('draftRecovery store', () => {
 			editingDraftId: null
 		}));
 
-		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+		vi.spyOn(Object.getPrototypeOf(window.sessionStorage), 'setItem').mockImplementation(() => {
 			throw new DOMException('Quota exceeded', 'QuotaExceededError');
 		});
 		expect(() => captureDraftSnapshotBeforeRedirect()).not.toThrow();
