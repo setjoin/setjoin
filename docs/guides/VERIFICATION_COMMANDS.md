@@ -24,6 +24,7 @@ configuration error is an evidence failure, not a clean result.
 - Build: `bash scripts/ci/build.sh` (builds Rust binaries `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail)
 - Test: `bash scripts/test.sh` (runs Rust server tests, pgTAP, and webmail Vitest)
 - Lint: `bash scripts/ci/lint.sh`
+- Webmail (inside `webmail/`): `npm run check`, `npm run lint`, `npm run lint:css`, `npm run test:performance`, `npm run test` (use `npx vitest run --maxWorkers=2 --reporter=dot` on Windows hosts to prevent parallel cold-import starvation and 300 KB log truncation)
 - Unified code quality: `bash scripts/ci/quality.sh doctor|fast|full|security`
 - Quality catalog guard: `bash scripts/guards/check-quality-tool-catalog.sh --self-test`
 - E2E: `bash scripts/dev/e2e.sh [imap|smtp|ldap]`

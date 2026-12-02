@@ -26,6 +26,13 @@ const UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/;
 const FORBIDDEN_DECISION_FIELD_RE = /account|user|device|job|ssid|carrier|ip|subject|sender|filename|token|url|content/i;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
+/** Canonical LF-normalized SHA-256 so CRLF Windows checkouts match committed fixture digests. */
+export function sha256TextNormalized(filePath) {
+	return createHash('sha256')
+		.update(fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n'), 'utf8')
+		.digest('hex');
+}
+
 const CONTRACT_KEYS = new Set(['kind', 'version', 'featureFlag', 'assertions', 'values', 'thresholds', 'symbols']);
 const THRESHOLD_KEYS = new Set([
 	'quietResumeSeconds',
@@ -1203,7 +1210,7 @@ function validateManifest(manifest) {
 		if (fs.existsSync(fixturePath)) {
 			expectString(entry.fixtureDigest, `${caseLocation}.fixtureDigest`);
 			if (!SHA256_RE.test(entry.fixtureDigest)) fail(`${caseLocation}.fixtureDigest: expected a lowercase sha-256 hex digest`);
-			const actualDigest = createHash('sha256').update(fs.readFileSync(fixturePath)).digest('hex');
+			const actualDigest = sha256TextNormalized(fixturePath);
 			if (actualDigest !== entry.fixtureDigest) {
 				fail(`${caseLocation}.fixtureDigest: stale binding — expected ${actualDigest} for fixture "${entry.fixture}", got ${entry.fixtureDigest}`);
 			}
@@ -1456,7 +1463,7 @@ function validateRetainedEvidence(artifact, result, resultsDocument, caseEntry, 
 	if (typeof receipt.fixtureDigest !== 'string' || !SHA256_RE.test(receipt.fixtureDigest)) {
 		fail(`${location}.receipt.fixtureDigest: expected a lowercase sha-256 hex digest`);
 	}
-	const actualFixtureDigest = createHash('sha256').update(fs.readFileSync(path.join(evidenceRoot, caseEntry.fixture))).digest('hex');
+	const actualFixtureDigest = sha256TextNormalized(path.join(evidenceRoot, caseEntry.fixture));
 	if (receipt.fixtureDigest !== actualFixtureDigest) {
 		fail(`${location}.receipt.fixtureDigest: stale binding — expected ${actualFixtureDigest} for fixture "${caseEntry.fixture}", got ${receipt.fixtureDigest}`);
 	}

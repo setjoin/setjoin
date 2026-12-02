@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 
 // ── fetch mock helpers ────────────────────────────────────────────────────────
@@ -49,6 +49,10 @@ const CAMPAIGNS = [
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 describe('AccessReviewsPanel', () => {
+	let AccessReviewsPanel: any;
+	beforeAll(async () => {
+		AccessReviewsPanel = (await import('./AccessReviewsPanel.svelte')).default;
+	}, 30_000);
 	beforeEach(() => vi.resetAllMocks());
 
 	it('shows title and start button', async () => {
@@ -56,7 +60,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse(CAMPAIGNS))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(container.textContent).toContain('Access reviews');
@@ -69,7 +72,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse(CAMPAIGNS))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(container.textContent).toContain('Q1 2026 Review');
@@ -82,7 +84,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse([]))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(container.textContent).toContain('No access reviews yet');
@@ -94,7 +95,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeErrorResponse(500, 'Server error'))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		const alert = container.querySelector('[role="alert"]');
@@ -107,7 +107,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse(CAMPAIGNS))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		const links = container.querySelectorAll('.sj-arv-link');
@@ -121,7 +120,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse([CAMPAIGNS[0]]))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(container.textContent).toContain('Open');
@@ -133,7 +131,6 @@ describe('AccessReviewsPanel', () => {
 			'fetch',
 			vi.fn(() => makeOkResponse([CAMPAIGNS[0]]))
 		);
-		const { default: AccessReviewsPanel } = await import('./AccessReviewsPanel.svelte');
 		const { container } = render(AccessReviewsPanel);
 		await new Promise((r) => setTimeout(r, 0));
 		expect(container.textContent).toContain('3 / 10');

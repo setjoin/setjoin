@@ -33,7 +33,7 @@ bash scripts/ci/quality.sh security   # dependency, secret and workflow authorit
 | --- | --- | --- | --- |
 | Rust (`server/`, `clients/`) | `rustfmt --check`, Clippy (`-D clippy::disallowed_methods`; legacy lints warn until cleared), family-isolation guard | `cargo deny --locked check` (RustSec advisories, licences, sources, bans) | macOS + Ubuntu |
 | PL/pgSQL/SQL | schema load, PostgreSQL parser, project guards, pgTAP | R1-R4/RLS/reducer guards | Ubuntu + disposable PostgreSQL |
-| TypeScript/Svelte/CSS | strict TypeScript, `svelte-check`, ESLint, Stylelint | npm audit and project CSP/XSS tests | macOS + Ubuntu |
+| TypeScript/Svelte/CSS | strict TypeScript, `svelte-check`, ESLint (`route-raw-fetch`, `no-aria-label-dom-query`), Stylelint, Vitest token/spacing ratchets (`spacing-lint.test.ts`, `token-usage.test.ts`) | npm audit and project CSP/XSS tests | macOS + Ubuntu |
 | Electron TypeScript | TypeScript and Biome | npm audit and Electron security tests | macOS + Ubuntu/Windows packaging |
 | ArkTS | pinned Hvigor/DevEco compile and Setjoin bridge guards | platform build/security checks | DevEco-capable macOS runner |
 | Shell | declared-shell syntax, ShellCheck, and shfmt debt ratchet | ShellCheck plus project destructive-action guards | macOS + Ubuntu |

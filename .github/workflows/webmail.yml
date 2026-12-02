@@ -36,6 +36,12 @@ jobs:
       - name: svelte-check + tsc (0 errors / 0 warnings)
         working-directory: webmail
         run: npm run check
+      - name: ESLint (0 errors / 0 warnings)
+        working-directory: webmail
+        run: npm run lint
+      - name: Stylelint (0 errors / 0 warnings)
+        working-directory: webmail
+        run: npm run lint:css
       - name: Vitest coverage ratchet
         working-directory: webmail
         run: npm run test:coverage

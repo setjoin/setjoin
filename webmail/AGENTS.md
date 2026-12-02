@@ -1,6 +1,14 @@
 # Webmail — AGENTS.md (DOX child)
 
-Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Use Svelte 5 runes, strict TS, onclick, UI barrel and tokens; no legacy glass/reactivity. Preserve accessibility, focus-stack ownership and async loading/error/success/duplicate-submit behavior. Visibility comes from effective session capabilities, never authorization. JMAP has one capability table; preserve mailbox selection and auth-generation fencing. JSON uses api/pinned prefixes, adminFetch seam, and schema-first openapi-fetch edgeClient (`$lib/edge/client.ts` over DPoP `httpRequest`, generated from `contracts/edge/openapi/edge.v1.yaml` via `scripts/guards/check-edge-contract-drift.sh` and ratcheted by `scripts/guards/check-edge-contract-ratchet.sh`). Service worker caches only generated public assets. Native bridge only via $lib/native with capability/version checks. Preserve CSP owners, self-hosted fonts/models, safe HTML, guest secrecy and bounded OIDC continuation. EN/ZH switching must not remount or eagerly import all catalogs. UI changes read DESIGN.md and affected feature; code checks require zero warnings. Children: src/lib/components/ui/AGENTS.md and e2e/AGENTS.md.
+Owns the SvelteKit SPA (`webmail/`): presentation, routes, stores, client seams, i18n, and design tokens. Gateway/PL/pgSQL reducers own authority (`../sql/`, `../server/`).
+
+## Navigation Triggers
+
+- **Editing any UI or component**: read [DESIGN.md](DESIGN.md) for flat/indigo token, contrast, and interaction contracts, and [ui/AGENTS.md](src/lib/components/ui/AGENTS.md) before adding/modifying shared primitives.
+- **Calling backend/edge APIs**: route JSON calls through `$lib/http.ts`, `$lib/admin/client.ts`, `$lib/jmap/client.ts`, `$lib/composables/settings-resource.svelte.ts`, or schema-first `$lib/edge/client.ts` (generated from `contracts/edge/openapi/edge.v1.yaml`; guarded by `scripts/guards/check-edge-contract-drift.sh` and `check-edge-contract-ratchet.sh`); preserve mailbox selection and auth-generation fencing (`route-raw-fetch` ESLint ratchet enforces route seams; see [DOX.md](DOX.md)).
+- **Adding DOM selectors**: query locale-independent `data-*` attributes instead of `[aria-label=...]` (`webmail-i18n/no-aria-label-dom-query` in `eslint.config.mjs`).
+- **Changing capability visibility, Guest mode, i18n, CSP, offline, or native bridge**: capability checks control visibility only (never authorization); preserve Guest secrecy, bounded OIDC continuation, `$lib/native` version gating, SW public-asset scope, and lazy EN/ZH/DE catalog loading ([DOX.md](DOX.md)).
+- **Children**: [src/lib/components/ui/AGENTS.md](src/lib/components/ui/AGENTS.md) and [e2e/AGENTS.md](e2e/AGENTS.md).
 
 ## DOX sections
 
