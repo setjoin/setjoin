@@ -78,6 +78,22 @@
 		background: var(--text-inverse);
 	}
 	.radio:hover:not(.radio--disabled) .radio__circle:not(.radio__circle--on) {
-		border-color: var(--gray-500);
+		border-color: var(--border-hover);
+	}
+	.radio:active:not(.radio--disabled) .radio__circle:not(.radio__circle--on) {
+		border-color: var(--border-active);
+		background: var(--surface-pressed);
+	}
+	.radio:hover:not(.radio--disabled) .radio__circle--on {
+		background: var(--accent-solid-hover);
+		border-color: var(--accent-solid-hover);
+	}
+	.radio:active:not(.radio--disabled) .radio__circle--on {
+		background: var(--accent-solid-active);
+		border-color: var(--accent-solid-active);
+	}
+	.radio--disabled .radio__circle {
+		background: var(--surface-disabled);
+		border-color: var(--border-disabled);
 	}
 </style>

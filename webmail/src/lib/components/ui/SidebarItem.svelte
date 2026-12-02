@@ -79,6 +79,10 @@
 		background: var(--surface-hover);
 		color: var(--text-primary);
 	}
+	.sbitem:active {
+		background: var(--surface-pressed);
+		color: var(--text-primary);
+	}
 	.sbitem:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
@@ -89,7 +93,11 @@
 		font-weight: var(--weight-medium); /* 500 */
 	}
 	.sbitem--active:hover {
-		background: var(--accent-subtle-hover);
+		background: var(--surface-selected-hover);
+		color: var(--accent-fg-on-subtle);
+	}
+	.sbitem--active:active {
+		background: var(--surface-selected-active);
 		color: var(--accent-fg-on-subtle);
 	}
 	.sbitem__icon {

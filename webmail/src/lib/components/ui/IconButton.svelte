@@ -86,7 +86,8 @@
 		color: var(--text-primary);
 	}
 	.sj-iconbtn:active:not(:disabled) {
-		background: var(--gray-200);
+		background: var(--surface-pressed);
+		color: var(--text-primary);
 	}
 	.sj-iconbtn:focus-visible {
 		outline: none;
@@ -110,15 +111,23 @@
 		box-shadow: var(--shadow-xs);
 	}
 	.sj-iconbtn--outline:hover:not(:disabled) {
-		background: var(--gray-50);
-		border-color: var(--border-strong);
+		background: var(--surface-hover);
+		border-color: var(--border-hover);
+	}
+	.sj-iconbtn--outline:active:not(:disabled) {
+		background: var(--surface-pressed);
+		border-color: var(--border-active);
 	}
 	.sj-iconbtn--active {
 		background: var(--surface-selected);
-		color: var(--text-accent);
+		color: var(--accent-fg-on-subtle);
 	}
 	.sj-iconbtn--active:hover:not(:disabled) {
-		background: var(--accent-subtle-hover);
-		color: var(--text-accent);
+		background: var(--surface-selected-hover);
+		color: var(--accent-fg-on-subtle);
+	}
+	.sj-iconbtn--active:active:not(:disabled) {
+		background: var(--surface-selected-active);
+		color: var(--accent-fg-on-subtle);
 	}
 </style>

@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import Checkbox from './Checkbox.svelte';
@@ -62,5 +65,21 @@ describe('Checkbox', () => {
 		await fireEvent.click(input);
 		expect(input.checked).toBe(false);
 		expect(onchange).not.toHaveBeenCalled();
+	});
+
+	it('wires semantic hover/active/disabled tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'Checkbox.svelte'),
+			'utf-8'
+		);
+		expect(src).toContain('var(--border-hover)');
+		expect(src).toContain('var(--border-active)');
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--surface-disabled)');
+		expect(src).toContain('var(--border-disabled)');
+		expect(src).toContain('var(--accent-solid-hover)');
+		expect(src).toContain('var(--accent-solid-active)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

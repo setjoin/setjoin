@@ -120,7 +120,23 @@
 		background: var(--accent);
 		border-color: var(--accent);
 	}
+	.sj-check--on:hover:not(.sj-check--disabled) .sj-check__box {
+		background: var(--accent-solid-hover);
+		border-color: var(--accent-solid-hover);
+	}
+	.sj-check--on:active:not(.sj-check--disabled) .sj-check__box {
+		background: var(--accent-solid-active);
+		border-color: var(--accent-solid-active);
+	}
 	.sj-check:hover:not(.sj-check--disabled, .sj-check--on) .sj-check__box {
-		border-color: var(--gray-500);
+		border-color: var(--border-hover);
+	}
+	.sj-check:active:not(.sj-check--disabled, .sj-check--on) .sj-check__box {
+		border-color: var(--border-active);
+		background: var(--surface-pressed);
+	}
+	.sj-check--disabled .sj-check__box {
+		background: var(--surface-disabled);
+		border-color: var(--border-disabled);
 	}
 </style>
