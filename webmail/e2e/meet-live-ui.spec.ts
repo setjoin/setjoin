@@ -89,17 +89,30 @@ async function uiLogin(page: Page, email: string, password: string): Promise<voi
 async function preJoinAndEnter(page: Page, tag: string, camOn: boolean): Promise<string> {
   const joinBtn = page.getByRole('button', { name: 'Join', exact: true });
   await expect(joinBtn).toBeVisible({ timeout: 20_000 });
-  // settle: PreJoin's getUserMedia attempt resolves deviceState
-  let state = 'granted';
+  // settle: PreJoin's getUserMedia attempt resolves deviceState and pickVideoCodec settles codec
   const denied = page.getByText("We couldn't access your camera or microphone");
   const nodevice = page.getByText('No camera or microphone was found');
-  await page.waitForTimeout(2500);
-  if (await denied.isVisible().catch(() => false)) state = 'denied';
-  else if (await nodevice.isVisible().catch(() => false)) state = 'nodevice';
+  const camBtn = page.getByRole('button', { name: /Start video|Stop video/ });
+  let state = 'checking';
+  await expect
+    .poll(
+      async () => {
+        if (await denied.isVisible().catch(() => false)) state = 'denied';
+        else if (await nodevice.isVisible().catch(() => false)) state = 'nodevice';
+        else if (await camBtn.isEnabled().catch(() => false)) state = 'granted';
+        return state;
+      },
+      { timeout: 15_000 },
+    )
+    .not.toBe('checking');
+  await expect(page.getByTestId('prejoin-codec')).not.toContainText('Checking video support', { timeout: 10_000 });
   note(`${tag}: PreJoin deviceState=${state}`);
   await snap(page, `${tag}-prejoin`);
   if (state === 'granted' && camOn) {
-    await page.getByRole('button', { name: 'Start video' }).click().catch(() => note(`${tag}: could not enable camera in PreJoin`));
+    const startVideoBtn = page.getByRole('button', { name: 'Start video' });
+    if (await startVideoBtn.isVisible().catch(() => false)) {
+      await startVideoBtn.click().catch(() => note(`${tag}: could not enable camera in PreJoin`));
+    }
   }
   await joinBtn.click();
   return state;
@@ -196,11 +209,26 @@ test.describe.serial('B1 webmail-UI authority flow @user', () => {
     const dialog = pageA.getByRole('dialog');
     await expect(dialog.getByText('Bob Test')).toBeVisible();
     await dialog.getByRole('listitem').filter({ hasText: 'Bob Test' }).getByRole('button', { name: 'Remove' }).click();
+    const kickResp = pageA.waitForResponse(
+      (r) => r.url().includes('/api/meet/') && r.url().endsWith('/kick') && r.request().method() === 'POST',
+      { timeout: 15_000 },
+    );
     await pageA.getByTestId('kick-confirm').click();
+    expect((await kickResp).ok()).toBe(true);
     note('A: kick issued through the participants sheet + confirm dialog');
     await pageA.keyboard.press('Escape'); // close sheet
-    // What does B see? (no participant_kicked handler exists in MeetApp — observe honestly)
-    await pageB.waitForTimeout(6000);
+    // Wait deterministically for B to disconnect / enter the kicked or ended state.
+    await expect
+      .poll(
+        async () => {
+          const removed = await pageB.getByText('You were removed from this meeting').isVisible().catch(() => false);
+          const ended = await pageB.getByText('This meeting has ended').isVisible().catch(() => false);
+          const toolbarVisible = await pageB.getByRole('toolbar', { name: 'Meeting controls' }).isVisible().catch(() => false);
+          return removed || ended || !toolbarVisible;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
     const bState = {
       toolbarVisible: await pageB.getByRole('toolbar', { name: 'Meeting controls' }).isVisible().catch(() => false),
       endedVisible: await pageB.getByText('This meeting has ended').isVisible().catch(() => false),
@@ -256,8 +284,17 @@ test.describe.serial('B1 webmail-UI authority flow @user', () => {
   test('d1. guest knocks via the public page; host admits; guest lands in-room', async () => {
     // guestAllowed defaults FALSE — the host enables it via LobbyPanel's Switch
     await pageA.getByRole('button', { name: /Waiting to join/ }).click();
+    const settingsResp = pageA.waitForResponse(
+      (r) => r.url().includes(`/api/meet/${meetingId}/settings`) && r.request().method() === 'POST',
+      { timeout: 15_000 },
+    );
     await pageA.getByText('Allow guests to request to join').click();
-    await pageA.waitForTimeout(1500);
+    expect((await settingsResp).ok()).toBe(true);
+    await expect
+      .poll(() => psql(`SELECT (settings->>'guestAllowed') FROM meetings WHERE id=${meetingId}`), {
+        timeout: 10_000,
+      })
+      .toBe('true');
     const ga = psql(`SELECT (settings->>'guestAllowed') FROM meetings WHERE id=${meetingId}`);
     note(`A: enabled guest access via LobbyPanel switch (db guestAllowed=${ga})`);
     await pageG.goto(`/meet/join/${slug}`);
@@ -307,9 +344,13 @@ test.describe.serial('B1 webmail-UI authority flow @user', () => {
     if ((await blurBtn.count()) === 0) {
       note('A: blur button NOT rendered (blurSupported=false — codec probe fell back headless). No crash; coherent UI.');
     } else {
-      await blurBtn.first().click();
-      await pageA.waitForTimeout(3000);
-      const alive = await pageA.getByRole('toolbar', { name: 'Meeting controls' }).isVisible();
+      const btn = blurBtn.first();
+      const wasPressed = (await btn.getAttribute('aria-pressed')) === 'true';
+      await btn.click();
+      await expect(btn).toHaveAttribute('aria-pressed', wasPressed ? 'false' : 'true', { timeout: 10_000 });
+      const toolbar = pageA.getByRole('toolbar', { name: 'Meeting controls' });
+      await expect(toolbar).toBeVisible();
+      const alive = await toolbar.isVisible();
       note(`A: blur toggled; toolbar still alive=${alive}`);
       await snap(pageA, 'e1-A-blur');
     }

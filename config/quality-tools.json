@@ -13,6 +13,7 @@
   ],
   "tools": [
     {"id":"eslint","license":"MIT","status":"blocking","offline":"npm-lock"},
+    {"id":"eslint-plugin-playwright","license":"MIT","status":"blocking","offline":"npm-lock"},
     {"id":"stylelint","license":"MIT","status":"blocking","offline":"npm-lock"},
     {"id":"biome-electron","license":"MIT OR Apache-2.0","status":"blocking","offline":"npm-lock"},
     {"id":"clippy","license":"MIT OR Apache-2.0","status":"blocking","offline":true},

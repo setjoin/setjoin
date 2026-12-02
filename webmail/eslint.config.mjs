@@ -1,4 +1,5 @@
 import js from '@eslint/js';
+import playwright from 'eslint-plugin-playwright';
 import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
@@ -443,8 +444,15 @@ export default tseslint.config(
 	},
 	{
 		files: ['e2e/**/*.ts'],
+		plugins: { playwright },
 		rules: {
-			'no-empty-pattern': 'off'
+			'no-empty-pattern': 'off',
+			'playwright/no-wait-for-timeout': 'error',
+			'playwright/no-force-option': 'error',
+			'playwright/no-networkidle': 'error',
+			'playwright/missing-playwright-await': 'error',
+			'playwright/no-element-handle': 'error',
+			'playwright/no-skipped-test': ['error', { allowConditional: true }]
 		}
 	},
 	{
