@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 
 // ── Client module spy setup ───────────────────────────────────────────────────
@@ -106,9 +106,14 @@ const ITEMS = [
 type CampaignLike = { id: number; name: string; status: string; reviewed: number; total: number; createdBy: string; createdAt: string; closedBy: string | null; closedAt: string | null };
 type ItemLike = { id: number; userEmail: string; roleName: string; scope: number | null; grantedAt: string | null; grantedBy: string | null; isSso: boolean; isSelf: boolean; decision: string; appliedAt: string | null };
 
+let AccessReviewCampaign: typeof import('./AccessReviewCampaign.svelte').default;
+
+beforeAll(async () => {
+	AccessReviewCampaign = (await import('./AccessReviewCampaign.svelte')).default;
+}, 30_000);
+
 async function mountWithItems(campaign: CampaignLike, items: ItemLike[]) {
 	mockGetAccessReview.mockResolvedValue({ campaign, items });
-	const { default: AccessReviewCampaign } = await import('./AccessReviewCampaign.svelte');
 	const result = render(AccessReviewCampaign, { props: { id: campaign.id, onBack: vi.fn() } });
 	await new Promise((r) => setTimeout(r, 10));
 	return result;
@@ -137,7 +142,6 @@ describe('AccessReviewCampaign', () => {
 	it('calls onBack when back button clicked', async () => {
 		mockGetAccessReview.mockResolvedValue({ campaign: OPEN_CAMPAIGN, items: ITEMS });
 		const onBack = vi.fn();
-		const { default: AccessReviewCampaign } = await import('./AccessReviewCampaign.svelte');
 		const { container } = render(AccessReviewCampaign, { props: { id: 1, onBack } });
 		await new Promise((r) => setTimeout(r, 10));
 		const back = container.querySelector('.sj-arc-back') as HTMLButtonElement;
@@ -184,7 +188,6 @@ describe('AccessReviewCampaign', () => {
 
 	it('shows error state with back button on fetch failure', async () => {
 		mockGetAccessReview.mockRejectedValue(new Error('Not found'));
-		const { default: AccessReviewCampaign } = await import('./AccessReviewCampaign.svelte');
 		const { container } = render(AccessReviewCampaign, { props: { id: 99, onBack: vi.fn() } });
 		await new Promise((r) => setTimeout(r, 10));
 		const alert = container.querySelector('[role="alert"]');

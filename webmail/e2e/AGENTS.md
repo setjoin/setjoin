@@ -12,6 +12,7 @@ Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `.
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
 - [Live-stack gated specs](DOX.md#live-stack-gated-specs)
 - [Local repeat-runs](DOX.md#local-repeat-runs)
+- **Windows PR functional gate**: run `npm run test:e2e:pr:functional` for platform-independent `@admin`/a11y browser checks (avoids Ubuntu-font screenshot diffs in `@visual` snapshots on Windows).
 # First-boot onboarding
 
 [Details](DOX.md#first-boot-onboarding)

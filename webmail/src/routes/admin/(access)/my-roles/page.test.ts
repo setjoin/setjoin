@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import type { MyRole } from '$lib/admin/client';
 
@@ -31,11 +31,16 @@ function mockRolesFetch() {
 }
 
 describe('My roles surface', () => {
+	let MyRolesPage: typeof import('./+page.svelte').default;
+
+	beforeAll(async () => {
+		MyRolesPage = (await import('./+page.svelte')).default;
+	}, 30_000);
+
 	beforeEach(() => vi.restoreAllMocks());
 
 	it('renders the four states with the right status', async () => {
 		vi.stubGlobal('fetch', mockRolesFetch());
-		const { default: MyRolesPage } = await import('./+page.svelte');
 		const { container } = render(MyRolesPage);
 		await new Promise((r) => setTimeout(r, 30));
 

@@ -47,9 +47,9 @@ function countRawPx(css: string): number {
 	PROP.lastIndex = 0;
 	while ((m = PROP.exec(css)) !== null) {
 		const stripped = m[2].replace(/var\([^)]*\)/g, ''); // drop token refs
-		const pxNums = stripped.match(/-?\d*\.?\d+px/g) ?? [];
-		for (const p of pxNums) {
-			if (Math.abs(parseFloat(p)) === 1) continue; // 1px hairline allowed
+		const rawDims = stripped.match(/-?\d*\.?\d+(?:px|rem|em)\b/g) ?? [];
+		for (const dim of rawDims) {
+			if (dim.endsWith('px') && Math.abs(parseFloat(dim)) === 1) continue; // 1px hairline allowed
 			n++;
 		}
 	}
