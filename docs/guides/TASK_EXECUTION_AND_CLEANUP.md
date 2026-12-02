@@ -46,8 +46,12 @@ point.
 ### Windows & WSL2 hosts
 
 - `server/` uses `std::os::unix` / `libc` and only builds on Linux/macOS; clone and compile inside WSL2 ext4 (`~/setjoin`), never `/mnt/c`.
-- Match CI PG17 defaults with `bash scripts/dev/bootstrap-local-pg17.sh` (glibc `en_US.UTF-8` locale, `TimeZone = 'UTC'`, non-empty SCRAM password) and cap parallel linking via `CARGO_BUILD_JOBS=2` (prefer `-p <crate>` / `--lib`) to avoid `lld` OOM on 16–24 GiB VMs.
-- Enable sparse VHDX (`wsl --manage <distro> --set-sparse true` on Windows) and clean `server/target/` at task closeout so VHDX disk usage does not stay inflated.
+- Match CI PG17 defaults with `bash scripts/dev/bootstrap-local-pg17.sh` (glibc `en_US.UTF-8` locale, `TimeZone = 'UTC'`, non-empty SCRAM password). Scale `CARGO_BUILD_JOBS` to VM cores/RAM (`6`–`12` on a 20-core / 24 GiB WSL2 VM; drop to `2`–`4` only if `lld` OOMs).
+- **Multi-ticket & disposable DB speedups:**
+  - Use **one** persistent WSL2 worktree and shared `CARGO_TARGET_DIR` (switching branches in place with `git checkout -B ...`) instead of per-ticket targets that bloat VHDX disk by >100 GiB. Cargo keys incremental fingerprints on manifest path: on a 0-conflict merge (`git diff --quiet <branch> HEAD`), run post-merge `cargo` checks from that same worktree so the warm cache is preserved.
+  - Seed one `mailserver_test` database via `scripts/load-test-schema.sh` and clone disposable per-run DBs in <1s with `bash scripts/dev/clone-test-db.sh create <db_name> mailserver_test` (`CREATE DATABASE ... TEMPLATE`) instead of repeating `initdb` + full schema reloads. If local-only PG17 durability settings (`fsync=off`, `synchronous_commit=off`, `full_page_writes=off`) are tuned for test speed, restore `ALTER SYSTEM RESET ALL` and restart PG17 at closeout.
+- **Local Rust test gotchas:** the `bins/setjoind` Cargo package name is `setjoind` (not `setjoin-setjoind`); crates with `autotests = false` run integration filters via `--test <suite> -- --test-threads=1 <filter>`; `split_remote_auth` requires clean `auth_lockouts`/`auth_attempts`/`login_events` tables; direct shim binaries require `st_nlink == 1` staging when invoked outside `common::setjoin_server_cmd()`.
+- Enable sparse VHDX (`wsl --manage <distro> --set-sparse true` on Windows) and clean `server/target/` and temporary worktree targets at task closeout so VHDX disk usage stays bounded.
 - **PowerShell 5.1 quoting:** use `; if ($LASTEXITCODE -ne 0)` instead of `&&`/`||`, quote-free GraphQL variables (`gh api graphql -f id=...`) or `--body-file -` instead of embedded `"` inside single-quoted native arguments, and base64-pipe single-quoted here-strings (`@'...'` + `@`) into `wsl bash`.
 - Use `bash scripts/dev/export-review-diff.sh <out-dir>` when staging diffs for Windows-side read-only reviewers. Never copy another repository's host, account or credential; missing access is an
 explicit unavailable lane.

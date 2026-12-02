@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 function die(message) {
   process.stderr.write(`${message}\n`);
@@ -71,7 +72,7 @@ if (!command || !filename) {
   process.stderr.write('usage: route-inventory-json.mjs routes|visibility|describe <inventory.json> [method path]\n');
   process.exit(2);
 }
-const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const operations = normalizedOperations(loadInventory(filename), root);
 
 if (command === 'routes') {
