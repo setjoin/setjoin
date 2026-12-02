@@ -1038,3 +1038,196 @@ test.describe('Drawer & 3-Tier Responsive Shell (#736) @admin', () => {
 		await expect(fileRow).toBeFocused();
 	});
 });
+
+test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
+	test.use({
+		storageState: { cookies: [], origins: [] },
+		reducedMotion: 'reduce',
+		serviceWorkers: 'block',
+	});
+
+	test('supports chip removal focus recovery, Clear all focus recovery, multi-facet FilterDrawer Apply/Reset, active badge, polite live count, table skeleton, and zero axe violations', async ({
+		page,
+		allowExpectedErrors,
+	}) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await installShellMocks(page, 'comfortable');
+
+		const threatRequests: string[] = [];
+		let mark24hGateReady: (() => void) | null = null;
+		const gate24hReady = new Promise<void>((resolve) => {
+			mark24hGateReady = resolve;
+		});
+		let release24hGate: (() => void) | null = null;
+		const gate24hRelease = new Promise<void>((resolve) => {
+			release24hGate = resolve;
+		});
+		let gated24hOnce = false;
+
+		await page.route(/\/api\/admin\/threat\/attempts(?:\?|$)/, async (route) => {
+			const rawUrl = route.request().url();
+			threatRequests.push(rawUrl);
+			const parsed = new URL(rawUrl);
+			const risk = parsed.searchParams.get('risk');
+			const q = parsed.searchParams.get('q');
+			const since = parsed.searchParams.get('since');
+
+			if (since === '24h' && !gated24hOnce) {
+				gated24hOnce = true;
+				mark24hGateReady?.();
+				await gate24hRelease;
+			}
+
+			if (risk === 'medium' && q === '203.0.113.5') {
+				return route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						rows: [
+							{
+								sourceIp: '203.0.113.5',
+								targetUsername: 'bob@test.local',
+								protocol: 'smtp',
+								outcome: 'challenged',
+								failureReason: 'rate_limit',
+								geoCountry: 'DE',
+								occurredAt: NOW,
+							},
+						],
+						total: 1,
+					}),
+				});
+			}
+
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					rows: [
+						{
+							sourceIp: '198.51.100.7',
+							targetUsername: 'alice@test.local',
+							protocol: 'imap',
+							outcome: 'blocked',
+							failureReason: 'bad_password',
+							geoCountry: 'US',
+							occurredAt: NOW,
+						},
+						{
+							sourceIp: '198.51.100.8',
+							targetUsername: 'carol@test.local',
+							protocol: 'https',
+							outcome: 'challenged',
+							failureReason: 'captcha_failed',
+							geoCountry: 'GB',
+							occurredAt: NOW,
+						},
+					],
+					total: 2,
+				}),
+			});
+		});
+
+		await page.goto('/admin/threats');
+		await expect(page.locator('.sj-table tbody tr')).toHaveCount(2);
+
+		const filterBar = page.locator('[data-filter-bar="true"]');
+		const liveStatus = filterBar.locator('[data-filter-status="true"]');
+		await expect(liveStatus).toHaveAttribute('role', 'status');
+		await expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+		await expect(liveStatus).toContainText('2 results · Last 1h');
+
+		const filtersTrigger = filterBar.locator('[data-filter-trigger="true"]');
+		await expect(filtersTrigger.locator('.badge--count')).toBeHidden();
+
+		// Open FilterDrawer and verify batch staging + Reset without re-query
+		await filtersTrigger.focus();
+		await filtersTrigger.click();
+
+		const drawer = page.getByRole('dialog', { name: 'Filter threat flows' });
+		await expect(drawer).toBeVisible();
+
+		// Axe scan with drawer open
+		const drawerAxe = await new AxeBuilder({ page })
+			.include('.sj-drawer')
+			.withTags(WCAG_TAGS)
+			.analyze();
+		expect(
+			drawerAxe.violations.filter((v) => FAILING_IMPACTS.has(v.impact ?? '')),
+		).toEqual([]);
+
+		const countBeforeStaging = threatRequests.length;
+		await drawer.getByLabel('Risk').selectOption('High');
+		await drawer.getByLabel('Search').fill('198.51.100.7');
+		await drawer.getByLabel('Window').selectOption('6h');
+		expect(threatRequests.length).toBe(countBeforeStaging);
+
+		await drawer.locator('[data-filter-reset="true"]').click();
+		await expect(drawer.getByLabel('Risk')).toHaveValue('All');
+		await expect(drawer.getByLabel('Search')).toHaveValue('');
+		await expect(drawer.getByLabel('Window')).toHaveValue('1h');
+		await expect(drawer).toBeVisible();
+		expect(threatRequests.length).toBe(countBeforeStaging);
+
+		// Stage multi-facet criteria and Apply -> skeleton renders while loading, then 1 result + badge 3
+		await drawer.getByLabel('Risk').selectOption('Medium');
+		await drawer.getByLabel('Search').fill('203.0.113.5');
+		await drawer.getByLabel('Window').selectOption('24h');
+		await drawer.locator('[data-filter-apply="true"]').click();
+
+		await expect(page.locator('.sj-skeleton--table')).toBeVisible();
+		await gate24hReady;
+		release24hGate?.();
+
+		await expect(drawer).toBeHidden();
+		await expect(page.locator('.sj-table tbody tr')).toHaveCount(1);
+		await expect(filtersTrigger).toBeFocused();
+		await expect(filtersTrigger.locator('.badge--count')).toHaveText('3');
+		await expect(liveStatus).toContainText('1 results · Last 24h');
+
+		// Axe scan on FilterBar + table surface with active chips
+		const pageAxe = await new AxeBuilder({ page })
+			.include('[data-filter-bar="true"]')
+			.withTags(WCAG_TAGS)
+			.analyze();
+		expect(
+			pageAxe.violations.filter((v) => FAILING_IMPACTS.has(v.impact ?? '')),
+		).toEqual([]);
+
+		// Keyboard chip removal focus recovery:
+		// 1. Remove first chip (Risk) -> focus moves to next chip (Search)
+		const removeRisk = filterBar.getByRole('button', { name: 'Remove tag Risk: Medium' });
+		await removeRisk.focus();
+		await page.keyboard.press('Enter');
+		const removeSearch = filterBar.getByRole('button', { name: 'Remove tag Search: 203.0.113.5' });
+		await expect(removeSearch).toBeFocused();
+		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+
+		// 2. Remove last chip (Window) -> focus moves to previous chip (Search)
+		const removeWindow = filterBar.getByRole('button', { name: 'Remove tag Window: Last 24h' });
+		await removeWindow.focus();
+		await page.keyboard.press('Enter');
+		await expect(removeSearch).toBeFocused();
+		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+
+		// 3. Remove final chip (Search) -> focus recovers to search input (never BODY)
+		const searchInput = filterBar.getByPlaceholder('Filter by IP, host, rule…');
+		await page.keyboard.press('Enter');
+		await expect(searchInput).toBeFocused();
+		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+
+		// 4. Activate a chip and click Clear all -> focus recovers to search input (never BODY)
+		await filterBar.getByRole('radio', { name: 'High' }).click();
+		await expect(filterBar.getByText('Risk: High')).toBeVisible();
+		const clearAllBtn = filterBar.locator('[data-filter-clear="true"]');
+		await clearAllBtn.focus();
+		await page.keyboard.press('Enter');
+		await expect(filterBar.getByText('Risk: High')).toBeHidden();
+		await expect(searchInput).toBeFocused();
+		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
+	});
+});

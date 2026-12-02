@@ -6448,6 +6448,24 @@ const en: Record<string, string> = {
   "presence.dnd": "Do not disturb",
   "presence.away": "Away",
   "presence.offline": "Offline",
+
+  // ── Structured filter bar & drawer (#738) ──
+  "filter.bar_label": "Active filters",
+  "filter.clear_all": "Clear all",
+  "filter.open_filters": "Filters",
+  "filter.drawer_title": "Filters",
+  "filter.apply": "Apply filters",
+  "filter.reset": "Reset",
+  "filter.results_count": "{count} results",
+  "admin.threats.filter_risk": "Risk",
+  "admin.threats.filter_query": "Search",
+  "admin.threats.filter_window": "Window",
+  "admin.threats.filter_drawer_title": "Filter threat flows",
+  "admin.threats.window.1h": "Last 1h",
+  "admin.threats.window.6h": "Last 6h",
+  "admin.threats.window.24h": "Last 24h",
+  "admin.threats.window.7d": "Last 7d",
+  "admin.threats.result_summary": "{count} results · {window}",
 };
 
 export default en;
