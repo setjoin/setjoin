@@ -27,9 +27,11 @@ describe('Settings Page — Task 6 four-card layout', () => {
 			removeItem: vi.fn()
 		});
 
-		// Dynamic import so mocks are in place before module loads
-		SettingsPage = (await import('./+page.svelte')).default;
-	});
+		// Dynamic import once mocks are in place (cached after first test; warm-up can exceed default 10s)
+		if (!SettingsPage) {
+			SettingsPage = (await import('./+page.svelte')).default;
+		}
+	}, 30_000);
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
