@@ -48,14 +48,15 @@ body {
   --list-row-gap: 2px;
 }
 
-/* ── App shell responsive utilities (M2) ────────────────────── */
+/* ── App shell responsive utilities (3-tier #736) ────────────── */
+/* Wide (>=1280px): burger hidden; Medium (768–1279px) & Compact (<=767px): burger visible */
 .sj-burger-lg { display: inline-flex; }
 
-@media (min-width: 1024px) { .sj-burger-lg { display: none !important; } }
+@media (min-width: 1280px) { .sj-burger-lg { display: none !important; } }
 
-.sj-hide-below-1024 { display: none; }
+.sj-hide-below-1280 { display: none; }
 
-@media (min-width: 1024px) { .sj-hide-below-1024 { display: inherit; } }
+@media (min-width: 1280px) { .sj-hide-below-1280 { display: inherit; } }
 
 /* 44px touch targets on mobile (per mail-kit-reference.md §10),
    overriding compact density so touch hit targets never drop below 44px. */

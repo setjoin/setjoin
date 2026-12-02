@@ -117,6 +117,17 @@ describe('setjoin theme tokens', () => {
 		expect(spacingDecls['--control-height']).toBe('32px');
 		expect(spacingDecls['--control-height-sm']).toBe('26px');
 		expect(spacingDecls['--control-height-lg']).toBe('40px');
+		expect(spacingDecls['--drawer-width-compact']).toBe('360px');
+		expect(spacingDecls['--drawer-width-wide']).toBe('480px');
+		expect(spacingDecls['--z-drawer']).toBe('900');
+	});
+
+	it('global.css standardizes 3-tier responsive shell breakpoints (Wide >=1280px, Medium 768-1279px, Compact <=767px)', () => {
+		expect(globalCss).toMatch(/\.sj-burger-lg\s*\{\s*display:\s*inline-flex;\s*\}/);
+		expect(globalCss).toMatch(/@media\s*\(min-width:\s*1280px\)\s*\{\s*\.sj-burger-lg\s*\{\s*display:\s*none\s*!important;\s*\}\s*\}/);
+		expect(globalCss).not.toMatch(/@media\s*\(min-width:\s*1024px\)\s*\{\s*\.sj-burger-lg/);
+		expect(globalCss).toMatch(/\.sj-hide-below-1280\s*\{\s*display:\s*none;\s*\}/);
+		expect(globalCss).toMatch(/@media\s*\(min-width:\s*1280px\)\s*\{\s*\.sj-hide-below-1280\s*\{\s*display:\s*inherit;\s*\}\s*\}/);
 	});
 
 	it('global.css [data-density="compact"] tightens rows, sidebar items, and padding without altering control heights', () => {

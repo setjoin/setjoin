@@ -23,6 +23,7 @@ const expectedExports = [
 	'Resizer',
 	'SplitPane',
 	'Dialog',
+	'Drawer',
 	'Toast',
 	'showToast',
 	'Spinner',

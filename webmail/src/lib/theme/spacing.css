@@ -25,6 +25,7 @@
   --shadow-md: 0 4px 12px rgb(20, 21, 29, 0.09), 0 1px 3px rgb(20, 21, 29, 0.05);
   --shadow-lg: 0 12px 32px rgb(20, 21, 29, 0.14), 0 2px 6px rgb(20, 21, 29, 0.06);
   --z-popover: 800;
+  --z-drawer: 900;
 
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0, 0, 1); /* @kind other */
@@ -46,5 +47,7 @@
   --switch-thumb-size: 14px;
   --switch-thumb-inset: 2px;
   --sidebar-width: 232px;
+  --drawer-width-compact: 360px;
+  --drawer-width-wide: 480px;
   --topbar-height: 52px;
 }

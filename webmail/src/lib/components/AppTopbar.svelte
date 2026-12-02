@@ -219,4 +219,11 @@
 			display: none;
 		}
 	}
+
+	@media (max-width: 767px), (pointer: coarse) {
+		.sj-topbar-command-pill {
+			min-width: 44px;
+			min-height: 44px;
+		}
+	}
 </style>

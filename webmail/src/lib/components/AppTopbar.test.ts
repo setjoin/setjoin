@@ -239,4 +239,10 @@ describe('AppTopbar command palette trigger pill (#699)', () => {
 		const trigger = screen.getByRole('button', { name: 'Open command palette (Ctrl+K)' });
 		expect(trigger.textContent).toContain('Ctrl+K');
 	});
+
+	it('enforces >=44px touch floor on command pill for compact viewports and coarse pointers', () => {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const src = readFileSync(join(here, 'AppTopbar.svelte'), 'utf-8');
+		expect(src).toMatch(/@media\s*\(max-width:\s*767px\),\s*\(pointer:\s*coarse\)\s*\{[^}]*\.sj-topbar-command-pill\s*\{[^}]*min-height:\s*44px/s);
+	});
 });

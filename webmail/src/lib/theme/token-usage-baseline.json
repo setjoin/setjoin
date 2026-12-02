@@ -57,9 +57,6 @@
 		"lib/components/chat/FederationRosterSheet.svelte": [
 			"--text-danger"
 		],
-		"lib/components/drive/BranchPanel.svelte": [
-			"--border-focus"
-		],
 		"lib/components/drive/FileList.svelte": [
 			"--border-focus"
 		],
@@ -67,7 +64,6 @@
 			"--text-danger"
 		],
 		"lib/components/drive/VersionDrawer.svelte": [
-			"--border-focus",
 			"--danger-border",
 			"--warning-border"
 		],

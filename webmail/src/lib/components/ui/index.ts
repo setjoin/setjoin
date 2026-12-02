@@ -32,6 +32,8 @@ export { default as SplitPane } from './SplitPane.svelte';
 
 // — Feedback & data display (part 4) —
 export { default as Dialog } from './Dialog.svelte';
+export { default as Drawer } from './Drawer.svelte';
+export type { DrawerMode, DrawerSize } from './types';
 export { default as ConfirmDestructive } from './ConfirmDestructive.svelte';
 export { default as Toast } from './Toast.svelte';
 export { showToast, dismissToast, clearToasts, toasts } from './toasts.svelte';

@@ -279,4 +279,18 @@
 		padding: 0 3px;
 		line-height: 1;
 	}
+
+	@media (pointer: coarse) {
+		.sj-rail-btn,
+		.sj-rail-avatar-btn {
+			min-width: 44px;
+			min-height: 44px;
+		}
+
+		.sj-rail-avatar-btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+		}
+	}
 </style>
