@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import type { Snippet } from 'svelte';
+	import { onDestroy, type Snippet } from 'svelte';
 	import { IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -20,10 +20,11 @@
 		showBurger = false,
 		onBurger,
 		onSearch,
-		searchPlaceholder = 'Search',
+		searchPlaceholder,
 		actions,
 	}: Props = $props();
 
+	let resolvedPlaceholder = $derived(searchPlaceholder ?? t('common.search'));
 	let isFocused = $state(false);
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -33,9 +34,17 @@
 			clearTimeout(debounceTimer);
 		}
 		debounceTimer = setTimeout(() => {
+			debounceTimer = undefined;
 			onSearch?.(value);
 		}, 300);
 	}
+
+	onDestroy(() => {
+		if (debounceTimer !== undefined) {
+			clearTimeout(debounceTimer);
+			debounceTimer = undefined;
+		}
+	});
 </script>
 
 <header class="sj-topbar">
@@ -56,8 +65,8 @@
 			</div>
 			<input
 				type="text"
-				aria-label={searchPlaceholder}
-				placeholder={searchPlaceholder}
+				aria-label={resolvedPlaceholder}
+				placeholder={resolvedPlaceholder}
 				oninput={handleInput}
 				onfocus={() => { isFocused = true; }}
 				onblur={() => { isFocused = false; }}
@@ -132,8 +141,10 @@
 		outline: none;
 	}
 
+	.sj-topbar-search-input:focus-visible,
 	.sj-topbar-search-input--focused {
 		background: var(--surface-card);
 		border-color: var(--accent);
+		box-shadow: var(--focus-ring);
 	}
 </style>

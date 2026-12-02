@@ -247,6 +247,28 @@ describe('setjoin token a11y contrast (WCAG AA, dark theme)', () => {
 			expect(contrast(resolve(token, darkDecls), card)).toBeGreaterThanOrEqual(4.5);
 		});
 	}
+
+	it('--link-visited is distinct from --link and stays >= 4.5:1 on dark page and card', () => {
+		const link = resolve('--link', darkDecls);
+		const visited = resolve('--link-visited', darkDecls);
+		expect(visited.toUpperCase()).not.toBe(link.toUpperCase());
+		expect(contrast(visited, page)).toBeGreaterThanOrEqual(4.5);
+		expect(contrast(visited, card)).toBeGreaterThanOrEqual(4.5);
+	});
+});
+
+describe('--warning-fg-on-solid contrast guard (WCAG AA 4.5:1 in both themes)', () => {
+	it('light: --warning-fg-on-solid vs --warning-solid is >= 4.5:1', () => {
+		const fg = resolve('--warning-fg-on-solid', lightDecls);
+		const bg = resolve('--warning-solid', lightDecls);
+		expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+	});
+
+	it('dark: --warning-fg-on-solid vs --warning-solid is >= 4.5:1', () => {
+		const fg = resolve('--warning-fg-on-solid', darkDecls);
+		const bg = resolve('--warning-solid', darkDecls);
+		expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+	});
 });
 
 describe('--success-fg contrast guard (verified icon, WCAG non-text 3:1 floor)', () => {

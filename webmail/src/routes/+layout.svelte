@@ -48,6 +48,8 @@
   import { registerNativePush } from '$lib/push/subscribe';
   import type { AppId } from '$lib/types/jmap';
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
+  import { applyTheme } from '$lib/theme/apply';
+  import { showToast } from '$lib/components/ui';
 
   let { children } = $props();
 
@@ -76,7 +78,6 @@
   let showCommandPalette = $state(false);
   let loggingOut = $state(false);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
-  let logoutError = $state('');
   let theme = $state<'light' | 'dark'>('light');
   // Guest identity comes from authenticated server state, independently of
   // capability loading. This keeps the shell constrained while JMAP caps are
@@ -320,7 +321,13 @@
 
   // Theme
   onMount(() => {
-    theme = (document.documentElement.dataset.theme as 'light' | 'dark') ?? 'light';
+    const syncTheme = () => {
+      theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    };
+    syncTheme();
+    const themeObserver = new MutationObserver(syncTheme);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    window.addEventListener('sj-theme-change', syncTheme);
 
     // Cmd+K / Ctrl+K
     function onKeydown(e: KeyboardEvent) {
@@ -344,6 +351,8 @@
 		swGenerationCoordinator = installServiceWorkerGenerationCoordinator(buildVersion, swActivationSafe);
 
     return () => {
+      themeObserver.disconnect();
+      window.removeEventListener('sj-theme-change', syncTheme);
       document.removeEventListener('keydown', onKeydown);
       offPushAction();
 			swGenerationCoordinator?.dispose();
@@ -352,21 +361,19 @@
   });
 
   function toggleTheme() {
-    theme = theme === 'light' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('theme-mode', theme);
+    const next = theme === 'light' ? 'dark' : 'light';
+    theme = next;
+    applyTheme(next);
   }
 
   async function doLogout() {
     if (loggingOut) return;
     loggingOut = true;
-    logoutError = '';
     try {
       await logout();
       goto('/');
     } catch {
-      logoutError = t('apps.logout_error');
-      goto('/');
+      showToast(t('apps.logout_error'), { variant: 'danger' });
     } finally {
       loggingOut = false;
     }
@@ -392,7 +399,12 @@
     if (activeApp === 'meet')      return t('app.meet') || 'Meet';
     if (activeApp === 'drive')     return t('app.drive') || 'Drive';
     if (activeApp === 'settings')  return t('app.settings') || 'Settings';
-    return 'Admin';
+    return t('app.admin') || 'Admin';
+  }
+
+  function focusMainContent(e: Event) {
+    e.preventDefault();
+    document.getElementById('main-content')?.focus();
   }
 
   let showAuthenticatedShell = $derived(
@@ -411,6 +423,10 @@
     {/await}
   </div>
 {:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
+  <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
+    {t('layout.skip_to_content')}
+  </a>
+
   {#if $impersonating}
     <div class="sj-impersonation-banner" role="alert">
       <span>{t('shell.impersonation_banner', { email: $user?.email ?? '' })}</span>
@@ -482,7 +498,7 @@
               {/each}
             {/await}
           {/if}
-          <main class="sj-main-content" id="main-content">
+          <main class="sj-main-content" id="main-content" tabindex="-1">
             {@render children?.()}
           </main>
         </div>
@@ -589,6 +605,40 @@
     cursor: pointer;
   }
 
+  .sj-skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    z-index: 1200;
+  }
+
+  .sj-skip-link:visited {
+    color: var(--text-primary);
+  }
+
+  .sj-skip-link:focus,
+  .sj-skip-link:focus-visible {
+    position: fixed;
+    left: var(--space-3);
+    top: var(--space-3);
+    width: auto;
+    height: auto;
+    overflow: visible;
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--focus-ring);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-decoration: none;
+    outline: none;
+  }
+
   .sj-impersonation-banner {
     display: flex;
     align-items: center;
@@ -615,11 +665,14 @@
 
   .sj-impersonation-exit:hover {
     background: var(--warning-solid);
+    color: var(--warning-fg-on-solid);
   }
 
   .sj-shell {
     display: flex;
     height: 100vh;
+    height: 100dvh;
+    padding-bottom: env(safe-area-inset-bottom, 0);
     overflow: hidden;
     background: var(--surface-page);
   }
@@ -654,6 +707,10 @@
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+  }
+
+  .sj-main-content:focus {
+    outline: none;
   }
 
   .sj-unauthenticated-content {

@@ -36,6 +36,7 @@
   --warning-fg: #95620C;
   --warning-bg: #FBF1DC;
   --warning-solid: #D29B1D;
+  --warning-fg-on-solid: #14151D;
   --danger-fg: #C03A30;
   --danger-bg: #FCEBEA;
   --danger-solid: #D4453B;
@@ -142,7 +143,7 @@
 
   /* Status — darkened beds, lifted foregrounds */
   --success-fg: #6FC987;  --success-bg: #15301C;  --success-solid: #2B9C4C;
-  --warning-fg: #E0B25C;  --warning-bg: #332912;  --warning-solid: #D29B1D;
+  --warning-fg: #E0B25C;  --warning-bg: #332912;  --warning-solid: #D29B1D;  --warning-fg-on-solid: #14151D;
   --danger-fg: #F08B83;   --danger-bg: #3A1A17;   --danger-solid: #D4453B;
   --info-fg: #7FAEF0;     --info-bg: #1A2A45;     --info-solid: #3B7DE0;
 
@@ -183,7 +184,7 @@
 
   /* Links */
   --link: var(--indigo-300);
-  --link-visited: var(--indigo-300);
+  --link-visited: var(--tag-purple-fg); /* #BD9BEA => ≥4.5:1 on dark page+card; distinct from unvisited */
 
   /* Borders */
   --border-subtle: #232531;

@@ -14,7 +14,8 @@
 	let density: Density = $state('comfortable');
 
 	$effect(() => {
-		if (typeof window !== 'undefined') {
+		if (typeof window === 'undefined') return;
+		const syncFromStorage = () => {
 			const stored = localStorage.getItem('sj-theme') as ThemeMode | null;
 			if (stored === 'dark' || stored === 'light' || stored === 'system') {
 				mode = stored;
@@ -23,7 +24,27 @@
 			if (storedDensity === 'comfortable' || storedDensity === 'compact') {
 				density = storedDensity;
 			}
-		}
+		};
+		const onThemeChange = (e: Event) => {
+			const next = (e as CustomEvent<ThemeMode>).detail;
+			if (next === 'dark' || next === 'light' || next === 'system') {
+				mode = next;
+			} else {
+				syncFromStorage();
+			}
+		};
+		const onStorage = (e: StorageEvent) => {
+			if (e.key === 'sj-theme' || e.key === 'density' || e.key === null) {
+				syncFromStorage();
+			}
+		};
+		syncFromStorage();
+		window.addEventListener('sj-theme-change', onThemeChange);
+		window.addEventListener('storage', onStorage);
+		return () => {
+			window.removeEventListener('sj-theme-change', onThemeChange);
+			window.removeEventListener('storage', onStorage);
+		};
 	});
 
 	function applyMode(newMode: ThemeMode) {
@@ -49,7 +70,7 @@
 
 	<Card title={t('settings.appearance_card')}>
 		<h2 class="sj-section-label">{t('settings.theme')}</h2>
-		<p class="sj-section-desc">Choose how SetJoin looks.</p>
+		<p class="sj-section-desc">{t('settings.theme_desc')}</p>
 
 		<div class="sj-theme-grid">
 			<button
@@ -89,8 +110,8 @@
 			</button>
 		</div>
 
-		<h2 class="sj-section-label sj-section-label--spaced">Density</h2>
-		<p class="sj-section-desc">Control the spacing and information density of list views.</p>
+		<h2 class="sj-section-label sj-section-label--spaced">{t('settings.density')}</h2>
+		<p class="sj-section-desc">{t('settings.density_desc')}</p>
 
 		<div class="sj-theme-grid density-grid">
 			<button
@@ -105,7 +126,7 @@
 					<div class="density-bar c2"></div>
 					<div class="density-bar c3"></div>
 				</div>
-				<span class="sj-theme-label">Comfortable</span>
+				<span class="sj-theme-label">{t('settings.density_comfortable')}</span>
 			</button>
 
 			<button
@@ -122,7 +143,7 @@
 					<div class="density-bar dense4"></div>
 					<div class="density-bar dense5"></div>
 				</div>
-				<span class="sj-theme-label">Compact</span>
+				<span class="sj-theme-label">{t('settings.density_compact')}</span>
 			</button>
 		</div>
 	</Card>

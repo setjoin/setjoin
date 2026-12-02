@@ -256,6 +256,29 @@
 		totpEnabled = $user?.totp_enabled ?? false;
 	});
 
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const onThemeChange = (e: Event) => {
+			const next = (e as CustomEvent<string>).detail;
+			if (next === 'dark' || next === 'light' || next === 'system') {
+				theme = next;
+			} else {
+				theme = localStorage.getItem('sj-theme') || 'light';
+			}
+		};
+		const onStorage = (e: StorageEvent) => {
+			if (e.key === 'sj-theme' || e.key === null) {
+				theme = localStorage.getItem('sj-theme') || 'light';
+			}
+		};
+		window.addEventListener('sj-theme-change', onThemeChange);
+		window.addEventListener('storage', onStorage);
+		return () => {
+			window.removeEventListener('sj-theme-change', onThemeChange);
+			window.removeEventListener('storage', onStorage);
+		};
+	});
+
 	onMount(async () => {
 		// Load passkey credentials
 		try {
