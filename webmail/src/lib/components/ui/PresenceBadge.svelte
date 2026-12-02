@@ -81,8 +81,8 @@
 		user-select: none;
 	}
 	.avatar__presence--xs {
-		width: 0.625rem;
-		height: 0.625rem;
+		width: var(--presence-badge-sm);
+		height: var(--presence-badge-sm);
 	}
 	.avatar__presence--sm,
 	.avatar__presence--md {
@@ -90,8 +90,8 @@
 		height: var(--space-3);
 	}
 	.avatar__presence--lg {
-		width: 0.875rem;
-		height: 0.875rem;
+		width: var(--presence-badge-lg);
+		height: var(--presence-badge-lg);
 	}
 	.avatar__presence--xl {
 		width: var(--space-4);

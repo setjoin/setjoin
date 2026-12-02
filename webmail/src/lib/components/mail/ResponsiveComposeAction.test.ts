@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import ResponsiveComposeAction from './ResponsiveComposeAction.svelte';
@@ -49,5 +52,14 @@ describe('ResponsiveComposeAction', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('shows tablet compose variant across the entire 768px-1279px medium tier', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'ResponsiveComposeAction.svelte'),
+			'utf-8',
+		);
+		expect(src).toMatch(/@media\s*\(min-width:\s*768px\)\s*and\s*\(max-width:\s*1279px\)/);
+		expect(src).not.toMatch(/max-width:\s*1023px/);
 	});
 });

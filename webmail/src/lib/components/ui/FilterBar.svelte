@@ -74,12 +74,6 @@
 				btn.focus();
 				return;
 			}
-		} else if (target.kind === 'clear-all') {
-			const clearBtn = chipsWrapEl?.querySelector<HTMLButtonElement>('[data-filter-clear="true"]');
-			if (clearBtn && clearBtn.isConnected) {
-				clearBtn.focus();
-				return;
-			}
 		}
 		focusFallback();
 	}

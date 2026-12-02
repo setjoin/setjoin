@@ -31,6 +31,7 @@
 	import { renderChatMarkdown } from '$lib/chat/markdown';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import { Avatar, Badge, Dialog, Button, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, formatDateTime, localeCode, locale } from '$lib/i18n';
@@ -225,9 +226,7 @@
 		isFederatedRoom ||
 			conversationFederated ||
 			chatStore.conversations.some(
-				(c) =>
-					c.channelId === channelId &&
-					!!(c.federatedPeerDomain || c.federatedRemoteId || c.federatedRoomId),
+				(c) => c.channelId === channelId && isFederatedConversation(c),
 			),
 	);
 	let avatarPresence = $derived(

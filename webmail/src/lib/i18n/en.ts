@@ -5434,7 +5434,6 @@ const en: Record<string, string> = {
   "chat.list.newChannel": "New channel",
   "chat.list.newDm": "New direct message",
   "chat.list.browse": "Browse channels",
-  "chat.list.online": "Online",
   "chat.list.loadingTitle": "Loading…",
   "chat.list.unknownDm": "Direct message",
   "chat.list.voiceMessage": "Voice message",
@@ -6430,6 +6429,7 @@ const en: Record<string, string> = {
   // ── CommandBar & SplitButton primitives (#739) ──
   "commandBar.moreActions": "More actions",
   "splitButton.moreOptions": "More options",
+  "mail.reading.actions": "Message actions",
 
   // ── Enterprise Table batch selection (#737) ──
   "table.selectAllPage": "Select all rows on this page",

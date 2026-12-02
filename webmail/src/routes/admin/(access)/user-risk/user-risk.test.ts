@@ -133,4 +133,43 @@ describe('user-risk dashboard', () => {
 		const live = container.querySelector('[aria-live="polite"]');
 		expect(live?.textContent).toContain('30');
 	});
+
+	it('preserves cross-page selection across page navigation and resets allMatchingSelected when a row is unchecked', async () => {
+		const many = Array.from({ length: 30 }, (_, i) => ({
+			user_id: i + 1,
+			email: `u${i + 1}@corp`,
+			score: 95 - i,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:00:00Z',
+		}));
+		mockFetch(() => ({ ok: true, status: 200, headers: new Headers(), json: async () => many }));
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const selectAll = await findByRole('checkbox', { name: /select all rows on this page/i });
+		await fireEvent.click(selectAll);
+		await fireEvent.click(getByRole('button', { name: /select all 30 matching items/i }));
+
+		// Navigate to page 2
+		await fireEvent.click(getByRole('button', { name: /next page/i }));
+		const u26Checkbox = (await findByRole('checkbox', { name: /u26@corp/i })) as HTMLInputElement;
+		expect(u26Checkbox.checked).toBe(true);
+		expect((getByRole('checkbox', { name: /select all rows on this page/i }) as HTMLInputElement).checked).toBe(true);
+		expect(container.querySelector('[data-cross-page-banner="true"]')?.textContent).toContain(
+			'All 30 matching items selected.'
+		);
+
+		// Uncheck u26@corp on page 2 -> exits allMatchingSelected, leaves remaining 4 rows on page 2 selected
+		await fireEvent.click(u26Checkbox);
+		expect(u26Checkbox.checked).toBe(false);
+		expect(container.querySelector('[data-cross-page-banner="true"]')).toBeNull();
+		const batchBar = container.querySelector('[data-batch-toolbar="true"]') as HTMLElement;
+		expect(batchBar.textContent).toContain('4 selected');
+
+		// Bulk confirm now states exact page-scoped count (4 selected users), not all 30 matching
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		const dialog = await findByRole('dialog');
+		expect(dialog.textContent).toContain('4 selected users');
+		expect(dialog.textContent).not.toContain('all 30 matching');
+	});
 });

@@ -23,6 +23,7 @@
 	import { chatStore } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import MessageRow, { sameGroup } from './MessageRow.svelte';
 	import type { LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -71,9 +72,7 @@
 	// chatStore.conversations for their own per-channel federation state.
 	let activeConv = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
 	let isFederatedRoom = $derived(activeConv?.federatedRoomId != null);
-	let conversationFederated = $derived(
-		!!(activeConv?.federatedPeerDomain || activeConv?.federatedRemoteId || activeConv?.federatedRoomId),
-	);
+	let conversationFederated = $derived(isFederatedConversation(activeConv));
 	// Pillar C1 Task 3: authorId is null for a federated inbound message —
 	// fall back to the remote address (federatedSenderAddr) instead of the
 	// roster lookup, which only ever contains the local member.

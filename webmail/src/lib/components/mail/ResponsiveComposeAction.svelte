@@ -49,7 +49,7 @@
 		flex: none;
 	}
 
-	@media (min-width: 768px) and (max-width: 1023px) {
+	@media (min-width: 768px) and (max-width: 1279px) {
 		.sj-inbox__compose-tablet {
 			display: inline-flex;
 		}

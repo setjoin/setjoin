@@ -18,6 +18,7 @@
 	import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import MessageRow, { sameGroup } from './MessageRow.svelte';
 	import type { LocalPresence } from '$lib/components/ui';
 	import Composer from './Composer.svelte';
@@ -79,9 +80,7 @@
 	// confirmations carry the divergence warning inside a federated room too.
 	let activeConv = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
 	let isFederatedRoom = $derived(activeConv?.federatedRoomId != null);
-	let conversationFederated = $derived(
-		!!(activeConv?.federatedPeerDomain || activeConv?.federatedRemoteId || activeConv?.federatedRoomId),
-	);
+	let conversationFederated = $derived(isFederatedConversation(activeConv));
 
 	let rows = $derived.by(() => {
 		const channelRows = chatStore.messagesByChannel[channelId] ?? [];

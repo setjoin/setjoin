@@ -158,3 +158,47 @@ describe('MeetingRoom — captions mount (B3 Task 15)', () => {
 		expect(screen.getByText('Live captions on')).toBeTruthy();
 	});
 });
+
+describe('MeetingRoom — local presence wiring (#740)', () => {
+	it('passes presence="available" to intra-org tiles in gallery and speaker views while omitting presence for guests and external participants', () => {
+		const orgRemote = fakeParticipant('u:2');
+		orgRemote.name = 'Alice';
+		const guestRemote = fakeParticipant('g:42');
+		guestRemote.name = 'Guest Sam';
+		const extRemote = {
+			...fakeParticipant('u:99'),
+			name: 'External Bob',
+			attributes: { 'setjoin.external': 'true' },
+		} as unknown as Participant;
+
+		const { container, rerender } = render(MeetingRoom, {
+			localParticipant: local,
+			remoteParticipants: [orgRemote, guestRemote, extRemote],
+			view: 'gallery',
+		});
+
+		const localTile = container.querySelector('[data-testid="tile-u:1"]')!;
+		const orgTile = container.querySelector('[data-testid="tile-u:2"]')!;
+		const guestTile = container.querySelector('[data-testid="tile-g:42"]')!;
+		const extTile = container.querySelector('[data-testid="tile-u:99"]')!;
+
+		expect(localTile.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(orgTile.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(guestTile.querySelector('[data-presence]')).toBeNull();
+		expect(extTile.querySelector('[data-presence]')).toBeNull();
+
+		// Speaker view also wires presence="available" to stage & filmstrip tiles
+		rerender({
+			localParticipant: local,
+			remoteParticipants: [orgRemote, guestRemote],
+			view: 'speaker',
+			dominantSpeakerId: 'u:2',
+		});
+
+		const stage = container.querySelector('.meeting-room__stage')!;
+		const filmstrip = container.querySelector('[data-testid="filmstrip"]')!;
+		expect(stage.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(filmstrip.querySelector('[data-testid="tile-u:1"] [data-presence="available"]')).not.toBeNull();
+		expect(filmstrip.querySelector('[data-testid="tile-g:42"] [data-presence]')).toBeNull();
+	});
+});

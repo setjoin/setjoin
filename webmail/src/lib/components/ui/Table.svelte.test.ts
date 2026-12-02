@@ -253,6 +253,77 @@ describe('Table', () => {
 		expect(document.activeElement).toBe(headerCheckbox);
 	});
 
+	it('renders non-selectable rows without rowKey even when rows share duplicate id values', () => {
+		const dupRows = [
+			{ id: 12, name: 'first-event', size: '1 KB' },
+			{ id: 12, name: 'second-event', size: '2 KB' },
+		];
+		render(Table, { columns, rows: dupRows });
+		expect(screen.getByText('first-event')).toBeTruthy();
+		expect(screen.getByText('second-event')).toBeTruthy();
+	});
+
+	it('keeps header, row checkboxes, and cross-page banner checked when allMatchingSelected persists across page changes', async () => {
+		const onSelectionChange = vi.fn();
+		const onSelectAllMatching = vi.fn();
+		const page1Rows = [
+			{ name: 'alpha.txt', id: 'b-001', size: '12 KB' },
+			{ name: 'beta.txt', id: 'b-002', size: '7 KB' },
+		];
+		const page2Rows = [
+			{ name: 'gamma.txt', id: 'b-003', size: '9 KB' },
+			{ name: 'delta.txt', id: 'b-004', size: '3 KB' },
+		];
+
+		const { container, rerender } = render(Table, {
+			columns,
+			rows: page1Rows,
+			selectable: true,
+			rowKey: (r: Record<string, unknown>) => String(r['id']),
+			rowLabel: (r: Record<string, unknown>) => String(r['name']),
+			selectedKeys: new Set(['b-001', 'b-002']),
+			onSelectionChange,
+			totalCount: 4,
+			allMatchingSelected: true,
+			onSelectAllMatching,
+		});
+
+		// Navigate to page 2 while allMatchingSelected remains true
+		await rerender({
+			columns,
+			rows: page2Rows,
+			selectable: true,
+			rowKey: (r: Record<string, unknown>) => String(r['id']),
+			rowLabel: (r: Record<string, unknown>) => String(r['name']),
+			selectedKeys: new Set(['b-001', 'b-002']),
+			onSelectionChange,
+			totalCount: 4,
+			allMatchingSelected: true,
+			onSelectAllMatching,
+		});
+
+		const headerCheckbox = screen.getByRole('checkbox', { name: /select all rows on this page/i }) as HTMLInputElement;
+		const gammaCheckbox = screen.getByRole('checkbox', { name: /gamma\.txt/i }) as HTMLInputElement;
+		const deltaCheckbox = screen.getByRole('checkbox', { name: /delta\.txt/i }) as HTMLInputElement;
+
+		expect(headerCheckbox.checked).toBe(true);
+		expect(headerCheckbox.indeterminate).toBe(false);
+		expect(gammaCheckbox.checked).toBe(true);
+		expect(deltaCheckbox.checked).toBe(true);
+		expect(gammaCheckbox.closest('tr')?.getAttribute('aria-selected')).toBe('true');
+		expect(container.querySelector('[data-cross-page-banner="true"]')?.textContent).toContain(
+			'All 4 matching items selected.'
+		);
+
+		// Unchecking one row on page 2 drops out of allMatchingSelected and keeps the remaining page row checked
+		await fireEvent.click(gammaCheckbox);
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(['b-004']), 'page');
+
+		// Clicking header checkbox while allMatchingSelected is true clears selection
+		await fireEvent.click(headerCheckbox);
+		expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(), 'page');
+	});
+
 	it('declares forced-colors high-contrast styles and preserves zero raw-px spacing', () => {
 		const src = readFileSync(join(uiDir, 'Table.svelte'), 'utf-8');
 		expect(src).toMatch(/@media\s*\(\s*forced-colors:\s*active\s*\)/);

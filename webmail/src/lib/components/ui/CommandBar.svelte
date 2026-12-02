@@ -201,7 +201,7 @@
 	});
 </script>
 
-<!-- svelte-ignore a11y_interactive_supports_focus -->
+<!-- svelte-ignore a11y_interactive_supports_focus — roving tabindex places tabindex="0" on the active toolbar item rather than the role="toolbar" container (DESIGN_PATTERNS.md §3.3) -->
 <div
 	bind:this={toolbarEl}
 	role="toolbar"
@@ -304,6 +304,9 @@
 					</svg>
 				{/snippet}
 			</Menu>
+			{#each allOverflowItems as item (item.id)}
+				{#if item.popover}{@render item.popover()}{/if}
+			{/each}
 		</span>
 	{/if}
 </div>

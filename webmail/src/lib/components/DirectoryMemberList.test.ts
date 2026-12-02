@@ -9,6 +9,11 @@ vi.mock('$lib/stores/directory', () => ({
 	directoryMembers: (...args: unknown[]) => directoryMembers(...args)
 }));
 
+const getPresence = vi.fn();
+vi.mock('$lib/chat/api', () => ({
+	getPresence: (...args: unknown[]) => getPresence(...args)
+}));
+
 function member(over: Partial<DirectoryMember> = {}): DirectoryMember {
 	return {
 		id: '1',
@@ -26,6 +31,8 @@ function member(over: Partial<DirectoryMember> = {}): DirectoryMember {
 describe('DirectoryMemberList', () => {
 	beforeEach(() => {
 		directoryMembers.mockReset();
+		getPresence.mockReset();
+		getPresence.mockResolvedValue({});
 	});
 	afterEach(() => {
 		vi.clearAllMocks();
@@ -180,5 +187,41 @@ describe('DirectoryMemberList', () => {
 		// Only the 2 intra-org members have presence badges; external and federated have ZERO.
 		expect(container.querySelectorAll('[data-presence]')).toHaveLength(2);
 		expect(container.querySelectorAll('.avatar__presence')).toHaveLength(2);
+	});
+
+	it('looks up best-effort local presence via getPresence for numeric intra-org IDs, omits external/federated, and survives failures silently', async () => {
+		directoryMembers.mockResolvedValue({
+			list: [
+				member({ id: '10', displayName: 'Alice Intra' }),
+				member({ id: '11', displayName: 'Bob Offline' }),
+				member({ id: '12', displayName: 'Ext Guest', email: 'ext@partner.test', external: true }),
+				member({ id: '13', displayName: 'Fed Peer', email: 'fed@other.org', federated: true }),
+				member({ id: 'non-numeric', displayName: 'Non Numeric' }),
+			],
+			total: 5
+		});
+		getPresence.mockResolvedValue({ '10': true, '11': false });
+
+		const { container } = render(DirectoryMemberList, { props: { departmentId: 5 } });
+		await screen.findByText('Alice Intra');
+
+		await vi.waitFor(() => {
+			expect(getPresence).toHaveBeenCalledWith([10, 11]);
+			expect(container.querySelector('[data-presence="available"]')).not.toBeNull();
+			expect(container.querySelector('[data-presence="offline"]')).not.toBeNull();
+		});
+		expect(screen.getByRole('img', { name: 'Alice Intra, Available' })).toBeTruthy();
+		expect(screen.getByRole('img', { name: 'Bob Offline, Offline' })).toBeTruthy();
+		expect(container.querySelectorAll('[data-presence]')).toHaveLength(2);
+
+		// Offline / rejected getPresence fails silently without breaking member list
+		getPresence.mockReset();
+		getPresence.mockRejectedValueOnce(new Error('presence unavailable'));
+		directoryMembers.mockResolvedValue({
+			list: [member({ id: '21', displayName: 'Carol Resilient' })],
+			total: 1
+		});
+		const resilient = render(DirectoryMemberList, { props: { departmentId: 6 } });
+		expect(await resilient.findByText('Carol Resilient')).toBeTruthy();
 	});
 });

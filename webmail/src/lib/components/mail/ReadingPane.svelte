@@ -511,7 +511,7 @@
 	<!-- Toolbar -->
 	<div class="sj-reading-pane__toolbar">
 		<CommandBar
-			label="Message actions"
+			label={t('mail.reading.actions')}
 			size="sm"
 			maxVisibleWidth={toolbarMaxWidth}
 			items={[

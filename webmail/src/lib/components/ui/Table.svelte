@@ -94,7 +94,11 @@
 	const activeSelectedKeys = $derived(selectedKeys ?? internalSelected);
 	const pageKeys = $derived(rows.map((row, idx) => getRowKey(row, idx)));
 	const selectAllState = $derived(
-		selectable ? computeSelectAllState(pageKeys, activeSelectedKeys) : 'none'
+		selectable
+			? allMatchingSelected
+				? 'all'
+				: computeSelectAllState(pageKeys, activeSelectedKeys)
+			: 'none'
 	);
 	const selectionScope = $derived<SelectionScope>(allMatchingSelected ? 'all' : 'page');
 	const displaySelectedCount = $derived(
@@ -104,7 +108,7 @@
 	const showToolbarSlot = $derived(Boolean(toolbar) || selectable);
 	const showCrossPageBanner = $derived(
 		selectable &&
-			selectAllState === 'all' &&
+			(allMatchingSelected || selectAllState === 'all') &&
 			rows.length > 0 &&
 			totalCount != null &&
 			totalCount > rows.length &&
@@ -120,13 +124,18 @@
 
 	function handleToggleAllPage(e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
+		if (allMatchingSelected) {
+			updateSelection(new Set(), 'page');
+			return;
+		}
 		const next = togglePageSelection(pageKeys, activeSelectedKeys);
 		updateSelection(next, 'page');
 	}
 
 	function handleToggleRow(key: string, e: Event & { currentTarget: HTMLInputElement }) {
 		lastSelectionTrigger = e.currentTarget;
-		const next = toggleRowSelection(activeSelectedKeys, key);
+		const base = allMatchingSelected ? new Set(pageKeys) : activeSelectedKeys;
+		const next = toggleRowSelection(base, key);
 		updateSelection(next, 'page');
 	}
 
@@ -162,7 +171,7 @@
 {#if showToolbarSlot}
 	<div class="sj-table__toolbar-slot">
 		{#if hasSelection}
-			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions — Escape inside the batch toolbar clears selection and restores focus (DESIGN_PATTERNS.md §2.1) -->
 			<div
 				class="sj-table__batch-bar"
 				role="region"
@@ -218,7 +227,7 @@
 	</div>
 {/if}
 
-<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex — horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4) -->
 <div
 	class="sj-table-scroll"
 	role="region"
@@ -260,9 +269,9 @@
 			</tr>
 		</thead>
 		<tbody>
-			{#each rows as row, i (getRowKey(row, i))}
+			{#each rows as row, i (rowKey ? rowKey(row) : selectable ? getRowKey(row, i) : i)}
 				{@const key = getRowKey(row, i)}
-				{@const selected = selectable && activeSelectedKeys.has(key)}
+				{@const selected = selectable && (allMatchingSelected || activeSelectedKeys.has(key))}
 				{@const extraClass = rowClass?.(row) || ''}
 				<tr
 					class={extraClass || undefined}

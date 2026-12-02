@@ -176,10 +176,8 @@
 	}
 
 	function onViewChange(id: string) {
-		clearPendingDebounce();
 		activeView = id;
-		page = 1;
-		riskFilter = 'All';
+		handleClearAll();
 	}
 
 	function onSort(key: string, dir: SortDir) {

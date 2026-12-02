@@ -5148,7 +5148,6 @@ const zh: Record<string, string> = {
   "chat.list.newChannel": "新建频道",
   "chat.list.newDm": "新建私信",
   "chat.list.browse": "浏览频道",
-  "chat.list.online": "在线",
   "chat.list.loadingTitle": "加载中…",
   "chat.list.unknownDm": "私信",
   "chat.list.voiceMessage": "语音消息",
@@ -6078,6 +6077,7 @@ const zh: Record<string, string> = {
   // ── CommandBar & SplitButton 基础组件 (#739) ──
   "commandBar.moreActions": "更多操作",
   "splitButton.moreOptions": "更多选项",
+  "mail.reading.actions": "邮件操作",
 
   // ── 企业表格批量选择 (#737) ──
   "table.selectAllPage": "选择当前页全部行",

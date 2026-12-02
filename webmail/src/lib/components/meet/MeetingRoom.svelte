@@ -149,6 +149,7 @@
 				isLocal={speakerParticipant.identity === localParticipant.identity}
 				quality={qualityFor(speakerParticipant)}
 				raisedHand={raisedHands.has(speakerParticipant.identity)}
+				presence="available"
 			/>
 		</div>
 		<div class="meeting-room__filmstrip" data-testid="filmstrip">
@@ -158,20 +159,21 @@
 					isLocal={p.identity === localParticipant.identity}
 					quality={qualityFor(p)}
 					raisedHand={raisedHands.has(p.identity)}
+					presence="available"
 				/>
 			{/each}
 		</div>
 	{:else}
 		<div class="meeting-room__gallery" data-testid="gallery">
 			{#each visibleRemotes as p (p.identity)}
-				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} />
+				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence="available" />
 			{/each}
 			{#if overflowCount > 0}
 				<div class="meeting-room__overflow" data-testid="gallery-overflow">
 					{t('meet.tile.overflow', { n: String(overflowCount) })}
 				</div>
 			{/if}
-			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} />
+			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} presence="available" />
 		</div>
 	{/if}
 

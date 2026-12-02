@@ -5626,7 +5626,6 @@ const de: Record<string, string> = {
   "chat.list.newChannel": "Neuer Kanal",
   "chat.list.newDm": "Neue Direktnachricht",
   "chat.list.browse": "Kanäle durchsuchen",
-  "chat.list.online": "Online",
   "chat.list.loadingTitle": "Wird geladen…",
   "chat.list.unknownDm": "Direktnachricht",
   "chat.list.voiceMessage": "Sprachnachricht",
@@ -6626,6 +6625,7 @@ const de: Record<string, string> = {
   // ── CommandBar & SplitButton UI-Komponenten (#739) ──
   "commandBar.moreActions": "Weitere Aktionen",
   "splitButton.moreOptions": "Weitere Optionen",
+  "mail.reading.actions": "Nachrichtenaktionen",
 
   // ── Tabellen-Mehrfachauswahl (#737) ──
   "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
