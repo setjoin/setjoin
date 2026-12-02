@@ -1,8 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
 import Table from './Table.svelte';
 import type { TableColumn } from './table';
+
+const uiDir = dirname(fileURLToPath(import.meta.url));
 
 const columns: TableColumn[] = [
 	{ key: 'name', label: 'Name', sortable: true },
@@ -68,5 +73,13 @@ describe('Table', () => {
 		const trs = container.querySelectorAll('tbody tr');
 		expect(trs[0].classList.contains('row--danger')).toBe(true);
 		expect(trs[1].classList.contains('row--danger')).toBe(false);
+	});
+
+	it('consumes --row-height and --table-cell-py tokens for density-responsive cells', () => {
+		const src = readFileSync(join(uiDir, 'Table.svelte'), 'utf-8');
+		expect(src).toMatch(/\.sj-table th\s*\{[^}]*height:\s*var\(--row-height\)/);
+		expect(src).toMatch(/\.sj-table th\s*\{[^}]*padding:\s*var\(--table-cell-py\)\s+var\(--space-3\)/);
+		expect(src).toMatch(/\.sj-table td\s*\{[^}]*height:\s*var\(--row-height\)/);
+		expect(src).toMatch(/\.sj-table td\s*\{[^}]*padding:\s*var\(--table-cell-py\)\s+var\(--space-3\)/);
 	});
 });

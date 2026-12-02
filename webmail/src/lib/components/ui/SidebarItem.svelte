@@ -61,7 +61,7 @@
 		align-items: center;
 		gap: 8px;
 		width: 100%;
-		height: 30px; /* fixed 30px row */
+		height: var(--sidebar-item-height);
 		padding: 0 8px;
 		border: none;
 		background: transparent;
