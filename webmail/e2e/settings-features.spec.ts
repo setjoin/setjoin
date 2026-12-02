@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures/test';
-import { loginAsUser } from './helpers';
+import { loginAs } from './helpers';
 
 /**
  * WAVE-5 tail smoke specs (settings surfaces). ONE cheap "surface renders /
@@ -8,11 +8,11 @@ import { loginAsUser } from './helpers';
  * skipped here. See retired-docs:superpowers/plans/archive/2026-07-03-wave5-tail-program.md (W4).
  */
 
-test.describe('Settings features smoke @user', () => {
-  test('quick-parts/templates: creating a template shows it in the list', async ({ page }) => {
+test.describe('Settings features smoke @user-parallel', () => {
+  test('quick-parts/templates: creating a template shows it in the list', async ({ page, workerUser }) => {
     const name = `E2E template ${Date.now()}`;
 
-    await loginAsUser(page);
+    await loginAs(page, workerUser.email, workerUser.password);
     await page.goto('/settings/templates');
     await expect(page.getByRole('button', { name: 'New template' })).toBeVisible({ timeout: 15000 });
 

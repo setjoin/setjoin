@@ -70,7 +70,11 @@ FROM (VALUES
   ('limited-admin', 'limited-admin@test.local', 'Limited Admin Test', '$2a$10$5FPVqXGCfFeyTtmQIZo63uEiSkGPe/4vycJn8mbBAoRvg4NGthSJy', TRUE),
   ('terms', 'terms@test.local', 'Terms User', '$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
   ('risky', 'risky@test.local', 'Risky User', '$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
-  ('device','device@test.local','Device User','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE)
+  ('device','device@test.local','Device User','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
+  ('e2e-w0','e2e-w0@test.local','E2E Worker 0','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
+  ('e2e-w1','e2e-w1@test.local','E2E Worker 1','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
+  ('e2e-w2','e2e-w2@test.local','E2E Worker 2','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE),
+  ('e2e-w3','e2e-w3@test.local','E2E Worker 3','$2a$10$Cr7IyH5BDJESvufZ.DSB3.iPHh7KXlf4dI9K45.rN1FdOKSIj89hm', FALSE)
 ) AS u(username, email, display_name, password_hash, is_admin)
 CROSS JOIN domains d
 WHERE d.name = 'test.local';

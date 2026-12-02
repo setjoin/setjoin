@@ -3,8 +3,12 @@
   "description": "Source-bound browser-complete phases. The evidence checker obtains the exact case/source/project inventory with Playwright --list using these immutable selectors.",
   "phases": {
     "main": {
-      "listArgs": ["test"],
+      "listArgs": ["test", "--project=chromium", "--project=admin-chromium"],
       "projects": ["setup", "teardown", "chromium", "admin-chromium"]
+    },
+    "user-parallel": {
+      "listArgs": ["test", "--project=user-parallel"],
+      "projects": ["setup", "teardown", "user-parallel"]
     },
     "ca": {
       "listArgs": [

@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures/test';
-import { loginAsUser, reloadAfterServiceWorkerControl } from './helpers';
+import { loginAs, reloadAfterServiceWorkerControl } from './helpers';
 
 /**
  * Tasks CRUD (TasksApp): create a task with a GAL-picked assignee + a
@@ -16,9 +16,9 @@ import { loginAsUser, reloadAfterServiceWorkerControl } from './helpers';
  *   column), so the Weekly assertion opens the parent's detail.
  */
 
-test.describe('Tasks CRUD @user', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsUser(page);
+test.describe('Tasks CRUD @user-parallel', () => {
+  test.beforeEach(async ({ page, workerUser }) => {
+    await loginAs(page, workerUser.email, workerUser.password);
     await page.goto('/tasks');
     // PimShell renders the title as a span (no heading role) — the topbar
     // "New task" button is the ready signal.

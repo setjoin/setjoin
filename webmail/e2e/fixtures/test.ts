@@ -1,3 +1,5 @@
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
 	test as base,
 	expect,
@@ -18,11 +20,33 @@ import {
 	type ErrorGuard,
 	type ExpectedErrorRule,
 } from './error-guard';
+import { WORKER_USERS, workerAuthFile } from './test-data';
+
+const WEBMAIL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+
+export interface WorkerUser {
+	index: number;
+	email: string;
+	password: string;
+	authFile: string;
+}
 
 type FailClosedFixtures = {
 	_errorGuard: ErrorGuard;
 	allowExpectedErrors: (...rules: ExpectedErrorRule[]) => void;
+	workerUser: WorkerUser;
 };
+
+function isExplicitEmptyStorageState(state: unknown): boolean {
+	if (!state || typeof state !== 'object') return false;
+	const candidate = state as { cookies?: unknown[]; origins?: unknown[] };
+	return (
+		Array.isArray(candidate.cookies) &&
+		candidate.cookies.length === 0 &&
+		Array.isArray(candidate.origins) &&
+		candidate.origins.length === 0
+	);
+}
 
 const attachedPagesByGuard = new WeakMap<ErrorGuard, WeakSet<Page>>();
 
@@ -76,6 +100,25 @@ export const test = base.extend<FailClosedFixtures>({
 		await use((...rules: ExpectedErrorRule[]) => {
 			_errorGuard.allow(...rules);
 		});
+	},
+
+	workerUser: async ({}, use, testInfo) => {
+		const entry = WORKER_USERS[testInfo.parallelIndex % WORKER_USERS.length];
+		await use({
+			index: entry.index,
+			email: entry.email,
+			password: entry.password,
+			authFile: workerAuthFile(entry.index),
+		});
+	},
+
+	storageState: async ({ storageState }, use, testInfo) => {
+		if (testInfo.project.name === 'user-parallel' && !isExplicitEmptyStorageState(storageState)) {
+			const entry = WORKER_USERS[testInfo.parallelIndex % WORKER_USERS.length];
+			await use(join(WEBMAIL_ROOT, workerAuthFile(entry.index)));
+			return;
+		}
+		await use(storageState);
 	},
 
 	context: async ({ context, _errorGuard }, use) => {

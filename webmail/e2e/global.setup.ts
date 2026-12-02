@@ -2,7 +2,14 @@ import { test as setup, type APIRequestContext } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { TEST_USERS, AUTH_FILE_USER, AUTH_FILE_ADMIN, AUTH_FILE_LIMITED_ADMIN } from './fixtures/test-data';
+import {
+  TEST_USERS,
+  WORKER_USERS,
+  AUTH_FILE_USER,
+  AUTH_FILE_ADMIN,
+  AUTH_FILE_LIMITED_ADMIN,
+  workerAuthFile,
+} from './fixtures/test-data';
 import { psql } from './helpers';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -43,10 +50,26 @@ setup('reset run-generated data to the seed baseline', async () => {
       AND owner_user.email = 'alice@test.local'
       AND delegate_user.email IN ('bob@test.local', 'admin@test.local');
     DELETE FROM reminders WHERE title LIKE 'E2E %';
+    DELETE FROM reminders r USING mailboxes m
+      WHERE r.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM calendar_events WHERE title LIKE 'E2E %';
+    DELETE FROM calendar_events ce USING calendars c, mailboxes m
+      WHERE ce.calendar_id = c.id AND c.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM tasks WHERE title LIKE 'E2E %' OR title LIKE 'e2e-%';
+    DELETE FROM tasks t USING mailboxes m
+      WHERE t.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM tags WHERE name LIKE 'e2e-label-%' OR name LIKE 'dbg-%';
+    DELETE FROM tags tg USING mailboxes m
+      WHERE tg.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local' AND tg.tag_type = 'user';
     DELETE FROM contacts WHERE display_name LIKE 'E2E %';
+    DELETE FROM contacts ct USING addressbooks ab, mailboxes m
+      WHERE ct.addressbook_id = ab.id AND ab.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+    DELETE FROM rules ru USING mailboxes m
+      WHERE ru.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+    DELETE FROM booking_pages bp USING mailboxes m
+      WHERE bp.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
+    DELETE FROM email_templates et USING mailboxes m
+      WHERE et.mailbox_id = m.id AND m.email LIKE 'e2e-w%@test.local';
     DELETE FROM login_events WHERE user_id IN (
       SELECT id FROM users WHERE email LIKE '%@test.local'
     );
@@ -107,3 +130,18 @@ setup('login as admin user', async ({ request }) => {
     TEST_USERS.bob.email,
   ]);
 });
+
+for (const worker of WORKER_USERS) {
+  setup(`login as parallel worker ${worker.index}`, async ({ request }) => {
+    const resp = await request.post(`${BASE}/auth/login`, {
+      data: { email: worker.email, password: worker.password },
+    });
+    if (resp.status() !== 200) {
+      throw new Error(`Worker ${worker.index} login failed: ${resp.status()} ${await resp.text()}`);
+    }
+    await saveState(request, join(__dirname, '..', workerAuthFile(worker.index)), [
+      worker.email,
+      TEST_USERS.bob.email,
+    ]);
+  });
+}
