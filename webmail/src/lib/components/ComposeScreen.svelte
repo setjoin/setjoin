@@ -1659,7 +1659,7 @@
 	.cp-select-caret { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--text-tertiary); }
 	.cp-input--subject { font-weight: 500; }
 	.cp-input--error { border-color: var(--danger-solid) !important; }
-	.cp-field-error { color: var(--danger-solid); font-size: var(--text-xs); display: block; margin-top: 2px; }
+	.cp-field-error { color: var(--danger-fg); font-size: var(--text-xs); display: block; margin-top: 2px; }
 	/* #13: informational caption under the From row when From ≠ own (sending as
 	   or on behalf of a shared mailbox). */
 	.cp-from-caption { color: var(--text-caption); font-size: var(--text-xs); margin: -6px 0 4px 74px; }
@@ -1669,17 +1669,17 @@
 	.cp-reveal-btn:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
 	.compose-banner { padding: 6px 12px; border-radius: var(--radius-md); font-size: var(--text-sm); font-weight: 500; margin-bottom: 4px; }
-	.compose-banner--success { background: var(--success-bg); color: var(--success-solid); }
-	.compose-banner--draft { background: var(--accent-subtle); color: var(--accent); }
-	.compose-banner--error { background: var(--danger-bg); color: var(--danger-solid); }
+	.compose-banner--success { background: var(--success-bg); color: var(--success-fg); }
+	.compose-banner--draft { background: var(--accent-subtle); color: var(--accent-fg-on-subtle); }
+	.compose-banner--error { background: var(--danger-bg); color: var(--danger-fg); }
 	.compose-shared-lease { display:flex; align-items:center; justify-content:space-between; gap:var(--space-2); }
 	.compose-draft-handoff { display:grid; gap:var(--space-2); padding:var(--space-2); margin-bottom:var(--space-2); border:1px solid var(--border-default); border-radius:var(--radius-md); background:var(--surface-card); }
 	.compose-draft-handoff input { min-height:36px; padding:0 var(--space-2); border:1px solid var(--border-default); border-radius:var(--radius-sm); background:var(--surface-card); color:var(--text-primary); }
 	.compose-draft-handoff > button { display:grid; gap:var(--space-1); padding:var(--space-2); text-align:left; border:1px solid var(--border-default); border-radius:var(--radius-sm); background:var(--surface-card); color:var(--text-primary); }
 	.compose-draft-handoff > button.selected { border-color:var(--border-accent); background:var(--surface-selected); }
 	.compose-draft-handoff > button span { color:var(--text-secondary); font-size:var(--text-xs); }
-	.compose-draft-handoff__error { color:var(--danger-solid); }
-	.compose-error-text { color: var(--danger-solid); font-size: var(--text-sm); margin: 0; }
+	.compose-draft-handoff__error { color:var(--danger-fg); }
+	.compose-error-text { color: var(--danger-fg); font-size: var(--text-sm); margin: 0; }
 
 	.gal-wrap { position: relative; }
 	.gal-dropdown { position: absolute; top: 100%; left: 0; right: 0; background: var(--surface-card); border: 1px solid var(--border-default); border-radius: var(--radius-md); box-shadow: var(--shadow-md); z-index: 10; max-height: 200px; overflow-y: auto; }
@@ -1704,7 +1704,7 @@
 	.mailtip-badge { font-size: var(--text-xs); padding: 2px 8px; border-radius: var(--radius-sm); line-height: 1.3; }
 	.mailtip-warn { background: var(--warning-bg); color: var(--warning-fg); }
 	.mailtip-ext { background: var(--info-bg); color: var(--info-fg); }
-	.mailtip-err { background: var(--danger-bg); color: var(--danger-solid); }
+	.mailtip-err { background: var(--danger-bg); color: var(--danger-fg); }
 
 	.attachments-list { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
 	.att-item { display: inline-flex; flex-direction: column; gap: 2px; padding: 3px 8px; background: var(--surface-sidebar); border-radius: var(--radius-md); font-size: var(--text-xs); min-width: 140px; }
@@ -1713,15 +1713,15 @@
 	.att-name { color: var(--text-primary); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 	.att-size { color: var(--text-secondary); }
 	.att-failed-label { color: var(--danger-fg); }
-	.att-retry { background: none; border: none; cursor: pointer; color: var(--accent); font-size: var(--text-xs); border-radius: var(--radius-sm); padding: 0 2px; }
+	.att-retry { background: none; border: none; cursor: pointer; color: var(--text-accent); font-size: var(--text-xs); border-radius: var(--radius-sm); padding: 0 2px; }
 	.att-retry:hover { text-decoration: underline; }
 	.att-retry:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.send-upload-gate { font-size: var(--text-xs); color: var(--text-caption); }
 	.att-remove { background: none; border: none; cursor: pointer; color: var(--text-secondary); font-size: var(--text-xs); border-radius: var(--radius-sm); }
-	.att-remove:hover { color: var(--danger-solid); }
+	.att-remove:hover { color: var(--danger-fg); }
 	.att-remove:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 	.attach-total { display: block; font-size: var(--text-xs); color: var(--text-caption); padding: 0 0 2px; }
-	.attach-total--over { color: var(--danger-solid); }
+	.attach-total--over { color: var(--danger-fg); }
 
 	.drop-zone { padding: 6px; border: 2px dashed var(--border-default); border-radius: var(--radius-md); text-align: center; font-size: var(--text-sm); color: var(--text-secondary); cursor: pointer; margin: 4px 0; }
 	.drop-zone:hover { border-color: var(--accent); background: var(--accent-subtle); }
@@ -1739,10 +1739,10 @@
 	.cp-sig-item { display: block; width: 100%; text-align: left; padding: 6px 10px; border: none; background: none; cursor: pointer; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-primary); border-radius: var(--radius-sm); }
 	.cp-sig-item:hover { background: var(--surface-hover); }
 	.cp-sig-item:focus-visible { outline: none; box-shadow: var(--focus-ring); }
-	.cp-sig-empty { padding: 6px 10px; font-size: var(--text-xs); color: var(--text-tertiary); }
+	.cp-sig-empty { padding: 6px 10px; font-size: var(--text-xs); color: var(--text-caption); }
 	.cp-undo-hint { font-size: var(--text-2xs); color: var(--text-caption); }
 	.cp-smime-hint { font-size: var(--text-2xs); color: var(--text-caption); margin: 2px 0 0; }
-	.draft-save-error { color: var(--danger-solid); font-size: var(--text-xs); font-weight: 500; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
+	.draft-save-error { color: var(--danger-fg); font-size: var(--text-xs); font-weight: 500; cursor: pointer; text-decoration: underline; text-decoration-style: dotted; }
 
 	.undo-toast { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--surface-card); border: 1px solid var(--border-default); border-radius: var(--radius-md); box-shadow: var(--shadow-md); font-size: var(--text-sm); margin-top: 8px; }
 	.undo-btn { border: none; background: none; color: var(--text-accent); font-size: var(--text-sm); font-weight: 500; cursor: pointer; }
@@ -1769,7 +1769,7 @@
 	.cp-categories { display: flex; flex-direction: column; gap: 4px; }
 	.cp-cat-label { font-size: var(--text-sm); color: var(--text-caption); display: block; margin-bottom: 4px; }
 	.cp-cat-list { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-	.cp-cat-pill { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; background: var(--accent-subtle); color: var(--accent); border-radius: var(--radius-full); font-size: var(--text-xs); font-weight: 500; }
+	.cp-cat-pill { display: inline-flex; align-items: center; gap: 2px; padding: 2px 8px; background: var(--accent-subtle); color: var(--accent-fg-on-subtle); border-radius: var(--radius-full); font-size: var(--text-xs); font-weight: 500; }
 	.cp-cat-pill button { background: none; border: none; cursor: pointer; color: inherit; font-size: var(--text-xs); padding: 0; border-radius: var(--radius-sm); }
 	.cp-cat-pill button:focus-visible { outline: none; box-shadow: var(--focus-ring); }
 
