@@ -748,3 +748,124 @@ describe('Root Toast mount', () => {
 		expect(container.querySelector('.sj-layout-root--shell')).toBeTruthy();
 	});
 });
+
+// ── Command Palette topbar trigger, Ctrl/Cmd+K toggle & ? Shortcuts (A7 #699) ─
+
+describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
+	it('opens Command Palette when clicking the topbar trigger pill and toggles closed via Ctrl/Cmd+K while input is focused', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+
+		const trigger = getByRole('button', { name: /Open command palette/i });
+		await fireEvent.click(trigger);
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		const input = within(palette).getByRole('combobox');
+		input.focus();
+
+		await fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+	});
+
+	it('opens Keyboard Shortcuts dialog on ? outside text inputs and ignores ? inside inputs', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { findByRole, queryByRole } = render(Layout);
+
+		const input = document.createElement('input');
+		document.body.appendChild(input);
+		input.focus();
+		await fireEvent.keyDown(input, { key: '?', shiftKey: true });
+		expect(queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+		input.remove();
+
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+		const shortcutsDialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Mail' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+	});
+
+	it('opens Keyboard Shortcuts dialog from Command Palette and wires permitted admin consoles', async () => {
+		setPathname('/inbox');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'abc',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@test.local',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail', 'logs'], permissions: [] },
+				},
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: false,
+					contacts: false,
+					tasks: false,
+					approvals: true,
+					drive: true,
+					chat: false,
+					meet: true,
+				},
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setAuthenticated(true);
+
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		await fireEvent.click(getByRole('button', { name: /Open command palette/i }));
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(within(palette).getByText('Approvals')).toBeInTheDocument();
+		expect(within(palette).getByText('Drive')).toBeInTheDocument();
+		expect(within(palette).getByText('Meet')).toBeInTheDocument();
+		expect(within(palette).getByText('Mail admin')).toBeInTheDocument();
+		expect(within(palette).getByText('Logs & threats')).toBeInTheDocument();
+		expect(within(palette).queryByText('Calendar')).toBeNull();
+		expect(within(palette).queryByText('System')).toBeNull();
+
+		await fireEvent.click(within(palette).getByText('Keyboard shortcuts'));
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument();
+	});
+
+	it('keeps Guest Keyboard Shortcuts dialog fail-closed (no Mail section)', async () => {
+		setPathname('/meet');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'guest',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'pat@partner.example',
+			capabilities: {},
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setGuestAuthenticated();
+
+		const { findByRole } = render(Layout);
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+
+		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(dialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(dialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+		expect(within(dialog).queryByRole('heading', { name: 'Mail' })).toBeNull();
+	});
+});

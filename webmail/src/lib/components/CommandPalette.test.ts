@@ -1,119 +1,368 @@
-
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/svelte/svelte5';
-import { fireEvent } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { get } from 'svelte/store';
+import { tick } from 'svelte';
 import CommandPalette from './CommandPalette.svelte';
 import * as tour from '$lib/onboarding/tour.svelte';
 import { user } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import { composeStore } from '$lib/stores/compose';
+import { loadLocale, setLocale } from '$lib/i18n';
 
 const gotoMock = vi.fn();
 vi.mock('$app/navigation', () => ({
-  goto: (...args: unknown[]) => gotoMock(...args),
+	goto: (...args: unknown[]) => gotoMock(...args),
 }));
 
 describe('CommandPalette', () => {
-  beforeEach(() => user.set(null));
-  afterEach(() => user.set(null));
-  it('renders hidden by default (open=false)', () => {
-    render(CommandPalette, { open: false });
-    expect(screen.queryByRole('dialog')).toBeNull();
-  });
+	beforeEach(async () => {
+		await Promise.all([loadLocale('en'), loadLocale('zh'), loadLocale('de')]);
+		setLocale('en');
+		user.set(null);
+		jmapSession.set(null);
+		composeStore.reset();
+		gotoMock.mockClear();
+	});
 
-  it('shows dialog when open=true', () => {
-    render(CommandPalette, { open: true });
-    expect(screen.getByRole('dialog')).toBeTruthy();
-  });
+	afterEach(() => {
+		setLocale('en');
+		user.set(null);
+		jmapSession.set(null);
+		composeStore.reset();
+		vi.restoreAllMocks();
+	});
 
-  it('filters actions by search query', async () => {
-    render(CommandPalette, { open: true });
+	it('renders hidden by default (open=false)', () => {
+		render(CommandPalette, { open: false });
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
 
-    const input = screen.getByPlaceholderText('Type a command…');
-    // Simulate typing in the search field
-    await fireEvent.input(input, { target: { value: 'Comp' } });
+	it('shows dialog when open=true', () => {
+		render(CommandPalette, { open: true });
+		expect(screen.getByRole('dialog')).toBeTruthy();
+	});
 
-    // "Compose" should still be visible
-    expect(screen.getByText('Compose')).toBeTruthy();
-    // "Inbox" should be filtered out
-    expect(screen.queryByText('Inbox')).toBeNull();
-  });
+	it('filters actions by search query', async () => {
+		render(CommandPalette, { open: true });
+
+		const input = screen.getByPlaceholderText('Type a command…');
+		await fireEvent.input(input, { target: { value: 'Comp' } });
+
+		expect(screen.getByText('Compose')).toBeTruthy();
+		expect(screen.queryByText('Inbox')).toBeNull();
+	});
+
+	it('localizes title, placeholder, headings, labels, and empty state across en, zh, and de', async () => {
+		render(CommandPalette, { open: true });
+
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('dialog', { name: '命令面板' })).toBeInTheDocument();
+		const zhInput = screen.getByPlaceholderText('输入命令…');
+		expect(screen.getByText('写邮件')).toBeInTheDocument();
+		expect(screen.getByText('审批')).toBeInTheDocument();
+		expect(screen.getByText('云盘')).toBeInTheDocument();
+		await fireEvent.input(zhInput, { target: { value: 'zzzz-nonexistent' } });
+		expect(screen.getByText('没有匹配的命令')).toBeInTheDocument();
+
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('dialog', { name: 'Befehlspalette' })).toBeInTheDocument();
+		const deInput = screen.getByPlaceholderText('Befehl eingeben…');
+		expect(screen.getByText('Keine passenden Befehle')).toBeInTheDocument();
+		await fireEvent.input(deInput, { target: { value: '' } });
+		expect(screen.getByText('Verfassen')).toBeInTheDocument();
+		expect(screen.getByText('Genehmigungen')).toBeInTheDocument();
+	});
+
+	it('matches bilingual search queries across EN, ZH, and DE regardless of UI locale', async () => {
+		render(CommandPalette, { open: true });
+		const input = screen.getByRole('combobox');
+
+		// Chinese query in English UI
+		await fireEvent.input(input, { target: { value: '云盘' } });
+		expect(screen.getByText('Drive')).toBeInTheDocument();
+		expect(screen.queryByText('Compose')).toBeNull();
+
+		// German query in English UI
+		await fireEvent.input(input, { target: { value: 'Genehmigungen' } });
+		expect(screen.getByText('Approvals')).toBeInTheDocument();
+
+		// English query in Chinese UI
+		setLocale('zh');
+		await tick();
+		await fireEvent.input(input, { target: { value: 'Calendar' } });
+		expect(screen.getByText('日历')).toBeInTheDocument();
+	});
 
 	it('shows only explicitly enabled guest app commands and ignores caller-supplied member commands', () => {
-    user.set({ email: 'pat@example.com', isAdmin: false, hasMailbox: false, accountType: 'guest' });
+		user.set({ email: 'pat@example.com', isAdmin: false, hasMailbox: false, accountType: 'guest' });
 		render(CommandPalette, {
 			open: true,
 			enabledApps: ['chat', 'meet'],
-      actions: [{ label: 'Injected settings', icon: 'Settings', shortcut: '', category: 'settings', action: vi.fn() }],
-    });
+			adminConsoles: ['mail', 'system'],
+			actions: [{ label: 'Injected settings', icon: 'Settings', shortcut: '', category: 'settings', action: vi.fn() }],
+		});
 		expect(screen.getByText('Chat')).toBeInTheDocument();
 		expect(screen.getByText('Meet')).toBeInTheDocument();
-    expect(screen.queryByText('Compose')).not.toBeInTheDocument();
-    expect(screen.queryByText('Inbox')).not.toBeInTheDocument();
-    expect(screen.queryByText('Settings')).not.toBeInTheDocument();
-    expect(screen.queryByText('Show welcome tour')).not.toBeInTheDocument();
-    expect(screen.queryByText('Injected settings')).not.toBeInTheDocument();
-  });
+		expect(screen.queryByText('Compose')).not.toBeInTheDocument();
+		expect(screen.queryByText('Inbox')).not.toBeInTheDocument();
+		expect(screen.queryByText('Settings')).not.toBeInTheDocument();
+		expect(screen.queryByText('Show welcome tour')).not.toBeInTheDocument();
+		expect(screen.queryByText('Mail admin')).not.toBeInTheDocument();
+		expect(screen.queryByText('Injected settings')).not.toBeInTheDocument();
+	});
 
-  it('closes on Escape key', async () => {
-    const onClose = vi.fn();
-    render(CommandPalette, { open: true, onclose: onClose });
+	it('gates member commands strictly by effectiveCapabilities enabledApps and permitted adminConsoles', () => {
+		user.set({ email: 'alice@example.com', isAdmin: true, hasMailbox: false });
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 's1',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@example.com',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['logs', 'access'], permissions: [] },
+				},
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: false,
+					calendar: true,
+					contacts: false,
+					tasks: false,
+					approvals: true,
+					drive: true,
+					chat: true,
+					meet: false,
+				},
+				features: { assist: false, bundles: false },
+			},
+		} as never);
 
-    const dialog = screen.getByRole('dialog');
-    await fireEvent.keyDown(dialog, { key: 'Escape' });
+		render(CommandPalette, { open: true });
 
-    expect(onClose).toHaveBeenCalled();
-  });
+		// Enabled capability apps
+		expect(screen.getByText('Calendar')).toBeInTheDocument();
+		expect(screen.getByText('Approvals')).toBeInTheDocument();
+		expect(screen.getByText('Drive')).toBeInTheDocument();
+		expect(screen.getByText('Chat')).toBeInTheDocument();
+		// Disabled apps & mail-only actions absent
+		expect(screen.queryByText('Compose')).toBeNull();
+		expect(screen.queryByText('Inbox')).toBeNull();
+		expect(screen.queryByText('Sent')).toBeNull();
+		expect(screen.queryByText('Search mail')).toBeNull();
+		expect(screen.queryByText('Contacts')).toBeNull();
+		expect(screen.queryByText('Tasks')).toBeNull();
+		expect(screen.queryByText('Meet')).toBeNull();
+		// Permitted admin consoles only
+		expect(screen.getByText('Logs & threats')).toBeInTheDocument();
+		expect(screen.getByText('Access')).toBeInTheDocument();
+		expect(screen.queryByText('Mail admin')).toBeNull();
+		expect(screen.queryByText('System')).toBeNull();
+		expect(screen.queryByText('Auth admin')).toBeNull();
+		// General member actions remain
+		expect(screen.getByText('Settings')).toBeInTheDocument();
+		expect(screen.getByText('Keyboard shortcuts')).toBeInTheDocument();
+	});
 
-  it('exposes modal a11y semantics (aria-modal + labelledby title)', () => {
-    render(CommandPalette, { open: true });
-    const dialog = screen.getByRole('dialog');
-    expect(dialog.getAttribute('aria-modal')).toBe('true');
-    const labelledBy = dialog.getAttribute('aria-labelledby');
-    expect(labelledBy).toBeTruthy();
-    const title = labelledBy ? document.getElementById(labelledBy) : null;
-    expect(title?.textContent).toBe('Command palette');
-  });
+	it('hides admin consoles when user is not an admin even if capabilities list consoles', () => {
+		user.set({ email: 'member@example.com', isAdmin: false, hasMailbox: true });
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 's1',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'member@example.com',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail', 'system'], permissions: [] },
+				},
+			},
+		} as never);
 
-  it('navigates via goto (not window.location) for in-app routes', async () => {
-    gotoMock.mockClear();
-    const onClose = vi.fn();
-    render(CommandPalette, { open: true, onclose: onClose });
-    await fireEvent.click(screen.getByText('Inbox'));
-    expect(gotoMock).toHaveBeenCalledWith('/inbox');
-    expect(onClose).toHaveBeenCalled();
-  });
+		render(CommandPalette, { open: true });
+		expect(screen.queryByText('Mail admin')).toBeNull();
+		expect(screen.queryByText('System')).toBeNull();
+	});
 
-  it('returns focus to the trigger when closed', async () => {
-    const trigger = document.createElement('button');
-    trigger.textContent = 'open palette';
-    document.body.appendChild(trigger);
-    trigger.focus();
-    expect(document.activeElement).toBe(trigger);
+	it('exposes combobox, listbox, option, and aria-activedescendant ARIA semantics', async () => {
+		render(CommandPalette, { open: true });
 
-    const { rerender } = render(CommandPalette, { open: true });
-    // Closing the palette restores focus to the previously-focused trigger.
-    await rerender({ open: false });
-    expect(document.activeElement).toBe(trigger);
+		const input = screen.getByRole('combobox');
+		const listbox = screen.getByRole('listbox');
+		expect(input.getAttribute('aria-expanded')).toBe('true');
+		expect(input.getAttribute('aria-controls')).toBe(listbox.id);
 
-    trigger.remove();
-  });
+		const options = screen.getAllByRole('option');
+		expect(options.length).toBeGreaterThan(2);
+		expect(options[0].getAttribute('aria-selected')).toBe('true');
+		expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
 
-  it('traps Tab within the palette', async () => {
-    render(CommandPalette, { open: true });
-    const dialog = screen.getByRole('dialog');
-    // The trap handler intercepts Tab; it must not throw and the dialog stays open.
-    await fireEvent.keyDown(dialog, { key: 'Tab' });
-    expect(screen.getByRole('dialog')).toBeTruthy();
-  });
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		expect(options[0].getAttribute('aria-selected')).toBe('false');
+		expect(options[1].getAttribute('aria-selected')).toBe('true');
+		expect(input.getAttribute('aria-activedescendant')).toBe(options[1].id);
+
+		await fireEvent.keyDown(input, { key: 'ArrowUp' });
+		expect(options[0].getAttribute('aria-selected')).toBe('true');
+		expect(input.getAttribute('aria-activedescendant')).toBe(options[0].id);
+	});
+
+	it('resets selectedIndex to 0 on query edit and scrolls active option into view', async () => {
+		const scrollSpy = vi.fn();
+		Element.prototype.scrollIntoView = scrollSpy;
+
+		render(CommandPalette, { open: true });
+		const input = screen.getByRole('combobox');
+
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		await fireEvent.keyDown(input, { key: 'ArrowDown' });
+		const optionsBefore = screen.getAllByRole('option');
+		expect(optionsBefore[2].getAttribute('aria-selected')).toBe('true');
+		expect(scrollSpy).toHaveBeenCalledWith({ block: 'nearest' });
+
+		await fireEvent.input(input, { target: { value: 'Calendar' } });
+		await tick();
+		const optionsAfter = screen.getAllByRole('option');
+		expect(optionsAfter[0].getAttribute('aria-selected')).toBe('true');
+		expect(input.getAttribute('aria-activedescendant')).toBe(optionsAfter[0].id);
+	});
+
+	it('closes on Ctrl+K and Cmd+K even while its own search input is focused', async () => {
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+		const input = screen.getByRole('combobox');
+		input.focus();
+
+		await fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		await fireEvent.keyDown(input, { key: 'k', metaKey: true });
+		expect(onClose).toHaveBeenCalledTimes(2);
+	});
+
+	it('renders OS-aware Cmd+K vs Ctrl+K shortcut hint', () => {
+		const mac = render(CommandPalette, { open: true, apple: true });
+		expect(mac.getByText('⌘K')).toBeInTheDocument();
+		mac.unmount();
+
+		const win = render(CommandPalette, { open: true, apple: false });
+		expect(win.getByText('Ctrl+K')).toBeInTheDocument();
+	});
+
+	it('opens compose via composeStore and focuses real search input without dead shortcut events', async () => {
+		const shortcutSpy = vi.fn();
+		document.addEventListener('shortcut:reply', shortcutSpy);
+
+		const searchInput = document.createElement('input');
+		searchInput.setAttribute('aria-label', 'Search mail');
+		document.body.appendChild(searchInput);
+
+		let isOpen = true;
+		const onClose = vi.fn(() => {
+			isOpen = false;
+		});
+		const { rerender } = render(CommandPalette, { open: isOpen, onclose: onClose });
+
+		await fireEvent.click(screen.getByText('Compose'));
+		expect(get(composeStore).sessions).toHaveLength(1);
+		expect(gotoMock).not.toHaveBeenCalledWith('/inbox?compose=1');
+		expect(onClose).toHaveBeenCalledTimes(1);
+
+		await fireEvent.click(screen.getByText('Search mail'));
+		await rerender({ open: false, onclose: onClose });
+		await waitFor(() => expect(document.activeElement).toBe(searchInput));
+		expect(shortcutSpy).not.toHaveBeenCalled();
+
+		searchInput.remove();
+		document.removeEventListener('shortcut:reply', shortcutSpy);
+	});
+
+	it('invokes onShowShortcuts when Keyboard shortcuts command is selected', async () => {
+		const onShowShortcuts = vi.fn();
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose, onShowShortcuts });
+
+		await fireEvent.click(screen.getByText('Keyboard shortcuts'));
+		expect(onShowShortcuts).toHaveBeenCalledTimes(1);
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it('closes on Escape key', async () => {
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.keyDown(dialog, { key: 'Escape' });
+
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it('exposes modal a11y semantics (aria-modal + labelledby title)', () => {
+		render(CommandPalette, { open: true });
+		const dialog = screen.getByRole('dialog');
+		expect(dialog.getAttribute('aria-modal')).toBe('true');
+		const labelledBy = dialog.getAttribute('aria-labelledby');
+		expect(labelledBy).toBeTruthy();
+		const title = labelledBy ? document.getElementById(labelledBy) : null;
+		expect(title?.textContent).toBe('Command palette');
+	});
+
+	it('navigates via goto (not window.location) for in-app routes', async () => {
+		gotoMock.mockClear();
+		const onClose = vi.fn();
+		render(CommandPalette, { open: true, onclose: onClose });
+		await fireEvent.click(screen.getByText('Inbox'));
+		expect(gotoMock).toHaveBeenCalledWith('/inbox');
+		expect(onClose).toHaveBeenCalled();
+	});
+
+	it('returns focus to the trigger when closed via shared focusTrap', async () => {
+		const trigger = document.createElement('button');
+		trigger.textContent = 'open palette';
+		document.body.appendChild(trigger);
+		trigger.focus();
+		expect(document.activeElement).toBe(trigger);
+
+		const { rerender } = render(CommandPalette, { open: true });
+		await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('combobox')));
+		await rerender({ open: false });
+		expect(document.activeElement).toBe(trigger);
+
+		trigger.remove();
+	});
+
+	it('traps Tab within the palette', async () => {
+		render(CommandPalette, { open: true });
+		const dialog = screen.getByRole('dialog');
+		await fireEvent.keyDown(dialog, { key: 'Tab' });
+		expect(screen.getByRole('dialog')).toBeTruthy();
+	});
 });
 
 describe('CommandPalette welcome-tour command', () => {
-  it('runs requestTour(true) and navigates to /inbox', async () => {
-    gotoMock.mockClear();
-    tour.consumeRequest();
-    render(CommandPalette, { open: true, onclose: () => {} });
-    await fireEvent.click(screen.getByText('Show welcome tour'));
-    expect(gotoMock).toHaveBeenCalledWith('/inbox');
-    expect(tour.tourRequest.pending).toBe(true);
-    expect(tour.tourRequest.force).toBe(true);
-  });
+	beforeEach(async () => {
+		await loadLocale('en');
+		setLocale('en');
+		user.set(null);
+		jmapSession.set(null);
+	});
+
+	it('runs requestTour(true) and navigates to /inbox', async () => {
+		gotoMock.mockClear();
+		tour.consumeRequest();
+		render(CommandPalette, { open: true, onclose: () => {} });
+		await fireEvent.click(screen.getByText('Show welcome tour'));
+		expect(gotoMock).toHaveBeenCalledWith('/inbox');
+		expect(tour.tourRequest.pending).toBe(true);
+		expect(tour.tourRequest.force).toBe(true);
+	});
 });
