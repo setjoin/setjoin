@@ -2,12 +2,13 @@
 
 <script lang="ts">
 	import { onMount, tick } from 'svelte';
-	import { beforeNavigate } from '$app/navigation';
 	import { t, locale } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { user, adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { jmapSession } from '$lib/stores/session';
 	import { Card, Button, Badge, Tooltip, Dialog, showToast } from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import {
 		WelcomeForm,
@@ -91,11 +92,9 @@
 		form.load();
 	});
 
-	// D1/C7: guard route changes when there are unsaved edits.
-	beforeNavigate(({ cancel }) => {
-		if (form.isDirty && !confirm(t('admin.welcome_email.unsaved_warning'))) {
-			cancel();
-		}
+	// D1/C7: guard route changes and browser close when there are unsaved edits.
+	const unsavedGuard = useUnsavedGuard(() => form.isDirty, {
+		message: t('admin.welcome_email.unsaved_warning'),
 	});
 
 	// ── Tabs: roving tabindex + arrow navigation (D2) ──
@@ -513,6 +512,8 @@
 		{/snippet}
 	</Dialog>
 {/if}
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-page { max-width: 900px; }

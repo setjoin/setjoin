@@ -6,6 +6,8 @@
 	import { parseError } from '$lib/errors';
 	import { logger } from '$lib/logger';
 	import { Card, Switch, Select, Input, Textarea, Button, showToast, Toast, Spinner } from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	// External-audience enum — mirrors the DB CHECK + set_vacation() BZ046 allowlist
 	// (all | contacts | none). Every value here is one the reducer accepts.
@@ -37,6 +39,23 @@
 	let loading = $state(true);
 	let saving = $state(false);
 	let error = $state('');
+	let savedSnapshot = $state<string | null>(null);
+
+	function snapshot(): string {
+		return JSON.stringify({
+			enabled,
+			scheduled,
+			subject,
+			bodyInternal,
+			bodyExternal,
+			startDate,
+			endDate,
+			audience,
+		});
+	}
+
+	const isDirty = $derived(!loading && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	const audienceOptions = $derived([
 		{ value: 'all', label: t('autoReply.audience_all') },
@@ -67,6 +86,7 @@
 			logger.error('settings/automatic-replies: failed to load', e);
 		}
 		loading = false;
+		savedSnapshot = snapshot();
 	});
 
 	async function save() {
@@ -100,6 +120,7 @@
 				body: JSON.stringify(body)
 			});
 			if (res.ok) {
+				savedSnapshot = snapshot();
 				showToast(t('autoReply.saved'));
 			} else {
 				const data = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -200,6 +221,8 @@
 </div>
 
 <Toast />
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-ar-page {

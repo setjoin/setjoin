@@ -410,5 +410,43 @@ export default tseslint.config(
 		rules: {
 			'route-raw-fetch/no-new-raw-fetch': 'error'
 		}
+	},
+	{
+		// Browser-native popup ban (#698): forbid alert/confirm/prompt globals and
+		// window.*/globalThis.* properties in production source while allowing
+		// local function shadowing (e.g. DateTimePicker.svelte) and test files.
+		files: ['src/**/*.{svelte,js,mjs,ts}'],
+		ignores: [
+			'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}',
+			'src/**/__tests__/**'
+		],
+		rules: {
+			'no-restricted-globals': [
+				'error',
+				...[
+					'alert',
+					'confirm',
+					'prompt'
+				].map((name) => ({
+					name,
+					message: 'Browser-native popups (alert/confirm/prompt) are banned in production code; use Dialog, ConfirmDestructive, or showToast().'
+				}))
+			],
+			'no-restricted-properties': [
+				'error',
+				...[
+					['window', 'alert'],
+					['window', 'confirm'],
+					['window', 'prompt'],
+					['globalThis', 'alert'],
+					['globalThis', 'confirm'],
+					['globalThis', 'prompt']
+				].map(([object, property]) => ({
+					object,
+					property,
+					message: 'Browser-native popups (alert/confirm/prompt) are banned in production code; use Dialog, ConfirmDestructive, or showToast().'
+				}))
+			]
+		}
 	}
 );

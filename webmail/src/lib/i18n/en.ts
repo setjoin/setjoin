@@ -1096,6 +1096,10 @@ const en: Record<string, string> = {
   "common.confirm_delete_title": "Confirm Delete",
   "common.confirm_delete_message": "Are you sure? This cannot be undone.",
   "common.type_to_confirm": "Type {value} to confirm",
+  "common.unsaved_title": "Unsaved changes",
+  "common.unsaved_body": "You have unsaved changes. Leave this page and discard them?",
+  "common.unsaved_stay": "Stay on page",
+  "common.unsaved_leave": "Discard changes",
 
   // ── Common ──
   "common.loading": "Loading...",
@@ -1721,6 +1725,20 @@ const en: Record<string, string> = {
   "admin.storage.tier": "Tier",
   "admin.storage.tier_config": "Tier Configuration",
   "admin.storage.usage_chart": "Storage Usage",
+  "admin.storage.reconcile_title": "Reconcile orphaned objects",
+  "admin.storage.reconcile_body": "Re-import {count} orphaned objects into the blobs table?",
+  "admin.storage.reconcile_confirm": "Reconcile",
+  "admin.spam.reset_title": "Reset spam model",
+  "admin.spam.reset_body": "Reset spam model for {email}? All training data will be lost.",
+  "admin.spam.reset_confirm": "Reset",
+  "admin.spam.enable_title": "Enable FTRL scoring",
+  "admin.spam.enable_body": "Re-enable FTRL scoring for {email}?",
+  "admin.spam.enable_confirm": "Enable",
+  "admin.spam.disable_title": "Disable FTRL scoring",
+  "admin.spam.disable_body": "Disable FTRL scoring for {email}?",
+  "admin.spam.disable_confirm": "Disable",
+  "admin.spam.reset_failed": "Failed to reset model",
+  "admin.spam.update_failed": "Failed to update model",
 
   // admin.alerts
   "admin.alerts": "Alerts",
@@ -1848,6 +1866,10 @@ const en: Record<string, string> = {
   "admin.ediscovery.place_hold": "Place Hold",
   "admin.ediscovery.release_hold": "Release Hold",
   "admin.ediscovery.export_results": "Export Results",
+  "admin.ediscovery.hold_title": "Place litigation hold",
+  "admin.ediscovery.hold_body": "Place {count} message(s) on litigation hold? Held messages cannot be purged while the hold is active.",
+  "admin.ediscovery.hold_confirm": "Place on hold",
+  "admin.ediscovery.hold_result": "Held {held} of {total} messages",
 
   // admin.webhooks
   "admin.webhooks": "Webhooks",
@@ -1868,6 +1890,10 @@ const en: Record<string, string> = {
   "admin.webhooks.last_delivery": "Last Delivery",
   "admin.webhooks.status.success": "Success",
   "admin.webhooks.status.failed": "Failed",
+  "admin.webhooks.delete_body": "Delete this webhook subscription? Deliveries to its endpoint will stop.",
+  "admin.webhooks.delete_confirm": "Delete",
+  "admin.webhooks.deleted": "Webhook deleted",
+  "admin.webhooks.delete_failed": "Failed to delete webhook",
 
   // admin.content_search
   "admin.content_search": "Content Search",
@@ -1899,6 +1925,23 @@ const en: Record<string, string> = {
   "admin.system.cpu": "CPU",
   "admin.system.memory": "Memory",
   "admin.system.disk": "Disk",
+  "admin.system.delete_backup_title": "Delete backup",
+  "admin.system.delete_backup_body": "Delete this backup? This cannot be undone.",
+  "admin.system.delete_backup_failed": "Failed to delete backup",
+  "admin.system.export_failed": "Export failed",
+  "admin.system.ha_title": "Enable high availability",
+  "admin.system.ha_desc": "Configure the primary node, at least two standby nodes, and SSH credentials to start cluster replication.",
+  "admin.system.ha_primary_ip": "Primary node IP (this server)",
+  "admin.system.ha_standby_ips": "Standby server IPs (comma-separated)",
+  "admin.system.ha_standby_hint": "Provide at least two standby IP addresses.",
+  "admin.system.ha_ssh_user": "SSH user for remote nodes",
+  "admin.system.ha_ssh_key": "SSH private key",
+  "admin.system.ha_ssh_key_hint": "Masked in UI and cleared from memory when this dialog closes.",
+  "admin.system.ha_err_primary": "Enter the primary node IP address.",
+  "admin.system.ha_err_standby": "Need at least 2 standby IPs",
+  "admin.system.ha_err_user": "Enter the SSH user.",
+  "admin.system.ha_err_key": "Enter the SSH private key or key path.",
+  "admin.system.ha_submit": "Start deployment",
 
   // admin.updates.server
   "admin.updates.server.title": "Server updates",
@@ -4154,6 +4197,10 @@ const en: Record<string, string> = {
   "admin.jit.toggle_confirm_body":
     "This instantly dormants every eligible admin until they activate a role. Standing assignments are unaffected.",
   "admin.jit.toggle_confirm_cta": "Turn on",
+  "admin.jit.disable_confirm_title": "Turn off just-in-time activation?",
+  "admin.jit.disable_confirm_body":
+    "Eligible admins will keep standing access without time-boxed activation. This change is audited.",
+  "admin.jit.disable_confirm_cta": "Turn off",
   "admin.jit.defaults_title": "Organization defaults",
   "admin.jit.defaults_desc":
     "Applied to any role without its own activation policy.",
@@ -4379,6 +4426,7 @@ const en: Record<string, string> = {
   "rules.created": "Rule created",
   "rules.updated": "Rule saved",
   "rules.deleted": "Rule deleted",
+  "rules.restored": "Rule restored",
   "rules.needName": "Enter a name.",
   "rules.needAction": "Add at least one action.",
   "rules.and": "and",
@@ -4522,6 +4570,7 @@ const en: Record<string, string> = {
   "booking.settings.disabled": "disabled",
   "booking.settings.copyLink": "Copy public link",
   "booking.settings.delete": "Delete page",
+  "booking.settings.delete_body": "Delete \"{title}\" (/book/{slug})? Live booking links at this address will stop working.",
   "booking.settings.saved": "Saved",
   "booking.settings.noPages": "You have no booking pages yet.",
   "booking.settings.featureOff":

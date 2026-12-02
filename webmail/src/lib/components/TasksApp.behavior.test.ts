@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen, within } from '@testing-library/svelte/svelte5';
 import TasksApp from './TasksApp.svelte';
 
 const h = vi.hoisted(() => {
@@ -206,7 +206,9 @@ describe('TasksApp behavior', () => {
 		h.loadSession.mockResolvedValue({ capabilities: { 'urn:ietf:params:jmap:tasks': { sharedLists: true } } });
 		h.taskLists.set([{ id: 'l1', name: 'Team Plan', role: 'owner', color: '#123456', openCount: 2, members: [] }]);
 		h.createTaskList.mockResolvedValue('l2'); h.renameTaskList.mockResolvedValue(undefined); h.deleteTaskList.mockResolvedValue(undefined);
-		vi.spyOn(window, 'confirm').mockReturnValue(true);
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('confirm must not be called');
+		});
 		render(TasksApp);
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'New list' })).toBeTruthy());
 		expect(screen.getByText('Team Plan')).toBeTruthy();
@@ -228,9 +230,20 @@ describe('TasksApp behavior', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 		await vi.waitFor(() => expect(h.renameTaskList).toHaveBeenCalledWith('l1', 'Team Roadmap'));
 
+		// Cancelling delete Dialog does not delete the shared list
 		await fireEvent.click(screen.getByRole('button', { name: 'Manage Team Plan' }));
 		await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
-		expect(confirm).toHaveBeenCalled();
+		const cancelDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
+		expect(h.deleteTaskList).not.toHaveBeenCalled();
+
+		// Confirming delete Dialog deletes the shared list without native confirm()
+		await fireEvent.click(screen.getByRole('button', { name: 'Manage Team Plan' }));
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }));
+		const deleteDialog = await screen.findByRole('dialog');
+		expect(deleteDialog).toHaveTextContent('Team Plan');
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Delete' }));
+		expect(confirmSpy).not.toHaveBeenCalled();
 		await vi.waitFor(() => expect(h.deleteTaskList).toHaveBeenCalledWith('l1'));
 	});
 

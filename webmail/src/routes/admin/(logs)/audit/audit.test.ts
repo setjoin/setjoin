@@ -1,7 +1,8 @@
 // webmail/src/routes/admin/(logs)/audit/audit.test.ts
 // Task 8: verify-integrity view — TDD (RED → GREEN)
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, waitFor, screen } from '@testing-library/svelte';
+import { fireEvent, waitFor, screen, within } from '@testing-library/svelte';
+import { beforeNavigate, goto } from '$app/navigation';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 
 // ── module mocks (hoisted — same pattern as welcomeForm.svelte.test.ts) ──
@@ -366,5 +367,25 @@ describe('Audit page — policy editor', () => {
 				reason: 'reducing verbosity per ops request',
 			});
 		});
+	});
+
+	it('guards dirty audit policy changes with useUnsavedGuard Dialog', async () => {
+		mockGetAuditPolicy.mockResolvedValue({ level: 'full', reasonRequiredAreas: [] });
+		await renderAsUser(AuditPage, {}, { isAdmin: true });
+		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
+
+		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
+		const navCb = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0] as
+			| ((nav: { cancel: () => void; to: { url: URL } | null; type: string }) => void)
+			| undefined;
+		expect(navCb).toBeTypeOf('function');
+
+		const cancel = vi.fn();
+		navCb!({ cancel, to: { url: new URL('/admin/system', window.location.origin) }, type: 'link' });
+		expect(cancel).toHaveBeenCalledTimes(1);
+
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }));
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/admin/system'));
 	});
 });

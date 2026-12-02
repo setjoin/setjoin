@@ -1,12 +1,15 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { Card, Button, Badge, Table, Spinner, EmptyState, Input, Select, showToast } from '$lib/components/ui';
+	import { Card, Button, Badge, Table, Spinner, EmptyState, Input, Select, Dialog, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	let health = $state<any>({});
 	let backups = $state<any[]>([]);
@@ -30,12 +33,36 @@
 	let haStatus = $state('');
 	let haDeploying = $state(false);
 
+	let pendingDeleteBackup = $state<{ id: number; path: string } | null>(null);
+	let deletingBackup = $state(false);
+
+	let haDialogOpen = $state(false);
+	let haPrimaryIP = $state('');
+	let haStandbyIPs = $state('');
+	let haSshUser = $state('root');
+	let haSshKey = $state('');
+	let haErrors = $state<{ primary?: string; standby?: string; user?: string; key?: string }>({});
+	let haPoll: ReturnType<typeof setInterval> | null = null;
+
 	let brandName = $state('SetJoin');
+	let savedBrandName = $state('SetJoin');
 	let brandLogoUrl = $state('');
 	let brandLogoFile = $state<File | null>(null);
 	let brandSaving = $state(false);
 
+	const unsavedGuard = useUnsavedGuard(
+		() => listenAddrChanged || brandName !== savedBrandName || brandLogoFile !== null
+	);
+
 	onMount(() => { loadAll(); loadBranding(); });
+	onDestroy(() => {
+		haSshKey = '';
+		haErrors = {};
+		if (haPoll) {
+			clearInterval(haPoll);
+			haPoll = null;
+		}
+	});
 
 	async function loadAll() {
 		await Promise.all([loadHealth(), loadBackups(), loadVersion(), loadConfig()]);
@@ -49,17 +76,28 @@
 		const res = await adminFetch('/admin/system/backup/list');
 		if (res.ok) backups = (await res.json()).items || [];
 	}
-	async function deleteBackup(id: number, path: string) {
-		if (!confirm('Delete this backup? This cannot be undone.')) return;
-		// Server-provided values are always URL-encoded before interpolation
-		// (encode-server-data invariant; mirrors the download sibling below) —
-		// a path is never allowed to alter the query string.
-		const res = await adminFetch(`/admin/system/backup?id=${encodeURIComponent(String(id))}&path=${encodeURIComponent(path)}`, { method: 'DELETE' });
-		if (!res.ok) {
-			showToast('Failed to delete backup');
-			return;
+	function deleteBackup(id: number, path: string) {
+		pendingDeleteBackup = { id, path };
+	}
+
+	async function confirmDeleteBackup() {
+		if (!pendingDeleteBackup || deletingBackup) return;
+		const target = pendingDeleteBackup;
+		deletingBackup = true;
+		try {
+			// Server-provided values are always URL-encoded before interpolation
+			// (encode-server-data invariant; mirrors the download sibling below) —
+			// a path is never allowed to alter the query string.
+			const res = await adminFetch(`/admin/system/backup?id=${encodeURIComponent(String(target.id))}&path=${encodeURIComponent(target.path)}`, { method: 'DELETE' });
+			pendingDeleteBackup = null;
+			if (!res.ok) {
+				showToast(t('admin.system.delete_backup_failed'), { variant: 'danger' });
+				return;
+			}
+			await loadBackups();
+		} finally {
+			deletingBackup = false;
 		}
-		await loadBackups();
 	}
 	async function loadVersion() {
 		const res = await adminFetch('/admin/system/version');
@@ -89,6 +127,7 @@
 			if (resp.ok) {
 				const data = await resp.json();
 				brandName = data.name || 'SetJoin';
+				savedBrandName = brandName;
 				brandLogoUrl = data.logoUrl || '';
 			}
 		} catch { /* use defaults */ }
@@ -102,6 +141,7 @@
 			if (brandLogoFile) form.append('logo', brandLogoFile);
 			await adminFetch('/admin/branding', { method: 'POST', body: form });
 			brandLogoFile = null;
+			savedBrandName = brandName;
 			await loadBranding();
 		} finally {
 			brandSaving = false;
@@ -120,7 +160,7 @@
 
 	async function exportConfig() {
 		const res = await adminFetch('/admin/system/config/export');
-		if (!res.ok) { alert('Export failed'); return; }
+		if (!res.ok) { showToast(t('admin.system.export_failed'), { variant: 'danger' }); return; }
 		const blob = await res.blob();
 		downloadBlob(blob, 'mailserver-config.json');
 	}
@@ -144,25 +184,43 @@
 		importResult = 'Configuration imported successfully';
 	}
 
-	async function enableHA() {
-		const standbyIPs = prompt('Enter standby server IPs (comma-separated):');
-		if (!standbyIPs) return;
-		const ips = standbyIPs.split(',').map((s: string) => s.trim());
-		if (ips.length < 2) { alert('Need at least 2 standby IPs'); return; }
-		const sshUser = prompt('SSH user for remote nodes:', 'root');
-		if (!sshUser) return;
-		const sshKey = prompt('SSH private key (inline or path):', '');
-		if (!sshKey) return;
+	function enableHA() {
+		haPrimaryIP = typeof window !== 'undefined' ? window.location.hostname : '';
+		haStandbyIPs = '';
+		haSshUser = 'root';
+		haSshKey = '';
+		haErrors = {};
+		haDialogOpen = true;
+	}
 
-		const primaryIP = prompt('Primary node IP (this server):', window.location.hostname);
-		if (!primaryIP) return;
+	function closeHaDialog() {
+		haDialogOpen = false;
+		haSshKey = '';
+		haErrors = {};
+	}
+
+	async function submitHA() {
+		if (haDeploying) return;
+		const primary = haPrimaryIP.trim();
+		const ips = haStandbyIPs.split(',').map((s: string) => s.trim()).filter(Boolean);
+		const sshUser = haSshUser.trim();
+		const sshKey = haSshKey.trim();
+
+		const nextErrors: { primary?: string; standby?: string; user?: string; key?: string } = {};
+		if (!primary) nextErrors.primary = t('admin.system.ha_err_primary');
+		if (ips.length < 2) nextErrors.standby = t('admin.system.ha_err_standby');
+		if (!sshUser) nextErrors.user = t('admin.system.ha_err_user');
+		if (!sshKey) nextErrors.key = t('admin.system.ha_err_key');
+		haErrors = nextErrors;
+		if (Object.keys(nextErrors).length > 0) return;
 
 		const nodes = [
-			{ host: primaryIP, role: 'primary', ssh_user: sshUser, ssh_key: sshKey },
+			{ host: primary, role: 'primary', ssh_user: sshUser, ssh_key: sshKey },
 			{ host: ips[0], role: 'standby', ssh_user: sshUser, ssh_key: sshKey },
 			{ host: ips[1], role: 'standby', ssh_user: sshUser, ssh_key: sshKey },
 		];
 
+		closeHaDialog();
 		haDeploying = true;
 		haStatus = 'Deploying...';
 		const res = await adminFetch('/admin/deploy/start', {
@@ -172,13 +230,17 @@
 		});
 		if (res.ok) {
 			haStatus = 'Deployment started';
-			const poll = setInterval(async () => {
+			if (haPoll) clearInterval(haPoll);
+			haPoll = setInterval(async () => {
 				const s = await adminFetch('/admin/deploy/status');
 				if (s.ok) {
 					const data = await s.json();
 					haStatus = data.status || data.Status || 'deploying';
 					if (haStatus === 'done' || haStatus === 'failed') {
-						clearInterval(poll);
+						if (haPoll) {
+							clearInterval(haPoll);
+							haPoll = null;
+						}
 						haDeploying = false;
 					}
 				}
@@ -449,6 +511,74 @@
 	</Card>
 </div>
 
+{#if pendingDeleteBackup}
+	<Dialog
+		open={true}
+		title={t('admin.system.delete_backup_title')}
+		onClose={() => { if (!deletingBackup) pendingDeleteBackup = null; }}
+	>
+		{#snippet children()}
+			<p class="sj-dialog-copy">{t('admin.system.delete_backup_body')}</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={deletingBackup} onclick={() => (pendingDeleteBackup = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="danger" disabled={deletingBackup} onclick={confirmDeleteBackup}>
+				{t('admin.system.delete_backup_title')}
+			</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
+{#if haDialogOpen}
+	<Dialog open={true} title={t('admin.system.ha_title')} onClose={closeHaDialog}>
+		{#snippet children()}
+			<form class="sj-ha-form" onsubmit={(e) => { e.preventDefault(); void submitHA(); }}>
+				<p class="sj-dialog-copy">{t('admin.system.ha_desc')}</p>
+				<Input
+					label={t('admin.system.ha_primary_ip')}
+					mono={true}
+					bind:value={haPrimaryIP}
+					error={haErrors.primary}
+					autocomplete="off"
+				/>
+				<Input
+					label={t('admin.system.ha_standby_ips')}
+					mono={true}
+					placeholder="10.0.0.2, 10.0.0.3"
+					bind:value={haStandbyIPs}
+					hint={t('admin.system.ha_standby_hint')}
+					error={haErrors.standby}
+					autocomplete="off"
+				/>
+				<Input
+					label={t('admin.system.ha_ssh_user')}
+					mono={true}
+					bind:value={haSshUser}
+					error={haErrors.user}
+					autocomplete="off"
+				/>
+				<Input
+					type="password"
+					label={t('admin.system.ha_ssh_key')}
+					mono={true}
+					bind:value={haSshKey}
+					hint={t('admin.system.ha_ssh_key_hint')}
+					error={haErrors.key}
+					autocomplete="off"
+				/>
+			</form>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" onclick={closeHaDialog}>{t('common.cancel')}</Button>
+			<Button variant="primary" onclick={submitHA}>{t('admin.system.ha_submit')}</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
+<UnsavedGuardDialog guard={unsavedGuard} />
+
 <style>
 	.sj-page { max-width: 980px; }
 
@@ -567,5 +697,7 @@
 
 	.sj-upgrade-copy { margin: 0 0 8px; color: var(--text-secondary); font-size: var(--text-sm); }
 	.sj-inline-link { color: var(--text-accent); font-size: var(--text-sm); font-weight: 500; }
+	.sj-dialog-copy { margin: 0; font-size: var(--text-sm); color: var(--text-secondary); }
+	.sj-ha-form { display: flex; flex-direction: column; gap: var(--space-3); }
 
 </style>
