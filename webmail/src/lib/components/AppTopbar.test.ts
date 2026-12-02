@@ -4,7 +4,7 @@ import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { setLocale } from '$lib/i18n';
+import { loadLocale, setLocale } from '$lib/i18n';
 import AppTopbar from './AppTopbar.svelte';
 
 describe('AppTopbar', () => {
@@ -180,5 +180,63 @@ describe('AppTopbar unmount cleanup, focus ring, and localized placeholder (#693
 		const here = dirname(fileURLToPath(import.meta.url));
 		const src = readFileSync(join(here, 'AppTopbar.svelte'), 'utf-8');
 		expect(src).toMatch(/\.sj-topbar-search-input[^{]*\{[^}]*box-shadow:\s*var\(--focus-ring\)/s);
+	});
+});
+
+describe('AppTopbar command palette trigger pill (#699)', () => {
+	beforeEach(async () => {
+		await Promise.all([loadLocale('en'), loadLocale('zh'), loadLocale('de')]);
+		setLocale('en');
+	});
+
+	afterEach(() => {
+		setLocale('en');
+	});
+
+	it('does not render command trigger pill when onCommandPalette is omitted', () => {
+		const { container } = render(AppTopbar, { title: 'Mail' });
+		expect(container.querySelector('.sj-topbar-command-pill')).toBeNull();
+	});
+
+	it('renders accessible, localized command trigger pill with OS-aware shortcut hint and calls handler on click', async () => {
+		const onCommandPalette = vi.fn();
+		const { container } = render(AppTopbar, {
+			title: 'Mail',
+			onCommandPalette,
+			apple: true,
+		});
+
+		const trigger = screen.getByRole('button', { name: 'Open command palette (⌘K)' });
+		expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
+		expect(trigger.textContent).toContain('Search or jump to…');
+		expect(trigger.textContent).toContain('⌘K');
+
+		await fireEvent.click(trigger);
+		expect(onCommandPalette).toHaveBeenCalledTimes(1);
+
+		setLocale('zh');
+		await tick();
+		expect(screen.getByRole('button', { name: '打开命令面板 (⌘K)' })).toBeInTheDocument();
+		expect(trigger.textContent).toContain('搜索或跳转…');
+
+		setLocale('de');
+		await tick();
+		expect(screen.getByRole('button', { name: 'Befehlspalette öffnen (⌘K)' })).toBeInTheDocument();
+		expect(trigger.textContent).toContain('Suchen oder springen…');
+
+		const here = dirname(fileURLToPath(import.meta.url));
+		const src = readFileSync(join(here, 'AppTopbar.svelte'), 'utf-8');
+		expect(src).toMatch(/\.sj-topbar-command-pill:focus-visible\s*\{[^}]*box-shadow:\s*var\(--focus-ring\)/s);
+		expect(container.querySelector('.sj-topbar-command-pill')).toBeTruthy();
+	});
+
+	it('renders Ctrl+K hint on non-Apple platforms', () => {
+		render(AppTopbar, {
+			title: 'Mail',
+			onCommandPalette: vi.fn(),
+			apple: false,
+		});
+		const trigger = screen.getByRole('button', { name: 'Open command palette (Ctrl+K)' });
+		expect(trigger.textContent).toContain('Ctrl+K');
 	});
 });

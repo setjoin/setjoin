@@ -29,6 +29,7 @@
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
   import WelcomeTour from '$lib/components/WelcomeTour.svelte';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
@@ -77,6 +78,7 @@
     prevComposeCount = n;
   });
   let showCommandPalette = $state(false);
+  let showShortcutsDialog = $state(false);
   let loggingOut = $state(false);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
   let theme = $state<'light' | 'dark'>('light');
@@ -104,6 +106,7 @@
   let tourHostBlocked = $derived(
     drawerOpen ||
     showCommandPalette ||
+    showShortcutsDialog ||
     composeSurfaceOpen ||
     (touPendingList !== null && touPendingList.length > 0) ||
     $riskRemediation.pending
@@ -330,14 +333,38 @@
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
     window.addEventListener('sj-theme-change', syncTheme);
 
-    // Cmd+K / Ctrl+K
+    function isTypingTarget(el: HTMLElement | null): boolean {
+      if (!el) return false;
+      const tag = el.tagName;
+      const contentEditableAttr = el.getAttribute?.('contenteditable');
+      const editable =
+        el.isContentEditable ||
+        contentEditableAttr === '' ||
+        contentEditableAttr === 'true' ||
+        contentEditableAttr === 'plaintext-only' ||
+        Boolean(el.closest?.('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || editable;
+    }
+
+    // Cmd+K / Ctrl+K & ? keyboard shortcuts
     function onKeydown(e: KeyboardEvent) {
+      if (!$authenticated) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !editable) {
+        if (showCommandPalette || !isTypingTarget(e.target as HTMLElement | null)) {
           e.preventDefault();
           showCommandPalette = !showCommandPalette;
+        }
+        return;
+      }
+      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (
+          !showCommandPalette &&
+          !drawerOpen &&
+          !isTypingTarget(e.target as HTMLElement | null) &&
+          !isTypingTarget(document.activeElement as HTMLElement | null)
+        ) {
+          e.preventDefault();
+          showShortcutsDialog = !showShortcutsDialog;
         }
       }
     }
@@ -476,6 +503,7 @@
         title={appTitle()}
         showBurger={true}
         onBurger={() => (drawerOpen = true)}
+        onCommandPalette={() => (showCommandPalette = true)}
       />
 
       <!-- Primary app content. (UX #19: this used to be pane A of an outer
@@ -541,7 +569,16 @@
     open={showCommandPalette}
     guest={guestSession}
     enabledApps={shellEnabledApps}
+    adminConsoles={adminConsoleIds}
     onclose={() => (showCommandPalette = false)}
+    onShowShortcuts={() => (showShortcutsDialog = true)}
+  />
+
+  <KeyboardShortcutsDialog
+    open={showShortcutsDialog}
+    guest={guestSession}
+    enabledApps={shellEnabledApps}
+    onclose={() => (showShortcutsDialog = false)}
   />
 
   <!-- Multi-compose (QoL #18): minimized-compose dock + a polite live region that
