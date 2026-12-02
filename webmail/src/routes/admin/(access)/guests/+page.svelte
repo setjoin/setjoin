@@ -7,6 +7,8 @@
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { formatDate, formatDateTime, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import {
 		assignGuestProfile, createGuestProfile, deleteGuestProfile, disableGuest, enableGuest,
@@ -45,6 +47,7 @@
 	let loading = $state(false);
 	let detailLoading = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let loaded = $state(false);
 	let assignedProfile = $state('');
 	let lifecycle = $state<'disable' | 'enable' | 'extend' | null>(null);
@@ -107,12 +110,17 @@
 	async function loadAll() {
 		loading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			[guests, profiles, profileDomains] = await Promise.all([
 				listGuests(), listGuestProfiles(), listGuestProfileDomains(),
 			]);
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
 		} finally {
 			loading = false;
 		}
@@ -352,6 +360,8 @@
 
 	{#if !canView}
 		<EmptyState title={t('admin.guests.noAccess')} />
+	{:else if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={loadAll} />
 	{:else if error}
 		<p class="guest-admin__error" role="alert">{error}</p>
 	{:else if loading}

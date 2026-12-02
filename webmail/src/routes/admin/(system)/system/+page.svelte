@@ -3,6 +3,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
+	import { createResponseStatusError, getUnavailableStatus, isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 	import { Card, Button, Badge, Table, Spinner, EmptyState, Input, Select, showToast } from '$lib/components/ui';
@@ -13,6 +15,7 @@
 	let version = $state<any>({});
 	let schemaVersion = $state({ current: 0, expected: 0, up_to_date: true });
 	let loading = $state(false);
+	let unavailableError = $state<unknown>(null);
 	let backupRunning = $state(false);
 	let importResult = $state('');
 
@@ -38,16 +41,33 @@
 	onMount(() => { loadAll(); loadBranding(); });
 
 	async function loadAll() {
+		unavailableError = null;
 		await Promise.all([loadHealth(), loadBackups(), loadVersion(), loadConfig()]);
 	}
 
 	async function loadHealth() {
-		const res = await adminFetch('/admin/system/health');
-		if (res.ok) health = await res.json();
+		try {
+			const res = await adminFetch('/admin/system/health');
+			if (res.ok) {
+				health = await res.json();
+			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
+				unavailableError = createResponseStatusError(res);
+			}
+		} catch (e) {
+			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+		}
 	}
 	async function loadBackups() {
-		const res = await adminFetch('/admin/system/backup/list');
-		if (res.ok) backups = (await res.json()).items || [];
+		try {
+			const res = await adminFetch('/admin/system/backup/list');
+			if (res.ok) {
+				backups = (await res.json()).items || [];
+			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
+				unavailableError = createResponseStatusError(res);
+			}
+		} catch (e) {
+			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+		}
 	}
 	async function deleteBackup(id: number, path: string) {
 		if (!confirm('Delete this backup? This cannot be undone.')) return;
@@ -62,8 +82,16 @@
 		await loadBackups();
 	}
 	async function loadVersion() {
-		const res = await adminFetch('/admin/system/version');
-		if (res.ok) version = await res.json();
+		try {
+			const res = await adminFetch('/admin/system/version');
+			if (res.ok) {
+				version = await res.json();
+			} else if ((res.status === 404 || res.status === 503) && !unavailableError) {
+				unavailableError = createResponseStatusError(res);
+			}
+		} catch (e) {
+			if (isUnavailableError(e) && !unavailableError) unavailableError = e;
+		}
 		try {
 			const mRes = await adminFetch('/admin/system/schema-version');
 			if (mRes.ok) schemaVersion = await mRes.json();
@@ -71,15 +99,27 @@
 	}
 
 	async function loadConfig() {
-		const addrRes = await adminFetch('/admin/system/config/get?key=listen.addr');
-		if (addrRes.ok) {
-			const data = await addrRes.json();
-			listenAddr = data.value || ':443';
+		try {
+			const addrRes = await adminFetch('/admin/system/config/get?key=listen.addr');
+			if (addrRes.ok) {
+				const data = await addrRes.json();
+				listenAddr = data.value || ':443';
+			} else if (addrRes.status === 503 && !unavailableError) {
+				unavailableError = createResponseStatusError(addrRes);
+			}
+		} catch (e) {
+			if (getUnavailableStatus(e) === 503 && !unavailableError) unavailableError = e;
 		}
-		const modeRes = await adminFetch('/admin/system/config/get?key=http.mode');
-		if (modeRes.ok) {
-			const data = await modeRes.json();
-			httpMode = data.value || 'redirect';
+		try {
+			const modeRes = await adminFetch('/admin/system/config/get?key=http.mode');
+			if (modeRes.ok) {
+				const data = await modeRes.json();
+				httpMode = data.value || 'redirect';
+			} else if (modeRes.status === 503 && !unavailableError) {
+				unavailableError = createResponseStatusError(modeRes);
+			}
+		} catch (e) {
+			if (getUnavailableStatus(e) === 503 && !unavailableError) unavailableError = e;
 		}
 	}
 
@@ -247,6 +287,10 @@
 			<h1>System</h1>
 		</div>
 	</header>
+
+	{#if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={loadAll} />
+	{/if}
 
 	<h2 class="sj-section-head">Health</h2>
 	<div class="sj-health-grid">

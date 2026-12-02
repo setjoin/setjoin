@@ -10,10 +10,14 @@ import { t } from '$lib/i18n';
 import { DriveError } from '$lib/drive/api';
 
 export function driveErrorMessage(e: unknown, fallbackKey = 'common.error'): string {
-	if (e instanceof DriveError && /^BZ\d{3}$/.test(e.code)) {
-		const key = 'drive.errors.' + e.code;
-		const msg = t(key);
-		return msg !== key ? msg : (e.detail ?? t(fallbackKey));
+	if (e instanceof DriveError) {
+		if (/^BZ\d{3}$/.test(e.code)) {
+			const key = 'drive.errors.' + e.code;
+			const msg = t(key);
+			return msg !== key ? msg : (e.detail ?? t(fallbackKey));
+		}
+		if (e.status === 404) return t('admin.unavailable.feature_off.title');
+		if (e.status === 503) return t('admin.unavailable.service_unavailable.title');
 	}
 	return t(fallbackKey);
 }

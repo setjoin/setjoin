@@ -5986,6 +5986,17 @@ const zh: Record<string, string> = {
   "shortcuts.meet.toggle_mic": "静音或取消静音",
   "shortcuts.meet.toggle_camera": "开启或关闭摄像头",
   "shortcuts.meet.slides": "切换演示文稿上一页或下一页（聚焦演示区时）",
+
+  // ── 管理台不可用状态 (404 功能关闭 / 503 服务不可用) ──
+  "admin.unavailable.feature_off.title": "功能已关闭",
+  "admin.unavailable.feature_off.body":
+    "此管理控制台当前未启用，因为对应的功能开关处于关闭状态。",
+  "admin.unavailable.service_unavailable.title": "服务暂时不可用",
+  "admin.unavailable.service_unavailable.body":
+    "此控制台依赖的后端服务当前无响应，请稍后重试。",
+  "admin.unavailable.open_features": "打开功能开关",
+  "admin.unavailable.contact_admin":
+    "请联系拥有功能开关权限的管理员启用此功能。",
 };
 
 export default zh;
