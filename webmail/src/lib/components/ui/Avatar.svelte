@@ -51,4 +51,11 @@
 		height: 100%;
 		object-fit: cover;
 	}
+
+	@media (forced-colors: active) {
+		.avatar {
+			border: 1px solid ButtonBorder;
+			color: CanvasText;
+		}
+	}
 </style>

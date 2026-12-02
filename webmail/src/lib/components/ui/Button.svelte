@@ -147,4 +147,31 @@
 			transition: none;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-btn {
+			border-color: ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-btn:hover:not(:disabled) {
+			border-color: Highlight;
+		}
+		.sj-btn--primary:not(:disabled) {
+			forced-color-adjust: none;
+			background: Highlight;
+			color: HighlightText;
+			border-color: Highlight;
+		}
+		.sj-btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-btn:disabled {
+			opacity: 1;
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
+		}
+	}
 </style>

@@ -117,4 +117,20 @@
 		box-shadow: var(--focus-ring);
 		background: var(--accent);
 	}
+
+	@media (forced-colors: active) {
+		.resizer {
+			forced-color-adjust: none;
+			background: ButtonBorder;
+		}
+		.resizer:hover,
+		.resizer--dragging {
+			background: Highlight;
+		}
+		.resizer:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			background: Highlight;
+		}
+	}
 </style>

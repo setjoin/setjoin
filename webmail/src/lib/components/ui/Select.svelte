@@ -108,4 +108,28 @@
 		pointer-events: none;
 		color: var(--text-tertiary);
 	}
+
+	@media (forced-colors: active) {
+		.sj-select {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-select:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			border-color: Highlight;
+		}
+		.sj-select:disabled {
+			background: Canvas;
+			color: GrayText;
+			border-color: GrayText;
+		}
+		.sj-select-caret {
+			color: CanvasText;
+		}
+		.sj-select:disabled + .sj-select-caret {
+			color: GrayText;
+		}
+	}
 </style>

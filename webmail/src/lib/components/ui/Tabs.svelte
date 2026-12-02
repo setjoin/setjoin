@@ -109,4 +109,36 @@
 		color: var(--accent-fg-on-subtle);
 		background: var(--accent-subtle);
 	}
+
+	@media (forced-colors: active) {
+		.tabs {
+			border-bottom-color: ButtonBorder;
+		}
+		.tab {
+			color: CanvasText;
+		}
+		.tab:hover {
+			color: Highlight;
+		}
+		.tab:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.tab--active {
+			color: Highlight;
+		}
+		.tab--active::after {
+			forced-color-adjust: none;
+			background: Highlight;
+		}
+		.tab__count {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.tab--active .tab__count {
+			border-color: Highlight;
+			color: Highlight;
+		}
+	}
 </style>

@@ -125,4 +125,26 @@
 			height: 44px; /* ≥44px thumb hit target; visual thumb stays ~20px */
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-slider input[type='range'] {
+			accent-color: Highlight;
+		}
+		.sj-slider input[type='range']:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-slider--disabled input[type='range'] {
+			accent-color: GrayText;
+		}
+		.sj-slider--disabled .sj-slider-stop {
+			color: GrayText;
+		}
+		.sj-slider-stops {
+			color: CanvasText;
+		}
+		.sj-slider-stop-active {
+			color: Highlight;
+		}
+	}
 </style>
