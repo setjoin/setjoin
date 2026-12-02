@@ -1,6 +1,7 @@
 // Directory store — department tree and member browsing for HAB-style directory
 import { getAccountId, jmapCall } from '$lib/jmap/client';
 import type { DirectoryAddress } from '$lib/types/jmap';
+import type { LocalPresence } from '$lib/components/ui';
 
 // ContactCard/* requires the contacts capability — jmapCall derives it from
 // the method name via the c4 capability table (client.ts usingFor).
@@ -67,6 +68,9 @@ export interface DirectoryMember {
 	department: string | null;
 	isManager: boolean;
 	avatar: { blobId: string } | null;
+	presence?: LocalPresence | null;
+	external?: boolean;
+	federated?: boolean;
 }
 
 export interface DirectoryMembersResponse {

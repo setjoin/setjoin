@@ -156,4 +156,29 @@ describe('DirectoryMemberList', () => {
 		await screen.findByText('Page Two');
 		expect(directoryMembers).toHaveBeenCalledWith(9, 50, 50);
 	});
+
+	it('renders intra-org local presence badges on DirectoryMemberList avatars and omits them for external/federated members', async () => {
+		directoryMembers.mockResolvedValue({
+			list: [
+				member({ id: '1', displayName: 'Alice Smith', presence: 'available' }),
+				member({ id: '2', displayName: 'Bob Busy' }),
+				member({ id: '3', displayName: 'Ext Guest', email: 'guest@partner.test', presence: 'available', external: true }),
+				member({ id: '4', displayName: 'Fed Peer', email: 'peer@other.org', presence: 'busy', federated: true }),
+			],
+			total: 4
+		});
+		const { container } = render(DirectoryMemberList, {
+			props: { departmentId: 5, presenceByMemberId: { '2': 'dnd' } }
+		});
+		await screen.findByText('Alice Smith');
+
+		expect(container.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(container.querySelector('[data-presence="dnd"]')).not.toBeNull();
+		expect(screen.getByRole('img', { name: 'Alice Smith, Available' })).toBeTruthy();
+		expect(screen.getByRole('img', { name: 'Bob Busy, Do not disturb' })).toBeTruthy();
+
+		// Only the 2 intra-org members have presence badges; external and federated have ZERO.
+		expect(container.querySelectorAll('[data-presence]')).toHaveLength(2);
+		expect(container.querySelectorAll('.avatar__presence')).toHaveLength(2);
+	});
 });

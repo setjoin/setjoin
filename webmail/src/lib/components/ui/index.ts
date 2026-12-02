@@ -19,6 +19,8 @@ export { TAG_COLORS } from './tag';
 // — Display & navigation (part 3) —
 export { default as Badge } from './Badge.svelte';
 export { default as Avatar } from './Avatar.svelte';
+export { resolveLocalPresence, LOCAL_PRESENCE_META } from './presence';
+export type { LocalPresence, LocalPresenceGlyph, LocalPresenceMeta } from './presence';
 export { default as Card } from './Card.svelte';
 export { default as Tabs } from './Tabs.svelte';
 export type { TabItem } from './Tabs.svelte';

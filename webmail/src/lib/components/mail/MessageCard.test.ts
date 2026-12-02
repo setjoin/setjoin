@@ -80,6 +80,30 @@ describe('MessageCard external identity label', () => {
 		expect(queryByText('External')).toBeNull();
 		expect(queryByText('This message is from an external sender.')).toBeNull();
 	});
+
+	it('structurally omits presence badge DOM on external email cards (both collapsed and expanded)', () => {
+		setExternalLabels(true);
+		const email = { ...makeEmail('<p>hi</p>'), isExternal: true };
+		const { container, rerender } = render(MessageCard, {
+			email,
+			expanded: false,
+			onToggle: noop,
+			onReply: noop,
+			onForward: noop,
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+
+		rerender({
+			email,
+			expanded: true,
+			onToggle: noop,
+			onReply: noop,
+			onForward: noop,
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
 });
 
 describe('MessageCard tracker banner (U3 Item A)', () => {

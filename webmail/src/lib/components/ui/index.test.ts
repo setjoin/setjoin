@@ -15,6 +15,8 @@ const expectedExports = [
 	'TAG_COLORS',
 	'Badge',
 	'Avatar',
+	'resolveLocalPresence',
+	'LOCAL_PRESENCE_META',
 	'Card',
 	'Tabs',
 	'SidebarItem',

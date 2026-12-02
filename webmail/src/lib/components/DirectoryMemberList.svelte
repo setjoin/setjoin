@@ -3,12 +3,18 @@
 <script lang="ts">
 	import type { DirectoryMember, DirectoryMembersResponse } from '$lib/stores/directory';
 	import { directoryMembers } from '$lib/stores/directory';
-	import { Avatar, Pagination } from '$lib/components/ui';
+	import { Avatar, Pagination, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { normalizeAddresses, addressKindKey } from '$lib/utils/directoryAddresses';
 	import { t } from '$lib/i18n';
 
-	let { departmentId = 0 } = $props();
+	let {
+		departmentId = 0,
+		presenceByMemberId = {},
+	}: {
+		departmentId?: number;
+		presenceByMemberId?: Record<string, LocalPresence | null>;
+	} = $props();
 	let members = $state<DirectoryMember[]>([]);
 	let total = $state(0);
 	let offset = $state(0);
@@ -50,7 +56,14 @@
 		{#each members as m}
 			{@const addr = normalizeAddresses(m.addresses, m.email)}
 			<div class="member-card">
-				<Avatar name={m.displayName} src={m.avatar?.blobId ? `/api/blobs/${m.avatar.blobId}` : ''} size="lg" />
+				<Avatar
+					name={m.displayName}
+					src={m.avatar?.blobId ? `/api/blobs/${m.avatar.blobId}` : ''}
+					size="lg"
+					presence={!m.external && !m.federated ? (m.presence ?? presenceByMemberId[m.id] ?? null) : null}
+					external={Boolean(m.external)}
+					federated={Boolean(m.federated)}
+				/>
 				<div class="member-info">
 					<div class="member-name">
 						{m.displayName}

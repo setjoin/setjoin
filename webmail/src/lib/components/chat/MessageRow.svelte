@@ -31,7 +31,7 @@
 	import { renderChatMarkdown } from '$lib/chat/markdown';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
-	import { Avatar, Badge, Dialog, Button, showToast } from '$lib/components/ui';
+	import { Avatar, Badge, Dialog, Button, showToast, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatRelativeTime, formatDateTime, localeCode, locale } from '$lib/i18n';
 	import { effectiveCaps } from '$lib/stores/session';
@@ -49,6 +49,8 @@
 		canModerate,
 		roster = [],
 		isFederatedRoom = false,
+		conversationFederated = false,
+		presence = null,
 		onOpenThread,
 	}: {
 		message: StoreMessage;
@@ -68,6 +70,8 @@
 		 *  false everywhere else, so every pre-C2 caller keeps its existing
 		 *  warning-free flow untouched. */
 		isFederatedRoom?: boolean;
+		conversationFederated?: boolean;
+		presence?: LocalPresence | null;
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
@@ -217,6 +221,18 @@
 	// threaded down as a separate prop — chat_message_to_json already gives
 	// this row everything it needs. ──────────────────────────────────────
 	let isFederated = $derived(message.federatedSenderAddr != null);
+	let isConversationFederated = $derived(
+		isFederatedRoom ||
+			conversationFederated ||
+			chatStore.conversations.some(
+				(c) =>
+					c.channelId === channelId &&
+					!!(c.federatedPeerDomain || c.federatedRemoteId || c.federatedRoomId),
+			),
+	);
+	let avatarPresence = $derived(
+		!isFederated && !message.authorExternal && !isConversationFederated ? presence : null,
+	);
 	let federatedDomain = $derived(message.federatedSenderAddr?.split('@')[1] ?? '');
 
 	// ── inbound spam-scan quarantine affordance (Pillar C1 Task 4B) ──────
@@ -474,7 +490,15 @@
 	data-testid={`msg-${message.messageId}`}
 >
 	{#if showHeader}
-		<span class="mrow__avatar"><Avatar name={authorName} size="sm" /></span>
+		<span class="mrow__avatar">
+			<Avatar
+				name={authorName}
+				size="sm"
+				presence={avatarPresence}
+				federated={isFederated || isConversationFederated}
+				external={Boolean(message.authorExternal)}
+			/>
+		</span>
 		<span class="ml__author">{authorName}</span>
 		{#if message.authorExternal}<Badge label={t('chat.externalBadge')} />{/if}
 		{#if message.authorRemoved}<Badge label={t('chat.removedBadge')} variant="warning" />{/if}

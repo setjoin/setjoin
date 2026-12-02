@@ -17,8 +17,9 @@
 	interface Props {
 		name: string;
 		email: string;
+		external?: boolean;
 	}
-	let { name, email }: Props = $props();
+	let { name, email, external = true }: Props = $props();
 
 	let open = $state(false);
 	let looked = $state(false);
@@ -116,7 +117,7 @@
 		aria-expanded={open}
 		aria-label={t('inbox.sender_details')}
 	>
-		<Avatar name={name} size="md" />
+		<Avatar name={name} size="md" {external} />
 	</button>
 
 	{#if open}
@@ -128,7 +129,7 @@
 		>
 			<div class="sj-sender-card__head">
 				<!-- ponytail: no photo src here — the resolved `contact` has no avatar/blobId field yet; wiring the sender→contact photo is a separate, larger change (needs the resolve path to carry avatar). -->
-				<Avatar name={displayName} size="lg" />
+				<Avatar name={displayName} size="lg" {external} />
 				<div class="sj-sender-card__id">
 					<div class="sj-sender-card__name">{displayName}</div>
 					<div class="sj-sender-card__email">{email}</div>

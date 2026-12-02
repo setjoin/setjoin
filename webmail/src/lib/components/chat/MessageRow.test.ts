@@ -931,3 +931,58 @@ describe('MessageRow — Pillar C2 Task 7: federation gap marker + divergence wa
 		expect(screen.queryByText('Delete this message?')).toBeNull();
 	});
 });
+
+describe('MessageRow — local presence & federation omission guard (#740)', () => {
+	it('renders local presence on intra-org messages when neither federated nor external', () => {
+		const { container } = render(MessageRow, {
+			...baseProps,
+			message: msg({ messageId: 80, authorExternal: false }),
+			presence: 'available',
+		});
+		expect(container.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(screen.getByRole('img', { name: 'Alice, Available' })).toBeTruthy();
+	});
+
+	it('structurally omits presence on federated DM messages (federatedSenderAddr set)', () => {
+		const { container } = render(MessageRow, {
+			...baseProps,
+			authorName: 'alice@partner.test',
+			message: msg({ messageId: 81, authorId: null, federatedSenderAddr: 'alice@partner.test' }),
+			presence: 'available',
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
+
+	it('structurally omits presence on external authors (authorExternal=true)', () => {
+		const { container } = render(MessageRow, {
+			...baseProps,
+			authorName: 'Guest Pat',
+			message: msg({ messageId: 82, authorExternal: true }),
+			presence: 'busy',
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
+
+	it('structurally omits presence inside federated rooms or federated conversations', () => {
+		const { container, rerender } = render(MessageRow, {
+			...baseProps,
+			isFederatedRoom: true,
+			message: msg({ messageId: 83, authorExternal: false }),
+			presence: 'available',
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+
+		return rerender({
+			...baseProps,
+			conversationFederated: true,
+			message: msg({ messageId: 84, authorExternal: false }),
+			presence: 'dnd',
+		}).then(() => {
+			expect(container.querySelector('[data-presence]')).toBeNull();
+			expect(container.querySelector('.avatar__presence')).toBeNull();
+		});
+	});
+});

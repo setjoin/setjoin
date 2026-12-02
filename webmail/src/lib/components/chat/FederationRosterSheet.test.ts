@@ -166,4 +166,19 @@ describe('FederationRosterSheet', () => {
 		await waitFor(() => expect(getFederationRoomRoster).toHaveBeenCalledTimes(2));
 		await waitFor(() => expect(screen.getByText('Revoked')).toBeTruthy());
 	});
+
+	it('structurally omits any local presence badge DOM in federated room roster rows', async () => {
+		getFederationRoomRoster.mockResolvedValue(
+			roster({ members: [member({ domain: 'partner.test', state: 'active' })] }),
+		);
+		const { container } = render(FederationRosterSheet, {
+			open: true,
+			channelId: 5,
+			canManage: true,
+			onClose: noop,
+		});
+		await screen.findByText('partner.test');
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
 });

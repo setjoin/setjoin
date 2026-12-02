@@ -6633,6 +6633,13 @@ const de: Record<string, string> = {
   "table.crossPagePrompt": "Alle {pageCount} Elemente auf dieser Seite sind ausgewählt.",
   "table.crossPageAction": "Alle {totalCount} passenden Elemente auswählen",
   "table.crossPageSelected": "Alle {totalCount} passenden Elemente ausgewählt.",
+
+  // ── Organisationsinterne lokale Präsenz ──
+  "presence.available": "Verfügbar",
+  "presence.busy": "Beschäftigt",
+  "presence.dnd": "Bitte nicht stören",
+  "presence.away": "Abwesend",
+  "presence.offline": "Offline",
 };
 
 export default de;

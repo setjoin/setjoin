@@ -713,4 +713,30 @@ describe('i18n framework', () => {
 			}
 		});
 	});
+
+	describe('Local presence i18n keys (#740)', () => {
+		it('translates all five presence keys across en, zh, and de', () => {
+			const keys = [
+				'presence.available',
+				'presence.busy',
+				'presence.dnd',
+				'presence.away',
+				'presence.offline',
+			];
+			for (const l of ['en', 'zh', 'de'] as const) {
+				setLocale(l);
+				for (const k of keys) {
+					const val = t(k);
+					expect(val).not.toBe(k);
+					expect(val.length).toBeGreaterThan(0);
+				}
+			}
+			setLocale('en');
+			expect(t('presence.available')).toBe('Available');
+			expect(t('presence.busy')).toBe('Busy');
+			expect(t('presence.dnd')).toBe('Do not disturb');
+			expect(t('presence.away')).toBe('Away');
+			expect(t('presence.offline')).toBe('Offline');
+		});
+	});
 });

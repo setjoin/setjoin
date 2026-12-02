@@ -6085,6 +6085,13 @@ const zh: Record<string, string> = {
   "table.crossPagePrompt": "当前页全部 {pageCount} 项已选择。",
   "table.crossPageAction": "选择全部 {totalCount} 个匹配项",
   "table.crossPageSelected": "已选择全部 {totalCount} 个匹配项。",
+
+  // ── 组织内本地在线状态 ──
+  "presence.available": "可用",
+  "presence.busy": "忙碌",
+  "presence.dnd": "请勿打扰",
+  "presence.away": "离开",
+  "presence.offline": "离线",
 };
 
 export default zh;

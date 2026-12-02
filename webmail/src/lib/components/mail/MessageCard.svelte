@@ -316,7 +316,7 @@
 		     name/date area is the collapse toggle — siblings, never nested (a button
 		     can't contain a button). -->
 		<div class="sj-reading-body__sender">
-			<SenderCard name={senderName} email={senderEmail} />
+			<SenderCard name={senderName} email={senderEmail} external={email.isExternal === true} />
 			<button
 				class="sj-msg-card__sender-toggle"
 				onclick={onToggle}
@@ -627,7 +627,7 @@
 	{:else}
 		<!-- Collapsed: one-line summary header. -->
 		<button class="sj-msg-card__summary" onclick={onToggle} aria-expanded="false">
-			<Avatar name={senderName} size="sm" />
+			<Avatar name={senderName} size="sm" external={email.isExternal === true} />
 			<span class="sj-msg-card__summary-name">{senderName}</span>
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />

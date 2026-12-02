@@ -6437,6 +6437,13 @@ const en: Record<string, string> = {
   "table.crossPagePrompt": "All {pageCount} items on this page are selected.",
   "table.crossPageAction": "Select all {totalCount} matching items",
   "table.crossPageSelected": "All {totalCount} matching items selected.",
+
+  // ── Intra-org local presence ──
+  "presence.available": "Available",
+  "presence.busy": "Busy",
+  "presence.dnd": "Do not disturb",
+  "presence.away": "Away",
+  "presence.offline": "Offline",
 };
 
 export default en;

@@ -1,13 +1,28 @@
+<svelte:options runes={true} />
+
 <script lang="ts">
 	import { avatarHue, avatarInitials } from './avatarHash';
+	import { LOCAL_PRESENCE_META, resolveLocalPresence, type LocalPresence } from './presence';
+	import PresenceBadge from './PresenceBadge.svelte';
+	import { t } from '$lib/i18n';
 
 	interface Props {
 		name?: string;
 		src?: string;
 		size?: 'sm' | 'md' | 'lg' | 'xl';
+		presence?: LocalPresence | null;
+		federated?: boolean;
+		external?: boolean;
 	}
 
-	let { name = '', src = '', size = 'md' }: Props = $props();
+	let {
+		name = '',
+		src = '',
+		size = 'md',
+		presence = null,
+		federated = false,
+		external = false,
+	}: Props = $props();
 
 	const SIZES = { sm: 24, md: 32, lg: 40, xl: 64 } as const;
 
@@ -18,23 +33,38 @@
 	// back to the initials avatar so a future caller cannot introduce a remote
 	// or scheme-smuggled image source.
 	const safeSrc = $derived(/^\/(?!\/)/.test(src) ? src : '');
-	const bg = $derived(safeSrc ? 'var(--gray-200)' : avatarHue(name));
+	const bg = $derived(safeSrc ? 'var(--surface-sunken)' : avatarHue(name));
+	const effectivePresence = $derived(resolveLocalPresence({ presence, federated, external }));
+	const statusLabel = $derived(
+		effectivePresence ? t(LOCAL_PRESENCE_META[effectivePresence].i18nKey) : '',
+	);
+	const accessibleLabel = $derived(
+		effectivePresence ? (name ? `${name}, ${statusLabel}` : statusLabel) : undefined,
+	);
 </script>
 
 <span
 	class="avatar"
 	title={name}
+	role={accessibleLabel ? 'img' : undefined}
+	aria-label={accessibleLabel}
 	style="width: {px}px; height: {px}px; font-size: {Math.round(px * 0.38)}px; background: {bg};"
 >
-	{#if safeSrc}
-		<img src={safeSrc} alt={name} />
-	{:else}
-		{avatarInitials(name)}
+	<span class="avatar__circle">
+		{#if safeSrc}
+			<img src={safeSrc} alt={name} />
+		{:else}
+			{avatarInitials(name)}
+		{/if}
+	</span>
+	{#if effectivePresence}
+		<PresenceBadge presence={effectivePresence} {size} />
 	{/if}
 </span>
 
 <style>
 	.avatar {
+		position: relative;
 		display: inline-flex;
 		align-items: center;
 		justify-content: center;
@@ -43,8 +73,16 @@
 		font-family: var(--font-sans);
 		font-weight: var(--weight-semibold);
 		color: var(--text-inverse);
-		overflow: hidden;
 		user-select: none;
+	}
+	.avatar__circle {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 100%;
+		height: 100%;
+		border-radius: var(--radius-full);
+		overflow: hidden;
 	}
 	.avatar img {
 		width: 100%;
@@ -56,6 +94,9 @@
 		.avatar {
 			border: 1px solid ButtonBorder;
 			color: CanvasText;
+		}
+		.avatar__circle {
+			border: 1px solid CanvasText;
 		}
 	}
 </style>
