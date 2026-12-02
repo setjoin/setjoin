@@ -420,6 +420,7 @@
 						<Input
 							size="lg"
 							mono
+							aria-label={t('mfa.totp_placeholder')}
 							inputmode="numeric"
 							placeholder={t('mfa.totp_placeholder')}
 							bind:value={totpCode}
@@ -449,6 +450,7 @@
 					<Input
 						size="lg"
 						mono
+						aria-label={t('mfa.totp_placeholder')}
 						inputmode="numeric"
 						placeholder={t('mfa.totp_placeholder')}
 						bind:value={totpCode}
@@ -732,7 +734,7 @@
 		display: flex;
 		align-items: center;
 		text-align: center;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 	}
 
@@ -785,7 +787,7 @@
 	/* ── Footer ── */
 	.sj-login-footer {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-align: center;
 		line-height: 1.5;
 		margin: 0;

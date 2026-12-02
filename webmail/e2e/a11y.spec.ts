@@ -1,10 +1,75 @@
-import { test, expect } from './fixtures/test';
+import { test, expect, type Page } from './fixtures/test';
 import AxeBuilder from '@axe-core/playwright';
-import { loginAsUser } from './helpers';
+import { apiToken, loginAsAdmin, loginAsUser, setFeature } from './helpers';
+import { TEST_USERS } from './fixtures/test-data';
+
+type Theme = 'light' | 'dark';
+
+const THEMES: readonly Theme[] = ['light', 'dark'];
+const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
+const FAILING_IMPACTS = new Set(['critical', 'serious', 'moderate']);
+
+interface AxeExclusion {
+  selector: string;
+  justification: string;
+}
+
+interface ExpectAccessibleOptions {
+  exclude?: AxeExclusion[];
+}
+
+async function expectAccessible(
+  page: Page,
+  label: string,
+  options: ExpectAccessibleOptions = {},
+): Promise<void> {
+  let builder = new AxeBuilder({ page }).withTags(WCAG_TAGS);
+  for (const entry of options.exclude ?? []) {
+    if (!entry.justification.trim()) {
+      throw new Error(`Axe exclusion for "${entry.selector}" on "${label}" requires a non-empty justification`);
+    }
+    builder = builder.exclude(entry.selector);
+  }
+
+  const results = await builder.analyze();
+  const violations = results.violations.filter(
+    (v) => v.impact !== undefined && v.impact !== null && FAILING_IMPACTS.has(v.impact),
+  );
+  const diagnostics = violations.map((v) => ({
+    id: v.id,
+    impact: v.impact,
+    help: v.help,
+    nodes: v.nodes.map((n) => ({
+      target: n.target,
+      failureSummary: n.failureSummary,
+    })),
+  }));
+
+  expect(
+    violations,
+    `Accessibility violations (${label}):\n${JSON.stringify(diagnostics, null, 2)}`,
+  ).toEqual([]);
+}
+
+async function setTheme(page: Page, theme: Theme): Promise<void> {
+  await page.emulateMedia({ colorScheme: theme });
+  await page.addInitScript((mode: Theme) => {
+    localStorage.setItem('sj-theme', mode);
+  }, theme);
+}
+
+async function expectTheme(page: Page, theme: Theme): Promise<void> {
+  if (theme === 'dark') {
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  } else {
+    await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
+  }
+}
 
 // Logged-OUT a11y check: an empty storageState overrides the project's
 // logged-in fixture (cookies + localStorage) so the login page renders rather
-// than redirecting to /apps.
+// than redirecting to /apps. Keep this describe title untagged so it runs under
+// both browser projects and the static PR check.
 test.describe('Accessibility basics (login page)', () => {
   test.use({ storageState: { cookies: [], origins: [] } });
 
@@ -18,53 +83,230 @@ test.describe('Accessibility basics (login page)', () => {
     await expect(page.getByRole('button', { name: /continue/i })).toBeVisible();
   });
 
-  test('login page has no serious structural accessibility violations', async ({ page }) => {
-    await page.goto('/');
-    await expect(page.getByLabel(/email/i)).toBeVisible();
-    // Structural a11y guard (labels/roles/names/aria/landmarks/ids) — the surface
-    // that regressed when the redesign reshaped the login form. color-contrast is
-    // excluded: light-mode --text-tertiary (#7E8395) is 3.77:1 on white (fails AA
-    // for <18px text); that's a global design-token decision tracked in TODOS for
-    // the design pass, not a structural defect of this form.
-    const results = await new AxeBuilder({ page })
-      .withTags(['wcag2a', 'wcag2aa'])
-      .disableRules(['color-contrast'])
-      .analyze();
-    const serious = results.violations.filter(
-      (v) => v.impact === 'serious' || v.impact === 'critical'
-    );
-    expect(serious, JSON.stringify(serious.map((v) => ({ id: v.id, nodes: v.nodes.length })))).toEqual([]);
-  });
+  for (const theme of THEMES) {
+    test(`login page (${theme}) has no WCAG AA accessibility violations`, async ({ page }) => {
+      await setTheme(page, theme);
+      await page.goto('/');
+      await expectTheme(page, theme);
+      await expect(page.getByLabel(/email/i)).toBeVisible();
+      await expect(page.getByLabel(/password/i)).toBeVisible();
+      await expect(page.getByRole('button', { name: /continue/i })).toBeVisible();
+      await expectAccessible(page, `login (${theme})`);
+    });
+  }
 });
 
-// Authenticated shell: each core app route renders without bouncing to the login
-// page, and the rail marks the active app via aria-current (the accessible
-// active-state). Navigation is by route (cookie auth survives goto) and every
-// assertion is web-first auto-retrying — no fixed sleeps, no brittle href/CSS.
-test.describe('Accessibility basics (authenticated shell)', () => {
-  const apps = [
-    { rail: 'Mail', path: '/inbox', url: /\/inbox/ },
-    { rail: 'Calendar', path: '/calendar', url: /\/calendar/ },
-    { rail: 'Contacts', path: '/contacts', url: /\/contacts/ },
-    { rail: 'Tasks', path: '/tasks', url: /\/tasks/ },
-    { rail: 'Settings', path: '/settings', url: /\/settings/ },
-  ];
+interface UserRouteCase {
+  rail: string;
+  path: string;
+  url: RegExp;
+  appId?: 'drive' | 'meet' | 'chat';
+  featureKey?: string;
+  loadingSelector?: string;
+}
 
-  for (const app of apps) {
-    test(`${app.rail} page loads without redirect to login`, async ({ page }) => {
+const USER_ROUTES: readonly UserRouteCase[] = [
+  { rail: 'Mail', path: '/inbox', url: /\/inbox/ },
+  { rail: 'Calendar', path: '/calendar', url: /\/calendar/ },
+  { rail: 'Contacts', path: '/contacts', url: /\/contacts/ },
+  { rail: 'Tasks', path: '/tasks', url: /\/tasks/ },
+  {
+    rail: 'Drive',
+    path: '/drive',
+    url: /\/drive/,
+    appId: 'drive',
+    featureKey: 'feature.drive',
+    loadingSelector: '.drive-app__loading',
+  },
+  {
+    rail: 'Meet',
+    path: '/meet',
+    url: /\/meet/,
+    appId: 'meet',
+    featureKey: 'feature.meet',
+    loadingSelector: '.meet-app__loading',
+  },
+  {
+    rail: 'Chat',
+    path: '/chat',
+    url: /\/chat/,
+    appId: 'chat',
+    featureKey: 'feature.chat',
+    loadingSelector: '.chat-app__loading',
+  },
+  { rail: 'Settings', path: '/settings', url: /\/settings/ },
+];
+
+// Authenticated user shell: each core app route renders in both light and dark
+// themes without bouncing to login, preserves its URL and shell landmarks, and
+// passes WCAG AA axe checks. Default-OFF capability apps (e.g. Chat, Meet) are
+// temporarily enabled only when disabled on the target stack and restored in
+// afterEach so +layout.svelte's capability route guard keeps them mounted.
+test.describe('Accessibility basics (authenticated user routes) @user', () => {
+  let adminToken = '';
+  let flippedApp: { appId: string; featureKey: string } | null = null;
+
+  test.afterEach(async ({ page, request }) => {
+    if (!flippedApp) return;
+    const { appId, featureKey } = flippedApp;
+    flippedApp = null;
+    await setFeature(request, adminToken, featureKey, false);
+    await expect
+      .poll(
+        async () => {
+          const res = await page.request.get('/.well-known/jmap');
+          if (!res.ok()) return null;
+          const body = (await res.json()) as {
+            effectiveCapabilities?: { apps?: Record<string, boolean> };
+          };
+          return body.effectiveCapabilities?.apps?.[appId] ?? null;
+        },
+        { timeout: 10000 },
+      )
+      .toBe(false);
+  });
+
+  for (const app of USER_ROUTES) {
+    for (const theme of THEMES) {
+      test(`${app.rail} page (${theme}) loads and passes WCAG AA accessibility checks`, async ({
+        page,
+        request,
+      }) => {
+        await loginAsUser(page);
+
+        if (app.appId && app.featureKey) {
+          const capRes = await page.request.get('/.well-known/jmap');
+          const capJson = (await capRes.json()) as {
+            effectiveCapabilities?: { apps?: Record<string, boolean> };
+          };
+          if (capJson.effectiveCapabilities?.apps?.[app.appId] === false) {
+            adminToken = await apiToken(request, TEST_USERS.admin.email, TEST_USERS.admin.password);
+            await setFeature(request, adminToken, app.featureKey, true);
+            flippedApp = { appId: app.appId, featureKey: app.featureKey };
+            await expect
+              .poll(
+                async () => {
+                  const res = await page.request.get('/.well-known/jmap');
+                  if (!res.ok()) return false;
+                  const body = (await res.json()) as {
+                    effectiveCapabilities?: { apps?: Record<string, boolean> };
+                  };
+                  return body.effectiveCapabilities?.apps?.[app.appId!] === true;
+                },
+                { timeout: 10000 },
+              )
+              .toBe(true);
+          }
+        }
+
+        await setTheme(page, theme);
+        await page.goto(app.path);
+        await expectTheme(page, theme);
+        await expect(page).toHaveURL(app.url);
+        await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+        await expect(page.getByLabel(/password/i)).toHaveCount(0);
+        await expect
+          .poll(async () => (await page.locator('#main-content').boundingBox())?.width ?? 0)
+          .toBeGreaterThan(0);
+
+        if (app.loadingSelector) {
+          await expect(page.locator(app.loadingSelector)).toHaveCount(0, { timeout: 15000 });
+        }
+        await expect(page.locator('#main-content [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
+
+        await expectAccessible(page, `${app.rail} ${app.path} (${theme})`);
+      });
+    }
+  }
+});
+
+interface AdminRouteCase {
+  name: string;
+  path: string;
+  url: RegExp;
+}
+
+const ADMIN_ROUTES: readonly AdminRouteCase[] = [
+  { name: 'Dashboard', path: '/admin', url: /\/admin\/?$/ },
+  { name: 'Users', path: '/admin/users', url: /\/admin\/users/ },
+  { name: 'Domains', path: '/admin/domains', url: /\/admin\/domains/ },
+  { name: 'Features', path: '/admin/features', url: /\/admin\/features/ },
+  { name: 'Audit log', path: '/admin/audit', url: /\/admin\/audit/ },
+  { name: 'Roles', path: '/admin/roles', url: /\/admin\/roles/ },
+];
+
+test.describe('Accessibility basics (admin routes) @admin', () => {
+  for (const route of ADMIN_ROUTES) {
+    for (const theme of THEMES) {
+      test(`Admin ${route.name} (${theme}) loads and passes WCAG AA accessibility checks`, async ({
+        page,
+      }) => {
+        await loginAsAdmin(page);
+        await setTheme(page, theme);
+        await page.goto(route.path);
+        await expectTheme(page, theme);
+        await expect(page).toHaveURL(route.url);
+        await expect(
+          page.locator('main h1, main [role="heading"][aria-level="1"], h1').first(),
+        ).toBeVisible({ timeout: 15000 });
+        await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
+        await expectAccessible(page, `admin ${route.path} (${theme})`);
+      });
+    }
+  }
+});
+
+test.describe('Accessibility basics (authenticated overlays) @user', () => {
+  for (const theme of THEMES) {
+    test(`Command Palette (${theme}) passes WCAG AA accessibility checks`, async ({ page }) => {
       await loginAsUser(page);
-      await page.goto(app.path);
-      // Stayed on the route (not bounced to '/') and the authenticated shell — not
-      // the login form — rendered. (Per-app rail presence is caps-dependent, so we
-      // assert the shell + absence of the login form, which is exactly "no redirect
-      // to login".)
-      await expect(page).toHaveURL(app.url);
+      await setTheme(page, theme);
+      await page.goto('/inbox');
+      await expectTheme(page, theme);
       await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
-      await expect(page.getByLabel(/password/i)).toHaveCount(0);
-      // Regression: the top-level flex pane once collapsed to 0px. The route's
-      // accessible DOM still existed, but every visible interaction hit the
-      // outer shell instead of the app.
-      await expect.poll(async () => (await page.locator('#main-content').boundingBox())?.width ?? 0).toBeGreaterThan(0);
+
+      await page.locator('.sj-topbar-command-pill').click();
+      await expect(page.locator('.command-palette[role="dialog"]')).toBeVisible();
+      await expectAccessible(page, `command palette (${theme})`);
+    });
+
+    test(`Shortcuts Dialog (${theme}) passes WCAG AA accessibility checks`, async ({ page }) => {
+      await loginAsUser(page);
+      await setTheme(page, theme);
+      await page.goto('/inbox');
+      await expectTheme(page, theme);
+      await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+
+      await page.locator('#main-content').focus();
+      await page.keyboard.press('?');
+      await expect(page.locator('.sj-dialog[role="dialog"]')).toBeVisible();
+      await expectAccessible(page, `shortcuts dialog (${theme})`);
+    });
+
+    test(`Mobile Global Drawer (${theme}) passes WCAG AA accessibility checks`, async ({ page }) => {
+      await page.setViewportSize({ width: 375, height: 812 });
+      await loginAsUser(page);
+      await setTheme(page, theme);
+      await page.goto('/inbox');
+      await expectTheme(page, theme);
+      await expect(page.locator('.sj-burger-lg button')).toBeVisible();
+
+      await page.locator('.sj-burger-lg button').click();
+      await expect(page.locator('.sj-drawer[role="dialog"]')).toBeVisible();
+      await expectAccessible(page, `mobile global drawer (${theme})`);
+    });
+
+    test(`Compose Window (${theme}) passes WCAG AA accessibility checks`, async ({ page }) => {
+      await loginAsUser(page);
+      await setTheme(page, theme);
+      await page.goto('/inbox');
+      await expectTheme(page, theme);
+      await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+
+      await page.locator('[data-tour="compose"]:visible').first().click();
+      await expect(page.getByTestId('compose-screen')).toBeVisible();
+      await expect(page.locator('.ProseMirror')).toBeVisible();
+      await expectAccessible(page, `compose window (${theme})`);
     });
   }
 });
