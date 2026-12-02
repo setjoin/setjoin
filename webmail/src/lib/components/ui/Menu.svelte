@@ -242,4 +242,36 @@
 		background: var(--danger-solid);
 		color: var(--text-inverse);
 	}
+
+	@media (forced-colors: active) {
+		.menu-trigger {
+			border: 1px solid ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.menu-trigger:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.menu {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.menu__item {
+			background: Canvas;
+			color: CanvasText;
+		}
+		.menu__item:hover,
+		.menu__item:focus-visible {
+			forced-color-adjust: none;
+			background: Highlight;
+			color: HighlightText;
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.menu__item--destructive {
+			color: CanvasText;
+		}
+	}
 </style>

@@ -143,4 +143,41 @@
 		color: var(--text-tertiary);
 		font-size: var(--text-xs);
 	}
+
+	@media (forced-colors: active) {
+		.sj-switch__track {
+			forced-color-adjust: none;
+			background: Canvas;
+			border: 1px solid ButtonBorder;
+		}
+		.sj-switch__thumb {
+			forced-color-adjust: none;
+			background: ButtonText;
+		}
+		.sj-switch--on .sj-switch__track {
+			background: Highlight;
+			border-color: Highlight;
+		}
+		.sj-switch--on .sj-switch__thumb {
+			background: HighlightText;
+		}
+		.sj-switch input:focus-visible + .sj-switch__track {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-switch--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.sj-switch--disabled .sj-switch__track {
+			background: Canvas;
+			border-color: GrayText;
+		}
+		.sj-switch--disabled .sj-switch__thumb {
+			background: GrayText;
+		}
+		.sj-switch__desc {
+			color: CanvasText;
+		}
+	}
 </style>

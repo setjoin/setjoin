@@ -138,4 +138,32 @@
 	.sj-input--mono {
 		font-family: var(--font-mono);
 	}
+
+	@media (forced-colors: active) {
+		.sj-input {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-input::placeholder {
+			color: GrayText;
+		}
+		.sj-input:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			border-color: Highlight;
+		}
+		.sj-input:disabled {
+			background: Canvas;
+			color: GrayText;
+			border-color: GrayText;
+		}
+		.sj-input--error {
+			border-color: Highlight;
+		}
+		.sj-field__hint,
+		.sj-field__error {
+			color: CanvasText;
+		}
+	}
 </style>

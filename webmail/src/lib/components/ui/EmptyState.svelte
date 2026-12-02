@@ -77,4 +77,15 @@
 	.sj-empty__action {
 		display: flex;
 	}
+
+	@media (forced-colors: active) {
+		.sj-empty__icon,
+		.sj-empty__title,
+		.sj-empty__desc {
+			color: CanvasText;
+		}
+		.sj-empty__mark {
+			opacity: 1;
+		}
+	}
 </style>

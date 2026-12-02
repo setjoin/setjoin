@@ -67,4 +67,18 @@
 			opacity: 0.4;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-progress {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+		}
+		.sj-progress__fill {
+			forced-color-adjust: none;
+			background: Highlight;
+		}
+		.sj-progress__fill--indeterminate {
+			opacity: 1;
+		}
+	}
 </style>

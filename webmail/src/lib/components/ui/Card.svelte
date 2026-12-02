@@ -54,4 +54,15 @@
 	.card__body--flush {
 		padding: 0;
 	}
+
+	@media (forced-colors: active) {
+		.card {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.card__header {
+			border-bottom-color: ButtonBorder;
+		}
+	}
 </style>

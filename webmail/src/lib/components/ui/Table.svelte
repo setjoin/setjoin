@@ -144,4 +144,23 @@
 	.sj-table__footer {
 		border-top: 1px solid var(--border-subtle);
 	}
+
+	@media (forced-colors: active) {
+		.sj-table {
+			border: 1px solid ButtonBorder;
+			color: CanvasText;
+		}
+		.sj-table th,
+		.sj-table td {
+			border-bottom-color: ButtonBorder;
+			color: CanvasText;
+		}
+		.sj-table__sort:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-table__footer {
+			border-top-color: ButtonBorder;
+		}
+	}
 </style>

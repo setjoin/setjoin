@@ -220,4 +220,28 @@
 			min-height: calc(var(--control-height-lg) + var(--space-1));
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-toast {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-toast__action,
+		.sj-toast__x {
+			border: 1px solid ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-toast__action:focus-visible,
+		.sj-toast__x:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-toast__action:disabled {
+			opacity: 1;
+			color: GrayText;
+			border-color: GrayText;
+		}
+	}
 </style>
