@@ -4,12 +4,12 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { hasRetainedE6Generation } from '../dev/run-connectivity-e6-harness.mjs';
 import {
 	parseJsonText,
+	sha256TextNormalized,
 	validateCleanupReceipt,
 	validateDecisionRecord,
 	validateE6ProfileDocument,
@@ -259,9 +259,7 @@ try {
 	const focusedRunId = 'self-test-run';
 	const focusedArtifact = focusedEntry.retainedArtifacts[0].replace('<run-id>', focusedRunId);
 	const focusedArtifactPath = path.join(repositoryRoot, focusedArtifact);
-	const focusedFixtureDigest = createHash('sha256')
-		.update(fs.readFileSync(path.join(repositoryRoot, focusedEntry.fixture)))
-		.digest('hex');
+	const focusedFixtureDigest = sha256TextNormalized(path.join(repositoryRoot, focusedEntry.fixture));
 	function writeFocusedReceipt(overrides = {}) {
 		fs.mkdirSync(path.dirname(focusedArtifactPath), { recursive: true });
 		writeJson(focusedArtifactPath, {

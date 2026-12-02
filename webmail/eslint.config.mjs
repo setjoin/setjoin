@@ -309,6 +309,70 @@ export const routeRawFetchRule = {
 export const routeRawFetchBaseline = ROUTE_RAW_FETCH_BASELINE;
 export const routeRawFetchPlugin = { rules: { 'no-new-raw-fetch': routeRawFetchRule } };
 
+const DOM_SELECTOR_METHODS = new Set([
+	'querySelector',
+	'querySelectorAll',
+	'closest',
+	'matches',
+]);
+const ARIA_LABEL_ATTR_RE = /\[\s*aria-label\b/i;
+
+function selectorText(node) {
+	if (!node) return null;
+	if (node.type === 'Literal' && typeof node.value === 'string') return node.value;
+	if (node.type === 'TemplateLiteral') {
+		return node.quasis.map((q) => q.value.raw ?? '').join('');
+	}
+	return null;
+}
+
+/**
+ * Ban DOM queries matching `[aria-label=...]` in production source so
+ * cross-component hooks cannot break under EN/ZH/DE localization.
+ */
+export const noAriaLabelDomQueryRule = {
+	meta: {
+		type: 'problem',
+		docs: {
+			description:
+				'Forbid querySelector/closest/matches selectors targeting localized [aria-label] attributes; use data-* attributes instead.',
+		},
+		messages: {
+			noAriaLabelSelector:
+				'Do not query DOM elements by [aria-label=...] ({{method}}), because aria-label is localized across EN/ZH/DE. Add and query a locale-independent data-* attribute instead.',
+		},
+		schema: [],
+	},
+	create(context) {
+		const filename = String(context.filename ?? '').replace(/\\/g, '/');
+		if (!filename.includes('src/')) return {};
+		if (/\.(test|spec)\.[cm]?[jt]s$/.test(filename) || filename.includes('/__tests__/')) {
+			return {};
+		}
+		return {
+			CallExpression(node) {
+				if (node.callee.type !== 'MemberExpression' || node.callee.computed) return;
+				const prop = node.callee.property;
+				if (!prop || prop.type !== 'Identifier' || !DOM_SELECTOR_METHODS.has(prop.name)) {
+					return;
+				}
+				const sel = selectorText(node.arguments[0]);
+				if (sel && ARIA_LABEL_ATTR_RE.test(sel)) {
+					context.report({
+						node: node.arguments[0] ?? node,
+						messageId: 'noAriaLabelSelector',
+						data: { method: prop.name },
+					});
+				}
+			},
+		};
+	},
+};
+
+export const noAriaLabelDomQueryPlugin = {
+	rules: { 'no-aria-label-dom-query': noAriaLabelDomQueryRule },
+};
+
 export default tseslint.config(
 	{
 		ignores: [
@@ -409,6 +473,19 @@ export default tseslint.config(
 		plugins: { 'route-raw-fetch': routeRawFetchPlugin },
 		rules: {
 			'route-raw-fetch/no-new-raw-fetch': 'error'
+		}
+	},
+	{
+		// Locale-independent DOM hook enforcement: forbid [aria-label=...] selectors
+		// in production source (test files stay exempt).
+		files: ['src/**/*.{svelte,js,mjs,ts}'],
+		ignores: [
+			'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}',
+			'src/**/__tests__/**'
+		],
+		plugins: { 'webmail-i18n': noAriaLabelDomQueryPlugin },
+		rules: {
+			'webmail-i18n/no-aria-label-dom-query': 'error'
 		}
 	}
 );

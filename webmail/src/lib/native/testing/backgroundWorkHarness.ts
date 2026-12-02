@@ -1018,10 +1018,13 @@ export function caseFixturePath(caseId: E4ICaseId | E5CaseId): string {
 	return path.posix.join(webmailRootRelative(), caseFixtureIdentity(caseId).fixture);
 }
 
-/** Sha-256 over the actual fixture file content — the binding's fixture identity. */
+/** Sha-256 over the actual LF-normalized fixture file content — the binding's fixture identity. */
 export function fixtureDigest(fixtureWebmailRelative: string): string {
 	return createHash('sha256')
-		.update(fs.readFileSync(path.join(webmailRootDir(), fixtureWebmailRelative)))
+		.update(
+			fs.readFileSync(path.join(webmailRootDir(), fixtureWebmailRelative), 'utf8').replace(/\r\n/g, '\n'),
+			'utf8',
+		)
 		.digest('hex');
 }
 

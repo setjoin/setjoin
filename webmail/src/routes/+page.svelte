@@ -8,6 +8,7 @@
 	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
+	import { httpRequest } from '$lib/http';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 
 	// D-I.3: show a flash when redirected here after secure-account
@@ -96,7 +97,7 @@
 
 		// #331: discover configured OIDC providers so each SSO button targets ?provider=<name>.
 		try {
-			const pr = await fetch('/auth/oidc/providers');
+			const pr = await httpRequest('/auth/oidc/providers', { loginRedirect: null });
 			if (pr.ok) {
 				const pd = await pr.json() as { providers?: Array<{ name?: unknown }> };
 				if (Array.isArray(pd.providers)) {

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent } from '@testing-library/svelte';
 
@@ -99,13 +99,16 @@ function mockFetchError() {
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 describe('DepartmentTreePicker', () => {
+	let DepartmentTreePicker: any;
+	beforeAll(async () => {
+		DepartmentTreePicker = (await import('./DepartmentTreePicker.svelte')).default;
+	}, 30_000);
 	beforeEach(() => vi.resetAllMocks());
 
 	// ── default state ─────────────────────────────────────────────────────────
 
 	it('default: radio "Whole domain" is selected, value is null, tree is hidden', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -123,7 +126,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('default: no confirmation chip visible', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -135,7 +137,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('radio group has role=radiogroup or is a fieldset', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -150,7 +151,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('selecting "Limit to a department" reveals role=tree', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -166,7 +166,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('tree nodes have role=treeitem', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -183,7 +182,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('parent nodes have aria-expanded attribute', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -202,7 +200,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('exactly one treeitem has tabindex=0 (roving tabindex)', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -224,7 +221,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('clicking a node selects it: aria-selected=true', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -243,7 +239,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('clicking Engineering node shows "+ all N sub-departments" badge', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -267,7 +262,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('clicking Engineering node shows confirmation chip', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -289,7 +283,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('descendants of selected node have tinted class', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -312,7 +305,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('polite live region exists for screen-reader announcements', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -325,7 +317,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('ArrowDown moves focus to next treeitem', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -349,7 +340,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('Enter key selects the focused treeitem', async () => {
 		vi.stubGlobal('fetch', mockFetchTree(TREE_TWO));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -379,7 +369,6 @@ describe('DepartmentTreePicker', () => {
 			})
 		);
 
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		// Immediately reveal tree panel before fetch resolves
 		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
@@ -397,7 +386,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('empty tree: shows warm empty state with helpful text', async () => {
 		vi.stubGlobal('fetch', mockFetchTree([]));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
@@ -413,7 +401,6 @@ describe('DepartmentTreePicker', () => {
 
 	it('fetch error: shows error message with Retry button; value stays null (form submittable)', async () => {
 		vi.stubGlobal('fetch', mockFetchError());
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const capturedValue: unknown = 'UNSET';
 		const { container } = render(DepartmentTreePicker, { props: { value: capturedValue as null } });
 		await new Promise((r) => setTimeout(r, 20));
@@ -483,7 +470,6 @@ describe('DepartmentTreePicker', () => {
 		];
 
 		vi.stubGlobal('fetch', mockFetchTree(tree50));
-		const { default: DepartmentTreePicker } = await import('./DepartmentTreePicker.svelte');
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 

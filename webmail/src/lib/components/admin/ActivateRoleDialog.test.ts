@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent } from '@testing-library/svelte';
 import type { MyRole } from '$lib/admin/client';
@@ -31,11 +31,14 @@ function activateButton(container: HTMLElement): HTMLButtonElement {
 }
 
 describe('ActivateRoleDialog', () => {
+	let Dlg: any;
+	beforeAll(async () => {
+		Dlg = (await import('./ActivateRoleDialog.svelte')).default;
+	}, 30_000);
 	beforeEach(() => vi.restoreAllMocks());
 
 	it('disables over-max durations with a reason tooltip', async () => {
 		vi.stubGlobal('fetch', vi.fn(() => okJson({})));
-		const { default: Dlg } = await import('./ActivateRoleDialog.svelte');
 		const { container } = render(Dlg, {
 			props: { role: role({ maxDurationMinutes: 60 }), onClose: () => {}, onActivated: () => {} },
 		});
@@ -57,7 +60,6 @@ describe('ActivateRoleDialog', () => {
 	it('submitting without a required justification shows the inline error and does NOT call activate', async () => {
 		const fetchMock = vi.fn((_url: string) => okJson({}));
 		vi.stubGlobal('fetch', fetchMock);
-		const { default: Dlg } = await import('./ActivateRoleDialog.svelte');
 		const onActivated = vi.fn();
 		const { container } = render(Dlg, {
 			props: {
@@ -86,7 +88,6 @@ describe('ActivateRoleDialog', () => {
 				: okJson({})
 		);
 		vi.stubGlobal('fetch', fetchMock);
-		const { default: Dlg } = await import('./ActivateRoleDialog.svelte');
 		const refreshSession = vi.fn(async () => {});
 		const onActivated = vi.fn();
 		const { container } = render(Dlg, {
