@@ -6623,6 +6623,10 @@ const de: Record<string, string> = {
   "loading.drive": "Dateien werden geladen…",
   "loading.admin": "Datensätze werden geladen…",
 
+  // ── CommandBar & SplitButton UI-Komponenten (#739) ──
+  "commandBar.moreActions": "Weitere Aktionen",
+  "splitButton.moreOptions": "Weitere Optionen",
+
   // ── Tabellen-Mehrfachauswahl (#737) ──
   "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
   "table.selectRow": "Zeile {label} auswählen",

@@ -1,0 +1,217 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { setLocale } from '$lib/i18n';
+import CommandBar from './CommandBar.svelte';
+import type { CommandBarItem } from './commandBar';
+
+function makeItems(overrides: Partial<CommandBarItem>[] = []): CommandBarItem[] {
+	const base: CommandBarItem[] = [
+		{ id: 'new', label: 'New', kind: 'button', variant: 'primary', priority: 10, width: 72, onclick: vi.fn() },
+		{ id: 'sep1', label: 'Separator', kind: 'separator', width: 9 },
+		{ id: 'archive', label: 'Archive', kind: 'button', variant: 'secondary', priority: 8, width: 80, onclick: vi.fn() },
+		{ id: 'disabled', label: 'Locked', kind: 'button', variant: 'secondary', priority: 7, width: 80, disabled: true, onclick: vi.fn() },
+		{ id: 'mute', label: 'Mute', kind: 'button', variant: 'secondary', priority: 2, width: 72, onclick: vi.fn() },
+		{ id: 'rule', label: 'Create rule', kind: 'button', variant: 'secondary', priority: 1, width: 96, onclick: vi.fn() }
+	];
+	return base.map((b, i) => ({ ...b, ...(overrides[i] ?? {}) }));
+}
+
+describe('CommandBar', () => {
+	beforeEach(() => {
+		setLocale('en');
+	});
+
+	it('renders role="toolbar" with aria-label and exactly one Tab stop (tabindex=0)', () => {
+		render(CommandBar, {
+			props: {
+				label: 'Message actions',
+				items: makeItems(),
+				maxVisibleWidth: 800
+			}
+		});
+
+		const toolbar = screen.getByRole('toolbar', { name: 'Message actions' });
+		expect(toolbar).toBeInTheDocument();
+
+		const buttons = screen.getAllByRole('button');
+		const tabStops = buttons.filter((b) => b.getAttribute('tabindex') === '0');
+		const nonTabStops = buttons.filter((b) => b.getAttribute('tabindex') === '-1');
+		expect(tabStops).toHaveLength(1);
+		expect(tabStops[0]).toHaveAccessibleName('New');
+		expect(nonTabStops).toHaveLength(buttons.length - 1);
+	});
+
+	it('moves focus and roving tabindex with ArrowRight, ArrowLeft, Home, End, skipping disabled and separators', async () => {
+		render(CommandBar, {
+			props: {
+				label: 'Message actions',
+				items: makeItems(),
+				maxVisibleWidth: 800
+			}
+		});
+
+		const btnNew = screen.getByRole('button', { name: 'New' });
+		const btnArchive = screen.getByRole('button', { name: 'Archive' });
+		const btnMute = screen.getByRole('button', { name: 'Mute' });
+		const btnRule = screen.getByRole('button', { name: 'Create rule' });
+
+		btnNew.focus();
+		expect(btnNew).toHaveFocus();
+
+		// Skips separator -> Archive
+		await fireEvent.keyDown(btnNew, { key: 'ArrowRight' });
+		expect(btnArchive).toHaveFocus();
+		expect(btnArchive).toHaveAttribute('tabindex', '0');
+		expect(btnNew).toHaveAttribute('tabindex', '-1');
+
+		// Skips disabled 'Locked' -> Mute
+		await fireEvent.keyDown(btnArchive, { key: 'ArrowRight' });
+		expect(btnMute).toHaveFocus();
+
+		// End -> Create rule
+		await fireEvent.keyDown(btnMute, { key: 'End' });
+		expect(btnRule).toHaveFocus();
+
+		// Wrap ArrowRight -> New
+		await fireEvent.keyDown(btnRule, { key: 'ArrowRight' });
+		expect(btnNew).toHaveFocus();
+
+		// Wrap ArrowLeft -> Create rule
+		await fireEvent.keyDown(btnNew, { key: 'ArrowLeft' });
+		expect(btnRule).toHaveFocus();
+
+		// Home -> New
+		await fireEvent.keyDown(btnRule, { key: 'Home' });
+		expect(btnNew).toHaveFocus();
+	});
+
+	it('enforces at most one primary button on the visible toolbar', () => {
+		const items: CommandBarItem[] = [
+			{ id: 'one', label: 'Primary One', kind: 'button', variant: 'primary', priority: 10 },
+			{ id: 'two', label: 'Primary Two', kind: 'button', variant: 'primary', priority: 9 }
+		];
+		render(CommandBar, {
+			props: {
+				label: 'Actions',
+				items,
+				maxVisibleWidth: 600
+			}
+		});
+
+		const first = screen.getByRole('button', { name: 'Primary One' });
+		const second = screen.getByRole('button', { name: 'Primary Two' });
+		expect(first).toHaveClass('sj-btn--primary');
+		expect(second).toHaveClass('sj-btn--secondary');
+		expect(second).not.toHaveClass('sj-btn--primary');
+	});
+
+	it('collapses lower-priority items into overflow Menu when maxVisibleWidth narrows and activates them on select', async () => {
+		const items = makeItems();
+		const ruleHandler = items[5].onclick as ReturnType<typeof vi.fn>;
+		const muteHandler = items[4].onclick as ReturnType<typeof vi.fn>;
+
+		render(CommandBar, {
+			props: {
+				label: 'Message actions',
+				items,
+				maxVisibleWidth: 220
+			}
+		});
+
+		expect(screen.getByRole('button', { name: 'New' })).toBeInTheDocument();
+		expect(screen.getByRole('button', { name: 'Archive' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Mute' })).toBeNull();
+		expect(screen.queryByRole('button', { name: 'Create rule' })).toBeNull();
+
+		const moreBtn = screen.getByRole('button', { name: 'More actions' });
+		expect(moreBtn).toHaveAttribute('aria-haspopup', 'menu');
+		await fireEvent.click(moreBtn);
+		await tick();
+
+		const muteItem = screen.getByRole('menuitem', { name: 'Mute' });
+		const ruleItem = screen.getByRole('menuitem', { name: 'Create rule' });
+		expect(muteItem).toBeInTheDocument();
+		expect(ruleItem).toBeInTheDocument();
+
+		await fireEvent.click(ruleItem);
+		expect(ruleHandler).toHaveBeenCalledTimes(1);
+		expect(muteHandler).not.toHaveBeenCalled();
+	});
+
+	it('supports window resize measurement fallback when maxVisibleWidth is not set', async () => {
+		const { container } = render(CommandBar, {
+			props: {
+				label: 'Resizable toolbar',
+				items: makeItems()
+			}
+		});
+
+		const toolbar = container.querySelector('[role="toolbar"]') as HTMLElement;
+		Object.defineProperty(toolbar, 'clientWidth', { value: 210, configurable: true });
+		await fireEvent(window, new Event('resize'));
+		await tick();
+
+		expect(screen.getByRole('button', { name: 'More actions' })).toBeInTheDocument();
+		expect(screen.queryByRole('button', { name: 'Create rule' })).toBeNull();
+	});
+
+	it('includes the trailing overflow trigger in roving ArrowRight/End navigation', async () => {
+		render(CommandBar, {
+			props: {
+				label: 'Message actions',
+				items: makeItems(),
+				maxVisibleWidth: 220
+			}
+		});
+
+		const btnNew = screen.getByRole('button', { name: 'New' });
+		const moreBtn = screen.getByRole('button', { name: 'More actions' });
+
+		btnNew.focus();
+		await fireEvent.keyDown(btnNew, { key: 'End' });
+		expect(moreBtn).toHaveFocus();
+		expect(moreBtn).toHaveAttribute('tabindex', '0');
+
+		// Open menu via ArrowDown, then verify ArrowRight inside menu does not hijack focus back to toolbar
+		await fireEvent.keyDown(moreBtn, { key: 'ArrowDown' });
+		await tick();
+		const firstMenuitem = screen.getAllByRole('menuitem')[0];
+		expect(firstMenuitem).toHaveFocus();
+		await fireEvent.keyDown(firstMenuitem, { key: 'ArrowRight' });
+		expect(firstMenuitem).toHaveFocus();
+	});
+
+	it('supports explicit overflowItems fallback prop', async () => {
+		render(CommandBar, {
+			props: {
+				label: 'Actions',
+				items: [
+					{ id: 'a', label: 'Archive', kind: 'button', width: 70 }
+				],
+				overflowItems: [
+					{ id: 'print', label: 'Print', kind: 'button', onclick: vi.fn() }
+				],
+				maxVisibleWidth: 500
+			}
+		});
+
+		const moreBtn = screen.getByRole('button', { name: 'More actions' });
+		await fireEvent.click(moreBtn);
+		await tick();
+		expect(screen.getByRole('menuitem', { name: 'Print' })).toBeInTheDocument();
+	});
+
+	it('uses semantic tokens only, forced-colors rules, and zero press-scale', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'CommandBar.svelte'),
+			'utf-8'
+		);
+		expect(src).toContain('@media (forced-colors: active)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
+	});
+});

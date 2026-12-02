@@ -1,8 +1,9 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { get } from 'svelte/store';
-	import { IconButton, Avatar, Badge, Menu, Dialog, showToast } from '$lib/components/ui';
+	import { IconButton, Avatar, Badge, Menu, Dialog, SplitButton, showToast } from '$lib/components/ui';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
+	import type { SplitButtonItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
@@ -308,6 +309,13 @@
 	function handleMoreMenuSelect(id: string) {
 		if (id === 'inspect-delivery') showDelivery = true;
 	}
+
+	const replySplitItems = $derived<SplitButtonItem[]>(
+		onReplyAll ? [{ id: 'reply-all', label: t('triage.reply_all') }] : [],
+	);
+	function handleReplySplitSelect(id: string) {
+		if (id === 'reply-all') onReplyAll?.();
+	}
 </script>
 
 <div class="sj-msg-card" class:sj-msg-card--expanded={expanded}>
@@ -363,22 +371,32 @@
 				</div>
 			</button>
 			<div class="sj-reading-body__sender-actions">
-				<IconButton
-					label={composeDisabled ? composeDisabledReason : 'Reply'}
-					size="sm"
-					disabled={composeDisabled}
-					onclick={onReply}
-				>
-					<Icon name="Reply" size={15} strokeWidth={1.75} />
-				</IconButton>
 				{#if onReplyAll}
+					<SplitButton
+						label="Reply"
+						tooltip={composeDisabled ? composeDisabledReason : 'Reply'}
+						menuLabel={t('splitButton.moreOptions')}
+						items={replySplitItems}
+						variant="secondary"
+						size="sm"
+						iconOnly={true}
+						align="end"
+						disabled={composeDisabled}
+						onclick={onReply}
+						onSelect={handleReplySplitSelect}
+					>
+						{#snippet icon()}
+							<Icon name="Reply" size={15} strokeWidth={1.75} />
+						{/snippet}
+					</SplitButton>
+				{:else}
 					<IconButton
-						label={composeDisabled ? composeDisabledReason : t('triage.reply_all')}
+						label={composeDisabled ? composeDisabledReason : 'Reply'}
 						size="sm"
 						disabled={composeDisabled}
-						onclick={onReplyAll}
+						onclick={onReply}
 					>
-						<Icon name="ReplyAll" size={15} strokeWidth={1.75} />
+						<Icon name="Reply" size={15} strokeWidth={1.75} />
 					</IconButton>
 				{/if}
 				<IconButton

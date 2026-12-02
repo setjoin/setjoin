@@ -6075,6 +6075,10 @@ const zh: Record<string, string> = {
   "loading.drive": "正在加载文件…",
   "loading.admin": "正在加载记录…",
 
+  // ── CommandBar & SplitButton 基础组件 (#739) ──
+  "commandBar.moreActions": "更多操作",
+  "splitButton.moreOptions": "更多选项",
+
   // ── 企业表格批量选择 (#737) ──
   "table.selectAllPage": "选择当前页全部行",
   "table.selectRow": "选择行 {label}",

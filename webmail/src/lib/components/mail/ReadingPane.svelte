@@ -1,7 +1,8 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { IconButton, Tag, Button, Textarea, Input, Menu, Tooltip } from '$lib/components/ui';
+	import { IconButton, Tag, Button, Textarea, Input, Menu, Tooltip, CommandBar } from '$lib/components/ui';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
+	import type { CommandBarItem } from '$lib/components/ui';
 	import MessageCard from './MessageCard.svelte';
 	import type { TagColor } from '$lib/components/ui/tag';
 	import Icon from '$lib/components/Icon.svelte';
@@ -111,6 +112,8 @@
 		senderControlEnabled?: boolean;
 		mailWorkEnabled?: boolean;
 		mailWorkCanCollaborate?: boolean;
+		/** Optional deterministic toolbar width override (primarily for tests). */
+		toolbarMaxWidth?: number;
 	}
 
 	let {
@@ -130,6 +133,7 @@
 		senderControlEnabled = false,
 		mailWorkEnabled = false,
 		mailWorkCanCollaborate = false,
+		toolbarMaxWidth,
 	}: Props = $props();
 	let showSenderControl = $state(false);
 	let showMailWork = $state(false);
@@ -439,152 +443,117 @@
 </script>
 
 <div class="sj-reading-pane">
+	{#snippet iconBack()}<Icon name="ArrowLeft" size={17} strokeWidth={1.75} />{/snippet}
+	{#snippet iconArchive()}<Icon name="Archive" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconClock()}<Icon name="Clock" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconMail()}<Icon name="Mail" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconMailOpen()}<Icon name="MailOpen" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconTrash()}<Icon name="Trash2" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconMute()}<Icon name="BellOff" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconFlag()}<Icon name="Flag" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconTask()}<Icon name="SquareCheck" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconWork()}<Icon name="ListChecks" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconShieldCheck()}<Icon name="ShieldCheck" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconShieldBan()}<Icon name="ShieldBan" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconRule()}<Icon name="ListFilter" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconRecall()}<Icon name="Undo2" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconAssist()}<Icon name="Sparkles" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconPrint()}<Icon name="Printer" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet iconStar()}<Icon name="Star" size={16} strokeWidth={1.75} />{/snippet}
+	{#snippet snoozePopover()}
+		{#if showSnoozePicker}
+			<div
+				class="sj-reading-pane__snooze-dropdown"
+				role="dialog"
+				aria-modal="false"
+				aria-label="Snooze options"
+			>
+				<SnoozePicker onSelect={handleSnoozeSelect} onClose={closeSnoozePicker} />
+			</div>
+		{/if}
+	{/snippet}
+	{#snippet followUpPopover()}
+		{#if showFollowUpPicker}
+			<div
+				class="sj-reading-pane__snooze-dropdown"
+				role="dialog"
+				aria-modal="false"
+				aria-label={t('triage.followup.title')}
+			>
+				<FollowUpPicker onSelect={handleFollowUpSelect} onClose={closeFollowUpPicker} />
+			</div>
+		{/if}
+	{/snippet}
+	{#snippet mailWorkPopover()}
+		{#if showMailWork && email.threadId}
+			<MailWorkRail
+				accountId={accountId}
+				threadId={email.threadId}
+				canCollaborate={mailWorkCanCollaborate}
+				commentsEnabled={$effectiveCaps.sharedMailComments}
+				notificationsEnabled={$effectiveCaps.sharedMailNotifications}
+				analyticsEnabled={$effectiveCaps.sharedMailAnalytics}
+				integrationsEnabled={$effectiveCaps.sharedMailIntegrations}
+				onClose={() => (showMailWork = false)}
+			/>
+		{/if}
+	{/snippet}
+	{#snippet senderControlPopover()}
+		{#if showSenderControl && email.receivedAt}
+			<SenderControlPanel
+				target={{ mailboxId: accountId, messageId: email.id, receivedAt: email.receivedAt }}
+				onClose={() => (showSenderControl = false)}
+				onChanged={actions.onSenderControlChanged}
+			/>
+		{/if}
+	{/snippet}
+
 	<!-- Toolbar -->
 	<div class="sj-reading-pane__toolbar">
-		{#if onBack}
-			<IconButton label="Back" size="sm" onclick={onBack}>
-				<Icon name="ArrowLeft" size={17} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		<IconButton label="Archive" size="sm" onclick={onArchive}>
-			<Icon name="Archive" size={16} strokeWidth={1.75} />
-		</IconButton>
-		<span class="sj-reading-pane__snooze-anchor">
-			<IconButton label="Snooze" size="sm" onclick={() => (showSnoozePicker = !showSnoozePicker)}>
-				<Icon name="Clock" size={16} strokeWidth={1.75} />
-			</IconButton>
-			{#if showSnoozePicker}
-				<div
-					class="sj-reading-pane__snooze-dropdown"
-					role="dialog"
-					aria-modal="false"
-					aria-label="Snooze options"
-				>
-					<SnoozePicker onSelect={handleSnoozeSelect} onClose={closeSnoozePicker} />
-				</div>
-			{/if}
-		</span>
-		{#if isSpam}
-			<IconButton label="Not Spam" size="sm" onclick={onNotSpam}>
-				<Icon name="Mail" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{:else if isTrash}
-			<IconButton label="Delete permanently" size="sm" onclick={onTrash}>
-				<Icon name="Trash2" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{:else}
-			<IconButton label="Trash" size="sm" onclick={onTrash}>
-				<Icon name="Trash2" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		<IconButton label="Mute" size="sm" onclick={onMute}>
-			<Icon name="BellOff" size={16} strokeWidth={1.75} />
-		</IconButton>
-		{#if onToggleRead}
-			<IconButton
-				label={isRead ? t('triage.mark_unread') : t('triage.mark_read')}
-				size="sm"
-				onclick={() => onToggleRead?.(!isRead)}
-			>
-				<Icon name={isRead ? 'MailOpen' : 'Mail'} size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		{#if onFollowUp}
-			<span class="sj-reading-pane__snooze-anchor">
-				<IconButton
-					label={t('triage.follow_up')}
-					size="sm"
-					active={!!email.flagDueAt}
-					onclick={() => (showFollowUpPicker = !showFollowUpPicker)}
-				>
-					<Icon name="Flag" size={16} strokeWidth={1.75} />
-				</IconButton>
-				{#if showFollowUpPicker}
-					<div
-						class="sj-reading-pane__snooze-dropdown"
-						role="dialog"
-						aria-modal="false"
-						aria-label={t('triage.followup.title')}
-					>
-						<FollowUpPicker onSelect={handleFollowUpSelect} onClose={closeFollowUpPicker} />
-					</div>
-				{/if}
-			</span>
-		{/if}
-		{#if onCreateTask}
-			<IconButton label={t('triage.create_task')} size="sm" onclick={onCreateTask}>
-				<Icon name="SquareCheck" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		{#if mailWorkEnabled && $effectiveCaps.sharedMailWork && accountId && email.threadId}
-			<span class="sj-reading-pane__sender-control-anchor">
-				<IconButton label={t('inbox.work.title')} size="sm" active={showMailWork} onclick={() => (showMailWork = !showMailWork)}>
-					<Icon name="ListChecks" size={16} strokeWidth={1.75} />
-				</IconButton>
-				{#if showMailWork}
-					<MailWorkRail accountId={accountId} threadId={email.threadId} canCollaborate={mailWorkCanCollaborate}
-						commentsEnabled={$effectiveCaps.sharedMailComments}
-						notificationsEnabled={$effectiveCaps.sharedMailNotifications}
-						analyticsEnabled={$effectiveCaps.sharedMailAnalytics}
-						integrationsEnabled={$effectiveCaps.sharedMailIntegrations}
-						onClose={() => (showMailWork = false)} />
-				{/if}
-			</span>
-		{/if}
-		{#if senderControlEnabled && $effectiveCaps.senderControlCenter && accountId && email.receivedAt}
-			<span class="sj-reading-pane__sender-control-anchor">
-				<IconButton label={t('inbox.sender_control.title')} size="sm" active={showSenderControl} onclick={() => (showSenderControl = !showSenderControl)}>
-					<Icon name="ShieldCheck" size={16} strokeWidth={1.75} />
-				</IconButton>
-				{#if showSenderControl}
-					<SenderControlPanel
-						target={{ mailboxId: accountId, messageId: email.id, receivedAt: email.receivedAt }}
-						onClose={() => (showSenderControl = false)}
-						onChanged={actions.onSenderControlChanged}
-					/>
-				{/if}
-			</span>
-		{:else if onBlockSender}
-			<IconButton label={t('triage.block_sender')} size="sm" onclick={onBlockSender}>
-				<Icon name="ShieldBan" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		{#if onCreateRule}
-			<IconButton label={t('triage.create_rule')} size="sm" onclick={onCreateRule}>
-				<Icon name="ListFilter" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		{#if isSent && onRecall}
-			<IconButton label="Recall" size="sm" onclick={onRecall}>
-				<Icon name="Undo2" size={16} strokeWidth={1.75} />
-			</IconButton>
-		{/if}
-		{#if featureAssist}
-			<!-- ONE Sparkles assist menu (WAVE-5 #7): Summarize + Translate share the
-			     trigger instead of sprawling sibling toolbar icons. -->
-			<Menu
-				items={assistMenuItems}
-				onSelect={(id) => runAssist(id === 'translate' ? 'translation' : 'summary')}
-				label={t('mail.assist')}
-				align="end"
-			>
-				{#snippet children()}
-					<Icon name="Sparkles" size={16} strokeWidth={1.75} />
-				{/snippet}
-			</Menu>
-		{/if}
-		<div class="sj-reading-pane__toolbar-spacer"></div>
-		<IconButton label={t('triage.print')} size="sm" onclick={() => printMessage(email)}>
-			<Icon name="Printer" size={16} strokeWidth={1.75} />
-		</IconButton>
-		<IconButton
-			label={isStarred ? 'Unstar' : 'Star'}
+		<CommandBar
+			label="Message actions"
 			size="sm"
-			active={isStarred}
-			onclick={onStar}
-		>
-			<Icon name="Star" size={16} strokeWidth={1.75} />
-		</IconButton>
+			maxVisibleWidth={toolbarMaxWidth}
+			items={[
+				...(onBack ? [{ id: 'back', label: 'Back', kind: 'icon' as const, pinned: true, priority: 10, width: 26, icon: iconBack, onclick: onBack }] : []),
+				{ id: 'archive', label: 'Archive', kind: 'icon', priority: 10, width: 26, icon: iconArchive, onclick: onArchive },
+				{ id: 'snooze', label: 'Snooze', kind: 'icon', priority: 9, width: 26, icon: iconClock, expanded: showSnoozePicker, popover: snoozePopover, onclick: () => (showSnoozePicker = !showSnoozePicker) },
+				...(isSpam
+					? [{ id: 'not-spam', label: 'Not Spam', kind: 'icon' as const, priority: 9, width: 26, icon: iconMail, onclick: onNotSpam }]
+					: isTrash
+						? [{ id: 'delete-permanently', label: 'Delete permanently', kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]
+						: [{ id: 'trash', label: 'Trash', kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]),
+				{ id: 'mute', label: 'Mute', kind: 'icon', priority: 4, width: 26, icon: iconMute, onclick: onMute },
+				...(onToggleRead
+					? [{ id: 'toggle-read', label: isRead ? t('triage.mark_unread') : t('triage.mark_read'), kind: 'icon' as const, priority: 7, width: 26, icon: isRead ? iconMailOpen : iconMail, onclick: () => onToggleRead?.(!isRead) }]
+					: []),
+				...(onFollowUp
+					? [{ id: 'follow-up', label: t('triage.follow_up'), kind: 'icon' as const, priority: 5, width: 26, active: !!email.flagDueAt, expanded: showFollowUpPicker, popover: followUpPopover, icon: iconFlag, onclick: () => (showFollowUpPicker = !showFollowUpPicker) }]
+					: []),
+				...(onCreateTask
+					? [{ id: 'create-task', label: t('triage.create_task'), kind: 'icon' as const, priority: 3, width: 26, icon: iconTask, onclick: onCreateTask }]
+					: []),
+				...(mailWorkEnabled && $effectiveCaps.sharedMailWork && accountId && email.threadId
+					? [{ id: 'mail-work', label: t('inbox.work.title'), kind: 'icon' as const, priority: 3, width: 26, active: showMailWork, expanded: showMailWork, popover: mailWorkPopover, icon: iconWork, onclick: () => (showMailWork = !showMailWork) }]
+					: []),
+				...(senderControlEnabled && $effectiveCaps.senderControlCenter && accountId && email.receivedAt
+					? [{ id: 'sender-control', label: t('inbox.sender_control.title'), kind: 'icon' as const, priority: 2, width: 26, active: showSenderControl, expanded: showSenderControl, popover: senderControlPopover, icon: iconShieldCheck, onclick: () => (showSenderControl = !showSenderControl) }]
+					: onBlockSender
+						? [{ id: 'block-sender', label: t('triage.block_sender'), kind: 'icon' as const, priority: 2, width: 26, icon: iconShieldBan, onclick: onBlockSender }]
+						: []),
+				...(onCreateRule
+					? [{ id: 'create-rule', label: t('triage.create_rule'), kind: 'icon' as const, priority: 1, width: 26, icon: iconRule, onclick: onCreateRule }]
+					: []),
+				...(isSent && onRecall
+					? [{ id: 'recall', label: 'Recall', kind: 'icon' as const, priority: 6, width: 26, icon: iconRecall, onclick: onRecall }]
+					: []),
+				...(featureAssist
+					? [{ id: 'assist', label: t('mail.assist'), kind: 'menu' as const, priority: 5, width: 30, align: 'end' as const, icon: iconAssist, menuItems: assistMenuItems, onMenuSelect: (id: string) => runAssist(id === 'translate' ? 'translation' : 'summary') }]
+					: []),
+				{ id: 'print', label: t('triage.print'), kind: 'icon', priority: 4, width: 26, align: 'end', icon: iconPrint, onclick: () => printMessage(email) },
+				{ id: 'star', label: isStarred ? 'Unstar' : 'Star', kind: 'icon', pinned: true, priority: 10, width: 26, align: 'end', active: isStarred, icon: iconStar, onclick: onStar }
+			]}
+		/>
 	</div>
 
 	<!-- Body scroll area -->
@@ -806,7 +775,6 @@
 </div>
 
 <style>
-	.sj-reading-pane__sender-control-anchor { position:relative; display:inline-flex; }
 	.sj-reading-pane {
 		display: flex;
 		flex-direction: column;
@@ -819,19 +787,9 @@
 	.sj-reading-pane__toolbar {
 		display: flex;
 		align-items: center;
-		gap: 4px;
 		padding: 10px 16px;
 		border-bottom: 1px solid var(--border-subtle);
 		flex: none;
-	}
-
-	.sj-reading-pane__toolbar-spacer {
-		flex: 1;
-	}
-
-	.sj-reading-pane__snooze-anchor {
-		position: relative;
-		display: inline-flex;
 	}
 
 	/* Positioning context only — the picker inside owns its box. The picker is
