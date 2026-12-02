@@ -1,5 +1,3 @@
-import { onMount } from 'svelte';
-
 type ShortcutHandler = () => void;
 type ShortcutOptions = { ctrl?: boolean; meta?: boolean; shift?: boolean };
 
@@ -12,18 +10,35 @@ interface ShortcutEntry {
 let shortcuts: ShortcutEntry[] = [];
 let listenerAdded = false;
 
+function isTypingElement(el: HTMLElement | null): boolean {
+	if (!el) return false;
+	const tag = el.tagName;
+	const contentEditableAttr = el.getAttribute?.('contenteditable');
+	const isContentEditable =
+		el.isContentEditable ||
+		contentEditableAttr === '' ||
+		contentEditableAttr === 'true' ||
+		contentEditableAttr === 'plaintext-only' ||
+		Boolean(el.closest?.('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+	return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isContentEditable;
+}
+
 function handleKeydown(e: KeyboardEvent) {
-	// Never intercept when user is typing in an input, textarea, or contenteditable
+	if (e.defaultPrevented) return;
+	// Never intercept when user is typing in an input, textarea, select, or contenteditable
 	const active = document.activeElement as HTMLElement | null;
-	const tag = active?.tagName;
-	const isContentEditable = active?.isContentEditable ?? false;
-	if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || isContentEditable) {
+	const target = e.target as HTMLElement | null;
+	if (isTypingElement(active) || isTypingElement(target)) {
 		return;
 	}
 
 	for (const s of shortcuts) {
 		const keyMatch = e.key.toLowerCase() === s.key.toLowerCase();
-		const ctrlMatch = s.options.ctrl ? (e.ctrlKey || e.metaKey) : true;
+		const ctrlMatch = s.options.ctrl
+			? (e.ctrlKey || e.metaKey)
+			: s.options.meta
+				? !e.ctrlKey
+				: (!e.ctrlKey && !e.metaKey);
 		const metaMatch = s.options.meta ? e.metaKey : true;
 		const shiftMatch = s.options.shift ? e.shiftKey : true;
 

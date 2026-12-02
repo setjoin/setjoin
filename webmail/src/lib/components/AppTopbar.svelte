@@ -5,6 +5,7 @@
 	import { IconButton } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
+	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
 
 	interface Props {
 		title: string;
@@ -12,6 +13,8 @@
 		onBurger?: () => void;
 		onSearch?: (q: string) => void;
 		searchPlaceholder?: string;
+		onCommandPalette?: () => void;
+		apple?: boolean;
 		actions?: Snippet;
 	}
 
@@ -21,10 +24,13 @@
 		onBurger,
 		onSearch,
 		searchPlaceholder,
+		onCommandPalette,
+		apple = isApplePlatform(),
 		actions,
 	}: Props = $props();
 
 	let resolvedPlaceholder = $derived(searchPlaceholder ?? t('common.search'));
+	let shortcutHint = $derived(formatShortcutById('global.command_palette', apple));
 	let isFocused = $state(false);
 	let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -76,6 +82,20 @@
 		</div>
 	{:else}
 		<div class="sj-topbar-spacer"></div>
+	{/if}
+
+	{#if onCommandPalette}
+		<button
+			type="button"
+			class="sj-topbar-command-pill"
+			aria-haspopup="dialog"
+			aria-label={t('command_palette.trigger_aria', { shortcut: shortcutHint })}
+			onclick={onCommandPalette}
+		>
+			<Icon name="Search" size={14} strokeWidth={1.75} aria-hidden="true" />
+			<span class="sj-topbar-command-label">{t('command_palette.trigger_label')}</span>
+			<kbd class="sj-topbar-command-kbd">{shortcutHint}</kbd>
+		</button>
 	{/if}
 
 	{#if actions}
@@ -146,5 +166,57 @@
 		background: var(--surface-card);
 		border-color: var(--accent);
 		box-shadow: var(--focus-ring);
+	}
+
+	.sj-topbar-command-pill {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-2);
+		height: calc(var(--control-height) - 2px);
+		padding: 0 var(--space-3);
+		border-radius: var(--radius-full);
+		border: 1px solid var(--border-default);
+		background: var(--surface-sunken);
+		color: var(--text-caption);
+		font-family: var(--font-sans);
+		font-size: var(--text-sm);
+		cursor: pointer;
+		outline: none;
+		white-space: nowrap;
+		transition:
+			background var(--duration-fast) var(--ease-out),
+			border-color var(--duration-fast) var(--ease-out),
+			color var(--duration-fast) var(--ease-out);
+	}
+
+	.sj-topbar-command-pill:hover {
+		background: var(--surface-hover);
+		border-color: var(--border-strong);
+		color: var(--text-primary);
+	}
+
+	.sj-topbar-command-pill:focus-visible {
+		outline: none;
+		border-color: var(--accent);
+		box-shadow: var(--focus-ring);
+	}
+
+	.sj-topbar-command-kbd {
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
+		font-weight: var(--weight-medium);
+		padding: var(--space-1) var(--space-2);
+		border-radius: var(--radius-sm);
+		background: var(--surface-card);
+		border: 1px solid var(--border-subtle);
+		color: var(--text-caption);
+		line-height: 1;
+	}
+
+	@media (max-width: 479px) {
+		.sj-topbar-command-label,
+		.sj-topbar-command-kbd {
+			display: none;
+		}
 	}
 </style>
