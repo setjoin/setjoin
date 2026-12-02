@@ -112,9 +112,6 @@
 		"lib/components/meet/WhiteboardPanel.svelte": [
 			"--surface-base"
 		],
-		"lib/components/ui/ConfirmDestructive.svelte": [
-			"--text-danger"
-		],
 		"routes/admin/(access)/approvals/+page.svelte": [
 			"--green-50",
 			"--green-700",

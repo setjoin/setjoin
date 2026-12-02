@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,15 +7,12 @@ import { ESLint } from 'eslint';
 const here = dirname(fileURLToPath(import.meta.url));
 const webmailRoot = resolve(here, '../..');
 
-function createEslint(): ESLint {
-	return new ESLint({
-		cwd: webmailRoot,
-		overrideConfigFile: resolve(webmailRoot, 'eslint.config.mjs'),
-	});
-}
+const eslint = new ESLint({
+	cwd: webmailRoot,
+	overrideConfigFile: resolve(webmailRoot, 'eslint.config.mjs'),
+});
 
 async function lintSnippet(code: string, relativePath: string) {
-	const eslint = createEslint();
 	const [result] = await eslint.lintText(code, {
 		filePath: resolve(webmailRoot, relativePath),
 	});
@@ -23,6 +20,9 @@ async function lintSnippet(code: string, relativePath: string) {
 }
 
 describe('ESLint native popup ban (no-restricted-globals + no-restricted-properties)', () => {
+	beforeAll(async () => {
+		await lintSnippet('export const warmup = 1;\n', 'src/lib/warmup.ts');
+	}, 15_000);
 	it('flags bare alert(), confirm(), and prompt() in production .ts files', async () => {
 		for (const fn of ['alert', 'confirm', 'prompt']) {
 			const msgs = await lintSnippet(`export function run() { return ${fn}('msg'); }\n`, 'src/lib/sample.ts');
