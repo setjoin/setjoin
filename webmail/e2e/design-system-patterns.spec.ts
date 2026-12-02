@@ -346,6 +346,212 @@ test.describe('Design system coarse-pointer touch floor @admin', () => {
 	});
 });
 
+async function installInboxCommandBarMocks(page: Page) {
+	await page.addInitScript(() => {
+		localStorage.setItem('locale', 'en');
+		localStorage.setItem('sj-welcome-tour:admin@test.local', '1');
+		localStorage.removeItem('density');
+	});
+
+	await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
+	await page.route(/\/auth\/me(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				email: 'admin@test.local',
+				display_name: 'Admin',
+				is_admin: true,
+				has_mailbox: true,
+				totp_enabled: true,
+				delegates: [],
+				impersonating: false,
+			}),
+		}),
+	);
+	await page.route(/(?:\.well-known\/jmap|\/jmap\/session)(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				apiUrl: '/jmap',
+				downloadUrl: '/blobs/{blobId}',
+				uploadUrl: '/upload',
+				eventSourceUrl: '/events',
+				state: 'state-1',
+				username: 'admin@test.local',
+				accounts: {
+					a1: { name: 'admin@test.local', isPersonal: true, accountCapabilities: {} },
+				},
+				primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' },
+				capabilities: {
+					'urn:ietf:params:jmap:core': {},
+					'urn:setjoin:params:jmap:mail': {
+						apps: { mail: true, drive: true },
+						features: { assist: false, bundles: false },
+						admin: { consoles: ['access', 'logs'], permissions: ['roles.manage'] },
+					},
+				},
+			}),
+		}),
+	);
+
+	const mockedEmail = {
+		id: 'e-739',
+		threadId: 't-739',
+		mailboxIds: { mb1: true },
+		from: [{ name: 'Alice Smith', email: 'alice@test.local' }],
+		to: [
+			{ name: 'Admin', email: 'admin@test.local' },
+			{ name: 'Bob', email: 'bob@test.local' },
+		],
+		subject: 'Quarterly planning',
+		preview: 'Please review the Q4 roadmap before Friday.',
+		bodyText: 'Please review the Q4 roadmap before Friday.',
+		receivedAt: NOW,
+		keywords: { $seen: true },
+	};
+
+	await page.route(/^https?:\/\/[^/]+\/jmap(?:\?|$)/, async (route) => {
+		const reqBody = route.request().postDataJSON() as { methodCalls?: Array<[string, Record<string, unknown>, string]> } | null;
+		const calls = reqBody?.methodCalls ?? [];
+		const methodResponses: Array<[string, Record<string, unknown>, string]> = [];
+		for (const [name, _args, callId] of calls) {
+			if (name === 'Mailbox/get') {
+				methodResponses.push([
+					name,
+					{
+						list: [
+							{ id: 'mb1', name: 'Inbox', role: 'inbox', totalEmails: 1, unreadEmails: 0 },
+							{ id: 'mb2', name: 'Trash', role: 'trash', totalEmails: 0, unreadEmails: 0 },
+							{ id: 'mb3', name: 'Archive', role: 'archive', totalEmails: 0, unreadEmails: 0 },
+						],
+						state: 's1',
+					},
+					callId,
+				]);
+			} else if (name === 'Email/query') {
+				methodResponses.push([name, { ids: ['e-739'], total: 1, position: 0 }, callId]);
+			} else if (name === 'Email/get') {
+				methodResponses.push([name, { list: [mockedEmail], state: 's1' }, callId]);
+			} else {
+				methodResponses.push([name, {}, callId]);
+			}
+		}
+		await route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ methodResponses }),
+		});
+	});
+
+	await page.route(/\/api\/quarantine\/count(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{"count":0}' }),
+	);
+	await page.route(/\/api\/user\/vip-senders(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{"list":[]}' }),
+	);
+	await page.route(/\/api\/user\/offline\/caps(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{"allowed":false}' }),
+	);
+	await page.route(/\/api\/user\/notification-preferences(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{}' }),
+	);
+	await page.route(/\/api\/user\/image-trust(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{"senders":[]}' }),
+	);
+	await page.route(/\/api\/mail\/quick-steps(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+	);
+	await page.route(/\/api\/mail\/signatures(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+	);
+	await page.route(/\/api\/mail\/templates(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '[]' }),
+	);
+	await page.route(/\/api\/mail\/sender-control\/lookup(?:\?|$)/, (route) =>
+		route.fulfill({ status: 200, contentType: 'application/json', body: '{"status":"neutral"}' }),
+	);
+}
+
+test.describe('CommandBar & SplitButton (#739) @admin', () => {
+	test.use({
+		storageState: { cookies: [], origins: [] },
+		reducedMotion: 'reduce',
+		serviceWorkers: 'block',
+	});
+
+	test('ReadingPane toolbar supports roving arrow keys, deterministic overflow, SplitButton Reply/Reply All, and zero axe violations', async ({
+		page,
+	}) => {
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await installInboxCommandBarMocks(page);
+
+		await page.goto('/inbox');
+		await expect(page.getByText('Quarterly planning').first()).toBeVisible();
+		await page.getByText('Quarterly planning').first().click();
+
+		const toolbar = page.getByRole('toolbar', { name: 'Message actions' });
+		await expect(toolbar).toBeVisible();
+
+		// Single Tab stop in CommandBar + roving ArrowRight / End / Home
+		const tabStops = await toolbar.locator('button[tabindex="0"]').count();
+		expect(tabStops).toBe(1);
+
+		const backBtn = toolbar.getByRole('button', { name: 'Back' });
+		const archiveBtn = toolbar.getByRole('button', { name: 'Archive' });
+		const snoozeBtn = toolbar.getByRole('button', { name: 'Snooze' });
+		const starBtn = toolbar.getByRole('button', { name: 'Star' });
+
+		await backBtn.focus();
+		await page.keyboard.press('ArrowRight');
+		await expect(archiveBtn).toBeFocused();
+		await page.keyboard.press('ArrowRight');
+		await expect(snoozeBtn).toBeFocused();
+		await page.keyboard.press('End');
+		await expect(starBtn).toBeFocused();
+		await page.keyboard.press('Home');
+		await expect(backBtn).toBeFocused();
+
+		// SplitButton in MessageCard: primary Reply + attached More options -> Reply all
+		const senderActions = page.locator('.sj-reading-body__sender-actions');
+		const replyBtn = senderActions.getByRole('button', { name: 'Reply', exact: true });
+		const splitMenuBtn = senderActions.getByRole('button', { name: 'More options', exact: true });
+		await expect(replyBtn).toBeVisible();
+		await expect(splitMenuBtn).toHaveAttribute('aria-haspopup', 'menu');
+		await expect(splitMenuBtn).toHaveAttribute('aria-expanded', 'false');
+
+		await splitMenuBtn.click();
+		await expect(splitMenuBtn).toHaveAttribute('aria-expanded', 'true');
+		const replyAllItem = page.getByRole('menuitem', { name: 'Reply all' });
+		await expect(replyAllItem).toBeVisible();
+		await replyAllItem.click();
+		await expect(page.getByTestId('compose-screen')).toBeVisible();
+		await page.getByTestId('compose-screen').getByRole('button', { name: 'Close' }).click();
+		await expect(page.getByTestId('compose-screen')).toBeHidden();
+
+		// Accessibility audit on CommandBar & SplitButton regions (wide state)
+		const axeWide = await new AxeBuilder({ page })
+			.include('.sj-reading-pane__toolbar')
+			.include('.sj-reading-body__sender-actions')
+			.withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'])
+			.analyze();
+		const wideViolations = axeWide.violations.filter((v) =>
+			['critical', 'serious', 'moderate'].includes(v.impact ?? ''),
+		);
+		expect(wideViolations).toEqual([]);
+
+		// Narrow viewport so ReadingPane CommandBar collapses lower-priority commands into overflow Menu
+		await page.setViewportSize({ width: 360, height: 800 });
+		const overflowBtn = toolbar.getByRole('button', { name: 'More actions' });
+		await expect(overflowBtn).toBeVisible();
+		await overflowBtn.click();
+		await expect(page.getByRole('menuitem', { name: 'Create rule' })).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(overflowBtn).toBeFocused();
+	});
+});
+
 const WCAG_TAGS = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'];
 const FAILING_IMPACTS = new Set(['critical', 'serious', 'moderate']);
 
