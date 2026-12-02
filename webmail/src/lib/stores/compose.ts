@@ -1,4 +1,4 @@
-import { writable } from 'svelte/store';
+import { writable, get } from 'svelte/store';
 
 export interface ComposeAttachment {
 	name: string;
@@ -35,7 +35,32 @@ export interface ComposeOpts {
 	/** True when the draft is being silently restored (undo-send / reopen),
 	 * not opened for intentional editing — drives the "restored" toast. */
 	restored?: boolean;
+	/** True when opened from a 401 sessionStorage recovery snapshot —
+	 *  skips loadDraft/loadReplyContext/auto-signature and restores sanitized body directly. */
+	isRecoveredSnapshot?: boolean;
 }
+
+export interface ComposeLiveSnapshot {
+	to: string;
+	cc: string;
+	bcc: string;
+	from: string;
+	accountId: string | null;
+	replyToAddr: string;
+	subject: string;
+	body: string;
+	priority: 'high' | 'normal' | 'low';
+	sensitivity: 'normal' | 'personal' | 'private' | 'confidential';
+	categories: string[];
+	scheduledAt: string;
+	readReceipt: boolean;
+	useVoting: boolean;
+	voteOptions: string[];
+	voteResponse: string;
+	editingDraftId: string | null;
+}
+
+export type ComposeSnapshotReader = () => ComposeLiveSnapshot;
 
 /** Gmail-style multi-compose cap. A 4th concurrent compose is refused — the caller
  *  toasts and asks the user to close one (design fix, binding). */
@@ -64,7 +89,31 @@ interface ComposeState {
 let nextId = 1;
 
 function createComposeStore() {
-	const { subscribe, set, update } = writable<ComposeState>({ sessions: [] });
+	const store = writable<ComposeState>({ sessions: [] });
+	const { subscribe, set, update } = store;
+	const snapshotReaders = new Map<number, ComposeSnapshotReader>();
+
+	function snapshotFromOpts(opts: ComposeOpts): ComposeLiveSnapshot {
+		return {
+			to: opts.to ?? '',
+			cc: opts.cc ?? '',
+			bcc: opts.bcc ?? '',
+			from: opts.from ?? '',
+			accountId: opts.accountId ?? null,
+			replyToAddr: opts.replyToAddr ?? '',
+			subject: opts.subject ?? '',
+			body: opts.body ?? '',
+			priority: opts.priority ?? 'normal',
+			sensitivity: opts.sensitivity ?? 'normal',
+			categories: opts.categories ? [...opts.categories] : [],
+			scheduledAt: opts.scheduledAt ?? '',
+			readReceipt: opts.readReceipt ?? false,
+			useVoting: (opts.voteOptions?.length ?? 0) > 0,
+			voteOptions: opts.voteOptions ? [...opts.voteOptions] : [''],
+			voteResponse: opts.voteResponse ?? '',
+			editingDraftId: opts.draftId ?? null
+		};
+	}
 
 	return {
 		subscribe,
@@ -90,7 +139,25 @@ function createComposeStore() {
 		close(id?: number) {
 			update((s) => {
 				const target = id ?? s.sessions.find((x) => !x.minimized)?.id;
+				if (target !== undefined) snapshotReaders.delete(target);
 				return { sessions: s.sessions.filter((x) => x.id !== target) };
+			});
+		},
+		/** Register a live state reader for a mounted ComposeScreen session. */
+		registerSnapshotReader(sessionId: number, reader: ComposeSnapshotReader): () => void {
+			snapshotReaders.set(sessionId, reader);
+			return () => {
+				if (snapshotReaders.get(sessionId) === reader) {
+					snapshotReaders.delete(sessionId);
+				}
+			};
+		},
+		/** Collect live snapshots across all open compose sessions (maximized + minimized). */
+		collectLiveSnapshots(): ComposeLiveSnapshot[] {
+			const sessions = get(store).sessions;
+			return sessions.map((session) => {
+				const reader = snapshotReaders.get(session.id);
+				return reader ? reader() : snapshotFromOpts(session.opts);
 			});
 		},
 		/** Minimize a session to the dock. No id → minimize the current maximized one. */
@@ -122,6 +189,7 @@ function createComposeStore() {
 		},
 		/** Close every session (test teardown / hard reset). */
 		reset() {
+			snapshotReaders.clear();
 			set({ sessions: [] });
 		}
 	};
