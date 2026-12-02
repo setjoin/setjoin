@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
 import { loadLocale, setLocale } from '$lib/i18n';
@@ -100,5 +102,16 @@ describe('KeyboardShortcutsDialog', () => {
 		await rerender({ open: false, onclose: onClose });
 		expect(document.activeElement).toBe(trigger);
 		trigger.remove();
+	});
+
+	it('uses defined --tracking-caps token without var() fallback literals in styles', () => {
+		const src = readFileSync(
+			join(process.cwd(), 'src/lib/components/KeyboardShortcutsDialog.svelte'),
+			'utf-8'
+		);
+		const css = src.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+		expect(css).not.toContain('--tracking-label');
+		expect(css).not.toMatch(/var\(--[a-z0-9-]+,\s*[^)]+\)/);
+		expect(css).toContain('var(--tracking-caps)');
 	});
 });

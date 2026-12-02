@@ -1,11 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onDestroy } from 'svelte';
 	import { Button } from '$lib/components/ui';
+	import ErrorDetailsDisclosure from '$lib/components/ErrorDetailsDisclosure.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
-	import { extractSafeErrorDetails, formatSafeErrorDetails } from '$lib/errors';
+	import { extractSafeErrorDetails } from '$lib/errors';
 
 	let {
 		error = null,
@@ -35,33 +35,10 @@
 		statusCode?: number;
 	} = $props();
 
-	let copied = $state(false);
-	let copyTimer: ReturnType<typeof setTimeout> | null = null;
-
 	const details = $derived(extractSafeErrorDetails(error, { surface, requestId }));
-	const detailsText = $derived(formatSafeErrorDetails(details));
-	const hasDetails = $derived(detailsText.length > 0);
 	const resolvedTitle = $derived(title ?? t('errors.boundary.title'));
 	const resolvedDescription = $derived(description ?? t('errors.boundary.body'));
 	const resolvedInboxLabel = $derived(inboxLabel ?? t('errors.go_to_inbox'));
-
-	async function copyDetails() {
-		if (!detailsText) return;
-		try {
-			await navigator.clipboard?.writeText(detailsText);
-			copied = true;
-			if (copyTimer) clearTimeout(copyTimer);
-			copyTimer = setTimeout(() => {
-				copied = false;
-			}, 2500);
-		} catch {
-			/* clipboard may be unavailable in restricted contexts */
-		}
-	}
-
-	onDestroy(() => {
-		if (copyTimer) clearTimeout(copyTimer);
-	});
 </script>
 
 <div class="sj-error-fallback" role="alert">
@@ -94,41 +71,7 @@
 			{/if}
 		</div>
 
-		{#if hasDetails}
-			<details class="sj-error-fallback__details">
-				<summary class="sj-error-fallback__summary">
-					{t('errors.details.toggle')}
-				</summary>
-				<div class="sj-error-fallback__details-body">
-					<dl class="sj-error-fallback__dl">
-						{#if details.requestId}
-							<div class="sj-error-fallback__row">
-								<dt>{t('errors.details.request_id')}</dt>
-								<dd>{details.requestId}</dd>
-							</div>
-						{/if}
-						{#if details.status !== undefined}
-							<div class="sj-error-fallback__row">
-								<dt>{t('errors.details.status')}</dt>
-								<dd>{details.status}</dd>
-							</div>
-						{/if}
-						{#if details.code}
-							<div class="sj-error-fallback__row">
-								<dt>{t('errors.details.code')}</dt>
-								<dd>{details.code}</dd>
-							</div>
-						{/if}
-					</dl>
-					<Button variant="secondary" size="sm" onclick={() => void copyDetails()}>
-						{#snippet icon()}
-							<Icon name={copied ? 'CheckCircle' : 'Copy'} size={14} strokeWidth={1.75} />
-						{/snippet}
-						{copied ? t('errors.details.copied') : t('errors.details.copy')}
-					</Button>
-				</div>
-			</details>
-		{/if}
+		<ErrorDetailsDisclosure {details} />
 	</div>
 </div>
 
@@ -227,73 +170,5 @@
 	.sj-error-fallback__link:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
-	}
-
-	.sj-error-fallback__details {
-		width: 100%;
-		margin-top: var(--space-2);
-		border-top: 1px solid var(--border-subtle);
-		padding-top: var(--space-3);
-		text-align: left;
-	}
-
-	.sj-error-fallback__summary {
-		cursor: pointer;
-		font-size: var(--text-sm);
-		font-weight: var(--weight-medium);
-		color: var(--text-caption);
-		border-radius: var(--radius-sm);
-		padding: var(--space-1);
-		user-select: none;
-	}
-
-	.sj-error-fallback__summary:hover {
-		color: var(--text-primary);
-	}
-
-	.sj-error-fallback__summary:focus-visible {
-		outline: none;
-		box-shadow: var(--focus-ring);
-	}
-
-	.sj-error-fallback__details-body {
-		display: flex;
-		flex-direction: column;
-		align-items: flex-start;
-		gap: var(--space-2);
-		margin-top: var(--space-2);
-		padding: var(--space-3);
-		background: var(--surface-sunken);
-		border: 1px solid var(--border-subtle);
-		border-radius: var(--radius-md);
-	}
-
-	.sj-error-fallback__dl {
-		margin: 0;
-		width: 100%;
-		display: flex;
-		flex-direction: column;
-		gap: var(--space-1);
-	}
-
-	.sj-error-fallback__row {
-		display: flex;
-		align-items: baseline;
-		justify-content: space-between;
-		gap: var(--space-2);
-		font-size: var(--text-sm);
-	}
-
-	.sj-error-fallback__row dt {
-		color: var(--text-caption);
-		font-weight: var(--weight-medium);
-	}
-
-	.sj-error-fallback__row dd {
-		margin: 0;
-		font-family: var(--font-mono);
-		font-size: var(--text-xs);
-		color: var(--text-primary);
-		overflow-wrap: anywhere;
 	}
 </style>

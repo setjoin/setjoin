@@ -263,31 +263,47 @@
 		closeHaDialog();
 		haDeploying = true;
 		haStatus = 'Deploying...';
-		const res = await adminFetch('/admin/deploy/start', {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ nodes }),
-		});
-		if (res.ok) {
-			haStatus = 'Deployment started';
-			if (haPoll) clearInterval(haPoll);
-			haPoll = setInterval(async () => {
-				const s = await adminFetch('/admin/deploy/status');
-				if (s.ok) {
-					const data = await s.json();
-					haStatus = data.status || data.Status || 'deploying';
-					if (haStatus === 'done' || haStatus === 'failed') {
-						if (haPoll) {
-							clearInterval(haPoll);
-							haPoll = null;
+		let pollingStarted = false;
+		try {
+			const res = await adminFetch('/admin/deploy/start', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ nodes }),
+			});
+			if (res.ok) {
+				pollingStarted = true;
+				haStatus = 'Deployment started';
+				if (haPoll) clearInterval(haPoll);
+				haPoll = setInterval(async () => {
+					try {
+						const s = await adminFetch('/admin/deploy/status');
+						if (s.ok) {
+							const data = await s.json();
+							haStatus = data.status || data.Status || 'deploying';
+							if (haStatus === 'done' || haStatus === 'failed') {
+								if (haPoll) {
+									clearInterval(haPoll);
+									haPoll = null;
+								}
+								haDeploying = false;
+							}
 						}
-						haDeploying = false;
+					} catch {
+						// Keep polling on transient status-check errors.
 					}
-				}
-			}, 5000);
-		} else {
+				}, 5000);
+			} else {
+				haStatus = 'Failed to start deployment';
+				showToast(t('admin.system.ha_deploy_failed'), { variant: 'danger' });
+			}
+		} catch {
+			// Never log error details because request payloads carry the SSH private key.
 			haStatus = 'Failed to start deployment';
-			haDeploying = false;
+			showToast(t('admin.system.ha_deploy_failed'), { variant: 'danger' });
+		} finally {
+			if (!pollingStarted) {
+				haDeploying = false;
+			}
 		}
 	}
 

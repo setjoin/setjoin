@@ -1961,6 +1961,7 @@ const de: Record<string, string> = {
   "admin.system.ha_err_user": "Bitte den SSH-Benutzer eingeben.",
   "admin.system.ha_err_key": "Bitte den privaten SSH-Schlüssel oder Pfad eingeben.",
   "admin.system.ha_submit": "Bereitstellung starten",
+  "admin.system.ha_deploy_failed": "Start der Hochverfügbarkeits-Bereitstellung fehlgeschlagen",
 
   // admin.updates.server
   "admin.updates.server.title": "Server-Updates",

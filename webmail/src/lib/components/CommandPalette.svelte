@@ -91,7 +91,7 @@
 	}
 
 	function focusMailSearch() {
-		const el = document.querySelector<HTMLInputElement>('input[aria-label="Search mail"]');
+		const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
 		if (el) {
 			// Run on the next frame after focusTrap.destroy() restores the pre-palette trigger.
 			requestAnimationFrame(() => {
@@ -549,7 +549,7 @@
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
 		color: var(--text-caption);
-		letter-spacing: var(--tracking-label, 0.03em);
+		letter-spacing: var(--tracking-caps);
 		text-transform: uppercase;
 	}
 

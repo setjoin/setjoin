@@ -1840,6 +1840,7 @@ const zh: Record<string, string> = {
   "admin.system.ha_err_user": "请输入 SSH 用户名。",
   "admin.system.ha_err_key": "请输入 SSH 私钥或密钥路径。",
   "admin.system.ha_submit": "开始部署",
+  "admin.system.ha_deploy_failed": "启动高可用部署失败",
 
   // admin.updates.server
   "admin.updates.server.title": "服务器更新",
