@@ -1,9 +1,17 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { get } from 'svelte/store';
-	import { IconButton, Avatar, Badge, Menu, Dialog, SplitButton, showToast } from '$lib/components/ui';
-	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
-	import type { SplitButtonItem } from '$lib/components/ui';
+	import {
+		IconButton,
+		Avatar,
+		Badge,
+		Menu,
+		Dialog,
+		SplitButton,
+		showToast,
+		type MenuItem,
+		type SplitButtonItem
+	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
@@ -373,8 +381,8 @@
 			<div class="sj-reading-body__sender-actions">
 				{#if onReplyAll}
 					<SplitButton
-						label="Reply"
-						tooltip={composeDisabled ? composeDisabledReason : 'Reply'}
+						label={t('inbox.reply')}
+						tooltip={composeDisabled ? composeDisabledReason : t('inbox.reply')}
 						menuLabel={t('splitButton.moreOptions')}
 						items={replySplitItems}
 						variant="secondary"
@@ -391,7 +399,7 @@
 					</SplitButton>
 				{:else}
 					<IconButton
-						label={composeDisabled ? composeDisabledReason : 'Reply'}
+						label={composeDisabled ? composeDisabledReason : t('inbox.reply')}
 						size="sm"
 						disabled={composeDisabled}
 						onclick={onReply}
@@ -400,7 +408,7 @@
 					</IconButton>
 				{/if}
 				<IconButton
-					label={composeDisabled ? composeDisabledReason : 'Forward'}
+					label={composeDisabled ? composeDisabledReason : t('inbox.forward')}
 					size="sm"
 					disabled={composeDisabled}
 					onclick={onForward}

@@ -1,5 +1,6 @@
-import { expect, test, type Locator, type Page } from './fixtures/test';
+import { expect, test, type Page } from './fixtures/test';
 import AxeBuilder from '@axe-core/playwright';
+import { expectVisibleFocusOutline } from './a11y-helpers';
 
 const NOW = '2026-08-02T00:00:00Z';
 
@@ -566,23 +567,6 @@ async function expectNoForcedColorsAxeViolations(page: Page, label: string) {
 	).toEqual([]);
 }
 
-async function expectVisibleForcedColorsFocus(page: Page, target: Locator) {
-	await page.keyboard.press('Shift');
-	await target.focus();
-	await expect(target).toBeFocused();
-	const outline = await target.evaluate((el) => {
-		const cs = getComputedStyle(el);
-		return {
-			outlineStyle: cs.outlineStyle,
-			outlineWidth: cs.outlineWidth,
-			focusVisible: el.matches(':focus-visible'),
-		};
-	});
-	expect(outline.focusVisible).toBe(true);
-	expect(outline.outlineStyle).not.toBe('none');
-	expect(outline.outlineWidth).not.toBe('0px');
-}
-
 test.describe('Forced Colors (#734) @admin', () => {
 	test.use({
 		storageState: { cookies: [], origins: [] },
@@ -612,10 +596,10 @@ test.describe('Forced Colors (#734) @admin', () => {
 
 		await expectNoForcedColorsAxeViolations(page, '/admin/threats (forced-colors)');
 
-		await expectVisibleForcedColorsFocus(page, page.locator('.sbitem').first());
-		await expectVisibleForcedColorsFocus(page, page.locator('.tab').first());
-		await expectVisibleForcedColorsFocus(page, page.locator('.sj-input').first());
-		await expectVisibleForcedColorsFocus(page, page.locator('.sj-table__sort').first());
+		await expectVisibleFocusOutline(page, page.locator('.sbitem').first());
+		await expectVisibleFocusOutline(page, page.locator('.tab').first());
+		await expectVisibleFocusOutline(page, page.locator('.sj-input').first());
+		await expectVisibleFocusOutline(page, page.locator('.sj-table__sort').first());
 
 		const inputBorder = await page.locator('.sj-input').first().evaluate((el) => {
 			const cs = getComputedStyle(el);
@@ -627,12 +611,12 @@ test.describe('Forced Colors (#734) @admin', () => {
 		await page.goto('/admin/user-risk');
 		await expect(page.locator('.sj-select').first()).toBeVisible();
 		await expectNoForcedColorsAxeViolations(page, '/admin/user-risk (forced-colors)');
-		await expectVisibleForcedColorsFocus(page, page.locator('.sj-select').first());
+		await expectVisibleFocusOutline(page, page.locator('.sj-select').first());
 
 		await page.goto('/admin/roles');
 		await expect(page.locator('.sj-btn--md').first()).toBeVisible();
 		await expectNoForcedColorsAxeViolations(page, '/admin/roles (forced-colors)');
-		await expectVisibleForcedColorsFocus(page, page.locator('.sj-btn--md').first());
+		await expectVisibleFocusOutline(page, page.locator('.sj-btn--md').first());
 	});
 });
 

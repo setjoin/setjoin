@@ -172,4 +172,26 @@ describe('user-risk dashboard', () => {
 		expect(dialog.textContent).toContain('4 selected users');
 		expect(dialog.textContent).not.toContain('all 30 matching');
 	});
+
+	it('clears page-scoped selection when navigating pages while allMatchingSelected is false', async () => {
+		const many = Array.from({ length: 30 }, (_, i) => ({
+			user_id: i + 1,
+			email: `u${i + 1}@corp`,
+			score: 95 - i,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:00:00Z',
+		}));
+		mockFetch(() => ({ ok: true, status: 200, headers: new Headers(), json: async () => many }));
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const u1Checkbox = (await findByRole('checkbox', { name: /u1@corp/i })) as HTMLInputElement;
+		await fireEvent.click(u1Checkbox);
+		expect(container.querySelector('[data-batch-toolbar="true"]')).not.toBeNull();
+
+		await fireEvent.click(getByRole('button', { name: /next page/i }));
+		await findByRole('checkbox', { name: /u26@corp/i });
+		expect(container.querySelector('[data-batch-toolbar="true"]')).toBeNull();
+		expect(container.querySelector('[data-selection-live="true"]')?.textContent?.trim()).toBe('');
+	});
 });

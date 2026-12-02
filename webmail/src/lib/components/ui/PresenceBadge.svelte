@@ -19,7 +19,7 @@
 	data-presence={presence}
 >
 	<svg viewBox="0 0 12 12" width="100%" height="100%" focusable="false" aria-hidden="true">
-		{#if presence === 'available'}
+		{#if meta.glyph === 'check'}
 			<circle cx="6" cy="6" r="5" fill="var(--presence-bg)" />
 			<path
 				d="M3.3 6.2 5.1 8 8.7 4"
@@ -29,9 +29,9 @@
 				stroke-linecap="round"
 				stroke-linejoin="round"
 			/>
-		{:else if presence === 'busy'}
+		{:else if meta.glyph === 'busy'}
 			<circle cx="6" cy="6" r="5" fill="var(--presence-bg)" />
-		{:else if presence === 'dnd'}
+		{:else if meta.glyph === 'dnd'}
 			<circle cx="6" cy="6" r="5" fill="var(--presence-bg)" />
 			<line
 				x1="3.2"
@@ -42,7 +42,7 @@
 				stroke-width="1.8"
 				stroke-linecap="round"
 			/>
-		{:else if presence === 'away'}
+		{:else if meta.glyph === 'away'}
 			<circle cx="6" cy="6" r="5" fill="var(--presence-bg)" />
 			<path
 				d="M6 3.2V6l2 1.4"

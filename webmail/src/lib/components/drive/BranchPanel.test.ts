@@ -162,4 +162,30 @@ describe('BranchPanel', () => {
 		await fireEvent.keyDown(document, { key: 'Escape' });
 		expect(onClose).toHaveBeenCalledTimes(1);
 	});
+
+	it('consumes Escape inside inline branch rename input without closing overlay Drawer', async () => {
+		listBranches.mockResolvedValue([branch()]);
+		const onClose = vi.fn();
+		const { container } = render(BranchPanel, {
+			open: true,
+			mode: 'overlay',
+			onClose,
+			nodeId: 5,
+			fromVersionId: 10,
+			canWrite: true,
+			fileName: 'report.xlsx',
+		});
+		await vi.waitFor(() => expect(screen.getByText('budget-redo')).toBeTruthy());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Rename branch' }));
+		const renameInput = container.querySelector('.bp__rename') as HTMLInputElement;
+		expect(renameInput).not.toBeNull();
+
+		await fireEvent.keyDown(renameInput, { key: 'Escape' });
+		expect(container.querySelector('.bp__rename')).toBeNull();
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
 });

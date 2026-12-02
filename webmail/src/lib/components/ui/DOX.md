@@ -62,13 +62,15 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 | File | Role |
 |---|---|
 | `index.ts` | Barrel — single import point for all UI primitives and helpers |
-| `types.ts` | Shared type vocabulary: `ButtonVariant`, `ButtonSize`, `IconButtonVariant`, `IconButtonSize`, `FieldSize`, `SelectOption`, `normalizeOptions()` |
+| `types.ts` | Shared type vocabulary: `ButtonVariant`, `ButtonSize`, `IconButtonVariant`, `IconButtonSize`, `FieldSize`, `DrawerSize`, `DrawerMode`, `SelectOption`, `normalizeOptions()` |
 | `tag.ts` | `TAG_COLORS` constant (8 hues), `TagColor` type, `splitTagPath()` |
+| `presence.ts` | `LocalPresence`, `LocalPresenceGlyph`, `LocalPresenceMeta`, `LOCAL_PRESENCE_META`, `isFederatedIdentity()`, `resolveLocalPresence()` |
+| `menuNav.ts` | `MenuOption`, `enabledMenuIndices()`, `nextEnabledMenuIndex()` — shared menu option contract & disabled-skipping arrow/Home/End navigation |
 | `avatarHash.ts` | `avatarHash()`, `avatarHue()`, `avatarInitials()` — cross-client stable algorithm |
 | `datetime.ts` | `buildTimeSlots()`, `combineDateTime()`, `isFuture()`, `toDateStr()`, `toTimeSlot()` |
 | `pagination.ts` | `pageCount()`, `formatRange()` |
 | `splitMath.ts` | `resolveSplit()`, `paneLimits()`, `dragSize()`, `stepSize()`, `ratioFor()`, `clamp()`, constants |
-| `commandBar.ts` | `CommandBarItem`, `partitionCommandItems()`, `nextToolbarIndex()` |
+| `commandBar.ts` | `CommandBarItem`, `CommandBarItemKind`, `CommandBarMenuOption`, `partitionCommandItems()`, `nextToolbarIndex()` |
 | `filterBar.ts` | `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()` |
 | `table.ts` | `TableColumn`, `SortDir`, `SelectionScope`, `SelectAllState`, `nextSort()`, `ariaSort()`, `computeSelectAllState()`, `toggleRowSelection()`, `togglePageSelection()` |
 | `tooltipPosition.ts` | Pure fixed viewport-clamped tooltip geometry (`computeTooltipPosition`) |
@@ -105,6 +107,8 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 ### Display & Navigation
 
 - **Badge** (`Badge.svelte`) — status pill. Two modes: (1) semantic label — props `variant` (neutral / success / warning / danger / info / accent), `dot` (6px status dot), `label`; colors from token triples per variant; (2) count pill — prop `count` (number); renders in mono font on `--accent` background; values >99 display as `99+`. Height 20px, full-radius. CSS class: `.badge`.
+
+- **PresenceBadge** (`PresenceBadge.svelte` + `presence.ts`) — non-focusable `aria-hidden` five-state intra-org presence badge (`available` / `busy` / `dnd` / `away` / `offline`) rendering distinct geometric SVG glyphs via semantic tokens and `@media (forced-colors: active)` high-contrast rules. Exported from the barrel for `Avatar` and list rows (`ChannelList`).
 
 - **Avatar** (`Avatar.svelte` + `avatarHash.ts` + `presence.ts` + `PresenceBadge.svelte`) — round avatar. Props: `name` (display name), `src` (photo URL), `size` (sm=24px / md=32px / lg=40px / xl=64px), `presence` (optional 5-state intra-org `LocalPresence`), `federated` (boolean, fail-closed omission), `external` (boolean, fail-closed omission). Without `src`: shows 1–2-letter initials from `avatarInitials(name)` on a deterministic background hue from `avatarHue(name)`. Algorithm: Java-style 31× hash with `| 0` signed 32-bit overflow, modulo 8 hues. The hash algorithm is cross-client stable — do not change it. Font size is 38% of avatar diameter. When `resolveLocalPresence({ presence, federated, external })` returns a valid state, renders an `aria-hidden` non-focusable `PresenceBadge` with a distinct geometric SVG glyph per state plus localized accessible label on `.avatar`, using semantic tokens and `@media (forced-colors: active)` rules; structurally omits presence badge DOM when `federated` or `external` is true. CSS class: `.avatar`, `.avatar__presence`.
 
@@ -170,7 +174,15 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **`splitMath.ts`** — `PaneConstraints`, `SplitInput`, `PaneLimits`, `SplitResult` interfaces; `KEYBOARD_STEP_PX=16`, `DIVIDER_PX=1`; `paneLimits()`, `resolveSplit()`, `stepSize()`, `dragSize()`, `ratioFor()`, `clamp()`.
 
-- **`table.ts`** — `SortDir` type, `TableColumn` interface, `nextSort()`, `ariaSort()`.
+- **`table.ts`** — `SortDir`, `SelectionScope`, `SelectAllState`, `TableColumn`, `nextSort()`, `ariaSort()`, `computeSelectAllState()`, `toggleRowSelection()`, `togglePageSelection()`.
+
+- **`menuNav.ts`** — `MenuOption` interface, `enabledMenuIndices()`, `nextEnabledMenuIndex()` (shared by `Menu`, `SplitButton`, and `CommandBar`).
+
+- **`commandBar.ts`** — `CommandBarItem`, `CommandBarItemKind`, `CommandBarMenuOption`, `partitionCommandItems()`, `nextToolbarIndex()`.
+
+- **`filterBar.ts`** — `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()`.
+
+- **`presence.ts`** — `LocalPresence`, `LocalPresenceGlyph`, `LocalPresenceMeta`, `LOCAL_PRESENCE_META`, `isFederatedIdentity()`, `resolveLocalPresence()`.
 
 - **`tag.ts`** — `TAG_COLORS` tuple (8 hues in picker order), `TagColor` type, `splitTagPath(label)`.
 

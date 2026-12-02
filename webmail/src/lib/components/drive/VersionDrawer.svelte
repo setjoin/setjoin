@@ -671,6 +671,8 @@
 												onkeydown={(e) => {
 													if (e.key === 'Enter') submitLabel(version.id);
 													if (e.key === 'Escape') {
+														e.preventDefault();
+														e.stopPropagation();
 														addingLabelFor = null;
 														labelValue = '';
 													}

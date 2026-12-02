@@ -15,6 +15,9 @@
 	// room.room.localParticipant/room.connectionQuality and passes them down,
 	// which keeps this component trivially testable with plain fakes.
 	import { Track, ConnectionQuality, type Participant } from 'livekit-client';
+	import { getPresence } from '$lib/chat/api';
+	import type { LocalPresence } from '$lib/components/ui';
+	import { isExternalParticipant } from '$lib/meet/participantAttributes';
 	import ParticipantTile from './ParticipantTile.svelte';
 	import CaptionsOverlay from './CaptionsOverlay.svelte';
 	import type { CaptionSegment } from '$lib/meet/room.svelte';
@@ -27,6 +30,7 @@
 		remoteParticipants,
 		connectionQuality = {},
 		raisedHands = new Set<string>(),
+		presenceByIdentity,
 		view = 'gallery',
 		dominantSpeakerId = null,
 		captionsOn = false,
@@ -40,6 +44,8 @@
 		remoteParticipants: Participant[];
 		connectionQuality?: Record<string, ConnectionQuality>;
 		raisedHands?: Set<string>;
+		/** Optional explicit intra-org local presence map keyed by LiveKit identity. */
+		presenceByIdentity?: Record<string, LocalPresence | null>;
 		view?: 'gallery' | 'speaker';
 		dominantSpeakerId?: string | null;
 		/** B3 Task 15: server-state chip truth (DN3 — visible to guests too).
@@ -101,6 +107,63 @@
 		return connectionQuality[p.identity === localParticipant.identity ? 'local' : p.identity] ?? ConnectionQuality.Unknown;
 	}
 
+	let polledPresence = $state<Record<string, LocalPresence>>({});
+
+	function parseOrgUserId(identity: string): number | null {
+		const m = /^(?:u:)?(\d+)$/.exec(identity);
+		return m ? Number(m[1]) : null;
+	}
+
+	function isOrgParticipant(p: Participant): boolean {
+		return !p.identity.startsWith('g:') && !isExternalParticipant(p);
+	}
+
+	$effect(() => {
+		if (presenceByIdentity || localParticipant.identity.startsWith('g:')) return;
+		const all = [localParticipant, ...remoteParticipants];
+		const idToIdentity = new Map<number, string>();
+		for (const p of all) {
+			if (!isOrgParticipant(p)) continue;
+			const uid = parseOrgUserId(p.identity);
+			if (uid !== null) idToIdentity.set(uid, p.identity);
+		}
+		if (idToIdentity.size === 0) return;
+
+		let active = true;
+		void getPresence([...idToIdentity.keys()])
+			.then((map) => {
+				if (!active || !map) return;
+				const next: Record<string, LocalPresence> = {};
+				for (const [uid, identity] of idToIdentity) {
+					const online = map[String(uid)];
+					if (typeof online === 'boolean') {
+						next[identity] = online ? 'available' : 'offline';
+					}
+				}
+				polledPresence = next;
+			})
+			.catch(() => {
+				// Best-effort local presence lookup; silent when unavailable or unmocked.
+			});
+		return () => {
+			active = false;
+		};
+	});
+
+	function presenceFor(p: Participant): LocalPresence | undefined {
+		if (!isOrgParticipant(p)) return undefined;
+		if (presenceByIdentity && p.identity in presenceByIdentity) {
+			return presenceByIdentity[p.identity] ?? undefined;
+		}
+		if (polledPresence[p.identity] !== undefined) {
+			return polledPresence[p.identity];
+		}
+		if (p.identity === localParticipant.identity || qualityFor(p) !== ConnectionQuality.Lost) {
+			return 'available';
+		}
+		return 'offline';
+	}
+
 	// ── a11y: join/leave announcements (design #10) ─────────────────────────
 	let announcement = $state('');
 	let knownIdentities = new Set<string>();
@@ -149,7 +212,7 @@
 				isLocal={speakerParticipant.identity === localParticipant.identity}
 				quality={qualityFor(speakerParticipant)}
 				raisedHand={raisedHands.has(speakerParticipant.identity)}
-				presence="available"
+				presence={presenceFor(speakerParticipant)}
 			/>
 		</div>
 		<div class="meeting-room__filmstrip" data-testid="filmstrip">
@@ -159,21 +222,21 @@
 					isLocal={p.identity === localParticipant.identity}
 					quality={qualityFor(p)}
 					raisedHand={raisedHands.has(p.identity)}
-					presence="available"
+					presence={presenceFor(p)}
 				/>
 			{/each}
 		</div>
 	{:else}
 		<div class="meeting-room__gallery" data-testid="gallery">
 			{#each visibleRemotes as p (p.identity)}
-				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence="available" />
+				<ParticipantTile participant={p} quality={qualityFor(p)} raisedHand={raisedHands.has(p.identity)} presence={presenceFor(p)} />
 			{/each}
 			{#if overflowCount > 0}
 				<div class="meeting-room__overflow" data-testid="gallery-overflow">
 					{t('meet.tile.overflow', { n: String(overflowCount) })}
 				</div>
 			{/if}
-			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} presence="available" />
+			<ParticipantTile participant={localParticipant} isLocal quality={qualityFor(localParticipant)} presence={presenceFor(localParticipant)} />
 		</div>
 	{/if}
 

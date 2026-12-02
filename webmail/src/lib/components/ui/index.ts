@@ -17,10 +17,12 @@ export { default as Textarea } from './Textarea.svelte';
 export { default as Tag } from './Tag.svelte';
 // TAG_COLORS lives in the sibling plain module (not Tag.svelte's script module).
 export { TAG_COLORS } from './tag';
+export type { TagColor } from './tag';
 
 // — Display & navigation (part 3) —
 export { default as Badge } from './Badge.svelte';
 export { default as Avatar } from './Avatar.svelte';
+export { default as PresenceBadge } from './PresenceBadge.svelte';
 export { resolveLocalPresence, LOCAL_PRESENCE_META } from './presence';
 export type { LocalPresence, LocalPresenceGlyph, LocalPresenceMeta } from './presence';
 export { default as Card } from './Card.svelte';
@@ -28,6 +30,9 @@ export { default as Tabs } from './Tabs.svelte';
 export type { TabItem } from './Tabs.svelte';
 export { default as SidebarItem } from './SidebarItem.svelte';
 export { default as Menu } from './Menu.svelte';
+export type { MenuItem } from './Menu.svelte';
+export { enabledMenuIndices, nextEnabledMenuIndex } from './menuNav';
+export type { MenuOption } from './menuNav';
 export { default as Tooltip } from './Tooltip.svelte';
 export { computeTooltipPosition } from './tooltipPosition';
 export type { TooltipPosition, TooltipRect, TooltipSize, TooltipViewport } from './tooltipPosition';

@@ -10,19 +10,22 @@ export interface FilterChip {
 
 export type FilterFocusTarget =
 	| { kind: 'chip'; index: number }
+	| { kind: 'clear-all' }
 	| { kind: 'fallback' };
 
 /**
  * Compute deterministic keyboard focus recovery after removing a filter chip.
  * Never drops focus to document.body:
- * - If chips remain, focuses the next chip at `removedIndex`, or the previous
- *   chip (`remainingCount - 1`) when the last chip was removed.
+ * - If chips remain and `removedIndex < remainingCount`, focuses the next chip.
+ * - If the trailing chip was removed and chips remain, focuses `Clear all`
+ *   when `hasClearAll` is true, or the previous chip otherwise.
  * - If zero chips remain, returns `{ kind: 'fallback' }` so the caller moves
  *   focus to `focusFallbackEl` or the filter drawer trigger button.
  */
 export function nextFocusAfterChipRemoval(
 	removedIndex: number,
 	remainingCount: number,
+	options: { hasClearAll?: boolean } = {},
 ): FilterFocusTarget {
 	if (remainingCount <= 0) {
 		return { kind: 'fallback' };
@@ -32,6 +35,9 @@ export function nextFocusAfterChipRemoval(
 	}
 	if (removedIndex < remainingCount) {
 		return { kind: 'chip', index: removedIndex };
+	}
+	if (options.hasClearAll) {
+		return { kind: 'clear-all' };
 	}
 	return { kind: 'chip', index: remainingCount - 1 };
 }

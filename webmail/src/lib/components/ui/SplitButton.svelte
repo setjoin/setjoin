@@ -5,12 +5,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts" module>
-	export interface SplitButtonItem {
-		id: string;
-		label: string;
-		destructive?: boolean;
-		disabled?: boolean;
-	}
+	import type { MenuOption } from './menuNav';
+	export type SplitButtonItem = MenuOption;
 </script>
 
 <script lang="ts">
@@ -18,6 +14,8 @@
 	import type { Snippet } from 'svelte';
 	import type { ButtonSize } from './types';
 	import { t } from '$lib/i18n';
+	import { registerEscapeLayer } from '$lib/actions/focusTrap';
+	import { enabledMenuIndices, nextEnabledMenuIndex } from './menuNav';
 	import Tooltip from './Tooltip.svelte';
 
 	interface Props {
@@ -49,6 +47,9 @@
 		onSelect?: (id: string) => void;
 		/** Optional additional CSS classes on root wrapper. */
 		class?: string;
+		/** Optional tabindex override on the primary/trigger buttons (used by CommandBar roving focus). */
+		primaryTabIndex?: number;
+		triggerTabIndex?: number;
 	}
 
 	let {
@@ -65,7 +66,9 @@
 		disabled = false,
 		onclick,
 		onSelect,
-		class: className = ''
+		class: className = '',
+		primaryTabIndex,
+		triggerTabIndex
 	}: Props = $props();
 
 	let open = $state(false);
@@ -79,42 +82,21 @@
 	const resolvedTooltip = $derived(tooltip ?? (iconOnly ? label : ''));
 	const menuDisabled = $derived(disabled || items.length === 0);
 
-	function enabledIndices(): number[] {
-		const indices: number[] = [];
-		for (let i = 0; i < items.length; i++) {
-			if (!items[i].disabled) indices.push(i);
-		}
-		return indices;
-	}
-
 	function focusEnabledIndex(targetIdx: number) {
-		const enabled = enabledIndices();
+		const enabled = enabledMenuIndices(items);
 		if (enabled.length === 0) return;
 		const resolved = enabled.includes(targetIdx) ? targetIdx : enabled[0];
 		activeIndex = resolved;
 		itemEls[resolved]?.focus();
 	}
 
-	function moveFocus(step: 1 | -1) {
-		const enabled = enabledIndices();
-		if (enabled.length === 0) return;
-		const pos = enabled.indexOf(activeIndex);
-		const nextPos =
-			pos === -1
-				? step === 1
-					? 0
-					: enabled.length - 1
-				: (pos + step + enabled.length) % enabled.length;
-		focusEnabledIndex(enabled[nextPos]);
-	}
-
 	async function openMenu(fromEnd: boolean) {
 		if (menuDisabled) return;
-		const enabled = enabledIndices();
-		if (enabled.length === 0) return;
+		const idx = nextEnabledMenuIndex(items, -1, fromEnd ? 'End' : 'Home');
+		if (idx === -1) return;
 		open = true;
 		await tick();
-		focusEnabledIndex(fromEnd ? enabled[enabled.length - 1] : enabled[0]);
+		focusEnabledIndex(idx);
 	}
 
 	function close(refocusTrigger: boolean) {
@@ -145,21 +127,12 @@
 	}
 
 	function handleItemKeydown(e: KeyboardEvent) {
-		const enabled = enabledIndices();
-		if (e.key === 'ArrowDown') {
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
 			e.preventDefault();
-			moveFocus(1);
-		} else if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			moveFocus(-1);
-		} else if (e.key === 'Home') {
-			e.preventDefault();
-			if (enabled.length > 0) focusEnabledIndex(enabled[0]);
-		} else if (e.key === 'End') {
-			e.preventDefault();
-			if (enabled.length > 0) focusEnabledIndex(enabled[enabled.length - 1]);
+			focusEnabledIndex(nextEnabledMenuIndex(items, activeIndex, e.key));
 		} else if (e.key === 'Escape') {
 			e.preventDefault();
+			e.stopPropagation();
 			close(true);
 		} else if (e.key === 'Tab') {
 			open = false;
@@ -181,8 +154,12 @@
 		function onPointerDown(e: Event) {
 			if (root && !root.contains(e.target as Node)) open = false;
 		}
+		const unregisterEscape = registerEscapeLayer(() => close(true));
 		document.addEventListener('pointerdown', onPointerDown);
-		return () => document.removeEventListener('pointerdown', onPointerDown);
+		return () => {
+			unregisterEscape();
+			document.removeEventListener('pointerdown', onPointerDown);
+		};
 	});
 </script>
 
@@ -202,6 +179,7 @@
 			class="sj-splitbtn__primary"
 			class:sj-splitbtn__primary--icon-only={iconOnly}
 			{disabled}
+			tabindex={primaryTabIndex}
 			aria-label={primaryAriaLabel}
 			onclick={handlePrimaryClick}
 		>
@@ -215,6 +193,7 @@
 		class="sj-splitbtn__trigger"
 		bind:this={triggerEl}
 		disabled={menuDisabled}
+		tabindex={triggerTabIndex}
 		aria-haspopup="menu"
 		aria-expanded={open}
 		aria-label={resolvedMenuLabel}

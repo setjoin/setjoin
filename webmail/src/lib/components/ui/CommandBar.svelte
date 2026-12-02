@@ -9,10 +9,12 @@
 	import Button from './Button.svelte';
 	import IconButton from './IconButton.svelte';
 	import Menu, { type MenuItem } from './Menu.svelte';
+	import SplitButton from './SplitButton.svelte';
 	import {
 		nextToolbarIndex,
 		partitionCommandItems,
-		type CommandBarItem
+		type CommandBarItem,
+		type CommandBarItemKind
 	} from './commandBar';
 
 	interface Props {
@@ -45,6 +47,8 @@
 
 	let toolbarEl = $state<HTMLDivElement | null>(null);
 	let measuredWidth = $state(0);
+	let measuredSlotWidths = $state<Record<string, number>>({});
+	let lastSlotWidths: Record<string, number> = {};
 	let activeId = $state<string | null>(null);
 	let slotEls = $state<Record<string, HTMLElement | null>>({});
 
@@ -60,7 +64,9 @@
 	const partitioned = $derived(
 		partitionCommandItems(items, effectiveWidth, {
 			gap: 4,
-			overflowButtonWidth: 32
+			overflowButtonWidth: 32,
+			hasStaticOverflow: overflowItems.length > 0,
+			measuredWidths: measuredSlotWidths
 		})
 	);
 
@@ -71,7 +77,7 @@
 
 	interface NavEntry {
 		id: string;
-		kind: 'button' | 'icon' | 'menu' | 'separator';
+		kind: CommandBarItemKind;
 		disabled?: boolean;
 	}
 
@@ -113,6 +119,27 @@
 							disabled: item.disabled || sub.disabled
 						},
 						run: () => item.onMenuSelect?.(sub.id)
+					});
+				}
+			} else if (item.kind === 'split') {
+				entries.push({
+					menuItem: {
+						id: item.id,
+						label: item.label,
+						destructive: item.destructive,
+						disabled: item.disabled
+					},
+					run: () => item.onclick?.()
+				});
+				for (const sub of item.splitItems ?? []) {
+					entries.push({
+						menuItem: {
+							id: `${item.id}::${sub.id}`,
+							label: sub.label,
+							destructive: sub.destructive,
+							disabled: item.disabled || sub.disabled
+						},
+						run: () => item.onSplitSelect?.(sub.id)
 					});
 				}
 			} else {
@@ -181,6 +208,21 @@
 			if (!el) return;
 			const w = el.clientWidth;
 			if (w > 0) measuredWidth = w;
+
+			const nextSlots: Record<string, number> = { ...lastSlotWidths };
+			let changed = false;
+			for (const item of items) {
+				const slot = slotEls[item.id];
+				const sw = slot?.offsetWidth ?? 0;
+				if (sw > 0 && nextSlots[item.id] !== sw) {
+					nextSlots[item.id] = sw;
+					changed = true;
+				}
+			}
+			if (changed) {
+				lastSlotWidths = nextSlots;
+				measuredSlotWidths = nextSlots;
+			}
 		}
 
 		measure();
@@ -190,6 +232,7 @@
 				const rectW = entries[0]?.contentRect?.width ?? 0;
 				const w = rectW > 0 ? Math.round(rectW) : el.clientWidth;
 				if (w > 0) measuredWidth = w;
+				measure();
 			});
 			ro.observe(el);
 		}
@@ -255,6 +298,22 @@
 							{#if item.icon}{@render item.icon()}{:else}{item.label}{/if}
 						{/snippet}
 					</Menu>
+				{:else if item.kind === 'split'}
+					<SplitButton
+						label={item.label}
+						menuLabel={item.menuLabel}
+						items={item.splitItems ?? []}
+						variant={item.variant === 'primary' ? 'primary' : 'secondary'}
+						{size}
+						icon={item.icon}
+						tooltip={item.tooltip}
+						align={item.align ?? 'start'}
+						disabled={item.disabled}
+						primaryTabIndex={isTabStop ? 0 : -1}
+						triggerTabIndex={isTabStop ? 0 : -1}
+						onclick={item.onclick}
+						onSelect={item.onSplitSelect}
+					/>
 				{:else}
 					<Button
 						variant={item.variant ?? 'secondary'}

@@ -441,7 +441,7 @@
 		display: flex;
 		flex-direction: column;
 		gap: 3px;
-		padding: 9px 12px;
+		padding: var(--list-item-py) 12px;
 		cursor: pointer;
 		border-bottom: 1px solid var(--border-subtle);
 		position: relative;
@@ -483,7 +483,7 @@
 
 	:global([data-density="compact"]) .sj-mailrow {
 		gap: 1px;
-		padding: var(--space-1) var(--space-3);
+		padding: var(--list-item-py) var(--space-3);
 	}
 
 	:global([data-density="compact"]) .sj-mailrow__inner {

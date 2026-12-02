@@ -1,10 +1,19 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { IconButton, Tag, Button, Textarea, Input, Menu, Tooltip, CommandBar } from '$lib/components/ui';
-	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
-	import type { CommandBarItem } from '$lib/components/ui';
+	import {
+		IconButton,
+		Tag,
+		Button,
+		Textarea,
+		Input,
+		Menu,
+		Tooltip,
+		CommandBar,
+		type MenuItem,
+		type CommandBarItem,
+		type TagColor
+	} from '$lib/components/ui';
 	import MessageCard from './MessageCard.svelte';
-	import type { TagColor } from '$lib/components/ui/tag';
 	import Icon from '$lib/components/Icon.svelte';
 	import SnoozePicker from '$lib/components/SnoozePicker.svelte';
 	import FollowUpPicker, { type FollowUpSelection } from '$lib/components/FollowUpPicker.svelte';
@@ -515,14 +524,14 @@
 			size="sm"
 			maxVisibleWidth={toolbarMaxWidth}
 			items={[
-				...(onBack ? [{ id: 'back', label: 'Back', kind: 'icon' as const, pinned: true, priority: 10, width: 26, icon: iconBack, onclick: onBack }] : []),
-				{ id: 'archive', label: 'Archive', kind: 'icon', priority: 10, width: 26, icon: iconArchive, onclick: onArchive },
-				{ id: 'snooze', label: 'Snooze', kind: 'icon', priority: 9, width: 26, icon: iconClock, expanded: showSnoozePicker, popover: snoozePopover, onclick: () => (showSnoozePicker = !showSnoozePicker) },
+				...(onBack ? [{ id: 'back', label: t('common.back'), kind: 'icon' as const, pinned: true, priority: 10, width: 26, icon: iconBack, onclick: onBack }] : []),
+				{ id: 'archive', label: t('inbox.archive'), kind: 'icon', priority: 10, width: 26, icon: iconArchive, onclick: onArchive },
+				{ id: 'snooze', label: t('reminders.snooze'), kind: 'icon', priority: 9, width: 26, icon: iconClock, expanded: showSnoozePicker, popover: snoozePopover, onclick: () => (showSnoozePicker = !showSnoozePicker) },
 				...(isSpam
 					? [{ id: 'not-spam', label: 'Not Spam', kind: 'icon' as const, priority: 9, width: 26, icon: iconMail, onclick: onNotSpam }]
 					: isTrash
 						? [{ id: 'delete-permanently', label: 'Delete permanently', kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]
-						: [{ id: 'trash', label: 'Trash', kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]),
+						: [{ id: 'trash', label: t('tags.Trash'), kind: 'icon' as const, priority: 9, width: 26, destructive: true, icon: iconTrash, onclick: onTrash }]),
 				{ id: 'mute', label: 'Mute', kind: 'icon', priority: 4, width: 26, icon: iconMute, onclick: onMute },
 				...(onToggleRead
 					? [{ id: 'toggle-read', label: isRead ? t('triage.mark_unread') : t('triage.mark_read'), kind: 'icon' as const, priority: 7, width: 26, icon: isRead ? iconMailOpen : iconMail, onclick: () => onToggleRead?.(!isRead) }]

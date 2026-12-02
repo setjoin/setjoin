@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet, tick } from 'svelte';
 import { setLocale } from '$lib/i18n';
+import { focusTrap } from '$lib/actions/focusTrap';
 import SplitButton, { type SplitButtonItem } from './SplitButton.svelte';
 
 const items: SplitButtonItem[] = [
@@ -189,6 +190,37 @@ describe('SplitButton', () => {
 		expect(onclick).not.toHaveBeenCalled();
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(screen.queryByRole('menu')).toBeNull();
+	});
+
+	it('consumes first Escape before an enclosing focusTrap and releases Escape after closing', async () => {
+		const host = document.createElement('div');
+		host.tabIndex = -1;
+		document.body.appendChild(host);
+		const onTrapEscape = vi.fn();
+		const trap = focusTrap(host, { onEscape: onTrapEscape });
+
+		try {
+			render(SplitButton, {
+				target: host,
+				props: { label: 'Reply', items }
+			});
+			const trigger = screen.getByRole('button', { name: 'More options' });
+			await fireEvent.keyDown(trigger, { key: 'ArrowDown' });
+			await tick();
+			const firstItem = screen.getAllByRole('menuitem')[0];
+			expect(firstItem).toHaveFocus();
+
+			await fireEvent.keyDown(firstItem, { key: 'Escape' });
+			expect(screen.queryByRole('menu')).toBeNull();
+			expect(trigger).toHaveFocus();
+			expect(onTrapEscape).not.toHaveBeenCalled();
+
+			await fireEvent.keyDown(trigger, { key: 'Escape' });
+			expect(onTrapEscape).toHaveBeenCalledTimes(1);
+		} finally {
+			trap.destroy();
+			host.remove();
+		}
 	});
 
 	it('uses semantic tokens only, forced-colors rules, and zero press-scale', () => {

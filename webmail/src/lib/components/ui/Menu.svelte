@@ -2,18 +2,15 @@
 <svelte:options runes={true} />
 
 <script lang="ts" module>
-	export interface MenuItem {
-		id: string;
-		label: string;
-		/** Destructive items render in --danger-fg (e.g. Delete). */
-		destructive?: boolean;
-		disabled?: boolean;
-	}
+	import type { MenuOption } from './menuNav';
+	export type MenuItem = MenuOption;
 </script>
 
 <script lang="ts">
 	import { tick } from 'svelte';
 	import type { Snippet } from 'svelte';
+	import { registerEscapeLayer } from '$lib/actions/focusTrap';
+	import { nextEnabledMenuIndex } from './menuNav';
 
 	interface Props {
 		items: MenuItem[];
@@ -50,12 +47,14 @@
 	let itemEls = $state<HTMLButtonElement[]>([]);
 
 	function focusItem(i: number) {
-		if (items.length === 0) return;
-		activeIndex = (i + items.length) % items.length;
+		if (i < 0 || i >= items.length) return;
+		activeIndex = i;
 		itemEls[activeIndex]?.focus();
 	}
 
-	async function openMenu(idx: number) {
+	async function openMenu(key: 'Home' | 'End') {
+		const idx = nextEnabledMenuIndex(items, -1, key);
+		if (idx === -1) return;
 		open = true;
 		await tick();
 		focusItem(idx);
@@ -69,35 +68,27 @@
 	function onTriggerClick() {
 		if (disabled) return;
 		if (open) close(true);
-		else void openMenu(0);
+		else void openMenu('Home');
 	}
 
 	function onTriggerKeydown(e: KeyboardEvent) {
 		if (disabled) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
-			void openMenu(0);
+			void openMenu('Home');
 		} else if (e.key === 'ArrowUp') {
 			e.preventDefault();
-			void openMenu(items.length - 1);
+			void openMenu('End');
 		}
 	}
 
 	function onItemKeydown(e: KeyboardEvent) {
-		if (e.key === 'ArrowDown') {
+		if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
 			e.preventDefault();
-			focusItem(activeIndex + 1);
-		} else if (e.key === 'ArrowUp') {
-			e.preventDefault();
-			focusItem(activeIndex - 1);
-		} else if (e.key === 'Home') {
-			e.preventDefault();
-			focusItem(0);
-		} else if (e.key === 'End') {
-			e.preventDefault();
-			focusItem(items.length - 1);
+			focusItem(nextEnabledMenuIndex(items, activeIndex, e.key));
 		} else if (e.key === 'Escape') {
 			e.preventDefault();
+			e.stopPropagation();
 			close(true);
 		} else if (e.key === 'Tab') {
 			open = false; // let focus proceed naturally
@@ -115,8 +106,12 @@
 		function onPointerDown(e: Event) {
 			if (root && !root.contains(e.target as Node)) open = false;
 		}
+		const unregisterEscape = registerEscapeLayer(() => close(true));
 		document.addEventListener('pointerdown', onPointerDown);
-		return () => document.removeEventListener('pointerdown', onPointerDown);
+		return () => {
+			unregisterEscape();
+			document.removeEventListener('pointerdown', onPointerDown);
+		};
 	});
 </script>
 

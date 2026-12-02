@@ -1,5 +1,6 @@
-import { test, expect, type Locator, type Page } from './fixtures/test';
+import { test, expect, type Page } from './fixtures/test';
 import AxeBuilder from '@axe-core/playwright';
+import { expectVisibleFocusOutline } from './a11y-helpers';
 import { apiToken, loginAsAdmin, loginAsUser, setFeature } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 
@@ -64,23 +65,6 @@ async function expectTheme(page: Page, theme: Theme): Promise<void> {
   } else {
     await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
   }
-}
-
-async function expectVisibleFocusOutline(page: Page, target: Locator): Promise<void> {
-  await page.keyboard.press('Shift');
-  await target.focus();
-  await expect(target).toBeFocused();
-  const outline = await target.evaluate((el) => {
-    const cs = getComputedStyle(el);
-    return {
-      style: cs.outlineStyle,
-      width: cs.outlineWidth,
-      focusVisible: el.matches(':focus-visible'),
-    };
-  });
-  expect(outline.focusVisible).toBe(true);
-  expect(outline.style).not.toBe('none');
-  expect(outline.width).not.toBe('0px');
 }
 
 // Logged-OUT a11y check: an empty storageState overrides the project's

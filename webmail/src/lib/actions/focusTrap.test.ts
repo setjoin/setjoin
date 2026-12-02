@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { fireEvent } from '@testing-library/svelte/svelte5';
-import { focusTrap } from './focusTrap';
+import { focusTrap, registerEscapeLayer } from './focusTrap';
 
 function makeContainer(numButtons = 2): { container: HTMLDivElement; buttons: HTMLButtonElement[] } {
 	const container = document.createElement('div');
@@ -178,5 +178,23 @@ describe('focusTrap action', () => {
 		expect(freshEscape).toHaveBeenCalledTimes(1);
 		expect(innerEscape).toHaveBeenCalledTimes(1);
 		freshAction.destroy();
+	});
+
+	it('lets a registered transient Escape layer inside a focusTrap consume Escape first', async () => {
+		const trapEscape = vi.fn();
+		const menuEscape = vi.fn();
+		const { container } = makeContainer();
+		const action = focusTrap(container, { onEscape: trapEscape });
+		const unregister = registerEscapeLayer(menuEscape);
+
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(menuEscape).toHaveBeenCalledTimes(1);
+		expect(trapEscape).not.toHaveBeenCalled();
+
+		unregister();
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(trapEscape).toHaveBeenCalledTimes(1);
+
+		action.destroy();
 	});
 });

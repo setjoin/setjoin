@@ -1,12 +1,13 @@
 import type { Snippet } from 'svelte';
 import type { ButtonVariant } from './types';
+import type { MenuOption } from './menuNav';
 
-export type CommandBarItemKind = 'button' | 'icon' | 'menu' | 'separator';
+export type CommandBarItemKind = 'button' | 'icon' | 'menu' | 'split' | 'separator';
 
 export interface CommandBarItemBase {
 	id: string;
 	label: string;
-	/** Visual kind: button, icon, menu, or separator (non-focusable). Default: 'button'. */
+	/** Visual kind: button, icon, menu, split, or separator (non-focusable). Default: 'button'. */
 	kind?: CommandBarItemKind;
 	/** Button visual variant. At most one visible item may keep 'primary'. */
 	variant?: ButtonVariant;
@@ -26,12 +27,7 @@ export interface CommandBarItemBase {
 	align?: 'start' | 'end';
 }
 
-export interface CommandBarMenuOption {
-	id: string;
-	label: string;
-	destructive?: boolean;
-	disabled?: boolean;
-}
+export type CommandBarMenuOption = MenuOption;
 
 export interface CommandBarItem extends CommandBarItemBase {
 	tooltip?: string;
@@ -44,11 +40,17 @@ export interface CommandBarItem extends CommandBarItemBase {
 	onclick?: () => void;
 	menuItems?: CommandBarMenuOption[];
 	onMenuSelect?: (id: string) => void;
+	/** Optional dropdown items and label when kind === 'split'. */
+	splitItems?: CommandBarMenuOption[];
+	onSplitSelect?: (id: string) => void;
+	menuLabel?: string;
 }
 
 export interface PartitionCommandOptions {
 	/** Width reserved for the trailing overflow Menu trigger when any item collapses. Default: 32. */
 	overflowButtonWidth?: number;
+	/** Whether caller already supplies static overflowItems so the trailing overflow trigger is always present. */
+	hasStaticOverflow?: boolean;
 	/** Gap between adjacent items in px. Default: 4. */
 	gap?: number;
 	/** Fallback width for icon items without explicit width. Default: 30. */
@@ -147,7 +149,10 @@ export function partitionCommandItems<T extends CommandBarItemBase>(
 
 	const cleanedAll = cleanSeparators(items);
 	const fullWidth = measureVisibleList(cleanedAll, options, gap);
-	if (!Number.isFinite(availableWidth) || fullWidth <= availableWidth) {
+	const staticOverflowSlot = options.hasStaticOverflow
+		? overflowButtonWidth + (cleanedAll.length > 0 ? gap : 0)
+		: 0;
+	if (!Number.isFinite(availableWidth) || fullWidth + staticOverflowSlot <= availableWidth) {
 		return {
 			visible: enforceSinglePrimary(cleanedAll),
 			overflow: []
@@ -172,7 +177,7 @@ export function partitionCommandItems<T extends CommandBarItemBase>(
 	for (const candidate of collapsibleOrder) {
 		if (candidate.item.pinned) break;
 		const neededOverflowSlot =
-			collapsedIds.size > 0
+			collapsedIds.size > 0 || options.hasStaticOverflow
 				? overflowButtonWidth + (visible.length > 0 ? gap : 0)
 				: 0;
 		if (measureVisibleList(visible, options, gap) + neededOverflowSlot <= availableWidth) {

@@ -168,7 +168,11 @@
 								onblur={() => commitRename(b)}
 								onkeydown={(e) => {
 									if (e.key === 'Enter') commitRename(b);
-									if (e.key === 'Escape') renamingId = null;
+									if (e.key === 'Escape') {
+										e.preventDefault();
+										e.stopPropagation();
+										renamingId = null;
+									}
 								}}
 							/>
 						{:else}

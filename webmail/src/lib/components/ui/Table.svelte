@@ -169,6 +169,11 @@
 </script>
 
 {#if showToolbarSlot}
+	{#if selectable}
+		<span class="sr-only" role="status" aria-live="polite" data-selection-live="true">
+			{hasSelection ? t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) }) : ''}
+		</span>
+	{/if}
 	<div class="sj-table__toolbar-slot">
 		{#if hasSelection}
 			<!-- svelte-ignore a11y_no_noninteractive_element_interactions — Escape inside the batch toolbar clears selection and restores focus (DESIGN_PATTERNS.md §2.1) -->
@@ -179,7 +184,7 @@
 				data-batch-toolbar="true"
 				onkeydown={handleBatchKeydown}
 			>
-				<span class="sj-table__batch-count" aria-live="polite">
+				<span class="sj-table__batch-count">
 					{t('table.batch.selectedCount', { count: formatNumber(displaySelectedCount) })}
 				</span>
 				<div class="sj-table__batch-actions">

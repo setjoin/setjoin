@@ -11,7 +11,9 @@ describe('nextFocusAfterChipRemoval', () => {
 		expect(nextFocusAfterChipRemoval(1, 2)).toEqual({ kind: 'chip', index: 1 });
 	});
 
-	it('focuses the previous chip when removing the last chip and others remain', () => {
+	it('focuses Clear all when removing the trailing chip if hasClearAll is true, or previous chip otherwise', () => {
+		expect(nextFocusAfterChipRemoval(2, 2, { hasClearAll: true })).toEqual({ kind: 'clear-all' });
+		expect(nextFocusAfterChipRemoval(1, 1, { hasClearAll: true })).toEqual({ kind: 'clear-all' });
 		expect(nextFocusAfterChipRemoval(2, 2)).toEqual({ kind: 'chip', index: 1 });
 		expect(nextFocusAfterChipRemoval(1, 1)).toEqual({ kind: 'chip', index: 0 });
 	});

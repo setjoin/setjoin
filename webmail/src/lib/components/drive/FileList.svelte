@@ -186,7 +186,7 @@
 		border: none;
 		background: none;
 		cursor: pointer;
-		padding: var(--list-row-gap) 0;
+		padding: var(--list-item-py) 0;
 		text-align: left;
 		font-size: var(--text-sm);
 		color: var(--text-primary);

@@ -185,11 +185,11 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
 	});
 
-	it('wires density rhythm tokens (--row-height and --list-row-gap) into .fl__rows/.fl-row/.fl-row__main', () => {
+	it('wires density rhythm tokens (--row-height, --list-row-gap, --list-item-py) into .fl__rows/.fl-row/.fl-row__main', () => {
 		const src = readFileSync(join(driveDir, 'FileList.svelte'), 'utf-8');
 		expect(src).toMatch(/\.fl__rows\s*\{[^}]*gap:\s*var\(--list-row-gap\)/);
 		expect(src).toMatch(/\.fl-row\s*\{[^}]*min-height:\s*var\(--row-height\)/);
 		expect(src).toMatch(/\.fl-row__main\s*\{[^}]*min-height:\s*var\(--row-height\)/);
-		expect(src).toMatch(/\.fl-row__main\s*\{[^}]*padding:\s*var\(--list-row-gap\)\s+0/);
+		expect(src).toMatch(/\.fl-row__main\s*\{[^}]*padding:\s*var\(--list-item-py\)\s+0/);
 	});
 });

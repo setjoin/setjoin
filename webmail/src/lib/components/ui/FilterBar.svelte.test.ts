@@ -69,7 +69,7 @@ describe('FilterBar', () => {
 		expect(onOpenFilters).toHaveBeenCalledTimes(1);
 	});
 
-	it('recovers keyboard focus to next chip, then previous chip, then fallback (never document.body)', async () => {
+	it('recovers keyboard focus to next chip, Clear all on trailing chip, then fallback (never document.body)', async () => {
 		let active = [...CHIPS];
 		const fallbackInput = document.createElement('input');
 		fallbackInput.type = 'text';
@@ -98,14 +98,14 @@ describe('FilterBar', () => {
 		expect(document.activeElement).toBe(removeSearch);
 		expect(document.activeElement?.tagName).not.toBe('BODY');
 
-		// 2. Remove last chip ("Window: Last 24h") -> focus moves to previous chip ("Search: 198.51.100.7")
+		// 2. Remove trailing chip ("Window: Last 24h") -> focus moves to Clear all per DESIGN_PATTERNS.md §2.3
 		const removeWindow = screen.getByRole('button', { name: 'Remove tag Window: Last 24h' });
 		removeWindow.focus();
 		await fireEvent.click(removeWindow);
 		await tick();
 
 		expect(document.activeElement).toBe(
-			screen.getByRole('button', { name: 'Remove tag Search: 198.51.100.7' }),
+			screen.getByRole('button', { name: 'Clear all' }),
 		);
 
 		// 3. Remove sole remaining chip -> focus moves to focusFallbackEl (never body)

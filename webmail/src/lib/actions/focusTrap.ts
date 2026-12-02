@@ -11,18 +11,51 @@ interface ActiveTrap {
 	node: HTMLElement;
 }
 
+interface EscapeLayer {
+	onEscape: () => void;
+}
+
 const activeTraps: ActiveTrap[] = [];
+const escapeStack: EscapeLayer[] = [];
+
+/**
+ * Register a transient overlay layer (e.g. Menu or SplitButton dropdown) on the
+ * shared Escape stack so pressing Escape closes only the topmost layer and
+ * prevents an enclosing overlay Drawer/Dialog focusTrap from closing too.
+ */
+export function registerEscapeLayer(onEscape: () => void): () => void {
+	const layer: EscapeLayer = { onEscape };
+	escapeStack.push(layer);
+
+	function onKeydown(e: KeyboardEvent) {
+		if (e.key !== 'Escape') return;
+		if (escapeStack[escapeStack.length - 1] !== layer) return;
+		e.preventDefault();
+		e.stopPropagation();
+		layer.onEscape();
+	}
+
+	document.addEventListener('keydown', onKeydown);
+	return () => {
+		document.removeEventListener('keydown', onKeydown);
+		const idx = escapeStack.lastIndexOf(layer);
+		if (idx !== -1) escapeStack.splice(idx, 1);
+	};
+}
 
 export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 	let opts = params;
 	const previouslyFocused = document.activeElement as HTMLElement | null;
 	const trap = { node };
+	const layer: EscapeLayer = { onEscape: () => opts.onEscape?.() };
 	activeTraps.push(trap);
+	escapeStack.push(layer);
 	node.focus();
 
 	function onKeydown(e: KeyboardEvent) {
 		if (activeTraps[activeTraps.length - 1] !== trap) return;
 		if (e.key === 'Escape') {
+			if (escapeStack[escapeStack.length - 1] !== layer) return;
 			e.preventDefault();
 			opts.onEscape?.();
 			return;
@@ -59,6 +92,8 @@ export function focusTrap(node: HTMLElement, params: FocusTrapParams = {}) {
 		destroy() {
 			document.removeEventListener('keydown', onKeydown);
 			document.removeEventListener('focusin', onFocusin);
+			const layerIdx = escapeStack.lastIndexOf(layer);
+			if (layerIdx !== -1) escapeStack.splice(layerIdx, 1);
 			const wasTopmost = activeTraps[activeTraps.length - 1] === trap;
 			const index = activeTraps.lastIndexOf(trap);
 			if (index !== -1) activeTraps.splice(index, 1);

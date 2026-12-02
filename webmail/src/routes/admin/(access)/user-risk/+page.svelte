@@ -229,7 +229,12 @@
 					page={page}
 					pageSize={PAGE}
 					total={filtered.length}
-					onPageChange={(p) => (page = p)}
+					onPageChange={(p) => {
+						page = p;
+						if (!allMatchingSelected) {
+							selectedKeys = new Set();
+						}
+					}}
 				/>
 			{/snippet}
 		</Table>

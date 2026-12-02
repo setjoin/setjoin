@@ -153,7 +153,8 @@ describe('Table', () => {
 		const batchBar = container.querySelector('[data-batch-toolbar="true"]') as HTMLElement;
 		expect(batchBar).not.toBeNull();
 		expect(batchBar.getAttribute('role')).toBe('region');
-		expect(batchBar.querySelector('[aria-live="polite"]')?.textContent).toContain('1 selected');
+		expect(container.querySelector('[data-selection-live="true"][aria-live="polite"]')?.textContent?.trim()).toContain('1 selected');
+		expect(batchBar.querySelector('.sj-table__batch-count')?.textContent).toContain('1 selected');
 		expect(batchBar.querySelector('[data-bulk-btn="true"]')?.textContent).toContain('Bulk (1, page)');
 	});
 
@@ -322,6 +323,38 @@ describe('Table', () => {
 		// Clicking header checkbox while allMatchingSelected is true clears selection
 		await fireEvent.click(headerCheckbox);
 		expect(onSelectionChange).toHaveBeenLastCalledWith(new Set(), 'page');
+	});
+
+	it('mounts a persistent aria-live="polite" selection announcer at 0 selected and updates on 0 -> 1', async () => {
+		const onSelectionChange = vi.fn();
+		const { container, rerender } = render(Table, {
+			columns,
+			rows,
+			selectable: true,
+			rowKey: (r: Record<string, unknown>) => String(r['id']),
+			rowLabel: (r: Record<string, unknown>) => String(r['name']),
+			selectedKeys: new Set<string>(),
+			onSelectionChange,
+		});
+
+		const live = container.querySelector('[data-selection-live="true"]') as HTMLElement | null;
+		expect(live).not.toBeNull();
+		expect(live?.getAttribute('role')).toBe('status');
+		expect(live?.getAttribute('aria-live')).toBe('polite');
+		expect(live?.textContent?.trim()).toBe('');
+
+		await rerender({
+			columns,
+			rows,
+			selectable: true,
+			rowKey: (r: Record<string, unknown>) => String(r['id']),
+			rowLabel: (r: Record<string, unknown>) => String(r['name']),
+			selectedKeys: new Set(['b-001']),
+			onSelectionChange,
+		});
+
+		expect(container.querySelector('[data-selection-live="true"]')).toBe(live);
+		expect(live?.textContent?.trim()).toContain('1 selected');
 	});
 
 	it('declares forced-colors high-contrast styles and preserves zero raw-px spacing', () => {

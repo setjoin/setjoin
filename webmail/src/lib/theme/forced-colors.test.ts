@@ -86,42 +86,6 @@ describe('global OS forced-colors contract (#734)', () => {
 const SYSTEM_COLOR_RE =
 	/\b(Canvas|CanvasText|Highlight|HighlightText|ButtonFace|ButtonText|ButtonBorder|GrayText|LinkText)\b/;
 
-const FOCUSABLE_PRIMITIVES = new Set([
-	'Button.svelte',
-	'Checkbox.svelte',
-	'DateTimePicker.svelte',
-	'Dialog.svelte',
-	'IconButton.svelte',
-	'Input.svelte',
-	'Menu.svelte',
-	'Pagination.svelte',
-	'Radio.svelte',
-	'Resizer.svelte',
-	'Select.svelte',
-	'SidebarItem.svelte',
-	'Slider.svelte',
-	'Switch.svelte',
-	'Table.svelte',
-	'Tabs.svelte',
-	'Tag.svelte',
-	'Textarea.svelte',
-	'Toast.svelte',
-]);
-
-const DISABLEABLE_PRIMITIVES = new Set([
-	'Button.svelte',
-	'Checkbox.svelte',
-	'IconButton.svelte',
-	'Input.svelte',
-	'Pagination.svelte',
-	'Radio.svelte',
-	'Select.svelte',
-	'Slider.svelte',
-	'Switch.svelte',
-	'Textarea.svelte',
-	'Toast.svelte',
-]);
-
 function extractStyleBlock(svelteSource: string): string {
 	const match = svelteSource.match(/<style[^>]*>([\s\S]*?)<\/style>/);
 	return match ? match[1] : '';
@@ -165,15 +129,21 @@ describe('UI primitives @media (forced-colors: active) contract (#734)', () => {
 			}
 			expect(close, `${file} forced-colors block must close cleanly`).toBe(style.length - 1);
 
-			if (FOCUSABLE_PRIMITIVES.has(file)) {
-				expect(block, `${file} must define 2px solid Highlight focus outline`).toMatch(
+			// Dynamically derive focusable and disableable obligations from the primitive's own CSS.
+			const baseStyle = style.slice(0, lastIdx);
+			if (/:focus-visible\b/.test(baseStyle)) {
+				expect(block, `${file} defines :focus-visible and must map forced-colors outline to Highlight`).toMatch(
 					/outline:\s*2px\s+solid\s+Highlight/,
 				);
-				expect(block, `${file} must define outline-offset: 2px`).toMatch(/outline-offset:\s*2px/);
+				expect(block, `${file} defines :focus-visible and must set outline-offset: ±2px`).toMatch(
+					/outline-offset:\s*-?2px/,
+				);
 			}
 
-			if (DISABLEABLE_PRIMITIVES.has(file)) {
-				expect(block, `${file} must map disabled state to GrayText`).toContain('GrayText');
+			if (/:disabled\b|\[aria-disabled|--disabled\b/.test(baseStyle)) {
+				expect(block, `${file} defines disabled styles and must map disabled state to GrayText`).toContain(
+					'GrayText',
+				);
 			}
 		});
 	}

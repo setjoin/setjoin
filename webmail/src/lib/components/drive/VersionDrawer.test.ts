@@ -617,4 +617,33 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Branches' }));
 		expect(onOpenBranches).toHaveBeenCalledTimes(1);
 	});
+
+	it('consumes Escape inside inline version label input without closing overlay Drawer', async () => {
+		listBranches.mockResolvedValue([]);
+		const onClose = vi.fn();
+		const { container } = render(VersionDrawer, {
+			node: node(),
+			versions: [version()],
+			loading: false,
+			classification: 'regular',
+			canWrite: true,
+			mode: 'overlay',
+			onClose,
+			onRestoreAsNew: noop,
+			onUploadNewVersion: noop,
+			onView: noop,
+		});
+		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Add label' }));
+		const input = container.querySelector('.vd__label-input') as HTMLInputElement;
+		expect(input).not.toBeNull();
+
+		await fireEvent.keyDown(input, { key: 'Escape' });
+		expect(container.querySelector('.vd__label-input')).toBeNull();
+		expect(onClose).not.toHaveBeenCalled();
+
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
 });

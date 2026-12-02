@@ -74,6 +74,12 @@
 				btn.focus();
 				return;
 			}
+		} else if (target.kind === 'clear-all') {
+			const clearBtn = chipsWrapEl?.querySelector<HTMLButtonElement>('[data-filter-clear="true"]');
+			if (clearBtn && clearBtn.isConnected) {
+				clearBtn.focus();
+				return;
+			}
 		}
 		focusFallback();
 	}
@@ -83,7 +89,7 @@
 		onRemoveChip?.(chip);
 		await tick();
 		const remaining = chips.length < beforeCount ? chips.length : Math.max(0, beforeCount - 1);
-		const target = nextFocusAfterChipRemoval(index, remaining);
+		const target = nextFocusAfterChipRemoval(index, remaining, { hasClearAll: true });
 		applyFocusTarget(target);
 	}
 

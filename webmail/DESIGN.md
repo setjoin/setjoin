@@ -208,7 +208,7 @@ properties. No hardcoded hex or semantic px in component `<style>` blocks.
 ## 9. Where the tokens live
 
 `src/lib/theme/` — `colors.css` (+ dark block), `typography.css`, `spacing.css`,
-`fonts.css`, `base.css`, `global.css`. `global.css` is the single import entry
+`fonts.css`, `base.css`, `forced-colors.css`, `global.css`. `global.css` is the single import entry
 (via `src/app.css`). Touch targets: `@media (max-width: 767px)` and
 `@media (pointer: coarse)` lift dense 30px rows to ≥44px on touch devices while
 preserving desktop density.

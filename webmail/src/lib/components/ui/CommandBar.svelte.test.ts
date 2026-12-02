@@ -176,13 +176,15 @@ describe('CommandBar', () => {
 		expect(moreBtn).toHaveFocus();
 		expect(moreBtn).toHaveAttribute('tabindex', '0');
 
-		// Open menu via ArrowDown, then verify ArrowRight inside menu does not hijack focus back to toolbar
+		// Open menu via ArrowDown, skipping disabled 'Locked' item and keeping focus inside menu on ArrowRight
 		await fireEvent.keyDown(moreBtn, { key: 'ArrowDown' });
 		await tick();
-		const firstMenuitem = screen.getAllByRole('menuitem')[0];
-		expect(firstMenuitem).toHaveFocus();
-		await fireEvent.keyDown(firstMenuitem, { key: 'ArrowRight' });
-		expect(firstMenuitem).toHaveFocus();
+		const menuitems = screen.getAllByRole('menuitem');
+		expect(menuitems[0]).toBeDisabled();
+		const firstEnabledMenuitem = menuitems[1];
+		expect(firstEnabledMenuitem).toHaveFocus();
+		await fireEvent.keyDown(firstEnabledMenuitem, { key: 'ArrowRight' });
+		expect(firstEnabledMenuitem).toHaveFocus();
 	});
 
 	it('supports explicit overflowItems fallback prop', async () => {
@@ -264,6 +266,49 @@ describe('CommandBar', () => {
 		const dialog = screen.getByTestId('overflow-popover');
 		expect(dialog).toBeInTheDocument();
 		expect(dialog.closest('.sj-cmdbar__overflow')).not.toBeNull();
+	});
+
+	it('renders kind="split" with SplitButton in visible bar and flattens primary + splitItems when overflowed', async () => {
+		const onReply = vi.fn();
+		const onReplyMode = vi.fn();
+		const items: CommandBarItem[] = [
+			{
+				id: 'reply',
+				label: 'Reply',
+				kind: 'split',
+				variant: 'primary',
+				priority: 1,
+				width: 110,
+				onclick: onReply,
+				splitItems: [
+					{ id: 'reply-all', label: 'Reply all' },
+					{ id: 'forward', label: 'Forward' }
+				],
+				menuLabel: 'More reply options',
+				onSplitSelect: onReplyMode
+			},
+			{ id: 'archive', label: 'Archive', kind: 'button', priority: 10, width: 80, onclick: vi.fn() }
+		];
+
+		const { rerender } = render(CommandBar, {
+			props: { label: 'Message actions', items, maxVisibleWidth: 300 }
+		});
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Reply' }));
+		expect(onReply).toHaveBeenCalledTimes(1);
+		await fireEvent.click(screen.getByRole('button', { name: 'More reply options' }));
+		await tick();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Reply all' }));
+		expect(onReplyMode).toHaveBeenCalledWith('reply-all');
+
+		// Narrow toolbar so 'reply' collapses into overflow Menu
+		await rerender({ label: 'Message actions', items, maxVisibleWidth: 140 });
+		await tick();
+		expect(screen.queryByRole('button', { name: 'Reply' })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+		await tick();
+		await fireEvent.click(screen.getByRole('menuitem', { name: 'Forward' }));
+		expect(onReplyMode).toHaveBeenCalledWith('forward');
 	});
 
 	it('uses semantic tokens only, forced-colors rules, and zero press-scale', () => {

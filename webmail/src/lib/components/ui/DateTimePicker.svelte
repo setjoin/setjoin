@@ -165,6 +165,12 @@
 		.sj-dtp__confirm:hover {
 			border-color: Highlight;
 		}
+		.sj-dtp__input:disabled,
+		.sj-dtp__select:disabled,
+		.sj-dtp__confirm:disabled {
+			border-color: GrayText;
+			color: GrayText;
+		}
 		.sj-dtp__error {
 			color: CanvasText;
 		}

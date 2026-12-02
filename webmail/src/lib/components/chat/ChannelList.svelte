@@ -14,8 +14,7 @@
 	import * as chatApi from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
 	import { createPresencePoller } from '$lib/chat/presencePoller';
-	import { Badge, IconButton, Input, LOCAL_PRESENCE_META, resolveLocalPresence, type LocalPresence } from '$lib/components/ui';
-	import PresenceBadge from '$lib/components/ui/PresenceBadge.svelte';
+	import { Badge, IconButton, Input, LOCAL_PRESENCE_META, PresenceBadge, resolveLocalPresence, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 

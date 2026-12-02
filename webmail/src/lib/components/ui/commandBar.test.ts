@@ -117,6 +117,21 @@ describe('partitionCommandItems', () => {
 		expect(res.visible.map((i) => i.id)).toEqual(['a']);
 		expect(res.overflow.map((i) => i.id)).toEqual(['b']);
 	});
+
+	it('reserves overflowButtonWidth when hasStaticOverflow is true', () => {
+		const items = [
+			item('a', { priority: 10, width: 80 }),
+			item('b', { priority: 1, width: 80 })
+		];
+		// Two items = 80 + 4 + 80 = 164px. Without static overflow they fit in 170px,
+		// but reserving overflowButtonWidth (32) + gap (4) requires collapsing b.
+		const withoutStatic = partitionCommandItems(items, 170);
+		expect(withoutStatic.visible.map((i) => i.id)).toEqual(['a', 'b']);
+
+		const withStatic = partitionCommandItems(items, 170, { hasStaticOverflow: true });
+		expect(withStatic.visible.map((i) => i.id)).toEqual(['a']);
+		expect(withStatic.overflow.map((i) => i.id)).toEqual(['b']);
+	});
 });
 
 describe('nextToolbarIndex', () => {
@@ -124,7 +139,7 @@ describe('nextToolbarIndex', () => {
 		item('a', { kind: 'icon' }),
 		item('sep', { kind: 'separator' }),
 		item('b', { kind: 'button', disabled: true }),
-		item('c', { kind: 'icon' }),
+		item('c', { kind: 'split' }),
 		item('d', { kind: 'menu' })
 	];
 

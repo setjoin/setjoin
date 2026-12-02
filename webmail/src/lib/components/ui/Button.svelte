@@ -112,7 +112,7 @@
 		border-color: var(--border-hover);
 	}
 	.sj-btn--secondary:active:not(:disabled) {
-		background: var(--surface-pressed);
+		background: var(--surface-active);
 		border-color: var(--border-active);
 	}
 	.sj-btn--ghost {
