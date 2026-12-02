@@ -68,7 +68,9 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 | `datetime.ts` | `buildTimeSlots()`, `combineDateTime()`, `isFuture()`, `toDateStr()`, `toTimeSlot()` |
 | `pagination.ts` | `pageCount()`, `formatRange()` |
 | `splitMath.ts` | `resolveSplit()`, `paneLimits()`, `dragSize()`, `stepSize()`, `ratioFor()`, `clamp()`, constants |
-| `table.ts` | `TableColumn`, `SortDir`, `nextSort()`, `ariaSort()` |
+| `commandBar.ts` | `CommandBarItem`, `partitionCommandItems()`, `nextToolbarIndex()` |
+| `filterBar.ts` | `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()` |
+| `table.ts` | `TableColumn`, `SortDir`, `SelectionScope`, `SelectAllState`, `nextSort()`, `ariaSort()`, `computeSelectAllState()`, `toggleRowSelection()`, `togglePageSelection()` |
 | `tooltipPosition.ts` | Pure fixed viewport-clamped tooltip geometry (`computeTooltipPosition`) |
 | `toasts.svelte.ts` | `toasts` reactive array, `showToast()`, `dismissToast()`, `pauseToast()`, `resumeToast()`, `clearToasts()` |
 
@@ -124,6 +126,12 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ### Feedback & Data Display
 
+- **Drawer** (`Drawer.svelte`) — shared right-anchored contextual drawer (`compact` 360px / `wide` 480px; full-sheet `100vw` at `<= 767px`). Supports `inline` (Wide push `<aside>`), `overlay` (scrim/light-dismiss `role="dialog"` integrated with shared `focusTrap` Escape stack), and `responsive` (inline `>= 1280px`, overlay `<= 1279px`) modes. CSS class: `.sj-drawer`.
+
+- **FilterBar** (`FilterBar.svelte` + `filterBar.ts`) — structured inline filter bar using dismissible `Tag` chips (`key: value`), `Clear all` control, deterministic `tick()` focus recovery (`nextFocusAfterChipRemoval()`), filter drawer trigger with active-count `Badge`, and polite `role="status"` result-count live region. CSS class: `.sj-filterbar`.
+
+- **FilterDrawer** (`FilterDrawer.svelte`) — batch-filter right-anchored drawer built on `Drawer` with staged draft controls and `Apply filters` / `Reset` footer actions. CSS class: `.sj-filter-drawer`.
+
 - **Dialog** (`Dialog.svelte`) — modal overlay. Props: `open`, `title` (required; wired to `aria-labelledby`), `wide` (max-width 640px instead of 440px), `onClose`, `children` (body Snippet), `footer` (Snippet; right-aligned, hairline separated). Close button uses localized `t('common.close')`. The shared stacked focus trap cycles Tab/Shift+Tab, contains focus, restores prior focus on close, and ensures only the topmost nested dialog handles Escape. Backdrop mousedown on the scrim (not dialog itself) calls `onClose`. Backdrop fade-in + dialog scale-in animations; `prefers-reduced-motion` disables them. `tabindex="-1"` on dialog div receives initial focus. The body wraps long identifiers; the close control expands to the 44px coarse-pointer floor without changing its desktop visual size. Z-index 1000. CSS class: `.sj-dialog`.
 
 - **ConfirmDestructive** (`ConfirmDestructive.svelte`, Chat A4a Task 12) — typed-confirm dialog for irreversible actions, wrapping `Dialog`. Props: `open`, `title`, `message` (consequences paragraph — plain text, caller does its own i18n interpolation), `confirmWord` (the exact string that must be typed — a channel/resource name, or a literal word like `"DESTROY"`), `confirmLabel` (danger-button text), `busy`, `error`, `onConfirm`, `onCancel`. The confirm button stays `disabled` until the typed `Input` exactly matches `confirmWord`; Enter in the input submits when `typed === confirmWord && !busy`; the typed value resets on every `open` transition. Error text renders at `--text-sm` in `--danger-fg`. Label text is `common.type_to_confirm` (`'Type {value} to confirm'`). Generalizes the remote-wipe type-to-confirm shape first built ad hoc in `admin/offline/DeviceApprovalQueue.svelte` — new destructive-confirm UI should use this primitive, not a sixth hand-rolled copy. Its own unit test lives here (`ConfirmDestructive.test.ts`); an additional in-context render lives in `routes/admin/(access)/chat-compliance/chat-compliance.test.ts` (the first consumer).
@@ -142,7 +150,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **DateTimePicker** (`DateTimePicker.svelte` + `datetime.ts`) — inline date+time picker popover panel. Props: `value` (optional seed `Date`), `confirmLabel` (default `"Confirm"`), `onConfirm(date: Date)`. Renders a native `<input type="date">` and a `<select>` of 48 half-hour slots (00:00–23:30) built by `buildTimeSlots()`. On confirm: `combineDateTime()` parses and validates the pair, then `isFuture()` checks it; shows inline error if invalid or past. Seeded once at construction from `value ?? new Date()`; no controlled re-sync after mount. Mono font for date/time inputs. CSS class: `.sj-dtp`.
 
-- **Table** (`Table.svelte` + `table.ts`) — data table with caller-side sorting. Generic over `T extends Record<string, unknown>`. Props: `columns` (`TableColumn[]`), `rows` (`T[]`), `sortKey`, `sortDir` (asc/desc), `onSort(key, dir)`, `cell` (optional Snippet`<[T, TableColumn]>` for custom cell rendering; default renders `String(row[col.key])`), `footer` (Snippet, typically `<Pagination />`). Column definition: `{ key, label, sortable?, mono?, width? }`. Sort headers are `<button>` elements emitting `onSort`; the component never reorders rows. `nextSort()`: new column → asc; same column → flip direction. `ariaSort()`: returns `ascending/descending/none/undefined` for header `aria-sort`. Mono column renders `--font-mono` in cells. Horizontal scroll wrapper. CSS class: `.sj-table`.
+- **Table** (`Table.svelte` + `table.ts`) — enterprise data table with caller-side sorting, optional row multi-selection, zero-shift contextual batch-action toolbar, and strict page-scoped select-all with opt-in cross-page banner. Generic over `T extends Record<string, unknown>`. Props: `columns` (`TableColumn[]`), `rows` (`T[]`), `sortKey`, `sortDir` (asc/desc), `onSort(key, dir)`, `cell` (optional Snippet`<[T, TableColumn]>`), `footer` (Snippet, typically `<Pagination />`), `selectable`, `rowKey`, `rowLabel`, `selectedKeys`, `onSelectionChange`, `totalCount`, `allMatchingSelected`, `onSelectAllMatching`, `toolbar`, `batchActions`, `scrollLabel`. Sort headers are `<button>` elements emitting `onSort`; horizontal scroll region is keyboard-focusable (`tabindex="0"`, `role="region"`). CSS class: `.sj-table`.
 
 ### Controls
 

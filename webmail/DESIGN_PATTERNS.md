@@ -142,14 +142,14 @@ Feature apps must not build ad-hoc slide-over panels (existing `VersionDrawer.sv
 
 ---
 
-## 5. Follow-up Implementation Status
+## 5. Implementation Status
 
-This document defines **approved contracts**; the code upgrades below are scoped for separate, incremental follow-up PRs (outside this documentation task):
+All contracts defined in this document are implemented under Spec `#732` (`#733`–`#740`):
 
-1. Base-token Vitest ratchet over the 108 legacy `--gray-*`/`--indigo-*` sites + complete semantic pressed/selected tokens.
-2. Global `@media (forced-colors: active)` rules in `src/lib/theme/` and all UI primitives.
-3. Shared `Drawer` primitive (`src/lib/components/ui/Drawer.svelte`) + migration of `VersionDrawer.svelte` and `BranchPanel.svelte`.
-4. `Table` multi-select, contextual batch-action toolbar, page-scoped select-all opt-in banner, and structured filter bar/chips.
-5. `CommandBar` and `SplitButton` primitives in `src/lib/components/ui/`.
-6. Intra-org `Local presence` badge on `Avatar` / persona surfaces with structural federation exclusion tests.
-7. Expanded `[data-density="compact"]` tokens/rules for `SidebarItem` and `Table` cell padding.
+1. **Completed (`#733`):** Base-token Vitest ratchet (`base-token-ratchet.test.ts`) over legacy `--gray-*`/`--indigo-*` sites + complete semantic interactive state tokens (`colors.css`, `tokens.test.ts`).
+2. **Completed (`#734`):** Global `@media (forced-colors: active)` rules (`forced-colors.css`, `forced-colors.test.ts`) and per-primitive forced-colors rules across all UI primitives plus Playwright forced-colors axe-core checks (`a11y.spec.ts`, `design-system-patterns.spec.ts`).
+3. **Completed (`#735`):** Expanded `[data-density="compact"]` tokens/rules (`spacing.css`, `global.css`, `SidebarItem`, `Table`, `FileList`) preserving `32px` form controls and `>=44px` mobile/coarse-pointer touch targets.
+4. **Completed (`#736`):** Shared `Drawer` primitive (`src/lib/components/ui/Drawer.svelte`), 3-tier shell breakpoints (`1280px` / `768–1279px` / `<=767px`), and migration of Drive's `VersionDrawer.svelte` and `BranchPanel.svelte`.
+5. **Completed (`#737`, `#738`):** `Table` multi-select, zero-shift contextual batch-action toolbar, page-scoped select-all safety with opt-in cross-page banner (`admin/(access)/user-risk`), plus `FilterBar` chips and multi-facet `FilterDrawer` (`admin/(logs)/threats`).
+6. **Completed (`#739`):** `CommandBar` and `SplitButton` primitives in `src/lib/components/ui/`, adopted in `ReadingPane.svelte` and `MessageCard.svelte`.
+7. **Completed (`#740`):** Intra-org `Local presence` badge (`PresenceBadge.svelte`, `presence.ts`) on `Avatar` and Directory/Chat/Meet surfaces with fail-closed structural federation/external omission guards.
