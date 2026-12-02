@@ -23,6 +23,7 @@ import { parseError, translateWithFallback, type TransportError } from '$lib/err
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import { captureDraftSnapshotBeforeRedirect } from '$lib/stores/draftRecovery';
 
 export type { TransportError };
 
@@ -62,8 +63,8 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	/** Override the timeout (ms). Defaults to {@link DEFAULT_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
-	 * Where to redirect the browser on a 401. Defaults to '/'. Pass null to
-	 * skip the redirect entirely (the error is still thrown).
+	 * Where to redirect the browser on a 401. Defaults to '/?reason=session_expired'.
+	 * Pass null to skip the redirect entirely (the error is still thrown).
 	 */
 	loginRedirect?: string | null;
 	/** Message thrown on a 401 (after the redirect). */
@@ -217,7 +218,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 	const {
 		signal: externalSignal,
 		timeoutMs = DEFAULT_TIMEOUT_MS,
-		loginRedirect = '/',
+		loginRedirect = '/?reason=session_expired',
 		unauthorizedMessage = translateWithFallback('errors.session_expired', 'Session expired — please log in again'),
 		forbiddenMessage,
 		onError,
@@ -379,6 +380,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 
 		if (res.status === 401) {
 			if (loginRedirect !== null && typeof window !== 'undefined') {
+				captureDraftSnapshotBeforeRedirect();
 				window.location.href = loginRedirect;
 			}
 			throw attachTransportMeta(new Error(unauthorizedMessage), res);

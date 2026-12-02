@@ -31,6 +31,8 @@ const de: Record<string, string> = {
   "login.error.invalid_credentials": "Ungültige E-Mail oder Passwort",
   "login.error.must_change_password":
     "Sie müssen Ihr Passwort ändern, bevor Sie fortfahren",
+  "login.session_expired_notice":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
 
   // ── Gast-Einladung annehmen ──
   "guest_accept.page_title": "Gast-Einladung annehmen · setjoin",
@@ -570,6 +572,12 @@ const de: Record<string, string> = {
   "compose.draftLoadError": "Entwurf konnte nicht geladen werden.",
   "compose.draftRestored":
     "Ihre nicht gesendete Nachricht wurde wiederhergestellt",
+  "compose.recovery_banner":
+    "{count, plural, one {Sie haben 1 ungesendeten Entwurf aus Ihrer vorherigen Sitzung.} other {Sie haben # ungesendete Entwürfe aus Ihrer vorherigen Sitzung.}}",
+  "compose.recovery_restore": "Wiederherstellen",
+  "compose.recovery_dismiss": "Schließen",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um den verbleibenden Entwurf wiederherzustellen.} other {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um die verbleibenden # Entwürfe wiederherzustellen.}}",
   "compose.dock_label": "Minimierte Nachrichten",
   "compose.draftSaveErrorBadge": "Entwurf konnte nicht gespeichert werden",
   "compose.auto_minimized_announce": "Ihre andere Nachricht wurde minimiert",

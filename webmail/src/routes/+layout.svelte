@@ -7,7 +7,7 @@
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
   import { onMount, setContext } from 'svelte';
-  import { authenticated, user, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
+  import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
   import { riskRemediation } from '$lib/stores/riskRemediation';
@@ -21,9 +21,16 @@
   // user has opened Chat at least once this session (same tradeoff approvals
   // already accepted).
   import { chatStore } from '$lib/chat/store.svelte';
-  import { composeStore } from '$lib/stores/compose';
+  import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+  import {
+    readValidDraftSnapshotForOwner,
+    purgeDraftSnapshot,
+    updateRemainingDraftSnapshot,
+    type DraftRecoverySnapshot,
+    type RecoveredDraft,
+  } from '$lib/stores/draftRecovery';
   import { t } from '$lib/i18n';
-  import { Toast } from '$lib/components/ui';
+  import { Toast, Button } from '$lib/components/ui';
   import Icon from '$lib/components/Icon.svelte';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
@@ -78,6 +85,7 @@
   });
   let showCommandPalette = $state(false);
   let loggingOut = $state(false);
+  let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
   let theme = $state<'light' | 'dark'>('light');
   // Guest identity comes from authenticated server state, independently of
@@ -414,6 +422,69 @@
     !page.url.pathname.startsWith('/blocked') &&
     !page.url.pathname.startsWith('/security-event')
   );
+
+  // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
+  // authenticated non-guest, non-impersonating shell; purge immediately on
+  // guest session, owner mismatch, expired TTL, or malformed JSON.
+  $effect(() => {
+    if ($authInitializing) return;
+    const inAuthedShell =
+      $authenticated &&
+      !page.url.pathname.startsWith('/blocked') &&
+      !page.url.pathname.startsWith('/security-event');
+    if (!inAuthedShell) {
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    const currentUser = $user;
+    if (!currentUser || guestSession || $impersonating) {
+      if (guestSession || $impersonating) {
+        purgeDraftSnapshot();
+      }
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    if (!currentUser.hasMailbox) {
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    recoverableDraftsSnapshot = readValidDraftSnapshotForOwner(authIdentity(currentUser));
+  });
+
+  function restoreRecoveredDrafts() {
+    if (!recoverableDraftsSnapshot) return;
+    const remaining: RecoveredDraft[] = [];
+    for (let i = 0; i < recoverableDraftsSnapshot.drafts.length; i++) {
+      const draft = recoverableDraftsSnapshot.drafts[i];
+      const openedId = composeStore.open({
+        ...draft,
+        restored: true,
+        isRecoveredSnapshot: true,
+      });
+      if (openedId === null) {
+        remaining.push(...recoverableDraftsSnapshot.drafts.slice(i));
+        break;
+      }
+    }
+    if (remaining.length === 0) {
+      purgeDraftSnapshot();
+      recoverableDraftsSnapshot = null;
+    } else {
+      recoverableDraftsSnapshot = updateRemainingDraftSnapshot(recoverableDraftsSnapshot, remaining);
+      showToast(
+        t('compose.recovery_slots_full', {
+          max: String(MAX_COMPOSE_SESSIONS),
+          count: String(remaining.length),
+        }),
+        { durationMs: 6000 }
+      );
+    }
+  }
+
+  function dismissRecoveredDrafts() {
+    purgeDraftSnapshot();
+    recoverableDraftsSnapshot = null;
+  }
 </script>
 
 <div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
@@ -477,6 +548,22 @@
         showBurger={true}
         onBurger={() => (drawerOpen = true)}
       />
+
+      {#if recoverableDraftsSnapshot && !guestSession && !$impersonating}
+        <div class="sj-draft-recovery-banner" role="status" aria-live="polite" data-testid="draft-recovery-banner">
+          <span class="sj-draft-recovery-banner__text">
+            {t('compose.recovery_banner', { count: String(recoverableDraftsSnapshot.drafts.length) })}
+          </span>
+          <div class="sj-draft-recovery-banner__actions">
+            <Button size="sm" variant="primary" onclick={restoreRecoveredDrafts}>
+              {t('compose.recovery_restore')}
+            </Button>
+            <Button size="sm" variant="ghost" onclick={dismissRecoveredDrafts}>
+              {t('compose.recovery_dismiss')}
+            </Button>
+          </div>
+        </div>
+      {/if}
 
       <!-- Primary app content. (UX #19: this used to be pane A of an outer
            SplitPane whose pane B mounted SideDock — a keep-alive split-view
@@ -776,5 +863,30 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
+  }
+
+  .sj-draft-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-2) var(--space-4);
+    background: var(--info-bg);
+    border-bottom: 1px solid var(--border-default);
+    color: var(--info-fg);
+    font-size: var(--text-sm);
+  }
+
+  .sj-draft-recovery-banner__text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .sj-draft-recovery-banner__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-shrink: 0;
   }
 </style>

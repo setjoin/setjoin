@@ -90,4 +90,60 @@ describe('composeStore — multi-compose sessions (QoL #18)', () => {
 		composeStore.setMeta(a, { subject: 'x' }); // identical → no-op
 		expect(get(composeStore).sessions).toBe(before);
 	});
+
+	it('registerSnapshotReader captures live state for maximized and minimized sessions and unregisters cleanly', () => {
+		const a = composeStore.open({ subject: 'initial A' })!;
+		const b = composeStore.open({ subject: 'initial B' })!; // a is now minimized, b is maximized
+
+		const unregA = composeStore.registerSnapshotReader(a, () => ({
+			to: 'alice@example.test',
+			cc: '',
+			bcc: '',
+			from: 'me@example.test',
+			accountId: null,
+			replyToAddr: '',
+			subject: 'edited minimized A',
+			body: '<p>Live A</p>',
+			priority: 'normal',
+			sensitivity: 'normal',
+			categories: [],
+			scheduledAt: '',
+			readReceipt: false,
+			useVoting: false,
+			voteOptions: [''],
+			voteResponse: '',
+			editingDraftId: null
+		}));
+		const unregB = composeStore.registerSnapshotReader(b, () => ({
+			to: 'bob@example.test',
+			cc: 'cc@example.test',
+			bcc: '',
+			from: 'me@example.test',
+			accountId: 'shared-1',
+			replyToAddr: 'reply@example.test',
+			subject: 'edited maximized B',
+			body: '<p>Live B</p>',
+			priority: 'high',
+			sensitivity: 'confidential',
+			categories: ['Urgent'],
+			scheduledAt: '2026-12-03T10:00',
+			readReceipt: true,
+			useVoting: true,
+			voteOptions: ['Yes', 'No'],
+			voteResponse: '',
+			editingDraftId: 'draft-42'
+		}));
+
+		const snapshots = composeStore.collectLiveSnapshots();
+		expect(snapshots).toHaveLength(2);
+		expect(snapshots[0].subject).toBe('edited minimized A');
+		expect(snapshots[1].subject).toBe('edited maximized B');
+		expect(snapshots[1].editingDraftId).toBe('draft-42');
+
+		unregA();
+		unregB();
+		composeStore.close(a);
+		composeStore.close(b);
+		expect(composeStore.collectLiveSnapshots()).toEqual([]);
+	});
 });

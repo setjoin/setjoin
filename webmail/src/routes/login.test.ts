@@ -1,6 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { page } from '$app/state';
+import { setLocale } from '$lib/i18n';
+import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 import LoginPage from './+page.svelte';
+
+const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
 
 describe('Login Page — Task 3 step-1 (password)', () => {
 	beforeEach(() => {
@@ -660,6 +665,82 @@ describe('Login Page — Task 3 step-1 (password)', () => {
 		});
 
 
+		});
+	});
+});
+
+describe('Login Page — 401 session_expired notice & OIDC continuation guard (A5 #697)', () => {
+	beforeEach(() => {
+		setLocale('en');
+		mockPage.url.pathname = '/';
+		mockPage.url.searchParams = new URLSearchParams();
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}), text: async () => '' }));
+		Object.defineProperty(window, 'location', {
+			value: { hostname: 'mail.acme.com' },
+			writable: true
+		});
+	});
+
+	afterEach(() => {
+		setLocale('en');
+		mockPage.url.searchParams = new URLSearchParams();
+		vi.unstubAllGlobals();
+	});
+
+	it('renders calm localized role="status" notice when reason=session_expired in en, zh, de', () => {
+		mockPage.url.searchParams = new URLSearchParams('reason=session_expired');
+		const { unmount } = render(LoginPage);
+		const notice = screen.getByRole('status');
+		expect(notice).toHaveTextContent('Your session expired. Sign in again to continue.');
+		unmount();
+
+		setLocale('zh');
+		const rZh = render(LoginPage);
+		expect(screen.getByRole('status')).toHaveTextContent('您的会话已过期，请重新登录以继续。');
+		rZh.unmount();
+
+		setLocale('de');
+		render(LoginPage);
+		expect(screen.getByRole('status')).toHaveTextContent('Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.');
+	});
+
+	it('ignores non-matching reason values without rendering or interpolating them', () => {
+		mockPage.url.searchParams = new URLSearchParams('reason=evil_banner_<script>');
+		render(LoginPage);
+		expect(screen.queryByRole('status')).toBeNull();
+		expect(document.body.textContent).not.toContain('evil_banner');
+	});
+
+	it('preserves strict parseOIDCOPContinuation open-redirect guards alongside reason=session_expired', async () => {
+		expect(parseOIDCOPContinuation('//evil.com')).toBeNull();
+		expect(parseOIDCOPContinuation('/inbox')).toBeNull();
+
+		mockPage.url.searchParams = new URLSearchParams(
+			'reason=session_expired&continue=' + encodeURIComponent('//evil.com')
+		);
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
+			if (String(url).includes('/auth/oidc/providers')) {
+				return { ok: true, status: 200, json: async () => ({ providers: [{ name: 'okta' }] }), text: async () => '' };
+			}
+			return { ok: true, status: 200, json: async () => ({}), text: async () => '' };
+		}));
+
+		const rBad = render(LoginPage);
+		expect(screen.getByRole('status')).toHaveTextContent('Your session expired.');
+		await waitFor(() => {
+			const link = document.querySelector('a[href="/auth/oidc/login?provider=okta"]');
+			expect(link).toBeTruthy();
+		});
+		rBad.unmount();
+
+		mockPage.url.searchParams = new URLSearchParams(
+			'reason=session_expired&continue=' + encodeURIComponent('/auth/oidc/op/complete?id=req-42')
+		);
+		render(LoginPage);
+		await waitFor(() => {
+			const link = document.querySelector('a[href^="/auth/oidc/login?provider=okta"]');
+			expect(link?.getAttribute('href')).toContain('return_to=%2Fauth%2Foidc%2Fop%2Fcomplete%3Fid%3Dreq-42');
 		});
 	});
 });

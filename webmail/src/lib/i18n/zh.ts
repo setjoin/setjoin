@@ -30,6 +30,7 @@ const zh: Record<string, string> = {
   "login.passwords_mismatch": "两次输入的密码不一致",
   "login.error.invalid_credentials": "邮箱或密码错误",
   "login.error.must_change_password": "请先修改密码再继续",
+  "login.session_expired_notice": "您的会话已过期，请重新登录以继续。",
 
   // ── 来宾邀请接受 ──
   "guest_accept.page_title": "接受来宾邀请 · setjoin",
@@ -517,6 +518,12 @@ const zh: Record<string, string> = {
   "compose.mailboxLoadError": "无法加载邮箱，请刷新页面。",
   "compose.draftLoadError": "无法加载草稿。",
   "compose.draftRestored": "已恢复您未发送的邮件",
+  "compose.recovery_banner":
+    "{count, plural, other {您上一会话中有 # 封未发送的草稿。}}",
+  "compose.recovery_restore": "恢复",
+  "compose.recovery_dismiss": "关闭",
+  "compose.recovery_slots_full":
+    "{count, plural, other {最多可同时打开 {max} 个写信窗口。请关闭一个窗口以恢复剩余的 # 封草稿。}}",
   "compose.dock_label": "已最小化的邮件",
   "compose.draftSaveErrorBadge": "草稿未能保存",
   "compose.auto_minimized_announce": "您的另一封邮件已最小化",

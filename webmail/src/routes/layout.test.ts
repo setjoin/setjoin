@@ -15,6 +15,8 @@ import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svel
 import { get } from 'svelte/store';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
+import { composeStore } from '$lib/stores/compose';
+import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
@@ -746,5 +748,160 @@ describe('Root Toast mount', () => {
 		const { container } = render(Layout);
 		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
 		expect(container.querySelector('.sj-layout-root--shell')).toBeTruthy();
+	});
+});
+
+describe('401 draft recovery banner in authenticated shell (A5 #697)', () => {
+	function seedSnapshot(
+		ownerIdentity = 'email:alice@test.local',
+		drafts: Array<Record<string, unknown>> = [{ to: 'bob@test.local', subject: 'Recovered A', body: '<p>Draft A</p>' }],
+		expiresAt = Date.now() + 30 * 60 * 1000
+	) {
+		sessionStorage.setItem(
+			DRAFT_RECOVERY_STORAGE_KEY,
+			JSON.stringify({ version: 1, ownerIdentity, expiresAt, drafts })
+		);
+	}
+
+	beforeEach(() => {
+		sessionStorage.clear();
+		composeStore.reset();
+		clearToasts();
+	});
+
+	afterEach(() => {
+		composeStore.reset();
+		sessionStorage.clear();
+		clearToasts();
+	});
+
+	it('surfaces Restore banner for same-user sign-in in authenticated shell (not /blocked or /security-event)', () => {
+		seedSnapshot();
+		setAuthenticated();
+
+		setPathname('/blocked');
+		const rBlocked = render(Layout);
+		expect(rBlocked.queryByTestId('draft-recovery-banner')).toBeNull();
+		rBlocked.unmount();
+
+		setPathname('/security-event');
+		const rSec = render(Layout);
+		expect(rSec.queryByTestId('draft-recovery-banner')).toBeNull();
+		rSec.unmount();
+
+		setPathname('/inbox');
+		const rInbox = render(Layout);
+		const banner = rInbox.getByTestId('draft-recovery-banner');
+		expect(banner).toHaveTextContent('You have 1 unsent draft from your previous session.');
+	});
+
+	it('clicking Restore opens recovered drafts with isRecoveredSnapshot and purges snapshot', async () => {
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Draft 1', body: '<p>Body 1</p>' },
+			{ to: 'carol@test.local', subject: 'Draft 2', body: '<p>Body 2</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(2);
+		expect(sessions[0].opts.isRecoveredSnapshot).toBe(true);
+		expect(sessions[0].opts.restored).toBe(true);
+		expect(sessions[0].opts.subject).toBe('Draft 1');
+		expect(sessions[1].opts.subject).toBe('Draft 2');
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('clicking Dismiss purges snapshot and hides banner without opening compose', async () => {
+		seedSnapshot();
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Dismiss' }));
+
+		expect(get(composeStore).sessions).toHaveLength(0);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('MAX_COMPOSE_SESSIONS slot collision restores what fits and preserves remaining drafts with warning', async () => {
+		composeStore.open({ subject: 'Existing 1' });
+		composeStore.open({ subject: 'Existing 2' });
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Recovered 1', body: '<p>One</p>' },
+			{ to: 'carol@test.local', subject: 'Recovered 2', body: '<p>Two</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, container } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		// Only 1 slot was available (2 + 1 = 3)
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(3);
+		expect(sessions[2].opts.subject).toBe('Recovered 1');
+
+		// Remaining draft stays in sessionStorage & banner, and warning toast appears
+		const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+		expect(stored.drafts).toHaveLength(1);
+		expect(stored.drafts[0].subject).toBe('Recovered 2');
+		expect(getByTestId('draft-recovery-banner')).toBeInTheDocument();
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain('Maximum of 3 open compose windows reached');
+		});
+	});
+
+	it('immediately purges snapshot on different-user sign-in, expired TTL, malformed JSON, and guest session', () => {
+		// 1. Different user
+		seedSnapshot('email:other@test.local');
+		setPathname('/inbox');
+		setAuthenticated();
+		const r1 = render(Layout);
+		expect(r1.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r1.unmount();
+
+		// 2. Expired TTL (> 30 min)
+		seedSnapshot('email:alice@test.local', [{ subject: 'Old' }], Date.now() - 1000);
+		const r2 = render(Layout);
+		expect(r2.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r2.unmount();
+
+		// 3. Malformed JSON
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, '{broken');
+		const r3 = render(Layout);
+		expect(r3.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r3.unmount();
+
+		// 4. Guest accountType
+		seedSnapshot('email:pat@partner.example');
+		setGuestAuthenticated();
+		setPathname('/chat');
+		const r4 = render(Layout);
+		expect(r4.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r4.unmount();
+
+		// 5. Guest via jmapSession.isGuest
+		resetStores();
+		setAuthenticated();
+		jmapSession.set({ isGuest: true } as never);
+		seedSnapshot('email:alice@test.local');
+		setPathname('/inbox');
+		const r5 = render(Layout);
+		expect(r5.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r5.unmount();
 	});
 });

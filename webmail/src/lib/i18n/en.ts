@@ -33,6 +33,8 @@ const en: Record<string, string> = {
   "login.error.invalid_credentials": "Invalid email or password",
   "login.error.must_change_password":
     "You must change your password before continuing",
+  "login.session_expired_notice":
+    "Your session expired. Sign in again to continue.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",
@@ -548,6 +550,12 @@ const en: Record<string, string> = {
     "Could not load mailboxes. Please refresh the page.",
   "compose.draftLoadError": "Could not load draft.",
   "compose.draftRestored": "Your unsent message was restored",
+  "compose.recovery_banner":
+    "{count, plural, one {You have 1 unsent draft from your previous session.} other {You have # unsent drafts from your previous session.}}",
+  "compose.recovery_restore": "Restore",
+  "compose.recovery_dismiss": "Dismiss",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximum of {max} open compose windows reached. Close one to restore the remaining draft.} other {Maximum of {max} open compose windows reached. Close one to restore the remaining # drafts.}}",
   "compose.dock_label": "Minimized messages",
   "compose.draftSaveErrorBadge": "Draft couldn't be saved",
   "compose.auto_minimized_announce": "Your other message was minimized",

@@ -115,7 +115,7 @@ describe('settings-resource load', () => {
 			// The seam's unauthorized message — the composable adds none of its own.
 			expect(res.error).toBe('Session expired — please log in again');
 			// The redirect outcome belongs to the seam, not the composable.
-			expect(trap.redirects).toEqual(['/']);
+			expect(trap.redirects).toEqual(['/?reason=session_expired']);
 			expect(res.pending).toBe(false);
 		} finally {
 			trap.restore();
