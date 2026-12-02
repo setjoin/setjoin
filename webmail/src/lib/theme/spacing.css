@@ -33,8 +33,12 @@
   --duration-slow: 260ms; /* @kind other */
 
   /* Layout constants */
-  --row-height: 36px;       /* list rows (mail, files, tables) */
-  --control-height: 32px;   /* default buttons, inputs */
+  --row-height: 36px;          /* list rows (mail, files, tables) */
+  --sidebar-item-height: 30px; /* desktop sidebar navigation items */
+  --table-cell-py: var(--space-1); /* table cell vertical padding */
+  --list-item-py: var(--space-2);  /* list item vertical padding */
+  --list-row-gap: var(--space-1);  /* list row vertical rhythm gap */
+  --control-height: 32px;      /* default buttons, inputs */
   --control-height-sm: 26px;
   --control-height-lg: 40px;
   --switch-track-width: 32px;

@@ -63,6 +63,7 @@ export default defineConfig({
 				'mail-recovery.visual.spec.ts',
 				'feature-registry.visual.spec.ts',
 				'transactional-updater.visual.spec.ts',
+				'design-system-patterns.spec.ts',
 			],
 			use: { ...devices['Desktop Chrome'] },
 		},

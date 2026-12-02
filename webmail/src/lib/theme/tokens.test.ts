@@ -106,6 +106,71 @@ describe('setjoin theme tokens', () => {
 		expect(globalCss).toMatch(/\[data-density="compact"\]\s*\{[^}]*--row-height:\s*30px/);
 	});
 
+	it('spacing.css defines default density layout tokens while keeping control heights fixed', () => {
+		const spacingDecls = parseDecls(rootBlock(spacingCss));
+		expect(spacingDecls['--row-height']).toBe('36px');
+		expect(spacingDecls['--sidebar-item-height']).toBe('30px');
+		expect(spacingDecls['--table-cell-py']).toBe('var(--space-1)');
+		expect(spacingDecls['--list-item-py']).toBe('var(--space-2)');
+		expect(spacingDecls['--list-row-gap']).toBe('var(--space-1)');
+		expect(spacingDecls['--control-height']).toBe('32px');
+		expect(spacingDecls['--control-height-sm']).toBe('26px');
+		expect(spacingDecls['--control-height-lg']).toBe('40px');
+	});
+
+	it('global.css [data-density="compact"] tightens rows, sidebar items, and padding without altering control heights', () => {
+		const compactMatch = globalCss.match(/\[data-density="compact"\]\s*\{([^}]*)\}/);
+		expect(compactMatch).not.toBeNull();
+		const compactDecls = parseDecls(compactMatch?.[1] ?? '');
+		expect(compactDecls['--row-height']).toBe('30px');
+		expect(compactDecls['--sidebar-item-height']).toBe('26px');
+		expect(compactDecls['--table-cell-py']).toBe('0px');
+		expect(compactDecls['--list-item-py']).toBe('var(--space-1)');
+		expect(compactDecls['--list-row-gap']).toBe('2px');
+		expect(compactDecls['--control-height']).toBeUndefined();
+		expect(compactDecls['--control-height-sm']).toBeUndefined();
+		expect(compactDecls['--control-height-lg']).toBeUndefined();
+	});
+
+	it('global.css enforces 44px touch floor on max-width: 767px and pointer: coarse even under compact density', () => {
+		const extractMedia = (query: string): string => {
+			const idx = globalCss.indexOf(query);
+			expect(idx, `missing ${query}`).toBeGreaterThan(-1);
+			const open = globalCss.indexOf('{', idx);
+			let depth = 0;
+			for (let j = open; j < globalCss.length; j++) {
+				if (globalCss[j] === '{') depth++;
+				else if (globalCss[j] === '}' && --depth === 0) return globalCss.slice(open + 1, j);
+			}
+			return '';
+		};
+
+		for (const query of ['@media (max-width: 767px)', '@media (pointer: coarse)']) {
+			const block = extractMedia(query);
+			// No stale .sj-sbitem / .sj-tab typos
+			expect(block).not.toMatch(/\.sj-sbitem\b/);
+			expect(block).not.toMatch(/\.sj-tab\b/);
+			// Overrides compact density variables on html[data-density="compact"]
+			expect(block).toMatch(/html\[data-density="compact"\]/);
+			expect(block).toMatch(/--row-height:\s*44px/);
+			expect(block).toMatch(/--sidebar-item-height:\s*44px/);
+			// Covers all required interactive selectors at >= 44px
+			for (const selector of [
+				'.sbitem',
+				'.tab',
+				'.sj-btn--md',
+				'.sj-iconbtn--md',
+				'.sj-input',
+				'.sj-select',
+				'.menu__item',
+				'.fl-row__main',
+				'.sj-table__sort',
+			]) {
+				expect(block, `${query} must include ${selector}`).toContain(selector);
+			}
+		}
+	});
+
 	it('app.html applies the persisted theme before first paint', () => {
 		expect(appHtml).toContain("localStorage.getItem('sj-theme')");
 		expect(appHtml).toContain('dataset.theme');

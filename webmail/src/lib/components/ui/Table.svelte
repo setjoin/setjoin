@@ -91,7 +91,7 @@
 	}
 	.sj-table th {
 		height: var(--row-height);
-		padding: 0 12px;
+		padding: var(--table-cell-py) var(--space-3);
 		text-align: left;
 		font-size: var(--text-xs);
 		font-weight: var(--weight-semibold);
@@ -103,7 +103,7 @@
 	}
 	.sj-table td {
 		height: var(--row-height);
-		padding: 0 12px;
+		padding: var(--table-cell-py) var(--space-3);
 		border-bottom: 1px solid var(--border-subtle);
 		white-space: nowrap;
 	}
@@ -120,7 +120,7 @@
 	.sj-table__sort {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: var(--space-1);
 		border: none;
 		background: transparent;
 		padding: 0;

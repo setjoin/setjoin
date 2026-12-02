@@ -73,11 +73,11 @@ const BASELINE: Record<string, number> = {
 	'Radio.svelte': 5,
 	'Resizer.svelte': 1,
 	'Select.svelte': 5,
-	'SidebarItem.svelte': 6,
+	'SidebarItem.svelte': 5,
 	'Slider.svelte': 1, // 44px coarse-pointer touch target (platform constant, not a design variable)
 	'Spinner.svelte': 6,
 	'Switch.svelte': 0,
-	'Table.svelte': 3,
+	'Table.svelte': 0,
 	'Tabs.svelte': 6,
 	'Tag.svelte': 16,
 	'Textarea.svelte': 2,
