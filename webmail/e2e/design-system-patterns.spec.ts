@@ -1191,15 +1191,17 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		await expect(removeSearch).toBeFocused();
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 
-		// 2. Remove last chip (Window) -> focus moves to previous chip (Search)
+		// 2. Remove trailing chip (Window) while chips remain -> focus moves to Clear all (DESIGN_PATTERNS.md §2.3)
+		const clearAllBtn = filterBar.locator('[data-filter-clear="true"]');
 		const removeWindow = filterBar.getByRole('button', { name: 'Remove tag Window: Last 24h' });
 		await removeWindow.focus();
 		await page.keyboard.press('Enter');
-		await expect(removeSearch).toBeFocused();
+		await expect(clearAllBtn).toBeFocused();
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
 
 		// 3. Remove final chip (Search) -> focus recovers to search input (never BODY)
 		const searchInput = filterBar.getByPlaceholder('Filter by IP, host, rule…');
+		await removeSearch.focus();
 		await page.keyboard.press('Enter');
 		await expect(searchInput).toBeFocused();
 		expect(await page.evaluate(() => document.activeElement?.tagName)).not.toBe('BODY');
@@ -1207,7 +1209,6 @@ test.describe('Structured Filter Bar & Filter Drawer (#738) @admin', () => {
 		// 4. Activate a chip and click Clear all -> focus recovers to search input (never BODY)
 		await filterBar.getByRole('radio', { name: 'High' }).click();
 		await expect(filterBar.getByText('Risk: High')).toBeVisible();
-		const clearAllBtn = filterBar.locator('[data-filter-clear="true"]');
 		await clearAllBtn.focus();
 		await page.keyboard.press('Enter');
 		await expect(filterBar.getByText('Risk: High')).toBeHidden();
