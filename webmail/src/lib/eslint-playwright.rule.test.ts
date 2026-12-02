@@ -65,10 +65,17 @@ describe('ESLint Playwright rules (e2e/**/*.ts)', () => {
 		expect(msgs.some((m) => m.ruleId === 'playwright/no-skipped-test' && m.severity === 2)).toBe(true);
 	});
 
+	it('rejects direct @playwright/test value imports in specs (no-restricted-imports)', async () => {
+		const msgs = await lintE2eSnippet(
+			`import { test, expect } from '@playwright/test';\ntest('planted', async ({ page }) => { await expect(page).toHaveURL('/'); });\n`
+		);
+		expect(msgs.some((m) => m.ruleId === 'no-restricted-imports' && m.severity === 2)).toBe(true);
+	});
+
 	it('allows conditional test.skip(!LIVE, ...) gates and compliant Playwright assertions', async () => {
 		const msgs = await lintE2eSnippet(
 			[
-				`import { test, expect } from '@playwright/test';`,
+				`import { test, expect } from './fixtures/test';`,
 				`const LIVE = Boolean(process.env.LIVE);`,
 				`test.describe('gated suite @user', () => {`,
 				`  test.skip(!LIVE, 'requires live stack');`,
