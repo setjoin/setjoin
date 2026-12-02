@@ -30,6 +30,7 @@ const zh: Record<string, string> = {
   "login.passwords_mismatch": "两次输入的密码不一致",
   "login.error.invalid_credentials": "邮箱或密码错误",
   "login.error.must_change_password": "请先修改密码再继续",
+  "login.session_expired_notice": "您的会话已过期，请重新登录以继续。",
 
   // ── 来宾邀请接受 ──
   "guest_accept.page_title": "接受来宾邀请 · setjoin",
@@ -517,6 +518,12 @@ const zh: Record<string, string> = {
   "compose.mailboxLoadError": "无法加载邮箱，请刷新页面。",
   "compose.draftLoadError": "无法加载草稿。",
   "compose.draftRestored": "已恢复您未发送的邮件",
+  "compose.recovery_banner":
+    "{count, plural, other {您上一会话中有 # 封未发送的草稿。}}",
+  "compose.recovery_restore": "恢复",
+  "compose.recovery_dismiss": "关闭",
+  "compose.recovery_slots_full":
+    "{count, plural, other {最多可同时打开 {max} 个写信窗口。请关闭一个窗口以恢复剩余的 # 封草稿。}}",
   "compose.dock_label": "已最小化的邮件",
   "compose.draftSaveErrorBadge": "草稿未能保存",
   "compose.auto_minimized_announce": "您的另一封邮件已最小化",
@@ -5994,6 +6001,58 @@ const zh: Record<string, string> = {
   "errors.details.request_id": "请求 ID",
   "errors.details.status": "HTTP 状态",
   "errors.details.code": "错误代码",
+
+  // ── 命令面板与键盘快捷键 ──
+  "command_palette.title": "命令面板",
+  "command_palette.placeholder": "输入命令…",
+  "command_palette.empty": "没有匹配的命令",
+  "command_palette.results_label": "可用命令",
+  "command_palette.trigger_label": "搜索或跳转…",
+  "command_palette.trigger_aria": "打开命令面板 ({shortcut})",
+  "command_palette.esc_hint": "esc",
+  "command_palette.category.compose": "邮件",
+  "command_palette.category.navigation": "导航",
+  "command_palette.category.actions": "操作",
+  "command_palette.category.admin": "管理后台",
+  "command_palette.category.settings": "偏好设置",
+  "command_palette.search_mail": "搜索邮件",
+  "command_palette.keyboard_shortcuts": "键盘快捷键",
+  "command_palette.toggle_theme": "切换主题",
+  "shortcuts.title": "键盘快捷键",
+  "shortcuts.subtitle": "焦点不在文本输入框中时可使用以下快捷键。",
+  "shortcuts.category.global": "全局",
+  "shortcuts.category.mail": "邮件",
+  "shortcuts.category.meet": "会议",
+  "shortcuts.global.command_palette": "打开命令面板",
+  "shortcuts.global.shortcuts_dialog": "显示键盘快捷键",
+  "shortcuts.global.close_dialog": "关闭对话框或命令面板",
+  "shortcuts.mail.compose": "撰写新邮件",
+  "shortcuts.mail.next_message": "下一封会话",
+  "shortcuts.mail.prev_message": "上一封会话",
+  "shortcuts.mail.reply": "回复",
+  "shortcuts.mail.reply_all": "全部回复",
+  "shortcuts.mail.forward": "转发",
+  "shortcuts.mail.archive": "归档",
+  "shortcuts.mail.delete": "移至废纸篓",
+  "shortcuts.mail.star": "标星或取消标星",
+  "shortcuts.mail.snooze": "延后至明天",
+  "shortcuts.mail.mark_read": "标为已读",
+  "shortcuts.mail.mark_unread": "标为未读",
+  "shortcuts.mail.search": "聚焦邮件搜索",
+  "shortcuts.meet.toggle_mic": "静音或取消静音",
+  "shortcuts.meet.toggle_camera": "开启或关闭摄像头",
+  "shortcuts.meet.slides": "切换演示文稿上一页或下一页（聚焦演示区时）",
+
+  // ── 管理台不可用状态 (404 功能关闭 / 503 服务不可用) ──
+  "admin.unavailable.feature_off.title": "功能已关闭",
+  "admin.unavailable.feature_off.body":
+    "此管理控制台当前未启用，因为对应的功能开关处于关闭状态。",
+  "admin.unavailable.service_unavailable.title": "服务暂时不可用",
+  "admin.unavailable.service_unavailable.body":
+    "此控制台依赖的后端服务当前无响应，请稍后重试。",
+  "admin.unavailable.open_features": "打开功能开关",
+  "admin.unavailable.contact_admin":
+    "请联系拥有功能开关权限的管理员启用此功能。",
 };
 
 export default zh;

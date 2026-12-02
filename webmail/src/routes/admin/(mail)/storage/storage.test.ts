@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ status: vi.fn(), start: vi.fn(), list: vi.fn(), get: vi.fn(), reconcile: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -42,7 +43,7 @@ describe('admin storage workflows', () => {
 		api.reconcile.mockResolvedValue({ reimported: 2 });
 		vi.stubGlobal('confirm', vi.fn(() => { throw new Error('confirm() must not be called'); }));
 	});
-	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+	afterEach(() => { setLocale('en'); vi.unstubAllGlobals(); resetStores(); });
 
 	it('renders cluster capacity, healing, pools, disks, and refreshes', async () => {
 		await renderPage();
@@ -93,5 +94,31 @@ describe('admin storage workflows', () => {
 		api.list.mockRejectedValueOnce(new Error('scan unavailable'));
 		await renderAsUser(Page, {}, { isAdmin: true });
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('scan unavailable'));
+		expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument();
+	});
+
+	it('renders actionable Service-Unavailable state with Retry and x-request-id on 503 (EN & ZH) without stuck spinner', async () => {
+		const err503 = Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-storage-503' });
+		api.status.mockRejectedValueOnce(err503);
+		api.list.mockResolvedValueOnce([]);
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+
+		await waitFor(() => expect(screen.getByText('Service temporarily unavailable')).toBeInTheDocument());
+		expect(screen.queryByText('Loading cluster status…')).not.toBeInTheDocument();
+		expect(screen.queryByText(/Request failed \(503\)/)).not.toBeInTheDocument();
+		expect(screen.getByText('req-storage-503')).toBeInTheDocument();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => expect(screen.getByText('1,200')).toBeInTheDocument());
+		unmount();
+
+		setLocale('zh');
+		api.status.mockRejectedValueOnce(Object.assign(new Error('Request failed (404)'), { status: 404 }));
+		api.list.mockResolvedValueOnce([]);
+		await renderAsUser(Page, {}, { isAdmin: true });
+		grant();
+		await waitFor(() => expect(screen.getByText('功能已关闭')).toBeInTheDocument());
+		expect(screen.getByRole('link', { name: '打开功能开关' })).toHaveAttribute('href', '/admin/features');
 	});
 });

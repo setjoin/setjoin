@@ -15,6 +15,8 @@ import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svel
 import { get } from 'svelte/store';
 import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
+import { composeStore } from '$lib/stores/compose';
+import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
@@ -746,5 +748,281 @@ describe('Root Toast mount', () => {
 		const { container } = render(Layout);
 		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
 		expect(container.querySelector('.sj-layout-root--shell')).toBeTruthy();
+	});
+});
+
+describe('401 draft recovery banner in authenticated shell (A5 #697)', () => {
+	function seedSnapshot(
+		ownerIdentity = 'email:alice@test.local',
+		drafts: Array<Record<string, unknown>> = [{ to: 'bob@test.local', subject: 'Recovered A', body: '<p>Draft A</p>' }],
+		expiresAt = Date.now() + 30 * 60 * 1000
+	) {
+		sessionStorage.setItem(
+			DRAFT_RECOVERY_STORAGE_KEY,
+			JSON.stringify({ version: 1, ownerIdentity, expiresAt, drafts })
+		);
+	}
+
+	beforeEach(() => {
+		sessionStorage.clear();
+		composeStore.reset();
+		clearToasts();
+	});
+
+	afterEach(() => {
+		composeStore.reset();
+		sessionStorage.clear();
+		clearToasts();
+	});
+
+	it('surfaces Restore banner for same-user sign-in in authenticated shell (not /blocked or /security-event)', () => {
+		seedSnapshot();
+		setAuthenticated();
+
+		setPathname('/blocked');
+		const rBlocked = render(Layout);
+		expect(rBlocked.queryByTestId('draft-recovery-banner')).toBeNull();
+		rBlocked.unmount();
+
+		setPathname('/security-event');
+		const rSec = render(Layout);
+		expect(rSec.queryByTestId('draft-recovery-banner')).toBeNull();
+		rSec.unmount();
+
+		setPathname('/inbox');
+		const rInbox = render(Layout);
+		const banner = rInbox.getByTestId('draft-recovery-banner');
+		expect(banner).toHaveTextContent('You have 1 unsent draft from your previous session.');
+	});
+
+	it('clicking Restore opens recovered drafts with isRecoveredSnapshot and purges snapshot', async () => {
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Draft 1', body: '<p>Body 1</p>' },
+			{ to: 'carol@test.local', subject: 'Draft 2', body: '<p>Body 2</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(2);
+		expect(sessions[0].opts.isRecoveredSnapshot).toBe(true);
+		expect(sessions[0].opts.restored).toBe(true);
+		expect(sessions[0].opts.subject).toBe('Draft 1');
+		expect(sessions[1].opts.subject).toBe('Draft 2');
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('clicking Dismiss purges snapshot and hides banner without opening compose', async () => {
+		seedSnapshot();
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Dismiss' }));
+
+		expect(get(composeStore).sessions).toHaveLength(0);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('MAX_COMPOSE_SESSIONS slot collision restores what fits and preserves remaining drafts with warning', async () => {
+		composeStore.open({ subject: 'Existing 1' });
+		composeStore.open({ subject: 'Existing 2' });
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Recovered 1', body: '<p>One</p>' },
+			{ to: 'carol@test.local', subject: 'Recovered 2', body: '<p>Two</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, container } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		// Only 1 slot was available (2 + 1 = 3)
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(3);
+		expect(sessions[2].opts.subject).toBe('Recovered 1');
+
+		// Remaining draft stays in sessionStorage & banner, and warning toast appears
+		const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+		expect(stored.drafts).toHaveLength(1);
+		expect(stored.drafts[0].subject).toBe('Recovered 2');
+		expect(getByTestId('draft-recovery-banner')).toBeInTheDocument();
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain('Maximum of 3 open compose windows reached');
+		});
+	});
+
+	it('immediately purges snapshot on different-user sign-in, expired TTL, malformed JSON, and guest session', () => {
+		// 1. Different user
+		seedSnapshot('email:other@test.local');
+		setPathname('/inbox');
+		setAuthenticated();
+		const r1 = render(Layout);
+		expect(r1.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r1.unmount();
+
+		// 2. Expired TTL (> 30 min)
+		seedSnapshot('email:alice@test.local', [{ subject: 'Old' }], Date.now() - 1000);
+		const r2 = render(Layout);
+		expect(r2.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r2.unmount();
+
+		// 3. Malformed JSON
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, '{broken');
+		const r3 = render(Layout);
+		expect(r3.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r3.unmount();
+
+		// 4. Guest accountType
+		seedSnapshot('email:pat@partner.example');
+		setGuestAuthenticated();
+		setPathname('/chat');
+		const r4 = render(Layout);
+		expect(r4.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r4.unmount();
+
+		// 5. Guest via jmapSession.isGuest
+		resetStores();
+		setAuthenticated();
+		jmapSession.set({ isGuest: true } as never);
+		seedSnapshot('email:alice@test.local');
+		setPathname('/inbox');
+		const r5 = render(Layout);
+		expect(r5.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r5.unmount();
+	});
+});
+
+// ── Command Palette topbar trigger, Ctrl/Cmd+K toggle & ? Shortcuts (A7 #699) ─
+
+describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
+	it('opens Command Palette when clicking the topbar trigger pill and toggles closed via Ctrl/Cmd+K while input is focused', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+
+		const trigger = getByRole('button', { name: /Open command palette/i });
+		await fireEvent.click(trigger);
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		const input = within(palette).getByRole('combobox');
+		input.focus();
+
+		await fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+	});
+
+	it('opens Keyboard Shortcuts dialog on ? outside text inputs and ignores ? inside inputs', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { findByRole, queryByRole } = render(Layout);
+
+		const input = document.createElement('input');
+		document.body.appendChild(input);
+		input.focus();
+		await fireEvent.keyDown(input, { key: '?', shiftKey: true });
+		expect(queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+		input.remove();
+
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+		const shortcutsDialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Mail' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+	});
+
+	it('opens Keyboard Shortcuts dialog from Command Palette and wires permitted admin consoles', async () => {
+		setPathname('/inbox');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'abc',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@test.local',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail', 'logs'], permissions: [] },
+				},
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: false,
+					contacts: false,
+					tasks: false,
+					approvals: true,
+					drive: true,
+					chat: false,
+					meet: true,
+				},
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setAuthenticated(true);
+
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		await fireEvent.click(getByRole('button', { name: /Open command palette/i }));
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(within(palette).getByText('Approvals')).toBeInTheDocument();
+		expect(within(palette).getByText('Drive')).toBeInTheDocument();
+		expect(within(palette).getByText('Meet')).toBeInTheDocument();
+		expect(within(palette).getByText('Mail admin')).toBeInTheDocument();
+		expect(within(palette).getByText('Logs & threats')).toBeInTheDocument();
+		expect(within(palette).queryByText('Calendar')).toBeNull();
+		expect(within(palette).queryByText('System')).toBeNull();
+
+		await fireEvent.click(within(palette).getByText('Keyboard shortcuts'));
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument();
+	});
+
+	it('keeps Guest Keyboard Shortcuts dialog fail-closed (no Mail section)', async () => {
+		setPathname('/meet');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'guest',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'pat@partner.example',
+			capabilities: {},
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setGuestAuthenticated();
+
+		const { findByRole } = render(Layout);
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+
+		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(dialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(dialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+		expect(within(dialog).queryByRole('heading', { name: 'Mail' })).toBeNull();
 	});
 });

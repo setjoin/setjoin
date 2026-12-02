@@ -1,366 +1,606 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-  import { goto } from '$app/navigation';
-  import { t } from '$lib/i18n';
-  import { requestTour } from '$lib/onboarding/tour.svelte';
-  import Icon from './Icon.svelte';
-  import { user } from '$lib/stores/auth';
-  import type { AppId } from '$lib/types/jmap';
+	import { goto } from '$app/navigation';
+	import { t } from '$lib/i18n';
+	import { requestTour } from '$lib/onboarding/tour.svelte';
+	import { focusTrap } from '$lib/actions/focusTrap';
+	import { adminConsoles as adminConsolesStore, user } from '$lib/stores/auth';
+	import { effectiveCaps, jmapSession } from '$lib/stores/session';
+	import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+	import { showToast } from '$lib/components/ui';
+	import { GUEST_APPS, RAIL_ADMIN, RAIL_APPS, type AdminConsoleId } from '$lib/nav/navConfig';
+	import { formatShortcutById, isApplePlatform } from '$lib/shortcuts/registry';
+	import type { AppId } from '$lib/types/jmap';
+	import Icon, { type IconName } from './Icon.svelte';
 
-  // Mirror of Icon.svelte's IconName type — all icon names registered in iconMap.
-  type IconName =
-    | 'Archive' | 'Bold' | 'Calendar' | 'CheckSquare' | 'Clock' | 'Command'
-    | 'FileText' | 'Forward' | 'Inbox' | 'Italic' | 'LayoutGrid'
-    | 'Link' | 'List' | 'ListOrdered' | 'LogOut' | 'MailCheck' | 'Maximize2'
-    | 'Menu' | 'Minimize2' | 'PanelLeftClose' | 'PanelLeftOpen' | 'Pencil'
-    | 'Quote' | 'Reply' | 'Search' | 'Send' | 'Settings' | 'Shield'
-    | 'Sparkles' | 'Star' | 'Strikethrough' | 'Trash2' | 'Underline'
-    | 'MessageSquare' | 'Users' | 'Video' | 'X';
+	type Category = 'compose' | 'navigation' | 'actions' | 'admin' | 'settings';
 
-  interface Action {
-    label: string;
-    icon: IconName;
-    shortcut: string;
-    category: 'navigation' | 'compose' | 'actions' | 'settings';
-    action: () => void;
-  }
+	export interface CommandAction {
+		label: string;
+		icon: IconName;
+		shortcut: string;
+		category: Category;
+		keywords?: readonly string[];
+		action: () => void;
+	}
 
-  interface Props {
-    open: boolean;
-    actions?: Action[];
-    onclose?: () => void;
-    guest?: boolean;
-    enabledApps?: AppId[];
-  }
+	interface Props {
+		open: boolean;
+		actions?: CommandAction[];
+		onclose?: () => void;
+		guest?: boolean;
+		enabledApps?: AppId[];
+		adminConsoles?: AdminConsoleId[];
+		onShowShortcuts?: () => void;
+		apple?: boolean;
+	}
 
-  let { open = false, actions, onclose, guest = false, enabledApps = [] }: Props = $props();
+	let {
+		open = false,
+		actions,
+		onclose,
+		guest = false,
+		enabledApps,
+		adminConsoles,
+		onShowShortcuts,
+		apple = isApplePlatform(),
+	}: Props = $props();
 
-  let guestSession = $derived(guest || $user?.accountType === 'guest');
+	const CATEGORY_ORDER: readonly Category[] = ['compose', 'navigation', 'actions', 'admin', 'settings'];
 
-  function guestActions(): Action[] {
-    const guestNav: Partial<Record<AppId, Action>> = {
-      chat: { label: t('app.chat'), icon: 'MessageSquare', shortcut: '', category: 'navigation', action: () => goto('/chat') },
-      meet: { label: t('app.meet'), icon: 'Video', shortcut: '', category: 'navigation', action: () => goto('/meet') },
-    };
-    return enabledApps.flatMap((app) => guestNav[app] ? [guestNav[app]!] : []);
-  }
+	const APP_KEYWORDS: Record<AppId, readonly string[]> = {
+		mail: ['mail', 'inbox', 'email', '邮件', '收件箱', 'e-mail', 'posteingang'],
+		calendar: ['calendar', 'events', 'schedule', '日历', '日程', 'kalender', 'termine'],
+		contacts: ['contacts', 'people', 'address book', '联系人', '通讯录', 'kontakte'],
+		tasks: ['tasks', 'todo', 'checklist', '任务', '待办', 'aufgaben'],
+		approvals: ['approvals', 'requests', 'workflow', '审批', 'genehmigungen'],
+		drive: ['drive', 'files', 'documents', 'cloud', '云盘', '文件', 'dateien'],
+		chat: ['chat', 'messages', 'channels', '聊天', '消息', 'nachrichten'],
+		meet: ['meet', 'video', 'call', 'meeting', '会议', '视频', 'besprechung'],
+	};
 
-  function defaultActions(): Action[] {
-    return [
-      { label: 'Compose', icon: 'Pencil', shortcut: 'C', category: 'compose', action: () => goto('/inbox?compose=1') },
-      { label: 'Inbox', icon: 'Inbox', shortcut: 'G I', category: 'navigation', action: () => goto('/inbox') },
-      { label: 'Sent', icon: 'Send', shortcut: 'G S', category: 'navigation', action: () => goto('/inbox?folder=sent') },
-      { label: 'Drafts', icon: 'FileText', shortcut: 'G D', category: 'navigation', action: () => goto('/inbox?folder=drafts') },
-      { label: 'Starred', icon: 'Star', shortcut: 'G T', category: 'navigation', action: () => goto('/inbox?folder=starred') },
-      { label: 'Calendar', icon: 'Calendar', shortcut: 'G C', category: 'navigation', action: () => goto('/calendar') },
-      { label: 'Contacts', icon: 'Users', shortcut: 'G P', category: 'navigation', action: () => goto('/contacts') },
-      { label: 'Tasks', icon: 'CheckSquare', shortcut: 'G K', category: 'navigation', action: () => goto('/tasks') },
-      { label: 'Reply', icon: 'Reply', shortcut: 'R', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:reply')) },
-      { label: 'Forward', icon: 'Forward', shortcut: 'F', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:forward')) },
-      { label: 'Archive', icon: 'Archive', shortcut: 'E', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:archive')) },
-      { label: 'Delete', icon: 'Trash2', shortcut: '#', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:delete')) },
-      { label: 'Mark as Read', icon: 'MailCheck', shortcut: 'Shift+I', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:markRead')) },
-      { label: 'Snooze', icon: 'Clock', shortcut: 'Z', category: 'actions', action: () => document.dispatchEvent(new CustomEvent('shortcut:snooze')) },
-      { label: 'Search Mail', icon: 'Search', shortcut: '/', category: 'actions', action: () => document.querySelector<HTMLInputElement>('[data-search]')?.focus() },
-      { label: 'Settings', icon: 'Settings', shortcut: 'G ,', category: 'settings', action: () => goto('/settings') },
-      { label: 'Command Palette', icon: 'Command', shortcut: '⌘K', category: 'actions', action: () => {} },
-      { label: t('onboarding.show_tour'), icon: 'Sparkles', shortcut: '', category: 'navigation',
-        action: () => { goto('/inbox'); requestTour(true); } },
-    ];
-  }
+	const ADMIN_KEYWORDS: Record<AdminConsoleId, readonly string[]> = {
+		mail: ['admin', 'mail admin', '邮件后台', '邮件管理', 'mail-verwaltung'],
+		system: ['admin', 'system', 'settings', '系统', '系统管理', 'systemverwaltung'],
+		logs: ['admin', 'logs', 'threats', 'audit', '日志', '威胁', '审计', 'protokolle', 'bedrohungen'],
+		auth: ['admin', 'auth', 'authentication', '认证', '认证后台', 'auth-verwaltung'],
+		access: ['admin', 'access', 'roles', 'permissions', '访问控制', '权限', 'zugriff', 'rollen'],
+	};
 
-  let search = $state('');
-  let selectedIndex = $state(0);
-  let inputEl: HTMLInputElement | undefined = $state() as HTMLInputElement | undefined;
-  let dialogEl: HTMLDivElement | undefined = $state() as HTMLDivElement | undefined;
-  let paletteEl: HTMLDivElement | undefined = $state() as HTMLDivElement | undefined;
+	let guestSession = $derived(guest || $user?.accountType === 'guest' || $jmapSession?.isGuest === true);
+	let modKHint = $derived(formatShortcutById('global.command_palette', apple));
 
-  const uid = $props.id();
-  const titleId = `cmdpalette-${uid}-title`;
+	let resolvedEnabledApps = $derived<AppId[]>(
+		guestSession
+			? (enabledApps ?? ($jmapSession?.effectiveCapabilities ? $effectiveCaps.enabledApps : ['chat'])).filter(
+					(app) => GUEST_APPS.includes(app)
+				)
+			: (enabledApps ?? $effectiveCaps.enabledApps)
+	);
 
-  const FOCUSABLE =
-    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+	let resolvedAdminConsoles = $derived<AdminConsoleId[]>(
+		guestSession ? [] : (adminConsoles ?? ($user?.isAdmin ? $adminConsolesStore : []))
+	);
 
-  function focusables(): HTMLElement[] {
-    if (!paletteEl) return [];
-    return Array.from(paletteEl.querySelectorAll<HTMLElement>(FOCUSABLE));
-  }
+	function openComposeFromPalette() {
+		const id = composeStore.open();
+		if (id === null) {
+			showToast(t('compose.cap_reached', { n: String(MAX_COMPOSE_SESSIONS) }));
+		}
+	}
 
-  function trapTab(e: KeyboardEvent) {
-    if (e.key !== 'Tab' || !paletteEl) return;
-    const items = focusables();
-    if (items.length === 0) {
-      e.preventDefault();
-      return;
-    }
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement as HTMLElement | null;
-    const inside = active !== null && paletteEl.contains(active);
-    if (e.shiftKey) {
-      if (!inside || active === first) {
-        e.preventDefault();
-        last.focus();
-      }
-    } else if (!inside || active === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  }
+	function focusMailSearch() {
+		const el = document.querySelector<HTMLInputElement>('input[aria-label="Search mail"]');
+		if (el) {
+			// Run on the next frame after focusTrap.destroy() restores the pre-palette trigger.
+			requestAnimationFrame(() => {
+				el.focus();
+				el.select();
+			});
+		} else {
+			void goto('/inbox');
+		}
+	}
 
-  // Ignore even caller-supplied actions for a guest: custom member commands must
-  // never bypass the constrained-shell projection.
-  let resolvedActions = $derived(guestSession ? guestActions() : (actions ?? defaultActions()));
+	function guestActions(): CommandAction[] {
+		const guestNav: Partial<Record<AppId, CommandAction>> = {
+			chat: {
+				label: t('app.chat'),
+				icon: 'MessageSquare',
+				shortcut: '',
+				category: 'navigation',
+				keywords: APP_KEYWORDS.chat,
+				action: () => void goto('/chat'),
+			},
+			meet: {
+				label: t('app.meet'),
+				icon: 'Video',
+				shortcut: '',
+				category: 'navigation',
+				keywords: APP_KEYWORDS.meet,
+				action: () => void goto('/meet'),
+			},
+		};
+		return resolvedEnabledApps.flatMap((app) => (guestNav[app] ? [guestNav[app]!] : []));
+	}
 
-  let filtered = $derived(
-    search.trim() === ''
-      ? resolvedActions
-      : resolvedActions.filter((a) =>
-          a.label.toLowerCase().includes(search.toLowerCase())
-        )
-  );
+	function defaultActions(): CommandAction[] {
+		const list: CommandAction[] = [];
+		const hasMail = resolvedEnabledApps.includes('mail');
 
-  function handleKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onclose?.();
-      return;
-    }
-    if (e.key === 'Tab') {
-      trapTab(e);
-      return;
-    }
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      selectedIndex = Math.min(selectedIndex + 1, filtered.length - 1);
-      return;
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      selectedIndex = Math.max(selectedIndex - 1, 0);
-      return;
-    }
-    if (e.key === 'Enter' && filtered[selectedIndex]) {
-      e.preventDefault();
-      filtered[selectedIndex].action();
-      onclose?.();
-      return;
-    }
-  }
+		if (hasMail) {
+			list.push(
+				{
+					label: t('inbox.compose'),
+					icon: 'Pencil',
+					shortcut: formatShortcutById('mail.compose', apple),
+					category: 'compose',
+					keywords: ['compose', 'new email', 'write', 'draft', '写邮件', '新建邮件', 'verfassen', 'neue nachricht'],
+					action: openComposeFromPalette,
+				},
+				{
+					label: t('tags.Inbox'),
+					icon: 'Inbox',
+					shortcut: '',
+					category: 'navigation',
+					keywords: ['inbox', 'mail', 'email', '收件箱', '邮件', 'posteingang', 'e-mail'],
+					action: () => void goto('/inbox'),
+				},
+				{
+					label: t('tags.Sent'),
+					icon: 'Send',
+					shortcut: '',
+					category: 'navigation',
+					keywords: ['sent', 'outbox', '已发送', 'gesendet'],
+					action: () => void goto('/inbox?folder=sent'),
+				},
+				{
+					label: t('tags.Drafts'),
+					icon: 'FileText',
+					shortcut: '',
+					category: 'navigation',
+					keywords: ['drafts', '草稿', 'entwürfe'],
+					action: () => void goto('/inbox?folder=drafts'),
+				},
+				{
+					label: t('tags.Starred'),
+					icon: 'Star',
+					shortcut: '',
+					category: 'navigation',
+					keywords: ['starred', 'flagged', '星标', 'markiert'],
+					action: () => void goto('/inbox?folder=starred'),
+				}
+			);
+		}
 
-  function selectAction(act: Action) {
-    act.action();
-    onclose?.();
-  }
+		for (const app of RAIL_APPS) {
+			if (app.id === 'mail') continue;
+			if (!resolvedEnabledApps.includes(app.id)) continue;
+			list.push({
+				label: t(`app.${app.id}`),
+				icon: app.icon,
+				shortcut: '',
+				category: 'navigation',
+				keywords: APP_KEYWORDS[app.id],
+				action: () => void goto(app.path),
+			});
+		}
 
-  function onOverlayClick(e: MouseEvent) {
-    // Close only when clicking the backdrop itself, not the palette
-    if (e.target === dialogEl) {
-      onclose?.();
-    }
-  }
+		if (hasMail) {
+			list.push({
+				label: t('command_palette.search_mail'),
+				icon: 'Search',
+				shortcut: formatShortcutById('mail.search', apple),
+				category: 'actions',
+				keywords: ['search', 'search mail', 'find', '搜索邮件', '搜索', 'e-mails suchen', 'suchen'],
+				action: focusMailSearch,
+			});
+		}
 
-  $effect(() => {
-    if (!open) return;
-    search = '';
-    selectedIndex = 0;
-    // Capture the trigger so focus can return to it on close.
-    const previouslyFocused = document.activeElement as HTMLElement | null;
-    // Focus input after DOM update.
-    requestAnimationFrame(() => inputEl?.focus());
-    return () => {
-      previouslyFocused?.focus();
-    };
-  });
+		list.push({
+			label: t('command_palette.keyboard_shortcuts'),
+			icon: 'HelpCircle',
+			shortcut: formatShortcutById('global.shortcuts', apple),
+			category: 'actions',
+			keywords: ['keyboard', 'shortcuts', 'hotkeys', 'help', '键盘快捷键', '快捷键', 'tastaturkürzel', 'kurzbefehle'],
+			action: () => onShowShortcuts?.(),
+		});
+
+		for (const admin of RAIL_ADMIN) {
+			if (!resolvedAdminConsoles.includes(admin.id)) continue;
+			list.push({
+				label: t(`admin.console.${admin.id}`),
+				icon: admin.icon,
+				shortcut: '',
+				category: 'admin',
+				keywords: ADMIN_KEYWORDS[admin.id],
+				action: () => void goto(admin.path),
+			});
+		}
+
+		list.push({
+			label: t('app.settings'),
+			icon: 'Settings',
+			shortcut: '',
+			category: 'settings',
+			keywords: ['settings', 'preferences', '设置', '偏好', 'einstellungen'],
+			action: () => void goto('/settings'),
+		});
+
+		if (hasMail) {
+			list.push({
+				label: t('onboarding.show_tour'),
+				icon: 'Sparkles',
+				shortcut: '',
+				category: 'settings',
+				keywords: ['tour', 'welcome', 'onboarding', 'guide', '欢迎引导', '引导', 'willkommenstour', 'tour'],
+				action: () => {
+					void goto('/inbox');
+					requestTour(true);
+				},
+			});
+		}
+
+		return list;
+	}
+
+	let search = $state('');
+	let selectedIndex = $state(0);
+	let inputEl: HTMLInputElement | undefined = $state();
+	let dialogEl: HTMLDivElement | undefined = $state();
+
+	const uid = $props.id();
+	const titleId = `cmdpalette-${uid}-title`;
+	const listboxId = `cmdpalette-${uid}-listbox`;
+
+	// Ignore even caller-supplied actions for a guest: custom member commands must
+	// never bypass the constrained-shell projection.
+	let resolvedActions = $derived(guestSession ? guestActions() : (actions ?? defaultActions()));
+
+	function matchesQuery(action: CommandAction, query: string): boolean {
+		if (action.label.toLowerCase().includes(query)) return true;
+		return action.keywords?.some((kw) => kw.toLowerCase().includes(query)) ?? false;
+	}
+
+	let filtered = $derived.by(() => {
+		const q = search.trim().toLowerCase();
+		const matched = q === '' ? resolvedActions : resolvedActions.filter((a) => matchesQuery(a, q));
+		// Order deterministically by category so keyboard index matches rendered sections.
+		const buckets = new Map<Category, CommandAction[]>();
+		for (const cat of CATEGORY_ORDER) buckets.set(cat, []);
+		for (const item of matched) {
+			buckets.get(item.category)?.push(item);
+		}
+		const ordered: CommandAction[] = [];
+		for (const cat of CATEGORY_ORDER) {
+			ordered.push(...(buckets.get(cat) ?? []));
+		}
+		return ordered;
+	});
+
+	let groupedSections = $derived.by(() => {
+		const groups: Array<{ category: Category; items: Array<{ action: CommandAction; index: number }> }> = [];
+		let idx = 0;
+		for (const cat of CATEGORY_ORDER) {
+			const items: Array<{ action: CommandAction; index: number }> = [];
+			while (idx < filtered.length && filtered[idx].category === cat) {
+				items.push({ action: filtered[idx], index: idx });
+				idx++;
+			}
+			if (items.length > 0) {
+				groups.push({ category: cat, items });
+			}
+		}
+		return groups;
+	});
+
+	let activeOptionId = $derived(
+		filtered.length > 0 && selectedIndex >= 0 && selectedIndex < filtered.length
+			? `${uid}-opt-${selectedIndex}`
+			: undefined
+	);
+
+	let prevSearch = '';
+	$effect(() => {
+		if (search !== prevSearch) {
+			prevSearch = search;
+			selectedIndex = 0;
+		}
+	});
+
+	$effect(() => {
+		if (filtered.length === 0) {
+			selectedIndex = 0;
+		} else if (selectedIndex >= filtered.length) {
+			selectedIndex = filtered.length - 1;
+		}
+	});
+
+	$effect(() => {
+		if (!open || filtered.length === 0) return;
+		const id = `${uid}-opt-${selectedIndex}`;
+		document.getElementById(id)?.scrollIntoView?.({ block: 'nearest' });
+	});
+
+	function handleKeydown(e: KeyboardEvent) {
+		if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+			e.preventDefault();
+			e.stopPropagation();
+			onclose?.();
+			return;
+		}
+		if (e.key === 'ArrowDown') {
+			e.preventDefault();
+			if (filtered.length > 0) {
+				selectedIndex = Math.min(selectedIndex + 1, filtered.length - 1);
+			}
+			return;
+		}
+		if (e.key === 'ArrowUp') {
+			e.preventDefault();
+			if (filtered.length > 0) {
+				selectedIndex = Math.max(selectedIndex - 1, 0);
+			}
+			return;
+		}
+		if (e.key === 'Enter' && filtered[selectedIndex]) {
+			e.preventDefault();
+			selectAction(filtered[selectedIndex]);
+		}
+	}
+
+	function selectAction(act: CommandAction) {
+		act.action();
+		onclose?.();
+	}
+
+	function onOverlayClick(e: MouseEvent) {
+		if (e.target === dialogEl) {
+			onclose?.();
+		}
+	}
+
+	$effect(() => {
+		if (!open) return;
+		search = '';
+		prevSearch = '';
+		selectedIndex = 0;
+		const raf = requestAnimationFrame(() => inputEl?.focus());
+		return () => cancelAnimationFrame(raf);
+	});
 </script>
 
 {#if open}
-  <div
-    class="command-overlay"
-    role="presentation"
-    bind:this={dialogEl}
-    onkeydown={handleKeydown}
-    onclick={onOverlayClick}
-  >
-    <div
-      class="command-palette"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      bind:this={paletteEl}
-    >
-      <h2 id={titleId} class="sr-only">Command palette</h2>
-      <div class="search-bar">
-        <Icon name="Search" size={16} />
-        <input
-          bind:this={inputEl}
-          type="text"
-          placeholder="Type a command…"
-          bind:value={search}
-          class="search-input"
-          onkeydown={(e: KeyboardEvent) => {
-            // Override input-level keydown for arrow/enter navigation
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter') {
-              e.preventDefault();
-              handleKeydown(e);
-            }
-          }}
-        />
-        <kbd class="escape-hint">esc</kbd>
-      </div>
-      <div class="actions-list">
-        {#each filtered as action, i}
-          <button
-            class="action-item"
-            class:selected={i === selectedIndex}
-            onclick={() => selectAction(action)}
-            onmouseenter={() => (selectedIndex = i)}
-            type="button"
-          >
-            <Icon name={action.icon} size={18} />
-            <span class="action-label">{action.label}</span>
-            <kbd class="action-shortcut">{action.shortcut}</kbd>
-          </button>
-        {/each}
-        {#if filtered.length === 0}
-          <div class="no-results">No matching commands</div>
-        {/if}
-      </div>
-    </div>
-  </div>
+	<div
+		class="command-overlay"
+		role="presentation"
+		bind:this={dialogEl}
+		onclick={onOverlayClick}
+	>
+		<div
+			class="command-palette"
+			role="dialog"
+			aria-modal="true"
+			aria-labelledby={titleId}
+			tabindex="-1"
+			use:focusTrap={{ onEscape: () => onclose?.() }}
+			onkeydown={handleKeydown}
+		>
+			<h2 id={titleId} class="sr-only">{t('command_palette.title')}</h2>
+			<div class="search-bar">
+				<Icon name="Search" size={16} strokeWidth={1.75} />
+				<input
+					bind:this={inputEl}
+					type="text"
+					role="combobox"
+					aria-autocomplete="list"
+					aria-expanded="true"
+					aria-controls={listboxId}
+					aria-activedescendant={activeOptionId}
+					aria-label={t('command_palette.title')}
+					placeholder={t('command_palette.placeholder')}
+					bind:value={search}
+					class="search-input"
+				/>
+				<div class="search-hints" aria-hidden="true">
+					<kbd class="escape-hint">{modKHint}</kbd>
+					<kbd class="escape-hint">{t('command_palette.esc_hint')}</kbd>
+				</div>
+			</div>
+			<div
+				id={listboxId}
+				class="actions-list"
+				role="listbox"
+				aria-label={t('command_palette.results_label')}
+			>
+				{#each groupedSections as group (group.category)}
+					<div class="category-group" role="group" aria-labelledby={`${uid}-cat-${group.category}`}>
+						<div id={`${uid}-cat-${group.category}`} class="category-heading" role="presentation">
+							{t(`command_palette.category.${group.category}`)}
+						</div>
+						{#each group.items as item (item.index)}
+							<button
+								id={`${uid}-opt-${item.index}`}
+								role="option"
+								aria-selected={item.index === selectedIndex}
+								class="action-item"
+								class:selected={item.index === selectedIndex}
+								onclick={() => selectAction(item.action)}
+								onmouseenter={() => (selectedIndex = item.index)}
+								type="button"
+							>
+								<Icon name={item.action.icon} size={18} strokeWidth={1.75} />
+								<span class="action-label">{item.action.label}</span>
+								{#if item.action.shortcut}
+									<kbd class="action-shortcut">{item.action.shortcut}</kbd>
+								{/if}
+							</button>
+						{/each}
+					</div>
+				{/each}
+				{#if filtered.length === 0}
+					<div class="no-results" role="status">{t('command_palette.empty')}</div>
+				{/if}
+			</div>
+		</div>
+	</div>
 {/if}
 
 <style>
-  .command-overlay {
-    position: fixed;
-    inset: 0;
-    z-index: 1000;
-    display: flex;
-    align-items: flex-start;
-    justify-content: center;
-    padding-top: 20vh;
-    background: var(--scrim);
-    animation: cmd-fade-in var(--duration-fast) var(--ease-out);
-  }
+	.command-overlay {
+		position: fixed;
+		inset: 0;
+		z-index: 1000;
+		display: flex;
+		align-items: flex-start;
+		justify-content: center;
+		padding-top: 20vh;
+		background: var(--scrim);
+		animation: cmd-fade-in var(--duration-fast) var(--ease-out);
+	}
 
-  .command-palette {
-    width: 560px;
-    max-width: 90vw;
-    max-height: 480px;
-    background: var(--surface-raised);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-lg);
-    box-shadow: var(--shadow-lg);
-    overflow: hidden;
-    display: flex;
-    flex-direction: column;
-    font-family: var(--font-sans);
-    animation: cmd-scale-in var(--duration-base) var(--ease-out);
-  }
+	.command-palette {
+		width: 560px;
+		max-width: 90vw;
+		max-height: 480px;
+		background: var(--surface-raised);
+		border: 1px solid var(--border-strong);
+		border-radius: var(--radius-lg);
+		box-shadow: var(--shadow-lg);
+		overflow: hidden;
+		display: flex;
+		flex-direction: column;
+		font-family: var(--font-sans);
+		outline: none;
+		animation: cmd-enter var(--duration-base) var(--ease-out);
+	}
 
-  @keyframes cmd-fade-in {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
+	@keyframes cmd-fade-in {
+		from { opacity: 0; }
+		to { opacity: 1; }
+	}
 
-  @keyframes cmd-scale-in {
-    from { opacity: 0; transform: translateY(-8px) scale(0.98); }
-    to { opacity: 1; transform: none; }
-  }
+	@keyframes cmd-enter {
+		from { opacity: 0; transform: translateY(-4px); }
+		to { opacity: 1; transform: none; }
+	}
 
-  @media (prefers-reduced-motion: reduce) {
-    .command-overlay,
-    .command-palette {
-      animation: none;
-    }
-  }
+	@media (prefers-reduced-motion: reduce) {
+		.command-overlay,
+		.command-palette {
+			animation: none;
+		}
+	}
 
-  .search-bar {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    padding: 14px 18px;
-    border-bottom: 1px solid var(--border-default);
-  }
+	.search-bar {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		padding: var(--space-3) var(--space-4);
+		border-bottom: 1px solid var(--border-default);
+		color: var(--text-caption);
+	}
 
-  .search-input {
-    flex: 1;
-    border: none;
-    background: transparent;
-    outline: none;
-    font-size: var(--text-md);
-    color: var(--text-primary);
-    font-family: inherit;
-  }
+	.search-input {
+		flex: 1;
+		border: none;
+		background: transparent;
+		outline: none;
+		font-size: var(--text-md);
+		color: var(--text-primary);
+		font-family: inherit;
+	}
 
-  .search-input::placeholder {
-    color: var(--text-disabled);
-  }
+	.search-input::placeholder {
+		color: var(--text-caption);
+	}
 
-  .escape-hint {
-    font-size: var(--text-xs);
-    padding: 2px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-sunken);
-    color: var(--text-tertiary);
-    font-family: inherit;
-    font-weight: var(--weight-medium);
-  }
+	.search-hints {
+		display: inline-flex;
+		align-items: center;
+		gap: var(--space-1);
+		flex-shrink: 0;
+	}
 
-  .actions-list {
-    overflow-y: auto;
-    padding: var(--space-2);
-    flex: 1;
-  }
+	.escape-hint {
+		font-size: var(--text-xs);
+		padding: var(--space-1) var(--space-2);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
+		border: 1px solid var(--border-subtle);
+		color: var(--text-caption);
+		font-family: var(--font-mono);
+		font-weight: var(--weight-medium);
+	}
 
-  .action-item {
-    display: flex;
-    align-items: center;
-    gap: var(--space-2);
-    width: 100%;
-    padding: 10px 12px;
-    border: none;
-    border-radius: var(--radius-md);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: var(--text-sm);
-    cursor: pointer;
-    font-family: inherit;
-    text-align: left;
-    transition: background var(--duration-fast) var(--ease-out);
-  }
+	.actions-list {
+		overflow-y: auto;
+		padding: var(--space-2);
+		flex: 1;
+	}
 
-  .action-item:focus-visible {
-    outline: none;
-    box-shadow: var(--focus-ring);
-  }
+	.category-group + .category-group {
+		margin-top: var(--space-2);
+	}
 
-  .action-item:hover,
-  .action-item.selected {
-    background: var(--surface-selected);
-    color: var(--accent-fg-on-subtle);
-  }
+	.category-heading {
+		padding: var(--space-1) var(--space-3);
+		font-size: var(--text-xs);
+		font-weight: var(--weight-semibold);
+		color: var(--text-caption);
+		letter-spacing: var(--tracking-label, 0.03em);
+		text-transform: uppercase;
+	}
 
-  .action-label {
-    flex: 1;
-    font-weight: var(--weight-medium);
-  }
+	.action-item {
+		display: flex;
+		align-items: center;
+		gap: var(--space-2);
+		width: 100%;
+		padding: var(--space-2) var(--space-3);
+		border: none;
+		border-radius: var(--radius-md);
+		background: transparent;
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
+		cursor: pointer;
+		font-family: inherit;
+		text-align: left;
+		transition: background var(--duration-fast) var(--ease-out);
+	}
 
-  .action-shortcut {
-    font-size: var(--text-xs);
-    padding: 2px 6px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-sunken);
-    color: var(--text-tertiary);
-    font-family: var(--font-mono);
-    font-weight: var(--weight-medium);
-  }
+	.action-item:focus-visible {
+		outline: none;
+		box-shadow: var(--focus-ring);
+	}
 
-  .no-results {
-    padding: 40px 20px;
-    text-align: center;
-    color: var(--text-tertiary);
-    font-size: var(--text-sm);
-  }
+	.action-item:hover,
+	.action-item.selected {
+		background: var(--surface-selected);
+		color: var(--accent-fg-on-subtle);
+	}
+
+	.action-label {
+		flex: 1;
+		font-weight: var(--weight-medium);
+	}
+
+	.action-shortcut {
+		font-size: var(--text-xs);
+		padding: var(--space-1) var(--space-2);
+		border-radius: var(--radius-sm);
+		background: var(--surface-sunken);
+		border: 1px solid var(--border-subtle);
+		color: var(--text-caption);
+		font-family: var(--font-mono);
+		font-weight: var(--weight-medium);
+	}
+
+	.no-results {
+		padding: var(--space-10) var(--space-5);
+		text-align: center;
+		color: var(--text-caption);
+		font-size: var(--text-sm);
+	}
 </style>

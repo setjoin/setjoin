@@ -33,6 +33,8 @@ const en: Record<string, string> = {
   "login.error.invalid_credentials": "Invalid email or password",
   "login.error.must_change_password":
     "You must change your password before continuing",
+  "login.session_expired_notice":
+    "Your session expired. Sign in again to continue.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",
@@ -548,6 +550,12 @@ const en: Record<string, string> = {
     "Could not load mailboxes. Please refresh the page.",
   "compose.draftLoadError": "Could not load draft.",
   "compose.draftRestored": "Your unsent message was restored",
+  "compose.recovery_banner":
+    "{count, plural, one {You have 1 unsent draft from your previous session.} other {You have # unsent drafts from your previous session.}}",
+  "compose.recovery_restore": "Restore",
+  "compose.recovery_dismiss": "Dismiss",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximum of {max} open compose windows reached. Close one to restore the remaining draft.} other {Maximum of {max} open compose windows reached. Close one to restore the remaining # drafts.}}",
   "compose.dock_label": "Minimized messages",
   "compose.draftSaveErrorBadge": "Draft couldn't be saved",
   "compose.auto_minimized_announce": "Your other message was minimized",
@@ -6345,6 +6353,58 @@ const en: Record<string, string> = {
   "errors.details.request_id": "Request ID",
   "errors.details.status": "HTTP status",
   "errors.details.code": "Error code",
+
+  // ── Command palette & keyboard shortcuts ──
+  "command_palette.title": "Command palette",
+  "command_palette.placeholder": "Type a command…",
+  "command_palette.empty": "No matching commands",
+  "command_palette.results_label": "Available commands",
+  "command_palette.trigger_label": "Search or jump to…",
+  "command_palette.trigger_aria": "Open command palette ({shortcut})",
+  "command_palette.esc_hint": "esc",
+  "command_palette.category.compose": "Mail",
+  "command_palette.category.navigation": "Navigation",
+  "command_palette.category.actions": "Actions",
+  "command_palette.category.admin": "Administration",
+  "command_palette.category.settings": "Preferences",
+  "command_palette.search_mail": "Search mail",
+  "command_palette.keyboard_shortcuts": "Keyboard shortcuts",
+  "command_palette.toggle_theme": "Toggle theme",
+  "shortcuts.title": "Keyboard shortcuts",
+  "shortcuts.subtitle": "Shortcuts work when focus is outside text fields.",
+  "shortcuts.category.global": "Global",
+  "shortcuts.category.mail": "Mail",
+  "shortcuts.category.meet": "Meet",
+  "shortcuts.global.command_palette": "Open command palette",
+  "shortcuts.global.shortcuts_dialog": "Show keyboard shortcuts",
+  "shortcuts.global.close_dialog": "Close dialog or palette",
+  "shortcuts.mail.compose": "Compose new message",
+  "shortcuts.mail.next_message": "Next conversation",
+  "shortcuts.mail.prev_message": "Previous conversation",
+  "shortcuts.mail.reply": "Reply",
+  "shortcuts.mail.reply_all": "Reply all",
+  "shortcuts.mail.forward": "Forward",
+  "shortcuts.mail.archive": "Archive",
+  "shortcuts.mail.delete": "Move to trash",
+  "shortcuts.mail.star": "Star or unstar",
+  "shortcuts.mail.snooze": "Snooze until tomorrow",
+  "shortcuts.mail.mark_read": "Mark as read",
+  "shortcuts.mail.mark_unread": "Mark as unread",
+  "shortcuts.mail.search": "Focus mail search",
+  "shortcuts.meet.toggle_mic": "Mute or unmute microphone",
+  "shortcuts.meet.toggle_camera": "Turn camera on or off",
+  "shortcuts.meet.slides": "Previous or next presentation slide (when stage focused)",
+
+  // ── Admin unavailable states (404 Feature-OFF / 503 Service-Unavailable) ──
+  "admin.unavailable.feature_off.title": "Feature disabled",
+  "admin.unavailable.feature_off.body":
+    "This admin console is inactive because its backing feature toggle is turned off.",
+  "admin.unavailable.service_unavailable.title": "Service temporarily unavailable",
+  "admin.unavailable.service_unavailable.body":
+    "A backing service for this console is not responding right now. Try again in a moment.",
+  "admin.unavailable.open_features": "Open Feature Registry",
+  "admin.unavailable.contact_admin":
+    "Ask an administrator with Feature Registry access to enable this feature.",
 };
 
 export default en;

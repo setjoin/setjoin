@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
+import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn(), download: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
@@ -28,7 +30,7 @@ describe('admin logs workflows', () => {
 			return response([]);
 		});
 	});
-	afterEach(() => resetStores());
+	afterEach(() => { setLocale('en'); resetStores(); });
 
 	it('loads, filters, and exports system logs', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
@@ -66,5 +68,23 @@ describe('admin logs workflows', () => {
 		api.fetch.mockResolvedValueOnce(response({}, false));
 		await fireEvent.click(screen.getByRole('button', { name: 'Export' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('Export failed');
+	});
+
+	it('renders Feature-OFF on 404 and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
+		api.fetch.mockRejectedValueOnce(Object.assign(new Error('Request failed (404)'), { status: 404 }));
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+		jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: ['system.config'] } } } } as never);
+		expect(await screen.findByText('Feature disabled')).toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Open Feature Registry' })).toHaveAttribute('href', '/admin/features');
+		expect(screen.queryByText(/Request failed \(404\)/)).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		api.fetch.mockRejectedValueOnce(Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-logs-503' }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		expect(await screen.findByText('服务暂时不可用')).toBeInTheDocument();
+		expect(screen.getByText('req-logs-503')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
+		await waitFor(() => expect(screen.getByText('disk warning')).toBeInTheDocument());
 	});
 });

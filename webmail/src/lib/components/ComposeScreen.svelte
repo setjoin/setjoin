@@ -14,6 +14,7 @@
 	import { emailTemplateList } from '$lib/jmap/emailTemplates';
 	import type { EmailTemplate } from '$lib/types/jmap';
 	import { sanitizeHTML, escapeHTML } from '$lib/sanitize';
+	import { stripBlobUrlsFromHtml } from '$lib/stores/draftRecovery';
 	import { validate, required, maxLength } from '$lib/validation';
 	import { formatBytes } from '$lib/utils/display';
 	import { removeRecipient } from '$lib/utils/contactRanking';
@@ -403,7 +404,15 @@
 		assistHint = '';
 		hasDefaultCert = false;
 
-		if (opts.body) {
+		if (opts.isRecoveredSnapshot) {
+			showCc = Boolean(opts.cc);
+			showBcc = Boolean(opts.bcc);
+			const safeBody = sanitizeHTML(stripBlobUrlsFromHtml(opts.body ?? ''));
+			compose.bodyHtml = safeBody;
+			if (safeBody) {
+				tick().then(() => editorRef?.setContent(safeBody));
+			}
+		} else if (opts.body) {
 			const prefill = opts.body;
 			compose.bodyHtml = prefill;
 			// The RichTextEditor snapshots its `content` prop only at mount, so assigning
@@ -428,17 +437,48 @@
 		// Load personal contact groups so "send to group" is searchable in the
 		// recipient autocomplete. Non-critical — a failure just omits groups.
 		loadGroups().catch(() => {});
-		if (opts.replyTo) {
-			loadReplyContext(opts.replyTo);
-		}
-		if (opts.draftId) {
-			loadDraft(opts.draftId);
-			// Silent restore (undo-send / reopen) — tell the user their work
-			// came back, matching the undo-send toast vocabulary.
-			if (opts.restored) {
-				showToast(t('compose.draftRestored'));
+
+		if (opts.isRecoveredSnapshot) {
+			showToast(t('compose.draftRestored'));
+		} else {
+			if (opts.replyTo) {
+				loadReplyContext(opts.replyTo);
+			}
+			if (opts.draftId) {
+				loadDraft(opts.draftId);
+				// Silent restore (undo-send / reopen) — tell the user their work
+				// came back, matching the undo-send toast vocabulary.
+				if (opts.restored) {
+					showToast(t('compose.draftRestored'));
+				}
 			}
 		}
+	});
+
+	// Register a live state reader for 401 draft recovery snapshotting (covers both
+	// maximized and minimized mounted sessions without relying on initial opts).
+	$effect(() => {
+		const currentSession = session;
+		if (!currentSession) return;
+		return composeStore.registerSnapshotReader?.(currentSession.id, () => ({
+			to: compose.to,
+			cc: compose.cc,
+			bcc: compose.bcc,
+			from: compose.fromEmail,
+			accountId: compose.sharedAccountId,
+			replyToAddr: compose.replyTo,
+			subject: compose.subject,
+			body: editorRef?.getHTML() || compose.bodyHtml,
+			priority: compose.priority,
+			sensitivity: compose.sensitivity,
+			categories: [...compose.categories],
+			scheduledAt: compose.scheduledAt,
+			readReceipt: compose.readReceipt,
+			useVoting: compose.useVoting,
+			voteOptions: [...compose.voteOptions],
+			voteResponse: compose.voteResponse,
+			editingDraftId: compose.editingDraftId
+		}));
 	});
 
 	// Push dock-bar display metadata to this session so the minimized dock can render
@@ -595,7 +635,7 @@
 		// A1: auto-select the new-vs-reply default for the current From alias on a
 		// fresh compose. Skip when restoring a draft (the body is authoritative) —
 		// pickSignatureForAlias is otherwise re-run on From-select change.
-		if (!session?.opts.draftId) {
+		if (!session?.opts.draftId && !session?.opts.isRecoveredSnapshot) {
 			pickSignatureForAlias(compose.fromEmail);
 		}
 	}

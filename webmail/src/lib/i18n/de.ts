@@ -31,6 +31,8 @@ const de: Record<string, string> = {
   "login.error.invalid_credentials": "Ungültige E-Mail oder Passwort",
   "login.error.must_change_password":
     "Sie müssen Ihr Passwort ändern, bevor Sie fortfahren",
+  "login.session_expired_notice":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
 
   // ── Gast-Einladung annehmen ──
   "guest_accept.page_title": "Gast-Einladung annehmen · setjoin",
@@ -570,6 +572,12 @@ const de: Record<string, string> = {
   "compose.draftLoadError": "Entwurf konnte nicht geladen werden.",
   "compose.draftRestored":
     "Ihre nicht gesendete Nachricht wurde wiederhergestellt",
+  "compose.recovery_banner":
+    "{count, plural, one {Sie haben 1 ungesendeten Entwurf aus Ihrer vorherigen Sitzung.} other {Sie haben # ungesendete Entwürfe aus Ihrer vorherigen Sitzung.}}",
+  "compose.recovery_restore": "Wiederherstellen",
+  "compose.recovery_dismiss": "Schließen",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um den verbleibenden Entwurf wiederherzustellen.} other {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um die verbleibenden # Entwürfe wiederherzustellen.}}",
   "compose.dock_label": "Minimierte Nachrichten",
   "compose.draftSaveErrorBadge": "Entwurf konnte nicht gespeichert werden",
   "compose.auto_minimized_announce": "Ihre andere Nachricht wurde minimiert",
@@ -6541,6 +6549,58 @@ const de: Record<string, string> = {
   "errors.details.request_id": "Anfrage-ID",
   "errors.details.status": "HTTP-Status",
   "errors.details.code": "Fehlercode",
+
+  // ── Befehlspalette & Tastaturkürzel ──
+  "command_palette.title": "Befehlspalette",
+  "command_palette.placeholder": "Befehl eingeben…",
+  "command_palette.empty": "Keine passenden Befehle",
+  "command_palette.results_label": "Verfügbare Befehle",
+  "command_palette.trigger_label": "Suchen oder springen…",
+  "command_palette.trigger_aria": "Befehlspalette öffnen ({shortcut})",
+  "command_palette.esc_hint": "esc",
+  "command_palette.category.compose": "E-Mail",
+  "command_palette.category.navigation": "Navigation",
+  "command_palette.category.actions": "Aktionen",
+  "command_palette.category.admin": "Verwaltung",
+  "command_palette.category.settings": "Präferenzen",
+  "command_palette.search_mail": "E-Mails suchen",
+  "command_palette.keyboard_shortcuts": "Tastaturkürzel",
+  "command_palette.toggle_theme": "Design wechseln",
+  "shortcuts.title": "Tastaturkürzel",
+  "shortcuts.subtitle": "Tastaturkürzel funktionieren außerhalb von Textfeldern.",
+  "shortcuts.category.global": "Global",
+  "shortcuts.category.mail": "E-Mail",
+  "shortcuts.category.meet": "Meet",
+  "shortcuts.global.command_palette": "Befehlspalette öffnen",
+  "shortcuts.global.shortcuts_dialog": "Tastaturkürzel anzeigen",
+  "shortcuts.global.close_dialog": "Dialog oder Befehlspalette schließen",
+  "shortcuts.mail.compose": "Neue Nachricht verfassen",
+  "shortcuts.mail.next_message": "Nächste Unterhaltung",
+  "shortcuts.mail.prev_message": "Vorherige Unterhaltung",
+  "shortcuts.mail.reply": "Antworten",
+  "shortcuts.mail.reply_all": "Allen antworten",
+  "shortcuts.mail.forward": "Weiterleiten",
+  "shortcuts.mail.archive": "Archivieren",
+  "shortcuts.mail.delete": "In den Papierkorb verschieben",
+  "shortcuts.mail.star": "Markieren oder Markierung aufheben",
+  "shortcuts.mail.snooze": "Bis morgen zurückstellen",
+  "shortcuts.mail.mark_read": "Als gelesen markieren",
+  "shortcuts.mail.mark_unread": "Als ungelesen markieren",
+  "shortcuts.mail.search": "E-Mail-Suche fokussieren",
+  "shortcuts.meet.toggle_mic": "Mikrofon stummschalten oder aktivieren",
+  "shortcuts.meet.toggle_camera": "Kamera ein- oder ausschalten",
+  "shortcuts.meet.slides": "Vorherige oder nächste Präsentationsfolie (bei Fokus auf Bühne)",
+
+  // ── Admin-Nichtverfügbarkeit (404 Funktion deaktiviert / 503 Dienst nicht verfügbar) ──
+  "admin.unavailable.feature_off.title": "Funktion deaktiviert",
+  "admin.unavailable.feature_off.body":
+    "Diese Verwaltungskonsole ist inaktiv, da der zugehörige Funktionsschalter deaktiviert ist.",
+  "admin.unavailable.service_unavailable.title": "Dienst vorübergehend nicht verfügbar",
+  "admin.unavailable.service_unavailable.body":
+    "Ein zugrunde liegender Dienst für diese Konsole antwortet derzeit nicht. Bitte versuchen Sie es gleich erneut.",
+  "admin.unavailable.open_features": "Funktionsschalter öffnen",
+  "admin.unavailable.contact_admin":
+    "Bitten Sie einen Administrator mit Berechtigung für Funktionsschalter, diese Funktion zu aktivieren.",
 };
 
 export default de;

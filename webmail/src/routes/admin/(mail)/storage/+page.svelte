@@ -11,6 +11,8 @@
 	} from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		adminStorageStatus,
@@ -29,6 +31,7 @@
 	let activeScan = $state<DRScan | null>(null);
 	let loading = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let tab = $state<'status' | 'dr'>('status');
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
 	let pendingReconcileScan = $state<DRScan | null>(null);
@@ -68,7 +71,16 @@
 	async function loadStatus() {
 		try {
 			status = await adminStorageStatus();
-		} catch (e) { error = parseError(e).message; }
+			unavailableError = null;
+			error = '';
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+				error = '';
+			} else {
+				error = parseError(e).message;
+			}
+		}
 	}
 
 	async function loadScans() {
@@ -81,7 +93,20 @@
 			} else if (activeScan?.status === 'running') {
 				activeScan = scans.find(s => s.id === activeScan!.id) || null;
 			}
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				if (!unavailableError) unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
+		}
+	}
+
+	function retryLoad() {
+		unavailableError = null;
+		error = '';
+		void loadStatus();
+		void loadScans();
 	}
 
 	function startPolling() {
@@ -169,16 +194,20 @@
 <h2 class="sr-only">{tab === 'status' ? 'Cluster status' : 'Disaster recovery'}</h2>
 <Tabs items={TAB_ITEMS} active={tab} onChange={(id: string) => (tab = id as 'status' | 'dr')} />
 
-{#if error}
+{#if unavailableError}
+	<AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
+{:else if error}
 	<p class="storage-error" role="alert">{error}</p>
 {/if}
 
 {#if tab === 'status'}
 	{#if !status}
-		<div class="storage-loading">
-			<Spinner size={28} />
-			<div>Loading cluster status…</div>
-		</div>
+		{#if !unavailableError && !error}
+			<div class="storage-loading">
+				<Spinner size={28} />
+				<div>Loading cluster status…</div>
+			</div>
+		{/if}
 	{:else}
 		{@const s = status}
 		<div class="stat-grid">

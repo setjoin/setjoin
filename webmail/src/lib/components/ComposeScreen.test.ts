@@ -13,6 +13,7 @@ import { assistComplete, emailGet, mailboxGet } from '$lib/jmap/client';
 import type { DelegatedAccount } from '$lib/jmap/client';
 import { ComposeStore } from '$lib/stores/composeStore.svelte';
 import { get } from 'svelte/store';
+import { clearToasts, toasts } from '$lib/components/ui';
 import ComposeScreen from './ComposeScreen.svelte';
 
 // Capture the email create payload so the plain-text-only HTML-drop is asserted at
@@ -1533,5 +1534,146 @@ describe('ComposeScreen — plain-text reply/draft boundary', () => {
 		const editor = document.querySelector('.tiptap-editor')!;
 		await waitFor(() => expect(editor.innerHTML).toContain('&lt;img src="https://attacker.example/px"'));
 		expect(editor.innerHTML).not.toMatch(/<img\b/);
+	});
+});
+
+describe('ComposeScreen — 401 draft recovery capture & restore fidelity (A5 #697)', () => {
+	beforeEach(() => {
+		closeCompose();
+		clearToasts();
+		jmapSession.set(null);
+		user.set({ email: 'alice@test.local', isAdmin: false, hasMailbox: true });
+		vi.mocked(emailGet).mockReset();
+		vi.mocked(mailboxGet).mockReset();
+		vi.mocked(mailboxGet).mockResolvedValue([
+			{ id: 'drafts-mb', role: 'drafts', name: 'Drafts' },
+		] as never);
+	});
+
+	afterEach(() => {
+		clearToasts();
+		closeCompose();
+	});
+
+	it('captures live edited state across up to 3 maximized and minimized mounted ComposeScreens without saveDraft', async () => {
+		stubFetchRoutes([
+			['/auth/me/smime/certs', { certs: [] }],
+			['/auth/me/mailtips', { warnings: [] }],
+			['/auth/me/dlp-check', { violated: false }],
+			['/auth/me', { email: 'alice@test.local', delegates: [], aliases: [] }],
+			['/api/settings/signatures-list', []],
+			['/jmap', { methodResponses: [] }],
+		]);
+
+		const id1 = composeStore.open({ subject: 'Initial 1' })!;
+		const id2 = composeStore.open({ subject: 'Initial 2' })!;
+		const id3 = composeStore.open({ subject: 'Initial 3' })!; // id1, id2 minimized; id3 maximized
+		const sessions = get(composeStore).sessions;
+
+		const r1 = render(ComposeScreen, { props: { session: sessions[0] } });
+		const r2 = render(ComposeScreen, { props: { session: sessions[1] } });
+		const r3 = render(ComposeScreen, { props: { session: sessions[2] } });
+
+		await tick();
+		await fireEvent.input(r1.container.querySelector(`#cmp-${id1}-to`) as HTMLInputElement, { target: { value: 'min1@example.test' } });
+		await fireEvent.input(r1.container.querySelector(`#cmp-${id1}-subject`) as HTMLInputElement, { target: { value: 'Minimized Live 1' } });
+
+		await fireEvent.input(r2.container.querySelector(`#cmp-${id2}-to`) as HTMLInputElement, { target: { value: 'min2@example.test' } });
+		await fireEvent.input(r2.container.querySelector(`#cmp-${id2}-subject`) as HTMLInputElement, { target: { value: 'Minimized Live 2' } });
+
+		await fireEvent.input(r3.container.querySelector(`#cmp-${id3}-to`) as HTMLInputElement, { target: { value: 'max3@example.test' } });
+		await fireEvent.input(r3.container.querySelector(`#cmp-${id3}-subject`) as HTMLInputElement, { target: { value: 'Maximized Live 3' } });
+
+		const snaps = composeStore.collectLiveSnapshots();
+		expect(snaps).toHaveLength(3);
+		expect(snaps[0].to).toBe('min1@example.test');
+		expect(snaps[0].subject).toBe('Minimized Live 1');
+		expect(snaps[1].to).toBe('min2@example.test');
+		expect(snaps[1].subject).toBe('Minimized Live 2');
+		expect(snaps[2].to).toBe('max3@example.test');
+		expect(snaps[2].subject).toBe('Maximized Live 3');
+
+		r1.unmount();
+		r2.unmount();
+		r3.unmount();
+	});
+
+	it('restores recovered snapshot with sanitized HTML, blob stripping, cc/bcc reveal, replyToAddr, no duplicate signature, no loadDraft/loadReplyContext, and draftRestored toast without draftId', async () => {
+		stubFetchRoutes([
+			['/auth/me/smime/certs', { certs: [] }],
+			['/auth/me/mailtips', { warnings: [] }],
+			['/auth/me/dlp-check', { violated: false }],
+			['/auth/me', { email: 'alice@test.local', delegates: [], aliases: [] }],
+			[
+				'/api/settings/signatures-list',
+				[{ id: 1, alias_email: 'alice@test.local', signature_text: 'Best,\nAlice', signature_html: '<p>Best,<br>Alice</p>', is_default: true, default_for: 'both' }],
+			],
+			['/jmap', { methodResponses: [] }],
+		]);
+
+		composeStore.open({
+			to: 'to@example.test',
+			cc: 'cc@example.test',
+			bcc: 'bcc@example.test',
+			replyToAddr: 'replyto@example.test',
+			replyTo: 'msg-should-not-fetch',
+			draftId: 'draft-should-not-fetch',
+			subject: 'Recovered subject',
+			body: '<p>Recovered body</p><p>Best,<br>Alice</p><img src="blob:https://mail.example/ephemeral" alt="tmp"><script>alert(1)</script>',
+			restored: true,
+			isRecoveredSnapshot: true,
+		});
+
+		render(ComposeScreen);
+		await tick();
+
+		// Cc and Bcc fields revealed
+		expect(screen.getByLabelText('Cc')).toHaveValue('cc@example.test');
+		expect(screen.getByLabelText('Bcc')).toHaveValue('bcc@example.test');
+		expect(screen.getByLabelText('Subject')).toHaveValue('Recovered subject');
+
+		// Sanitized HTML + blob stripped + no duplicate signature inserted
+		const editor = document.querySelector('.tiptap-editor')!;
+		await waitFor(() => expect(editor.innerHTML).toContain('Recovered body'));
+		expect(editor.innerHTML).not.toContain('blob:');
+		expect(editor.innerHTML).not.toContain('<script');
+		const sigMatches = editor.innerHTML.match(/Best,/g) ?? [];
+		expect(sigMatches).toHaveLength(1);
+
+		// Does not call emailGet (loadDraft / loadReplyContext skipped)
+		expect(emailGet).not.toHaveBeenCalled();
+
+		// Shows draftRestored toast
+		expect(toasts.some((item) => item.message === 'Your unsent message was restored')).toBe(true);
+
+		// Snapshot reader preserves replyToAddr -> replyTo and editingDraftId
+		const live = composeStore.collectLiveSnapshots();
+		expect(live[0].replyToAddr).toBe('replyto@example.test');
+		expect(live[0].editingDraftId).toBe('draft-should-not-fetch');
+	});
+
+	it('shows draftRestored toast for recovered snapshot even when draftId is absent', async () => {
+		stubFetchRoutes([
+			['/auth/me/smime/certs', { certs: [] }],
+			['/auth/me/mailtips', { warnings: [] }],
+			['/auth/me/dlp-check', { violated: false }],
+			['/auth/me', { email: 'alice@test.local', delegates: [], aliases: [] }],
+			['/api/settings/signatures-list', []],
+			['/jmap', { methodResponses: [] }],
+		]);
+
+		composeStore.open({
+			to: 'to@example.test',
+			subject: 'Unsaved draft without draftId',
+			body: '<p>Draft text</p>',
+			restored: true,
+			isRecoveredSnapshot: true,
+		});
+
+		render(ComposeScreen);
+		await tick();
+
+		expect(toasts.some((item) => item.message === 'Your unsent message was restored')).toBe(true);
+		expect(emailGet).not.toHaveBeenCalled();
 	});
 });

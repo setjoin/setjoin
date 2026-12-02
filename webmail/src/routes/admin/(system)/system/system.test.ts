@@ -3,6 +3,7 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svel
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 import { toasts, clearToasts } from '$lib/components/ui';
+import { setLocale } from '$lib/i18n';
 
 const mocks = vi.hoisted(() => ({ fetch: vi.fn(), download: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: mocks.fetch }));
@@ -38,7 +39,7 @@ describe('admin system operations', () => {
 			return response({});
 		});
 	});
-	afterEach(() => { clearToasts(); vi.unstubAllGlobals(); });
+	afterEach(() => { clearToasts(); setLocale('en'); vi.unstubAllGlobals(); });
 
 	it('renders health, version, schema drift and backup evidence without calling a phantom env endpoint', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
@@ -168,5 +169,35 @@ describe('admin system operations', () => {
 		}
 		logSpy.mockRestore();
 		errSpy.mockRestore();
+	});
+
+	it('handles unconfigured config/get 404 gracefully and renders Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
+		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-sys-503' });
+			if (path === '/admin/system/backup/list') return response({ items: [] });
+			if (path === '/admin/system/version') return response({ version: '1.0', gitHash: 'abc', go: 'rust', platform: 'linux', uptime: 86400 });
+			if (path.includes('listen.addr')) throw Object.assign(new Error('Request failed (404)'), { status: 404 });
+			if (path.includes('http.mode')) return response({ value: 'redirect' });
+			return response({});
+		});
+
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		await waitFor(() => expect(screen.getByText('Service temporarily unavailable')).toBeInTheDocument());
+		expect(screen.getByText('req-sys-503')).toBeInTheDocument();
+		expect(screen.getByText(/Default: :443/)).toBeInTheDocument();
+		expect(screen.queryByText(/Request failed \(503\)/)).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		mocks.fetch.mockImplementation(async (path: string) => {
+			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (404)'), { status: 404 });
+			if (path === '/admin/system/backup/list') return response({ items: [] });
+			if (path === '/admin/system/version') return response({});
+			if (path.includes('config/get')) throw Object.assign(new Error('Request failed (404)'), { status: 404 });
+			return response({});
+		});
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		await waitFor(() => expect(screen.getByText('功能已关闭')).toBeInTheDocument());
+		expect(screen.getByRole('link', { name: '打开功能开关' })).toHaveAttribute('href', '/admin/features');
 	});
 });
