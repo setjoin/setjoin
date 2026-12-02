@@ -562,3 +562,273 @@ test.describe('Enterprise Table Batch Selection (#737) @admin', () => {
 		expect(resetRequests.length).toBe(30);
 	});
 });
+
+async function installDriveDrawerMocks(page: Page) {
+	await page.route(/\/api\/drive\/spaces\/1\/tree(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify([
+				{
+					id: 10,
+					parentId: null,
+					kind: 'file',
+					name: 'architecture.pdf',
+					size: 2048,
+					headVersionId: 21,
+					branchCount: 1,
+					lock: null,
+					capabilities: ['read_metadata', 'preview', 'download', 'modify_content'],
+				},
+			]),
+		}),
+	);
+	await page.route(/\/api\/drive\/files\/10\/versions(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify([
+				{
+					id: 21,
+					parentVersionId: 20,
+					conflictOf: null,
+					sha256: 'b'.repeat(64),
+					size: 2048,
+					contentType: 'application/pdf',
+					author: 1,
+					createdAt: NOW,
+					note: 'Updated diagram',
+					previewStatus: 'ready',
+					branchId: null,
+					labels: [],
+				},
+				{
+					id: 20,
+					parentVersionId: null,
+					conflictOf: null,
+					sha256: 'a'.repeat(64),
+					size: 1024,
+					contentType: 'application/pdf',
+					author: 1,
+					createdAt: '2026-08-01T00:00:00Z',
+					note: 'Initial draft',
+					previewStatus: 'ready',
+					branchId: null,
+					labels: [],
+				},
+			]),
+		}),
+	);
+	await page.route(/\/api\/drive\/files\/10\/history(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [],
+				coverage: {
+					mode: 'full',
+					coveredSources: ['versions'],
+					omissions: [],
+					freshnessSeconds: 0,
+				},
+				generatedAt: NOW,
+				hasMore: false,
+				nextCursor: null,
+			}),
+		}),
+	);
+	await page.route(/\/api\/drive\/files\/10\/office\/choices(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				fileFamily: 'word',
+				platform: 'web',
+				localOpenAllowed: false,
+				choices: [],
+			}),
+		}),
+	);
+	await page.route(/\/api\/drive\/files\/10\/branches(?:\?|$)/, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify([
+				{
+					id: 1,
+					name: 'budget-redo',
+					status: 'open',
+					autoCreated: false,
+					headVersionId: 21,
+					forkedFromVersionId: 20,
+					createdBy: 1,
+					createdAt: NOW,
+					resolvedBy: null,
+					resolvedAt: null,
+					ffEligible: true,
+				},
+			]),
+		}),
+	);
+	await page.route(/\/api\/drive\/files\/10\/lock(?:\?|$)/, (route) => {
+		if (route.request().method() === 'DELETE') {
+			return route.fulfill({ status: 204, body: '' });
+		}
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({ status: 'acquired', mode: 'soft' }),
+		});
+	});
+}
+
+test.describe('Drawer & 3-Tier Responsive Shell (#736) @admin', () => {
+	test.use({
+		storageState: { cookies: [], origins: [] },
+		reducedMotion: 'reduce',
+		serviceWorkers: 'block',
+	});
+
+	test('three-tier shell collapse and Drawer inline/overlay/full-sheet transitions across Wide, Medium, and Compact viewports', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		await installShellMocks(page, 'comfortable');
+		await installDriveDrawerMocks(page);
+
+		// 1. Wide tier (>= 1280px): persistent rail, hidden burger, inline Drive drawers (360px)
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await page.goto('/drive');
+		const fileRow = page.getByRole('button', { name: /architecture\.pdf/ });
+		await expect(fileRow).toBeVisible();
+		await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+		await expect(page.locator('.sj-burger-lg button')).toBeHidden();
+
+		await fileRow.click();
+		const versionAside = page.getByRole('complementary', { name: 'Version history' });
+		await expect(versionAside).toBeVisible();
+		await expect(versionAside).toHaveAttribute('data-drawer-mode', 'inline');
+		await expect(page.locator('.sj-drawer-scrim')).toBeHidden();
+		expect((await measureRect(page, '.sj-drawer[data-drawer-mode="inline"]')).width).toBe(360);
+
+		await versionAside.getByRole('button', { name: 'Branches', exact: true }).click();
+		const branchAside = page.getByRole('complementary', { name: 'Branches' });
+		await expect(branchAside).toBeVisible();
+		await expect(branchAside).toHaveAttribute('data-drawer-mode', 'inline');
+
+		// 2. Medium tier (768-1279px): persistent rail + burger visible; drawers transition to overlay
+		await page.setViewportSize({ width: 1024, height: 768 });
+		await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+		const burgerBtn = page.locator('.sj-burger-lg button');
+		await expect(burgerBtn).toBeVisible();
+
+		const versionOverlay = page.getByRole('dialog', { name: 'Version history' });
+		const branchOverlay = page.getByRole('dialog', { name: 'Branches' });
+		await expect(versionOverlay).toBeVisible();
+		await expect(branchOverlay).toBeVisible();
+		await expect(versionOverlay).toHaveAttribute('data-drawer-mode', 'overlay');
+		await expect(branchOverlay).toHaveAttribute('data-drawer-mode', 'overlay');
+		await expect(page.locator('.sj-drawer-scrim').first()).toBeVisible();
+		expect((await measureRect(page, '.sj-drawer[data-drawer-mode="overlay"]')).width).toBe(360);
+
+		// Escape pops only the topmost overlay drawer (Branches), then Version history
+		await page.keyboard.press('Escape');
+		await expect(branchOverlay).toBeHidden();
+		await expect(versionOverlay).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(versionOverlay).toBeHidden();
+
+		// Medium tier burger opens GlobalDrawer overlay and Escape restores focus to burger
+		await burgerBtn.click();
+		const navDialog = page.getByRole('dialog', { name: 'Navigation menu' });
+		await expect(navDialog).toBeVisible();
+		await page.keyboard.press('Escape');
+		await expect(navDialog).toBeHidden();
+		await expect(burgerBtn).toBeFocused();
+
+		// 3. Compact tier (<= 767px): rail hidden, full-sheet 100vw drawer, >= 44px touch targets
+		await page.setViewportSize({ width: 390, height: 844 });
+		await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeHidden();
+		await expect(burgerBtn).toBeVisible();
+		const compactBurgerRect = await measureRect(page, '.sj-burger-lg button');
+		expect(compactBurgerRect.height).toBeGreaterThanOrEqual(44);
+		expect(compactBurgerRect.width).toBeGreaterThanOrEqual(44);
+
+		await fileRow.focus();
+		await fileRow.click();
+		await expect(versionOverlay).toBeVisible();
+		await expect(versionOverlay).toHaveAttribute('data-drawer-mode', 'overlay');
+		const fullSheetRect = await measureRect(page, '.sj-drawer[data-drawer-mode="overlay"]');
+		expect(fullSheetRect.width).toBe(390);
+		const drawerCloseBox = await versionOverlay.getByRole('button', { name: 'Close' }).boundingBox();
+		expect(drawerCloseBox).not.toBeNull();
+		expect(Math.round(drawerCloseBox!.height)).toBeGreaterThanOrEqual(44);
+		expect(Math.round(drawerCloseBox!.width)).toBeGreaterThanOrEqual(44);
+
+		await page.keyboard.press('Escape');
+		await expect(versionOverlay).toBeHidden();
+		await expect(fileRow).toBeFocused();
+	});
+
+	test('nested Drawer and Dialog share one Escape focus-trap stack and restore focus cleanly', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		await page.setViewportSize({ width: 1024, height: 768 });
+		await installShellMocks(page, 'comfortable');
+		await installDriveDrawerMocks(page);
+
+		await page.goto('/drive');
+		const fileRow = page.getByRole('button', { name: /architecture\.pdf/ });
+		await expect(fileRow).toBeVisible();
+
+		await fileRow.focus();
+		await fileRow.click();
+		const versionDrawer = page.getByRole('dialog', { name: 'Version history' });
+		await expect(versionDrawer).toBeVisible();
+
+		// Open CompareView Dialog from inside VersionDrawer -> Escape closes only Dialog and restores focus to Compare
+		const compareBtn = versionDrawer.getByRole('button', { name: 'Compare' });
+		await compareBtn.focus();
+		await compareBtn.click();
+		const compareDialog = page.getByRole('dialog', { name: 'Compare versions' });
+		await expect(compareDialog).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(compareDialog).toBeHidden();
+		await expect(versionDrawer).toBeVisible();
+		await expect(compareBtn).toBeFocused();
+
+		// Open Branches Drawer, then ResolveDialog -> Escape unwinds Dialog -> Branches -> Version history -> fileRow
+		const branchesBtn = versionDrawer.getByRole('button', { name: 'Branches' });
+		await branchesBtn.focus();
+		await branchesBtn.click();
+		const branchesDrawer = page.getByRole('dialog', { name: 'Branches' });
+		await expect(branchesDrawer).toBeVisible();
+
+		const resolveBtn = branchesDrawer.getByRole('button', { name: 'Resolve' });
+		await expect(resolveBtn).toBeVisible();
+		await resolveBtn.focus();
+		await resolveBtn.click();
+		const resolveDialog = page.getByRole('dialog', { name: 'Resolve "budget-redo"' });
+		await expect(resolveDialog).toBeVisible();
+
+		await page.keyboard.press('Escape');
+		await expect(resolveDialog).toBeHidden();
+		await expect(branchesDrawer).toBeVisible();
+		await expect(versionDrawer).toBeVisible();
+		await expect(resolveBtn).toBeFocused();
+
+		await page.keyboard.press('Escape');
+		await expect(branchesDrawer).toBeHidden();
+		await expect(versionDrawer).toBeVisible();
+		await expect(branchesBtn).toBeFocused();
+
+		await page.keyboard.press('Escape');
+		await expect(versionDrawer).toBeHidden();
+		await expect(fileRow).toBeFocused();
+	});
+});

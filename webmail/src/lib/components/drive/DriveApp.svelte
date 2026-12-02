@@ -69,10 +69,16 @@
 	let sinceSeq = $state(0);
 
 	let selectedFile = $state<DriveNode | null>(null);
+	let branchDrawerOpen = $state(false);
 	let accessNode = $state<DriveNode | null>(null);
 	let selectedCanModify = $derived(selectedFile?.capabilities?.includes('modify_content') ?? false);
 	let versions = $state<DriveVersion[]>([]);
 	let versionsLoading = $state(false);
+
+	$effect(() => {
+		void selectedFile?.id;
+		branchDrawerOpen = false;
+	});
 
 	let showSyncSheet = $state(false);
 	let showActivity = $state(false);
@@ -896,17 +902,23 @@
 									loading={versionsLoading}
 									classification={selectedSpace.classification}
 									canWrite={selectedCanModify}
-									onClose={() => (selectedFile = null)}
+									onClose={() => {
+										selectedFile = null;
+										branchDrawerOpen = false;
+									}}
+									onOpenBranches={() => (branchDrawerOpen = true)}
 									onRestoreAsNew={handleRestoreAsNew}
 									onUploadNewVersion={(file) => versionSave.requestUploadNewVersion(file)}
 									onView={handleViewVersion}
 									onLabelsChanged={refreshSelectedFile}
 								/>
 								<BranchPanel
+									open={branchDrawerOpen}
 									nodeId={selectedFile.id}
 									fromVersionId={selectedFile.headVersionId ?? versions[0]?.id ?? 0}
 									canWrite={selectedCanModify}
 									fileName={selectedFile.name}
+									onClose={() => (branchDrawerOpen = false)}
 									onChanged={refreshSelectedFile}
 								/>
 							{/if}
@@ -1228,7 +1240,7 @@
 		flex-shrink: 0;
 	}
 
-	@media (max-width: 700px) {
+	@media (max-width: 767px) {
 		.drive-app__body {
 			flex-direction: column;
 			overflow: hidden;

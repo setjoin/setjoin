@@ -151,7 +151,7 @@
 		color: var(--text-caption);
 	}
 
-	@media (max-width: 700px) {
+	@media (max-width: 767px) {
 		.sp-list {
 			width: 100%;
 			height: auto;

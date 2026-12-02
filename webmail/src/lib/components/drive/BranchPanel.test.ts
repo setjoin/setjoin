@@ -121,4 +121,45 @@ describe('BranchPanel', () => {
 		await vi.waitFor(() => expect(resolveBranch).toHaveBeenCalledWith(1, 'ff', undefined));
 		await vi.waitFor(() => expect(onChanged).toHaveBeenCalled());
 	});
+
+	it('renders inside shared Drawer primitive, respects open=false, and stacks ResolveDialog on Escape in overlay mode', async () => {
+		listBranches.mockResolvedValue([branch()]);
+		const closed = render(BranchPanel, {
+			open: false,
+			nodeId: 5,
+			fromVersionId: 10,
+			canWrite: true,
+			fileName: 'report.xlsx',
+		});
+		expect(closed.container.querySelector('.sj-drawer')).toBeNull();
+		closed.unmount();
+
+		const onClose = vi.fn();
+		const { container } = render(BranchPanel, {
+			open: true,
+			mode: 'overlay',
+			onClose,
+			nodeId: 5,
+			fromVersionId: 10,
+			canWrite: true,
+			fileName: 'report.xlsx',
+		});
+		await vi.waitFor(() => expect(screen.getByText('budget-redo')).toBeTruthy());
+		expect(container.querySelector('.sj-drawer[data-drawer-mode="overlay"]')).toBeTruthy();
+
+		const resolveBtn = screen.getByRole('button', { name: 'Resolve' });
+		resolveBtn.focus();
+		await fireEvent.click(resolveBtn);
+		expect(screen.getByRole('dialog', { name: 'Resolve "budget-redo"' })).toBeTruthy();
+
+		// First Escape closes only ResolveDialog and restores focus to Resolve button
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(screen.queryByRole('dialog', { name: 'Resolve "budget-redo"' })).toBeNull();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(document.activeElement).toBe(resolveBtn);
+
+		// Second Escape closes BranchPanel Drawer
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
 });

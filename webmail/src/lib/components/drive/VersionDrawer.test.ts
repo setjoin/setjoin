@@ -557,4 +557,64 @@ describe('VersionDrawer — P4 lanes + labels', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
 		await vi.waitFor(() => expect(screen.getByRole('tab', { name: 'Timeline' })).toBeTruthy());
 	});
+
+	it('renders inside shared Drawer primitive and stacks CompareView Dialog on Escape in overlay mode', async () => {
+		listBranches.mockResolvedValue([]);
+		const onClose = vi.fn();
+		const { container } = render(VersionDrawer, {
+			node: node({ headVersionId: 20 }),
+			versions: [
+				version({ id: 21, size: 2048, sha256: 'y', createdAt: '2026-07-10T01:00:00Z' }),
+				version({ id: 20, size: 1024, sha256: 'x' }),
+			],
+			loading: false,
+			classification: 'regular',
+			canWrite: true,
+			mode: 'overlay',
+			onClose,
+			onRestoreAsNew: noop,
+			onUploadNewVersion: noop,
+			onView: noop,
+		});
+		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
+
+		const drawer = container.querySelector('.sj-drawer[data-drawer-mode="overlay"]') as HTMLElement;
+		expect(drawer).toBeTruthy();
+		expect(drawer.getAttribute('role')).toBe('dialog');
+
+		const compareBtn = screen.getByRole('button', { name: 'Compare' });
+		compareBtn.focus();
+		await fireEvent.click(compareBtn);
+		expect(screen.getByRole('dialog', { name: 'Compare versions' })).toBeTruthy();
+
+		// First Escape closes only CompareView Dialog and restores focus to Compare button inside Drawer
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(screen.queryByRole('dialog', { name: 'Compare versions' })).toBeNull();
+		expect(onClose).not.toHaveBeenCalled();
+		expect(document.activeElement).toBe(compareBtn);
+
+		// Second Escape closes VersionDrawer
+		await fireEvent.keyDown(document, { key: 'Escape' });
+		expect(onClose).toHaveBeenCalledTimes(1);
+	});
+
+	it('renders Branches header action when onOpenBranches is provided', async () => {
+		listBranches.mockResolvedValue([]);
+		const onOpenBranches = vi.fn();
+		render(VersionDrawer, {
+			node: node(),
+			versions: [version()],
+			loading: false,
+			classification: 'regular',
+			canWrite: true,
+			onClose: noop,
+			onOpenBranches,
+			onRestoreAsNew: noop,
+			onUploadNewVersion: noop,
+			onView: noop,
+		});
+		await vi.waitFor(() => expect(listBranches).toHaveBeenCalled());
+		await fireEvent.click(screen.getByRole('button', { name: 'Branches' }));
+		expect(onOpenBranches).toHaveBeenCalledTimes(1);
+	});
 });

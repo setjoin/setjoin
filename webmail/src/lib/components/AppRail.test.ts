@@ -1,6 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import AppRail from './AppRail.svelte';
 import type { AppId } from '$lib/types/jmap';
 import type { AdminConsoleId } from '$lib/nav/navConfig';
@@ -190,5 +193,11 @@ describe('AppRail data-tour anchor', () => {
 	it('marks the nav with data-tour="apps"', () => {
 		const { container } = render(AppRail, defaultProps);
 		expect(container.querySelector('nav[data-tour="apps"]')).toBeTruthy();
+	});
+
+	it('enforces >=44px touch targets on coarse-pointer devices', () => {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const src = readFileSync(join(here, 'AppRail.svelte'), 'utf-8');
+		expect(src).toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[^}]*\.sj-rail-btn[^{]*\{[^}]*min-height:\s*44px/s);
 	});
 });
