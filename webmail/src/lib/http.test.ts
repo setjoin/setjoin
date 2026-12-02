@@ -7,11 +7,19 @@
  * 3. Plain 403 with forbiddenMessage throws that message; store is untouched.
  * 4. Plain 403 without forbiddenMessage falls through to onError / status error.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { httpRequest, HttpBodyTransportError } from '$lib/http';
-import { peekDpopKey, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import {
+	httpRequest,
+	typedFetch,
+	problemFetch,
+	ProblemError,
+	HttpBodyTransportError,
+	type TransportError,
+} from '$lib/http';
+import { setLocale } from '$lib/i18n';
+import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
 
 vi.mock('$lib/auth/dpop', () => ({
 	peekDpopKey: vi.fn(),
@@ -34,6 +42,10 @@ function mockFetch403(body: object) {
 
 beforeEach(() => {
 	touRemediation.set({ pending: false });
+});
+
+afterEach(() => {
+	setLocale('en');
 });
 
 describe('httpRequest expected status passthrough', () => {
@@ -623,5 +635,141 @@ describe('httpRequest abort identity', () => {
 			caught = e;
 		}
 		expect((caught as Error).name).not.toBe('AbortError');
+	});
+});
+
+describe('http.ts x-request-id extraction and localization', () => {
+	beforeEach(() => {
+		vi.mocked(peekDpopKeySync).mockReturnValue(null);
+	});
+
+	it('extracts x-request-id onto errors thrown by httpRequest (500, 401, 403)', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('Internal error', { status: 500, headers: { 'x-request-id': 'req-http-500' } })
+			)
+		);
+		let caught500: unknown;
+		try {
+			await httpRequest('/api/test');
+		} catch (e) {
+			caught500 = e;
+		}
+		expect((caught500 as TransportError).requestId).toBe('req-http-500');
+		expect((caught500 as TransportError).status).toBe(500);
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('Unauthorized', { status: 401, headers: { 'x-request-id': 'req-http-401' } })
+			)
+		);
+		let caught401: unknown;
+		try {
+			await httpRequest('/api/test', { loginRedirect: null });
+		} catch (e) {
+			caught401 = e;
+		}
+		expect((caught401 as TransportError).requestId).toBe('req-http-401');
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ remediation: 'terms' }), {
+					status: 403,
+					headers: { 'x-request-id': 'req-http-403', 'content-type': 'application/json' },
+				})
+			)
+		);
+		let caught403: unknown;
+		try {
+			await httpRequest('/api/test');
+		} catch (e) {
+			caught403 = e;
+		}
+		expect((caught403 as TransportError).requestId).toBe('req-http-403');
+	});
+
+	it('extracts x-request-id onto errors thrown by typedFetch on invalid JSON', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('not-json', { status: 200, headers: { 'x-request-id': 'req-typed-200' } })
+			)
+		);
+		let caught: unknown;
+		try {
+			await typedFetch('/api/test');
+		} catch (e) {
+			caught = e;
+		}
+		expect((caught as TransportError).requestId).toBe('req-typed-200');
+	});
+
+	it('extracts x-request-id onto ProblemError across problemFetch fetch/fetchVoid/fetchResponse', async () => {
+		const api = problemFetch('/api/chat');
+		const problemRes = () =>
+			new Response(
+				JSON.stringify({ status: 422, code: 'BZ168', detail: 'Too long', holderId: 7 }),
+				{ status: 422, headers: { 'x-request-id': 'req-prob-422', 'content-type': 'application/problem+json' } }
+			);
+
+		vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(problemRes())));
+
+		for (const call of [
+			() => api.fetch('/send'),
+			() => api.fetchVoid('/send'),
+			() => api.fetchResponse('/send'),
+		]) {
+			let caught: unknown;
+			try {
+				await call();
+			} catch (e) {
+				caught = e;
+			}
+			expect(caught).toBeInstanceOf(ProblemError);
+			const pe = caught as ProblemError;
+			expect(pe.status).toBe(422);
+			expect(pe.code).toBe('BZ168');
+			expect(pe.detail).toBe('Too long');
+			expect(pe.extensions).toEqual({ holderId: 7 });
+			expect(pe.requestId).toBe('req-prob-422');
+		}
+	});
+
+	it('localizes default transport errors in zh and de', async () => {
+		setLocale('zh');
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
+		await expect(httpRequest('/api/test')).rejects.toThrow('请求失败 (503)');
+
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+		await expect(httpRequest('/api/test', { loginRedirect: null })).rejects.toThrow('会话已过期');
+
+		expect(new HttpBodyTransportError('timeout').message).not.toBe('Request timed out');
+		expect(new HttpBodyTransportError('unavailable').message).not.toBe('Request failed — connection lost');
+
+		setLocale('de');
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
+		await expect(httpRequest('/api/test')).rejects.toThrow('Anfrage fehlgeschlagen (503)');
+
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+		await expect(httpRequest('/api/test', { loginRedirect: null })).rejects.toThrow('Sitzung abgelaufen');
+	});
+
+	it('preserves synchronous sendOnce fast-path when peekDpopKeySync returns null', () => {
+		vi.mocked(peekDpopKeySync).mockReturnValue(null);
+		let resolved = false;
+		const fetchSpy = vi.fn().mockImplementation(() => {
+			resolved = true;
+			return Promise.resolve({ ok: true, status: 200 });
+		});
+		vi.stubGlobal('fetch', fetchSpy);
+
+		const p = httpRequest('/api/fast');
+		// fetch must be invoked synchronously before the first microtask yields
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(resolved).toBe(true);
+		return expect(p).resolves.toMatchObject({ status: 200 });
 	});
 });

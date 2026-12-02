@@ -32,6 +32,7 @@
 	import SubscriptionsSheet from './SubscriptionsSheet.svelte';
 	import NodeAccessDrawer from './NodeAccessDrawer.svelte';
 	import DriveQuickView from './DriveQuickView.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { inAppRenderer } from '$lib/drive/opener.svelte';
 	import { DriveSearchStore } from '$lib/drive/search.svelte';
 	import { driveWatches } from '$lib/drive/watches.svelte';
@@ -992,11 +993,24 @@
 {/if}
 
 {#if inAppRenderer.current}
-	<SecureViewer
-		version={inAppRenderer.current.version}
-		source={inAppRenderer.current.source}
-		onclose={() => inAppRenderer.close()}
-	/>
+	<svelte:boundary>
+		<SecureViewer
+			version={inAppRenderer.current.version}
+			source={inAppRenderer.current.source}
+			onclose={() => inAppRenderer.close()}
+		/>
+		{#snippet failed(error, reset)}
+			<Dialog open={true} title={inAppRenderer.current?.version.name ?? t('errors.viewer.title')} wide onClose={() => inAppRenderer.close()}>
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					onDismiss={() => inAppRenderer.close()}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			</Dialog>
+		{/snippet}
+	</svelte:boundary>
 {/if}
 
 <ChangeNoteDialog

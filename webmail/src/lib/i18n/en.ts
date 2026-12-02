@@ -6252,6 +6252,50 @@ const en: Record<string, string> = {
   "auth.unavailable.title": "Sign-in service unavailable",
   "auth.unavailable.body":
     "Your session could not be verified. Check the connection and try again.",
+
+  // ── Transport & error boundaries ──
+  "errors.cancelled": "Request cancelled",
+  "errors.network": "Network error — please check your connection",
+  "errors.generic": "Something went wrong",
+  "errors.request_failed": "Request failed",
+  "errors.request_failed_status": "Request failed ({status})",
+  "errors.session_expired": "Session expired — please log in again",
+  "errors.timed_out": "Request timed out",
+  "errors.connection_lost": "Request failed — connection lost",
+  "errors.terms_required": "Terms of use acceptance required",
+  "errors.risk_reauth_required": "Risk re-auth required",
+  "errors.go_to_inbox": "Go to Inbox",
+  "errors.back_to_sign_in": "Back to sign in",
+  "errors.not_found.title": "Page not found",
+  "errors.not_found.body":
+    "The page you requested could not be found or may have moved.",
+  "errors.route.title": "Unable to load this page",
+  "errors.route.body":
+    "An unexpected error prevented this page from loading.",
+  "errors.boundary.title": "Something went wrong in this view",
+  "errors.boundary.body":
+    "Try again, or return to Inbox if the issue continues.",
+  "errors.reading_pane.title": "Unable to display this message",
+  "errors.reading_pane.body":
+    "An unexpected error occurred while rendering this conversation. Other messages in your mailbox are unaffected.",
+  "errors.compose.title": "Unable to display composer",
+  "errors.compose.body":
+    "An unexpected error occurred in this compose window. Your other open drafts remain intact.",
+  "errors.calendar.title": "Unable to display calendar",
+  "errors.calendar.body":
+    "An unexpected error occurred while rendering the calendar view.",
+  "errors.viewer.title": "Unable to display preview",
+  "errors.viewer.body":
+    "An unexpected error occurred while rendering this file preview.",
+  "errors.whiteboard.title": "Unable to display whiteboard",
+  "errors.whiteboard.body":
+    "An unexpected error occurred in the whiteboard. Your meeting audio and video remain connected.",
+  "errors.details.toggle": "Error details",
+  "errors.details.copy": "Copy error details",
+  "errors.details.copied": "Copied",
+  "errors.details.request_id": "Request ID",
+  "errors.details.status": "HTTP status",
+  "errors.details.code": "Error code",
 };
 
 export default en;

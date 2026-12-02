@@ -15,6 +15,7 @@
 	import { driveErrorMessage } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { getNative, hasCapability } from '$lib/native';
 
 	let {
@@ -715,7 +716,17 @@
 
 {#if compareTarget && currentVersion}
 	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
-		<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+		<svelte:boundary>
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+			{#snippet failed(error, reset)}
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			{/snippet}
+		</svelte:boundary>
 	</Dialog>
 {/if}
 

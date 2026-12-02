@@ -5906,6 +5906,45 @@ const zh: Record<string, string> = {
   "admin.apps.recovery_remedy": "下一步",
   "auth.unavailable.title": "登录服务暂时不可用",
   "auth.unavailable.body": "无法验证当前会话。请检查网络连接后重试。",
+
+  // ── 传输与错误边界 ──
+  "errors.cancelled": "请求已取消",
+  "errors.network": "网络错误 — 请检查您的网络连接",
+  "errors.generic": "出现了一些问题",
+  "errors.request_failed": "请求失败",
+  "errors.request_failed_status": "请求失败 ({status})",
+  "errors.session_expired": "会话已过期 — 请重新登录",
+  "errors.timed_out": "请求超时",
+  "errors.connection_lost": "请求失败 — 连接已断开",
+  "errors.terms_required": "需要接受使用条款",
+  "errors.risk_reauth_required": "需要安全风险重新验证",
+  "errors.go_to_inbox": "前往收件箱",
+  "errors.back_to_sign_in": "返回登录",
+  "errors.not_found.title": "未找到页面",
+  "errors.not_found.body": "请求的页面不存在或已被移动。",
+  "errors.route.title": "无法加载此页面",
+  "errors.route.body": "发生意外错误，导致此页面无法加载。",
+  "errors.boundary.title": "此视图出现问题",
+  "errors.boundary.body": "请重试；如果问题持续，请返回收件箱。",
+  "errors.reading_pane.title": "无法显示此邮件",
+  "errors.reading_pane.body":
+    "渲染此会话时发生意外错误。您邮箱中的其他邮件不受影响。",
+  "errors.compose.title": "无法显示写信窗口",
+  "errors.compose.body":
+    "此写信窗口发生意外错误。其他已打开的草稿仍保持完整。",
+  "errors.calendar.title": "无法显示日历",
+  "errors.calendar.body": "渲染日历视图时发生意外错误。",
+  "errors.viewer.title": "无法显示预览",
+  "errors.viewer.body": "渲染此文件预览时发生意外错误。",
+  "errors.whiteboard.title": "无法显示白板",
+  "errors.whiteboard.body":
+    "白板发生意外错误。您的会议音视频仍保持连接。",
+  "errors.details.toggle": "错误详情",
+  "errors.details.copy": "复制错误详情",
+  "errors.details.copied": "已复制",
+  "errors.details.request_id": "请求 ID",
+  "errors.details.status": "HTTP 状态",
+  "errors.details.code": "错误代码",
 };
 
 export default zh;

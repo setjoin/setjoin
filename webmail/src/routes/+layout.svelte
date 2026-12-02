@@ -32,6 +32,7 @@
   import WelcomeTour from '$lib/components/WelcomeTour.svelte';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
+  import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
   import {
     TOUR_HOST_CONTEXT,
@@ -494,12 +495,42 @@
           {#if !guestSession && $composeStore.sessions.length > 0}
             {#await import('$lib/components/ComposeScreen.svelte') then Mod}
               {#each $composeStore.sessions as composeSession (composeSession.id)}
-                <Mod.default session={composeSession} />
+                <svelte:boundary>
+                  <Mod.default session={composeSession} />
+                  {#snippet failed(error, reset)}
+                    <div
+                      class="sj-compose-error-overlay"
+                      class:sj-compose-error-overlay--minimized={composeSession.minimized}
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={t('errors.compose.title')}
+                    >
+                      <ErrorFallback
+                        {error}
+                        onRetry={reset}
+                        onDismiss={() => composeStore.close(composeSession.id)}
+                        title={t('errors.compose.title')}
+                        description={t('errors.compose.body')}
+                      />
+                    </div>
+                  {/snippet}
+                </svelte:boundary>
               {/each}
             {/await}
           {/if}
           <main class="sj-main-content" id="main-content" tabindex="-1">
-            {@render children?.()}
+            <svelte:boundary>
+              {@render children?.()}
+              {#snippet failed(error, reset)}
+                <ErrorFallback
+                  {error}
+                  onRetry={reset}
+                  showInboxLink={true}
+                  inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
+                  surface={activeApp === 'admin' ? 'admin' : 'user'}
+                />
+              {/snippet}
+            </svelte:boundary>
           </main>
         </div>
       </div>
@@ -554,7 +585,20 @@
   </main>
 {:else}
   <!-- Unauthenticated: login, setup, recover pages render without shell -->
-  <main class="sj-unauthenticated-content">{@render children?.()}</main>
+  <main class="sj-unauthenticated-content">
+    <svelte:boundary>
+      {@render children?.()}
+      {#snippet failed(error, reset)}
+        <ErrorFallback
+          {error}
+          onRetry={reset}
+          showInboxLink={true}
+          inboxHref="/"
+          inboxLabel={t('errors.back_to_sign_in')}
+        />
+      {/snippet}
+    </svelte:boundary>
+  </main>
 {/if}
 
   <!-- Root Toast stack serves both authenticated shell and public routes -->
@@ -701,6 +745,19 @@
     display: flex;
     flex-direction: column;
     position: relative; /* anchors ComposeScreen overlay */
+  }
+
+  .sj-compose-error-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-card);
+  }
+
+  .sj-compose-error-overlay--minimized {
+    display: none;
   }
 
   .sj-main-content {
