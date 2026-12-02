@@ -3,8 +3,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
-	import { Card, Badge, Button, Table, Spinner, EmptyState } from '$lib/components/ui';
+	import { Card, Badge, Button, Table, ListSkeleton, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	interface VersionCount { version: string; count: number; }
 	interface PlatformCount { platform: string; count: number; }
@@ -76,7 +77,7 @@
 	</header>
 
 	{#if loading}
-		<Spinner label="Loading device data..." />
+		<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
 	{:else if error}
 		<div class="sj-alert-danger" role="alert">{error}</div>
 	{:else}

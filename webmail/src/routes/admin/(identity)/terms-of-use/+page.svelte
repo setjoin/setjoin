@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Button, Card, Dialog, EmptyState, Input, Spinner, Switch, Table, Textarea, showToast } from '$lib/components/ui';
+	import { Button, Card, Dialog, EmptyState, Input, ListSkeleton, Spinner, Switch, Table, Textarea, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t, formatDate } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
@@ -128,7 +128,7 @@
 	</header>
 
 	{#if view === 'loading'}
-		<div class="tou-center"><Spinner /></div>
+		<ListSkeleton rows={4} variant="table" label={t('common.loading')} />
 	{:else if view === 'error'}
 		<div class="tou-error" role="alert">
 			<span>{t('tou_admin.load_failed')}</span>
@@ -267,7 +267,6 @@
 	}
 	.sj-page-head-right { display: flex; gap: 8px; align-items: center; }
 
-	.tou-center { display: flex; justify-content: center; padding: var(--space-8); }
 	.tou-error {
 		display: flex;
 		align-items: center;

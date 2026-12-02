@@ -153,4 +153,12 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
 		await waitFor(() => expect(screen.getByText('My Drive')).toBeInTheDocument());
 	});
+
+	it('renders ListSkeleton while locks table loads', async () => {
+		listSpacesAdmin.mockResolvedValueOnce(SPACES);
+		listLocks.mockReturnValueOnce(new Promise(() => {}));
+		const { container } = await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

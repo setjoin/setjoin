@@ -162,4 +162,21 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		// independently require canManage/writesEnabled from the server.
 		expect(screen.getByRole('button', { name: 'Properties and permissions' })).toBeTruthy();
 	});
+
+	it('renders ListSkeleton instead of a centered spinner while loading', () => {
+		const { container } = render(FileList, {
+			nodes: [],
+			loading: true,
+			deletedView: false,
+			onOpenFolder: noop,
+			onSelectFile: noop,
+			onRename: noop,
+			onTrash: noop,
+			onRestore: noop,
+			onDestroy: noop,
+		});
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

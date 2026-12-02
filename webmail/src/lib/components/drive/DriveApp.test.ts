@@ -141,4 +141,12 @@ describe('DriveApp', () => {
 		expect(h.showToast).toHaveBeenCalledTimes(2);
 		expect(h.showToast.mock.calls[0][0]).not.toBe('Something changed in a watched location.');
 	});
+
+	it('renders ListSkeleton while spaces are loading', () => {
+		h.listSpaces.mockReturnValue(new Promise(() => {}));
+		const { container } = render(DriveApp);
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

@@ -6405,6 +6405,15 @@ const en: Record<string, string> = {
   "admin.unavailable.open_features": "Open Feature Registry",
   "admin.unavailable.contact_admin":
     "Ask an administrator with Feature Registry access to enable this feature.",
+
+  // ── Skeleton loading labels ──
+  "loading.list": "Loading items…",
+  "loading.messages": "Loading messages…",
+  "loading.calendar": "Loading calendar…",
+  "loading.contacts": "Loading contacts…",
+  "loading.tasks": "Loading tasks…",
+  "loading.drive": "Loading files…",
+  "loading.admin": "Loading records…",
 };
 
 export default en;

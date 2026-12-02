@@ -11,7 +11,7 @@
 	import { validate, required, maxLength, isEmail, normalize } from '$lib/validation';
 	import {
 		Dialog, Button, IconButton, Input, Select, Textarea,
-		Avatar, Spinner, EmptyState, showToast
+		Avatar, Spinner, ListSkeleton, EmptyState, showToast
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
@@ -716,7 +716,7 @@
 			{:else}
 				{#if loading}
 					<div class="loading-state">
-						<Spinner size={20} label="Loading contacts" />
+						<ListSkeleton rows={6} variant={$viewMode === 'grid' ? 'grid' : 'list'} label={t('loading.contacts')} />
 					</div>
 				{:else if displayedContacts.length === 0}
 					<EmptyState title="No contacts found" />

@@ -7,9 +7,9 @@ under `webmail/`. It is the "why" behind the tokens; the tokens in
 the authority.
 
 Scope: the SvelteKit webmail SPA (user mail client, PIM, settings, admin
-console) and the 28-primitive UI library. Owned by `webmail/AGENTS.md`
-(local contracts) and `src/lib/components/ui/AGENTS.md` (primitive contracts);
-this file is the design rationale they reference.
+console) and the shared UI primitive library (`src/lib/components/ui/`). Owned by
+`webmail/AGENTS.md` (local contracts) and `src/lib/components/ui/AGENTS.md`
+(primitive contracts); this file is the design rationale they reference.
 
 ---
 
@@ -96,7 +96,7 @@ This is enforced like the colour contract — see §7.
   larger — `--text-xs`/`--text-2xs` (11–12px) are kept only for dense, glanceable
   metadata (timestamps, counts, caps labels).
 
-## 6. Status convention — dot + colour + icon
+## 6. Status, Feedback, Dialogs & Popups
 
 Status is conveyed by **a 6–8px solid dot + colour + (where space allows) a
 Lucide icon** — never colour alone (colour-blind safety). Lucide icons at
@@ -104,6 +104,24 @@ Lucide icon** — never colour alone (colour-blind safety). Lucide icons at
 strings; verb-first buttons; 24h clock; no exclamation marks. Reversible actions
 use **act-then-undo toasts**, not confirm dialogs; dialogs are reserved for
 irreversible admin actions with concrete consequence copy.
+
+- **Zero native browser popups:** `alert()`, `confirm()`, and `prompt()` (and
+  their `window.*`/`globalThis.*` forms) are banned in production code and
+  enforced by ESLint (`eslint.config.mjs`). Standard confirmations use `Dialog`,
+  typed destructive confirmations use `ConfirmDestructive`, notifications use
+  `showToast()`, and dirty-form route protection uses `useUnsavedGuard` +
+  `UnsavedGuardDialog` (`$lib/composables/unsaved-guard.svelte.ts`).
+- **Root-mounted `<Toast>` live-region contract:** mounted once in
+  `+layout.svelte` with persistent `aria-live="polite"` (default/success) and
+  `aria-live="assertive"` (`role="alert"` danger) stacks, layout-scoped
+  `--sj-toast-left-inset`, hover + keyboard-focus expiry pause, single
+  async-action slot with duplicate-submit protection, and localized
+  `common.dismiss`.
+- **WCAG 1.4.13 `Tooltip` contract:** `Tooltip.svelte` renders via
+  `position: fixed` viewport-clamped geometry (`tooltipPosition.ts`) so rail and
+  `overflow: hidden` triggers never clip; 500ms hover delay / immediate
+  focusin; 150ms hover-bridge grace timer over the tooltip itself; immediate
+  Escape/blur dismiss; `aria-describedby` attached only while open.
 
 ## 7. Token-only contract + enforcement
 
@@ -127,19 +145,56 @@ properties. No hardcoded hex or semantic px in component `<style>` blocks.
 - **Colour:** `var(--token, #literal)` fallbacks are banned (a fallback means the
   token is missing and the surface is off-design) — grep guard in AGENTS.md §6;
   `tokens.test.ts` guards the theme-token set + the no-glass/no-blur invariants.
-- **Spacing (NEW):** `spacing-lint.test.ts` scans the **28 UI primitives**
+- **Spacing (NEW):** `spacing-lint.test.ts` scans the UI primitives
   (`src/lib/components/ui/*.svelte`) for bare raw-px `gap`/`padding`/`margin`/
   `height`/`min-height`/`width` numerics in `<style>` blocks and fails on new
   raw-px spacing, allowing the documented exceptions (`1px` hairlines, the
-  backdrop overlay, structural constants). It is intentionally scoped to the
-  primitives first (the design-system floor); widening it to all of `src/**`
-  is the recorded follow-up TODO in that test. The primitives are the contract
-  surface — they must be raw-px-free so every higher surface inherits clean
-  spacing.
+  backdrop overlay, structural constants). New primitives (such as
+  `ListSkeleton.svelte`) start at a `0` raw-px baseline. It is intentionally
+  scoped to the primitives first (the design-system floor); widening it to all
+  of `src/**` is the recorded follow-up TODO in that test. The primitives are the
+  contract surface — they must be raw-px-free so every higher surface inherits
+  clean spacing.
 
 ---
 
-## 8. Where the tokens live
+## 8. Resilience, Loading & Navigation Contracts
+
+- **Structured list skeletons (`<ListSkeleton>`):** Primary list and table
+  surfaces (Mail `MessageList`, `CalendarApp`, `ContactsApp`, `TasksApp`, Drive
+  `DriveApp`/`FileList`, and primary Admin list/table routes) render
+  `<ListSkeleton>` (`role="status"`, `aria-busy="true"`, localized `loading.*`
+  labels, token-only CSS, static under `prefers-reduced-motion: reduce)`) on
+  initial load instead of layout-shifting centered spinners. `<Spinner>` stays
+  scoped to compact inline, button, and modal activity.
+- **Lazy rail unread badges:** Approvals and Chat rail badges hydrate lazily via
+  `scheduleRailBadgeHydration` (`requestIdleCallback` with `setTimeout` fallback
+  once the authenticated shell is ready and session capabilities resolve),
+  gated strictly on `shellEnabledApps` and non-guest rules, passing
+  `loginRedirect: null`, swallowing background probe errors silently, and
+  cancelling/aborting pending work on logout or unmount.
+- **Error boundaries & `AdminUnavailableState`:** Root `+error.svelte` and
+  `<svelte:boundary>` wrappers on the shell content pane, compose windows,
+  reading pane, calendar, file viewer, and Meet whiteboard render
+  `<ErrorFallback>` with localized `errors.*` copy, retry/return-to-Inbox
+  actions, and copyable safe `x-request-id` / HTTP status / code metadata
+  (`extractSafeErrorDetails`). Admin routes surface 404 (Feature-OFF) and 503
+  (Service-Unavailable) through `AdminUnavailableState` rather than raw errors.
+- **Identity-fenced `401` draft recovery:** Before redirecting an expired
+  session to `/?reason=session_expired`, `httpRequest` calls
+  `captureDraftSnapshotBeforeRedirect()` (`$lib/stores/draftRecovery.ts`) to
+  stash bounded non-guest, non-impersonating drafts (`sj-401-draft-recovery` in
+  `sessionStorage`, 30-minute TTL, `blob:` URLs stripped) fenced to
+  `authIdentity()`; `+layout.svelte` offers one-click restore only when the
+  signed-in identity matches and purges mismatches immediately.
+- **Command palette & keyboard shortcuts:** `+layout.svelte` provides the
+  capability-gated `CommandPalette` (`Cmd/Ctrl+K`, visible topbar search
+  trigger) and `?` `KeyboardShortcutsDialog` backed by the single-source
+  `SHORTCUT_REGISTRY` (`$lib/shortcuts/registry.ts`).
+
+---
+
+## 9. Where the tokens live
 
 `src/lib/theme/` — `colors.css` (+ dark block), `typography.css`, `spacing.css`,
 `fonts.css`, `base.css`, `global.css`. `global.css` is the single import entry
@@ -147,7 +202,7 @@ properties. No hardcoded hex or semantic px in component `<style>` blocks.
 `@media (pointer: coarse)` lift dense 30px rows to ≥44px on touch devices while
 preserving desktop density.
 
-## 9. Verification
+## 10. Verification
 
 ```bash
 cd webmail

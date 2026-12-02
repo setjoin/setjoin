@@ -36,7 +36,7 @@
 	import {
 		Button, Input, Checkbox,
 		Avatar, Badge, Card, Dialog, Table, Switch, Tooltip,
-		EmptyState, Spinner, showToast
+		EmptyState, ListSkeleton, Spinner, showToast
 	} from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -401,7 +401,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<EmptyState title="Loading…" />
+			<ListSkeleton rows={6} variant="table" label={t('loading.admin')} />
 		{:else if users.length === 0}
 			<EmptyState title="No users found." />
 		{:else}

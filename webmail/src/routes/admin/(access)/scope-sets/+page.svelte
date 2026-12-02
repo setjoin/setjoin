@@ -11,7 +11,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Table, Button, Dialog, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Table, Button, Dialog, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import ScopeSetEditor from '$lib/components/admin/ScopeSetEditor.svelte';
@@ -138,7 +138,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<div class="sj-loading"><Spinner size={20} label={t('common.loading')} /></div>
+			<div class="sj-loading"><ListSkeleton rows={5} variant="table" label={t('common.loading')} /></div>
 		{:else if sets.length === 0}
 			<div class="sj-empty-teach">
 				<p class="sj-empty-title">{t('admin.scope_sets.none_title')}</p>

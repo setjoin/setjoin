@@ -6,7 +6,7 @@
 
 	import { user } from '$lib/stores/auth';
 	import PimShell from '$lib/components/PimShell.svelte';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState, Tooltip } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, ListSkeleton, EmptyState, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import RecurrenceEditor from '$lib/components/calendar/RecurrenceEditor.svelte';
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
@@ -1294,7 +1294,7 @@
 		<div class="calendar-app">
 			{#if eventsStore.loading}
 				<div class="cal-loading">
-					<Spinner size={20} label="Loading calendar" />
+					<ListSkeleton rows={6} variant="grid" label={t('loading.calendar')} />
 				</div>
 			{:else if $viewMode === 'month'}
 				<div class="month-grid">

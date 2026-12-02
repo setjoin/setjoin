@@ -101,4 +101,11 @@ describe('Admin Meet recordings page (whole-pipeline review UX #11)', () => {
 		await renderWithPerms(['drive.view']);
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('Could not list recordings'));
 	});
+
+	it('renders ListSkeleton while recordings table loads', async () => {
+		adminListMeetRecordings.mockReturnValue(new Promise(() => {}));
+		const { container } = await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

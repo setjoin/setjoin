@@ -262,4 +262,14 @@ describe('TasksApp behavior', () => {
 		await fireEvent.change(screen.getByLabelText('Assigned to me: Review policy'), { target: { value: 'completed' } });
 		await vi.waitFor(() => expect(screen.getByText('status denied')).toBeTruthy());
 	});
+
+	it('renders ListSkeleton instead of a centered spinner on initial task load', async () => {
+		h.tasks.set([]);
+		h.loadSession.mockResolvedValueOnce({ capabilities: {} });
+		h.loadTasks.mockReturnValueOnce(new Promise(() => {}));
+		const { container } = render(TasksApp);
+		await vi.waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading tasks…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

@@ -6601,6 +6601,15 @@ const de: Record<string, string> = {
   "admin.unavailable.open_features": "Funktionsschalter öffnen",
   "admin.unavailable.contact_admin":
     "Bitten Sie einen Administrator mit Berechtigung für Funktionsschalter, diese Funktion zu aktivieren.",
+
+  // ── Lade-Skelett-Hinweise ──
+  "loading.list": "Einträge werden geladen…",
+  "loading.messages": "Nachrichten werden geladen…",
+  "loading.calendar": "Kalender wird geladen…",
+  "loading.contacts": "Kontakte werden geladen…",
+  "loading.tasks": "Aufgaben werden geladen…",
+  "loading.drive": "Dateien werden geladen…",
+  "loading.admin": "Datensätze werden geladen…",
 };
 
 export default de;

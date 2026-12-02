@@ -5,7 +5,7 @@
 	import * as api from '$lib/drive/api';
 	import { type DriveSpace, type DriveLockRow } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
-	import { Card, Table, Button, Badge, EmptyState, Spinner, Dialog, Tabs } from '$lib/components/ui';
+	import { Card, Table, Button, Badge, EmptyState, ListSkeleton, Dialog, Tabs } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import CompliancePanel from '$lib/components/admin/drive/CompliancePanel.svelte';
@@ -198,7 +198,7 @@
 				<Card flush={true}>
 					<h2 class="drive-admin__subtitle">{t('drive.admin.lockList.title')}</h2>
 					{#if loading}
-						<div class="drive-admin__loading"><Spinner /></div>
+						<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
 					{:else if locks.length === 0}
 						<EmptyState title={t('drive.admin.lockList.empty')} />
 					{:else}

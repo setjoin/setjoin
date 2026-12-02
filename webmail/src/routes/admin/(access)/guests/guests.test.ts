@@ -437,4 +437,14 @@ describe('admin guests console', () => {
 		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
 		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
 	});
+
+	it('renders ListSkeleton while the guest table is loading', async () => {
+		const pending = deferred<typeof summary[]>();
+		api.listGuests.mockReturnValueOnce(pending.promise);
+		const { container } = await renderPage(['guests.view']);
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+		pending.resolve([summary]);
+		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
+	});
 });

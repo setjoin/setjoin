@@ -5,8 +5,9 @@
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
-	import { Card, Table, Tabs, Badge, Button, EmptyState, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Table, Tabs, Badge, Button, EmptyState, ListSkeleton, showToast } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	interface QueueItem {
 		id: number;
@@ -183,7 +184,7 @@
 	<div class="sj-queue-table-wrap">
 		<Card flush={true}>
 			{#if loading}
-				<EmptyState title="Loading…" />
+				<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
 			{:else if items.length === 0}
 				<EmptyState title="Queue is empty." />
 			{:else}

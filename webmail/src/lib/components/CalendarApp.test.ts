@@ -582,4 +582,16 @@ describe('CalendarApp', () => {
 		await waitFor(() => expect(screen.getByRole('dialog', { name: 'Edit event' })).toBeInTheDocument());
 		expect(screen.getByLabelText('Location')).toHaveValue('Board room');
 	});
+
+	it('renders ListSkeleton instead of a centered spinner while calendar events load', () => {
+		calendarEvents.loading = true;
+		try {
+			const { container } = render(CalendarApp);
+			expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+			expect(container.querySelector('.sj-spinner')).toBeNull();
+			expect(screen.getByRole('status', { name: 'Loading calendar…' }).getAttribute('aria-busy')).toBe('true');
+		} finally {
+			calendarEvents.loading = false;
+		}
+	});
 });

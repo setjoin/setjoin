@@ -15,7 +15,7 @@
 <script lang="ts">
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { adminListMeetRecordings, type AdminMeetRecordingRow } from '$lib/admin/client';
-	import { Card, Table, Badge, EmptyState, Spinner } from '$lib/components/ui';
+	import { Card, Table, Badge, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -86,7 +86,7 @@
 
 		<Card flush={true}>
 			{#if loading}
-				<div class="meet-recordings-admin__loading"><Spinner /></div>
+				<div class="meet-recordings-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 			{:else if rows.length === 0}
 				<EmptyState title={t('admin.meetRecordings.empty')} />
 			{:else}

@@ -3,7 +3,7 @@
 <script lang="ts">
 	import {
 		Table, Card, Badge, Button, Input, Tabs, Pagination,
-		EmptyState, Spinner, type TableColumn, type SortDir, type TabItem,
+		EmptyState, ListSkeleton, type TableColumn, type SortDir, type TabItem,
 	} from '$lib/components/ui';
 	import { fetchThreatFlows, type ThreatQueryParams } from '$lib/admin/client';
 	import { parseThreatResponse, riskBars, actionBadgeVariant, type ThreatFlow } from '$lib/admin/threat';
@@ -221,10 +221,7 @@
 
 <!-- ── Content area ── -->
 {#if loading}
-	<div class="threat-empty">
-		<Spinner size={28} />
-		<div>{t('admin.threats.loading')}</div>
-	</div>
+	<ListSkeleton rows={6} variant="table" label={t('admin.threats.loading')} />
 {:else if error}
 	<div class="threat-error">
 		<Icon name="Shield" size={24} strokeWidth={1.75} />
@@ -433,17 +430,6 @@
 	}
 
 	/* ── Empty / error states ── */
-	.threat-empty {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 64px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
-	}
-
 	.threat-error {
 		display: flex;
 		flex-direction: column;

@@ -4,7 +4,7 @@
 	import { user } from '$lib/stores/auth';
 	import { typedFetch } from '$lib/http';
 	import { parseError } from '$lib/errors';
-	import { approvalsCount } from '$lib/stores/approvals.svelte';
+	import { approvalsCount, countPendingApprovals } from '$lib/stores/approvals.svelte';
 	import { t } from '$lib/i18n';
 	import ApprovalQueue from '$lib/components/ApprovalQueue.svelte';
 	import ApprovalDetail from '$lib/components/ApprovalDetail.svelte';
@@ -56,7 +56,7 @@
 			pendingItems = data.pendingForMe ?? [];
 			myRequests = data.myRequests ?? [];
 			// ponytail: update rail badge singleton
-			approvalsCount.set(pendingItems.filter(r => r.requesterEmail !== ($user?.email ?? '')).length);
+			approvalsCount.set(countPendingApprovals(pendingItems, $user?.email ?? ''));
 		} catch (e) {
 			error = parseError(e).message;
 		} finally {
@@ -130,7 +130,7 @@
 			} else {
 				myRequests = myRequests.map((request) => request.id === selectedId ? { ...request, status: decision } : request);
 			}
-			approvalsCount.set(pendingItems.filter(r => r.requesterEmail !== ($user?.email ?? '')).length);
+			approvalsCount.set(countPendingApprovals(pendingItems, $user?.email ?? ''));
 			selectedId = null;
 			showDetail = false;
 			// Reload for fresh state
