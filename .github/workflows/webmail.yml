@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   webmail-tests:
-    name: Webmail (svelte-check + coverage + static PR browser)
+    name: Webmail (svelte-check + coverage)
     runs-on: ubuntu-24.04
     # The SPA's merge gate (npm run check must be 0/0, npm run test:coverage) previously ran
     # only on developer laptops — CI shipped webmail changes untested. The
