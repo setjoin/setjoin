@@ -1950,6 +1950,7 @@ const en: Record<string, string> = {
   "admin.system.ha_err_user": "Enter the SSH user.",
   "admin.system.ha_err_key": "Enter the SSH private key or key path.",
   "admin.system.ha_submit": "Start deployment",
+  "admin.system.ha_deploy_failed": "Failed to start HA deployment",
 
   // admin.updates.server
   "admin.updates.server.title": "Server updates",

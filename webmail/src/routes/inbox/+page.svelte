@@ -1206,7 +1206,7 @@
 			snoozeEmail(d);
 		}));
 		cleanups.push(registerShortcut(EMAIL_SHORTCUTS.search, () => {
-			const el = document.querySelector<HTMLInputElement>('input[aria-label="Search mail"]');
+			const el = document.querySelector<HTMLInputElement>('input[data-mail-search]');
 			if (el) { el.focus(); el.select(); }
 		}));
 		return () => cleanups.forEach((c) => c());
@@ -1236,6 +1236,7 @@
 			<Input
 				class="sj-inbox__search-input"
 				size="md"
+				data-mail-search=""
 				aria-label="Search mail"
 				placeholder="Search mail — try tag:finance or from:mark"
 				bind:value={store.rawSearch}

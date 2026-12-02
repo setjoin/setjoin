@@ -101,7 +101,7 @@
 		font-weight: var(--weight-semibold);
 		color: var(--text-caption);
 		text-transform: uppercase;
-		letter-spacing: var(--tracking-label, 0.03em);
+		letter-spacing: var(--tracking-caps);
 	}
 
 	.shortcuts-list {

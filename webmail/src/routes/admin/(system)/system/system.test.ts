@@ -171,6 +171,51 @@ describe('admin system operations', () => {
 		errSpy.mockRestore();
 	});
 
+	it('resets haDeploying and surfaces an error toast without leaking SSH key when deploy/start rejects', async () => {
+		const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+		const defaultImpl = mocks.fetch.getMockImplementation()!;
+		mocks.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
+			if (path === '/admin/deploy/start') {
+				throw new Error('network down for SUPER-SECRET-PEM-KEY');
+			}
+			return defaultImpl(path, init);
+		});
+
+		await renderAsUser(Page, {}, { isAdmin: true }); allowAll();
+		await fireEvent.click(screen.getByRole('button', { name: 'Enable HA' }));
+		const dialog = await screen.findByRole('dialog', { name: 'Enable high availability' });
+
+		await fireEvent.input(within(dialog).getByLabelText('Primary node IP (this server)'), {
+			target: { value: '10.0.0.1' },
+		});
+		await fireEvent.input(within(dialog).getByLabelText('Standby server IPs (comma-separated)'), {
+			target: { value: '10.0.0.2, 10.0.0.3' },
+		});
+		await fireEvent.input(within(dialog).getByLabelText('SSH user for remote nodes'), {
+			target: { value: 'deploy' },
+		});
+		await fireEvent.input(within(dialog).getByLabelText('SSH private key'), {
+			target: { value: 'SUPER-SECRET-PEM-KEY' },
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Start deployment' }));
+
+		await waitFor(() => {
+			expect(screen.getByRole('button', { name: 'Enable HA' })).toBeEnabled();
+			expect(screen.getByText('Status: Failed to start deployment')).toBeInTheDocument();
+			expect(toasts.some((item) => item.variant === 'danger')).toBe(true);
+		});
+		expect(document.body.textContent).not.toContain('SUPER-SECRET-PEM-KEY');
+		for (const item of toasts) {
+			expect(item.message).not.toContain('SUPER-SECRET-PEM-KEY');
+		}
+		for (const call of [...logSpy.mock.calls, ...errSpy.mock.calls]) {
+			expect(JSON.stringify(call)).not.toContain('SUPER-SECRET-PEM-KEY');
+		}
+		logSpy.mockRestore();
+		errSpy.mockRestore();
+	});
+
 	it('handles unconfigured config/get 404 gracefully and renders Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
 		mocks.fetch.mockImplementation(async (path: string) => {
 			if (path === '/admin/system/health') throw Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-sys-503' });

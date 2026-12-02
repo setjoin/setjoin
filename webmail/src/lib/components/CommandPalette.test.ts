@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { tick } from 'svelte';
@@ -263,7 +265,8 @@ describe('CommandPalette', () => {
 		document.addEventListener('shortcut:reply', shortcutSpy);
 
 		const searchInput = document.createElement('input');
-		searchInput.setAttribute('aria-label', 'Search mail');
+		searchInput.setAttribute('data-mail-search', '');
+		searchInput.setAttribute('aria-label', '邮件搜索');
 		document.body.appendChild(searchInput);
 
 		let isOpen = true;
@@ -345,6 +348,16 @@ describe('CommandPalette', () => {
 		const dialog = screen.getByRole('dialog');
 		await fireEvent.keyDown(dialog, { key: 'Tab' });
 		expect(screen.getByRole('dialog')).toBeTruthy();
+	});
+	it('uses defined --tracking-caps token without var() fallback literals in styles', () => {
+		const src = readFileSync(
+			join(process.cwd(), 'src/lib/components/CommandPalette.svelte'),
+			'utf-8'
+		);
+		const css = src.match(/<style>([\s\S]*?)<\/style>/)?.[1] ?? '';
+		expect(css).not.toContain('--tracking-label');
+		expect(css).not.toMatch(/var\(--[a-z0-9-]+,\s*[^)]+\)/);
+		expect(css).toContain('var(--tracking-caps)');
 	});
 });
 
