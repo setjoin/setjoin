@@ -216,14 +216,14 @@ describe('Threats page — structured FilterBar chips & multi-facet FilterDrawer
 		expect(document.activeElement).toBe(removeSearch);
 		expect(document.activeElement?.tagName).not.toBe('BODY');
 
-		// Remove last chip ("Window: Last 7d") -> focus moves to previous chip ("Search: 198.51.100.7")
+		// Remove trailing chip ("Window: Last 7d") while chips remain -> focus moves to Clear all per DESIGN_PATTERNS.md §2.3
 		const removeWindow = within(filterBar).getByRole('button', { name: 'Remove tag Window: Last 7d' });
 		removeWindow.focus();
 		await fireEvent.click(removeWindow);
 		await tick();
 
 		expect(document.activeElement).toBe(
-			within(filterBar).getByRole('button', { name: 'Remove tag Search: 198.51.100.7' }),
+			within(filterBar).getByRole('button', { name: 'Clear all' }),
 		);
 
 		// Remove final chip -> focus recovers to the search input (never document.body)
