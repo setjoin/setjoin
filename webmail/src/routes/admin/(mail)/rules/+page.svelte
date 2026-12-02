@@ -13,7 +13,7 @@
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		Card, Table, Tabs, Badge, Button, IconButton, Switch, Input, Select,
-		EmptyState, Spinner, showToast,
+		EmptyState, ListSkeleton, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -222,10 +222,7 @@
 
 {#if tab === 'rules'}
 	{#if loading}
-		<div class="rules-loading">
-			<Spinner size={28} />
-			<div>Loading rules…</div>
-		</div>
+		<ListSkeleton rows={5} variant="table" label="Loading rules…" />
 	{:else if rules.length === 0}
 		<EmptyState title="No rules configured." watermark={true} />
 	{:else}
@@ -280,10 +277,7 @@
 			{/if}
 
 			{#if dlpLoading}
-				<div class="rules-loading">
-					<Spinner size={28} />
-					<div>Loading patterns…</div>
-				</div>
+				<ListSkeleton rows={4} variant="table" label="Loading patterns…" />
 			{:else if dlpPatterns.length === 0}
 				<EmptyState title="No DLP patterns configured." />
 			{:else}
@@ -357,17 +351,6 @@
 		border-radius: var(--radius-sm);
 		padding: 8px 12px;
 		margin: 12px 0;
-	}
-
-	.rules-loading {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 48px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
 	}
 
 	.cond-code {

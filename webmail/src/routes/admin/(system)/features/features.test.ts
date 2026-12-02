@@ -375,4 +375,11 @@ describe('admin feature registry UI', () => {
 		await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent('feature backend unavailable'));
 		expect(screen.getByRole('button', { name: 'Minimal' })).toBeDisabled();
 	});
+
+	it('renders ListSkeleton while features list loads', async () => {
+		api.list.mockReturnValueOnce(new Promise(() => {}));
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(screen.getByRole('status', { name: 'Loading features…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });

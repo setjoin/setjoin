@@ -138,7 +138,7 @@ describe('/admin/auth-log', () => {
 		);
 		const { container } = render(Page);
 
-		expect(container.querySelector('.auth-log-empty')).toBeTruthy();
+		expect(container.querySelector('.sj-skeleton')).toBeTruthy();
 		expect(screen.getByRole('status')).toBeInTheDocument();
 		expect(screen.getByText('Loading health data…')).toBeInTheDocument();
 		expect(screen.getByRole('button', { name: 'Search' })).toBeDisabled();

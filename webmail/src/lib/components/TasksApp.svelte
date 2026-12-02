@@ -9,7 +9,7 @@
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { parseError } from '$lib/errors';
 	import { validate, required, maxLength, normalize } from '$lib/validation';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState, Menu, showToast } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, ListSkeleton, EmptyState, Menu, showToast } from '$lib/components/ui';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
@@ -897,7 +897,7 @@
 				{/if}
 			{:else if loading && boardTasks.length === 0}
 				<div class="loading-wrap">
-					<Spinner size={20} label="Loading tasks" />
+					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
 				</div>
 			{:else if boardTasks.length === 0}
 				<EmptyState title="No tasks. Create your first task." />

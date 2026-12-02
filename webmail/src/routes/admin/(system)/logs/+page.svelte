@@ -6,7 +6,8 @@
 	import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
 	import { parseError } from '$lib/errors';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
-	import { Button, Checkbox, Badge, Input, Select, Tabs, Table, Spinner, EmptyState } from '$lib/components/ui';
+	import { Button, Checkbox, Badge, Input, Select, Tabs, Table, ListSkeleton, EmptyState } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 	import type { TableColumn } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui/Tabs.svelte';
 	import { logLevelBadgeVariant, eventBadgeVariant } from '$lib/admin/logHelpers';
@@ -182,7 +183,7 @@
 
 		{#if loading}
 			<div class="sj-loading">
-				<Spinner size={20} label="Loading logs..." />
+				<ListSkeleton rows={6} variant="table" label={t('loading.admin')} />
 			</div>
 		{:else if !unavailableError && entries.length === 0}
 			<EmptyState title="No log entries found" />
@@ -220,7 +221,7 @@
 
 		{#if loading}
 			<div class="sj-loading">
-				<Spinner size={20} label="Loading auth log..." />
+				<ListSkeleton rows={6} variant="table" label={t('loading.admin')} />
 			</div>
 		{:else if !unavailableError && authEntries.length === 0}
 			<EmptyState title="No auth log entries found" />

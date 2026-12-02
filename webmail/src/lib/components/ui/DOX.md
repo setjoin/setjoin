@@ -5,7 +5,7 @@ scope; historical status is not permission to implement or enable flags.
 
 # M1 UI Primitive Library — Agent Guide
 
-> `webmail/src/lib/components/ui/` — 28 Svelte 5 runes-mode primitives, plain-module helpers, and a barrel export. Built TDD (311 tests, 0 failures). This is the single source of truth for all setjoin UI building blocks.
+> `webmail/src/lib/components/ui/` — Svelte 5 runes-mode primitives, plain-module helpers, and a barrel export. This is the single source of truth for all setjoin UI building blocks.
 
 ---
 
@@ -61,7 +61,7 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 | File | Role |
 |---|---|
-| `index.ts` | Barrel — single import point for all 28 primitives and helpers |
+| `index.ts` | Barrel — single import point for all UI primitives and helpers |
 | `types.ts` | Shared type vocabulary: `ButtonVariant`, `ButtonSize`, `IconButtonVariant`, `IconButtonSize`, `FieldSize`, `SelectOption`, `normalizeOptions()` |
 | `tag.ts` | `TAG_COLORS` constant (8 hues), `TagColor` type, `splitTagPath()` |
 | `avatarHash.ts` | `avatarHash()`, `avatarHue()`, `avatarInitials()` — cross-client stable algorithm |
@@ -128,6 +128,8 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **Spinner** (`Spinner.svelte`) — indeterminate loading indicator. Props: `size` (16 / 20 / 28 — only these three values), `label` (aria-label, default `"Loading"`). CSS border-spin at 0.8s linear; `prefers-reduced-motion` switches to opacity pulse. Role `status`. CSS class: `.sj-spinner`.
 
+- **ListSkeleton** (`ListSkeleton.svelte`, #700) — structured placeholder for initial list/table/grid loads (zero raw-px spacing). Props: `rows` (default `5`), `variant` (`'list' | 'table' | 'grid'`, default `'list'`), `compact` (boolean), `label` (defaults to `t('loading.list')`). Renders `role="status"`, `aria-busy="true"`, visually hidden localized status text, and token-only pulse bars disabled under `prefers-reduced-motion: reduce`. CSS class: `.sj-skeleton`.
+
 - **Progress** (`Progress.svelte`) — determinate horizontal bar. Props: `value` (required), `max` (default 100), `label` (required aria-label). 4px height, full-radius, `--accent` fill. `aria-progressbar` with valuenow/min/max. Width animates on change via `duration-base`. CSS class: `.sj-progress`.
 
 - **EmptyState** (`EmptyState.svelte`) — centered empty-list placeholder. Props: `title` (required message, `--text-primary` AA contrast), `description` (optional secondary guidance, `--text-caption` AA contrast), `icon` (optional `IconName` or `Snippet`, decorative `aria-hidden`), `watermark` (show 35%-opacity brand logo mark), `action` (Snippet for a CTA button). CSS class: `.sj-empty`.
@@ -180,11 +182,11 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ```bash
 # From webmail/
-npx vitest run src/lib/components/ui   # must be 311 passed, 0 failed
+npx vitest run src/lib/components/ui   # all primitive, helper, barrel, and spacing-lint tests must pass
 npm run check                          # must be 0 errors, 0 warnings
 ```
 
-The tests cover: all 28 component files (render, variant permutations, keyboard interaction, ARIA attributes, disabled guards) and all plain-module helpers (avatarHash, datetime, pagination, splitMath, table, tag, toasts, types, barrel completeness). After adding any new primitive, the test count will increase — update this number here.
+The tests cover: all UI primitive component files (render, variant permutations, keyboard interaction, ARIA attributes, disabled guards, spacing-lint ratchet) and all plain-module helpers (avatarHash, datetime, pagination, splitMath, table, tag, toasts, tooltipPosition, types, barrel completeness).
 
 ---
 

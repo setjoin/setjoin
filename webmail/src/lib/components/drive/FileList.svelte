@@ -5,7 +5,7 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { formatDateTime } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
-	import { IconButton, Spinner, EmptyState } from '$lib/components/ui';
+	import { IconButton, ListSkeleton, EmptyState } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
 	let {
@@ -60,7 +60,7 @@
 
 <div class="fl">
 	{#if loading}
-		<div class="fl__loading"><Spinner /></div>
+		<div class="fl__loading"><ListSkeleton rows={6} variant="table" label={t('loading.drive')} /></div>
 	{:else if nodes.length === 0}
 		<EmptyState title={deletedView ? t('drive.tree.emptyTrash') : t('drive.tree.emptyFolder')} />
 	{:else}

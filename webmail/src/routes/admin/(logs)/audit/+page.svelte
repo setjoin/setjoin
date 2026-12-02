@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import {
 		Table, Card, Button, Input, Pagination,
-		EmptyState, Spinner, Tooltip, type TableColumn, type SortDir,
+		EmptyState, ListSkeleton, Spinner, Tooltip, type TableColumn, type SortDir,
 	} from '$lib/components/ui';
 	import {
 		fetchAuditLog, exportAuditCSV, verifyAuditChain,
@@ -320,10 +320,7 @@
 {/if}
 
 {#if loading}
-	<div class="audit-empty">
-		<Spinner size={28} />
-		<div>Loading audit log...</div>
-	</div>
+	<ListSkeleton rows={6} variant="table" label={t('loading.admin')} />
 {:else if error}
 	<div class="audit-error">
 		<Icon name="FileSearch" size={24} strokeWidth={1.75} />
@@ -691,17 +688,6 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		color: var(--text-tertiary);
-	}
-
-	.audit-empty {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 64px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
 	}
 
 	.audit-error {

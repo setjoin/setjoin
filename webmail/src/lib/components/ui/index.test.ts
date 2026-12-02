@@ -26,6 +26,7 @@ const expectedExports = [
 	'Toast',
 	'showToast',
 	'Spinner',
+	'ListSkeleton',
 	'Progress',
 	'EmptyState',
 	'Pagination',

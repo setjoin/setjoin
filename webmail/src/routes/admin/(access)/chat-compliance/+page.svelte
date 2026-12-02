@@ -14,7 +14,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Button, Spinner, Tabs, Badge, Input, showToast } from '$lib/components/ui';
+	import { Card, Button, ListSkeleton, Tabs, Badge, Input, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
@@ -273,7 +273,7 @@
 		<!-- Handled by AdminUnavailableState above -->
 	{:else if activeTab === 'overview'}
 		{#if overviewLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={4} variant="list" label={t('loading.admin')} /></div>
 		{:else if overview}
 			<div class="cc-stats">
 				<Card>
@@ -321,7 +321,7 @@
 		{/if}
 	{:else if activeTab === 'policies'}
 		{#if policiesLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 		{:else if policies.length === 0}
 			<Card>
 				<div class="cc-empty-block">
@@ -391,7 +391,7 @@
 		</div>
 
 		{#if channelsLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 		{:else if channels.length === 0}
 			<Card><p class="cc-empty">{t('admin.chatCompliance.channels.empty')}</p></Card>
 		{:else}

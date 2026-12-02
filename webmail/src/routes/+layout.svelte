@@ -14,12 +14,10 @@
   import { typedFetch } from '$lib/http';
   import TermsAcceptance from '$lib/components/TermsAcceptance.svelte';
   import RiskRemediation from '$lib/components/RiskRemediation.svelte';
-  import { effectiveCaps, firstEnabledApp, jmapSession } from '$lib/stores/session';
+  import { effectiveCaps, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
   import { approvalsCount } from '$lib/stores/approvals.svelte';
-  // ponytail: mirrors approvalsCount's own pattern — updated by ChatApp on load/
-  // push, not globally polled from here; the badge shows 0/stale until the
-  // user has opened Chat at least once this session (same tradeoff approvals
-  // already accepted).
+  import { scheduleRailBadgeHydration } from '$lib/nav/railBadges';
+  import type { ApprovalsResponse } from '$lib/types/approvals';
   import { chatStore } from '$lib/chat/store.svelte';
   import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
   import {
@@ -236,6 +234,53 @@
       return markProductInteractive('public-interactive');
     }
     if ($authenticated && !$authInitializing) markProductReady('shell-visible');
+  });
+
+  // Lazily hydrate Approvals & Chat rail unread badges after shell interactive/idle.
+  let badgeHydrationIdentity: string | null = null;
+  let badgeHydratedApprovals = false;
+  let badgeHydratedChat = false;
+
+  $effect(() => {
+    const activeIdentity =
+      showAuthenticatedShell && !publicRoute && ($sessionResolved || $jmapSession !== null) && $user
+        ? authIdentity($user)
+        : null;
+    if (!activeIdentity) {
+      badgeHydrationIdentity = null;
+      badgeHydratedApprovals = false;
+      badgeHydratedChat = false;
+      return;
+    }
+    if (badgeHydrationIdentity !== activeIdentity) {
+      badgeHydrationIdentity = activeIdentity;
+      badgeHydratedApprovals = false;
+      badgeHydratedChat = false;
+    }
+    const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
+    const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
+    if (!wantApprovals && !wantChat) return;
+
+    const approvalGen = approvalsCount.generation;
+    const userEmail = $user?.email ?? '';
+    return scheduleRailBadgeHydration({
+      approvalsEnabled: wantApprovals,
+      chatEnabled: wantChat,
+      guestSession,
+      userEmail,
+      fetchApprovals: (signal) =>
+        typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
+      fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
+      onApprovalsStarted: () => {
+        badgeHydratedApprovals = true;
+      },
+      onChatStarted: () => {
+        badgeHydratedChat = true;
+      },
+      onApprovalsCount: (count) => {
+        approvalsCount.setForGeneration(approvalGen, count);
+      },
+    });
   });
 
   // Auth guard

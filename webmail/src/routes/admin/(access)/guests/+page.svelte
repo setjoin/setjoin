@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Badge, Button, Card, Dialog, EmptyState, Input, Select, Spinner, Switch, Table, showToast } from '$lib/components/ui';
+	import { Badge, Button, Card, Dialog, EmptyState, Input, ListSkeleton, Select, Spinner, Switch, Table, showToast } from '$lib/components/ui';
 	import AppAccessEditor from '$lib/components/admin/AppAccessEditor.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -365,7 +365,7 @@
 	{:else if error}
 		<p class="guest-admin__error" role="alert">{error}</p>
 	{:else if loading}
-		<div class="guest-admin__loading"><Spinner /></div>
+		<div class="guest-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 	{:else}
 		<Card title={t('admin.guests.listTitle')} flush>
 			{#if guests.length === 0}

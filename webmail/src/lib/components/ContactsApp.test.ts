@@ -231,4 +231,22 @@ describe('ContactsApp', () => {
 			expect(kinds).toContain('UPN');
 		});
 	});
+
+	it('renders ListSkeleton instead of a centered spinner while contacts are loading', async () => {
+		const { loadContacts } = await import('$lib/stores/contacts');
+		const { loadSession } = await import('$lib/jmap/client');
+		vi.mocked(loadSession).mockResolvedValueOnce({} as never);
+		isGAL.set(false);
+		selectedAddressBookId.set('ab-1');
+		vi.mocked(loadContacts).mockReturnValue(new Promise(() => {}));
+		try {
+			const { container, getByRole } = render(ContactsApp);
+			await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+			expect(container.querySelector('.sj-spinner')).toBeNull();
+			expect(getByRole('status', { name: 'Loading contacts…' }).getAttribute('aria-busy')).toBe('true');
+		} finally {
+			selectedAddressBookId.set(null);
+			vi.mocked(loadContacts).mockReset();
+		}
+	});
 });

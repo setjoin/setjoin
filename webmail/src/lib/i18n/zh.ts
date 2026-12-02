@@ -6053,6 +6053,15 @@ const zh: Record<string, string> = {
   "admin.unavailable.open_features": "打开功能开关",
   "admin.unavailable.contact_admin":
     "请联系拥有功能开关权限的管理员启用此功能。",
+
+  // ── 骨架屏加载提示 ──
+  "loading.list": "正在加载列表…",
+  "loading.messages": "正在加载邮件…",
+  "loading.calendar": "正在加载日历…",
+  "loading.contacts": "正在加载联系人…",
+  "loading.tasks": "正在加载任务…",
+  "loading.drive": "正在加载文件…",
+  "loading.admin": "正在加载记录…",
 };
 
 export default zh;

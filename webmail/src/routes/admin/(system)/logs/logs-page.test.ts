@@ -87,4 +87,11 @@ describe('admin logs workflows', () => {
 		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
 		await waitFor(() => expect(screen.getByText('disk warning')).toBeInTheDocument());
 	});
+
+	it('renders ListSkeleton while logs are loading', async () => {
+		api.fetch.mockReturnValueOnce(new Promise(() => {}));
+		const { container } = await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+	});
 });
