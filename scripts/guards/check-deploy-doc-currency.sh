@@ -125,6 +125,7 @@ fail=0
 # _KEY (all real koanf fields, resolve automatically below).
 # RUN_PREFIX/REWIND_ATTEMPT/RUN_ID: disposable verification/rehearsal identities.
 # They isolate repeated harness runs and are never daemon config.
+# CARGO_BUILD_JOBS/CARGO_TARGET_DIR: standard Cargo build env vars documented in TASK_EXECUTION_AND_CLEANUP.md, never daemon config.
 declare -A NON_KOANF_ALLOW=(
   [SETJOIN_CONFIG_DIR]=1 [SETJOIN_ADMIN_EMAIL]=1 [NONINTERACTIVE]=1
   [INSTALL_DIR]=1 [DATA_DIR]=1 [ADMIN_PASSWORD]=1
@@ -134,6 +135,7 @@ declare -A NON_KOANF_ALLOW=(
   [EGRESS_ROOM_COMPOSITE_CPU_COST]=1 [EGRESS_CPUQUOTA]=1
   [FEDERATION_ENABLED]=1
   [RUN_PREFIX]=1 [REWIND_ATTEMPT]=1 [RUN_ID]=1
+  [CARGO_BUILD_JOBS]=1 [CARGO_TARGET_DIR]=1
 )
 
 # Backticked uppercase identifiers in operator guides are not always
