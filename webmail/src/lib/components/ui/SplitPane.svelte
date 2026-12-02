@@ -156,4 +156,14 @@
 	.split__pane[hidden] {
 		display: none;
 	}
+
+	@media (forced-colors: active) {
+		.split {
+			background: Canvas;
+			color: CanvasText;
+		}
+		.split__pane {
+			border-color: ButtonBorder;
+		}
+	}
 </style>

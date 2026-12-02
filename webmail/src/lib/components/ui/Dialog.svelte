@@ -186,4 +186,26 @@
 			animation: none;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-dialog {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-dialog:focus-visible,
+		.sj-dialog__close:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-dialog__footer {
+			border-top-color: ButtonBorder;
+			background: Canvas;
+		}
+		.sj-dialog__close {
+			border: 1px solid ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+	}
 </style>

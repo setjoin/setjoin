@@ -348,7 +348,7 @@
 		font-weight: var(--weight-medium);
 		border-radius: 3px;
 		background: transparent;
-		color: var(--text-tertiary);
+		color: var(--text-secondary);
 		cursor: pointer;
 		font-family: var(--font-sans);
 		transition: background var(--duration-fast) var(--ease-out),
@@ -380,7 +380,7 @@
 	.result-count {
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		white-space: nowrap;
 	}
 
@@ -426,7 +426,7 @@
 	.rule-code {
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 
 	/* ── Empty / error states ── */

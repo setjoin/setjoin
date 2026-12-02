@@ -1,4 +1,4 @@
-import { test, expect, type Page } from './fixtures/test';
+import { test, expect, type Locator, type Page } from './fixtures/test';
 import AxeBuilder from '@axe-core/playwright';
 import { apiToken, loginAsAdmin, loginAsUser, setFeature } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
@@ -66,6 +66,23 @@ async function expectTheme(page: Page, theme: Theme): Promise<void> {
   }
 }
 
+async function expectVisibleFocusOutline(page: Page, target: Locator): Promise<void> {
+  await page.keyboard.press('Shift');
+  await target.focus();
+  await expect(target).toBeFocused();
+  const outline = await target.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return {
+      style: cs.outlineStyle,
+      width: cs.outlineWidth,
+      focusVisible: el.matches(':focus-visible'),
+    };
+  });
+  expect(outline.focusVisible).toBe(true);
+  expect(outline.style).not.toBe('none');
+  expect(outline.width).not.toBe('0px');
+}
+
 // Logged-OUT a11y check: an empty storageState overrides the project's
 // logged-in fixture (cookies + localStorage) so the login page renders rather
 // than redirecting to /apps. Keep this describe title untagged so it runs under
@@ -94,6 +111,30 @@ test.describe('Accessibility basics (login page)', () => {
       await expectAccessible(page, `login (${theme})`);
     });
   }
+
+  test('login page (forced-colors) passes WCAG AA and shows visible focus outlines', async ({ page }) => {
+    await page.emulateMedia({ forcedColors: 'active' });
+    await page.goto('/');
+    const emailInput = page.getByLabel(/email/i);
+    const passwordInput = page.getByLabel(/password/i);
+    const continueBtn = page.getByRole('button', { name: /continue/i });
+    await expect(emailInput).toBeVisible();
+    await expect(passwordInput).toBeVisible();
+    await expect(continueBtn).toBeVisible();
+
+    const activeForcedColors = await page.evaluate(() => window.matchMedia('(forced-colors: active)').matches);
+    expect(activeForcedColors).toBe(true);
+
+    await expectAccessible(page, 'login (forced-colors)');
+    await expectVisibleFocusOutline(page, emailInput);
+    await expectVisibleFocusOutline(page, passwordInput);
+
+    // Continue stays disabled until both fields have text; populate to test enabled button focus.
+    await emailInput.fill('alice@test.local');
+    await passwordInput.fill('TestPass123!');
+    await expect(continueBtn).toBeEnabled();
+    await expectVisibleFocusOutline(page, continueBtn);
+  });
 });
 
 interface UserRouteCase {
@@ -214,6 +255,22 @@ test.describe('Accessibility basics (authenticated user routes) @user', () => {
       });
     }
   }
+
+  for (const app of USER_ROUTES.filter((r) => r.path === '/inbox' || r.path === '/settings')) {
+    test(`${app.rail} page (forced-colors) passes WCAG AA and shows visible focus outlines`, async ({ page }) => {
+      await loginAsUser(page);
+      await page.emulateMedia({ forcedColors: 'active' });
+      await page.goto(app.path);
+      await expect(page).toHaveURL(app.url);
+      await expect(page.getByRole('navigation', { name: 'Main navigation' })).toBeVisible();
+      await expect(page.locator('#main-content [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
+
+      await expectAccessible(page, `${app.rail} ${app.path} (forced-colors)`);
+      const focusTarget = page.locator('#main-content a, #main-content button, #main-content input, #main-content select').first();
+      await expect(focusTarget).toBeVisible();
+      await expectVisibleFocusOutline(page, focusTarget);
+    });
+  }
 });
 
 interface AdminRouteCase {
@@ -249,6 +306,26 @@ test.describe('Accessibility basics (admin routes) @admin', () => {
         await expectAccessible(page, `admin ${route.path} (${theme})`);
       });
     }
+  }
+
+  for (const route of ADMIN_ROUTES.filter((r) => ['/admin', '/admin/users', '/admin/roles'].includes(r.path))) {
+    test(`Admin ${route.name} (forced-colors) passes WCAG AA and shows visible focus outlines`, async ({
+      page,
+    }) => {
+      await loginAsAdmin(page);
+      await page.emulateMedia({ forcedColors: 'active' });
+      await page.goto(route.path);
+      await expect(page).toHaveURL(route.url);
+      await expect(
+        page.locator('main h1, main [role="heading"][aria-level="1"], h1').first(),
+      ).toBeVisible({ timeout: 15000 });
+      await expect(page.locator('main [aria-busy="true"]')).toHaveCount(0, { timeout: 15000 });
+
+      await expectAccessible(page, `admin ${route.path} (forced-colors)`);
+      const focusTarget = page.locator('main button, main input, main select, main a').first();
+      await expect(focusTarget).toBeVisible();
+      await expectVisibleFocusOutline(page, focusTarget);
+    });
   }
 });
 

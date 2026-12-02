@@ -169,4 +169,16 @@
 			animation: none;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-skeleton__header {
+			border-bottom-color: ButtonBorder;
+		}
+		.sj-skeleton__row,
+		.sj-skeleton__avatar,
+		.sj-skeleton__bar {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+		}
+	}
 </style>

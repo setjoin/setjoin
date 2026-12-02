@@ -96,4 +96,33 @@
 		background: var(--surface-disabled);
 		border-color: var(--border-disabled);
 	}
+
+	@media (forced-colors: active) {
+		.radio__circle {
+			border-color: ButtonBorder;
+			background: Canvas;
+		}
+		.radio input:focus-visible + .radio__circle {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.radio__circle--on {
+			forced-color-adjust: none;
+			background: Highlight;
+			border-color: Highlight;
+		}
+		.radio__circle--on::after {
+			forced-color-adjust: none;
+			background: HighlightText;
+		}
+		.radio--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.radio--disabled .radio__circle {
+			forced-color-adjust: none;
+			background: Canvas;
+			border-color: GrayText;
+		}
+	}
 </style>
