@@ -35,6 +35,12 @@ bash scripts/verify-all.sh browser-complete
 
 Reports and logs live under `webmail/test-results/browser-complete/`.
 
+## CI tiers & graduation criteria
+
+- **PR gate (`.github/workflows/webmail.yml`):** static checks (`svelte-check`, ESLint, Stylelint, Vitest coverage ratchet) plus `test:e2e:csp`, `test:e2e:pr`, and `test:e2e:selftest` against the static build.
+- **Nightly / manual full-stack gate (`.github/workflows/browser-complete.yml`):** executes all 6 `browser-complete` phases against disposable PostgreSQL 17, SeaweedFS, Rust services, and LiveKit on GitHub-hosted `ubuntu-24.04` (`0 4 * * *` and `workflow_dispatch`; no `pull_request` or `merge_group`), publishing per-phase runtime/flake telemetry (`summarize-browser-complete.mjs`) and 14-day retained artifacts.
+- **Merge-queue graduation criteria (`#707`):** (1) `>= 7` consecutive green nightly runs on `main`, (2) zero retry-flakes across all 6 phases, (3) total wall-clock runtime `<= 35` minutes, and (4) explicit human repository-administrator approval and ruleset update (`#707`).
+
 ## Feature-option ownership
 
 | Surface           | Dimensions pinned by specs                                                                                                                                                                                                                                                                                             |
