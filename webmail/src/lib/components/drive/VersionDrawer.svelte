@@ -10,11 +10,12 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { formatDateTime } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Badge, Button, Dialog, IconButton, Spinner, Tabs } from '$lib/components/ui';
+	import { Badge, Button, Dialog, IconButton, Spinner, Tabs, Tooltip } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { driveErrorMessage } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { getNative, hasCapability } from '$lib/native';
 
 	let {
@@ -684,10 +685,12 @@
 										{t('drive.version.download')}
 									</a>
 								{:else}
-									<Button variant="ghost" size="sm" title={t('drive.version.viewerOnly')} onclick={() => onView(version)}>
-										<Icon name="Eye" size={14} />
-										{t('drive.version.view')}
-									</Button>
+									<Tooltip text={t('drive.version.viewerOnly')}>
+										<Button variant="ghost" size="sm" onclick={() => onView(version)}>
+											<Icon name="Eye" size={14} />
+											{t('drive.version.view')}
+										</Button>
+									</Tooltip>
 									<ExportRequestButton versionId={version.id} action="download" {classification} />
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
@@ -713,7 +716,17 @@
 
 {#if compareTarget && currentVersion}
 	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
-		<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+		<svelte:boundary>
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+			{#snippet failed(error, reset)}
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			{/snippet}
+		</svelte:boundary>
 	</Dialog>
 {/if}
 

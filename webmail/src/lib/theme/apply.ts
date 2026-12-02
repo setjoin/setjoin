@@ -20,6 +20,7 @@ export function applyTheme(mode: ThemeMode): void {
 	} else {
 		delete document.documentElement.dataset.theme;
 	}
+	window.dispatchEvent(new CustomEvent<ThemeMode>('sj-theme-change', { detail: mode }));
 }
 
 export function applyDensity(density: Density): void {

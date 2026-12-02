@@ -4,7 +4,7 @@
 	import type { DriveSpace } from '$lib/drive/api';
 	import { formatBytes } from '$lib/utils/display';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Progress, Button } from '$lib/components/ui';
+	import { Progress, Button, Tooltip } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
 	let { spaces, selectedId, quickView = null, governanceEnabled = false, onSelect, onSelectQuickView, onNewSpace }: {
@@ -45,10 +45,12 @@
 					<Icon name="HardDrive" size={16} />
 					<span class="sp-row__name">{space.name}</span>
 					{#if badgeIcon(space.classification)}
-						<span class="sp-row__badge" title={t(`drive.space.classification.tooltip.${space.classification}`)}>
-							<Icon name={badgeIcon(space.classification) as 'ShieldCheck' | 'Lock'} size={12} />
-							{t(`drive.space.classification.${space.classification}`)}
-						</span>
+						<Tooltip text={t(`drive.space.classification.tooltip.${space.classification}`)}>
+							<span class="sp-row__badge">
+								<Icon name={badgeIcon(space.classification) as 'ShieldCheck' | 'Lock'} size={12} />
+								{t(`drive.space.classification.${space.classification}`)}
+							</span>
+						</Tooltip>
 					{/if}
 				</button>
 				{#if space.quotaBytes != null}

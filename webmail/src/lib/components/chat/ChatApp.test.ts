@@ -478,7 +478,9 @@ describe('ChatApp', () => {
 			await fireEvent.click(screen.getByText('records'));
 			await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 
-			expect(screen.getByTitle('Compliance channel — messages cannot be edited or deleted')).toBeTruthy();
+			const badge = screen.getByLabelText('Compliance channel — messages cannot be edited or deleted');
+			expect(badge).toBeTruthy();
+			expect(badge.hasAttribute('title')).toBe(false);
 		});
 
 		it('a regular channel with no retentionDays shows neither badge', async () => {
@@ -491,8 +493,8 @@ describe('ChatApp', () => {
 			await fireEvent.click(screen.getByText('eng'));
 			await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 
-			expect(screen.queryByTitle('Compliance channel — messages cannot be edited or deleted')).toBeNull();
-			expect(screen.queryByTitle(/Permanently delete messages older than/)).toBeNull();
+			expect(screen.queryByLabelText('Compliance channel — messages cannot be edited or deleted')).toBeNull();
+			expect(screen.queryByLabelText(/Permanently delete messages older than/)).toBeNull();
 		});
 
 		it('a regular channel with an org retention policy shows the destroy-ceiling tooltip, not the WORM one', async () => {
@@ -505,8 +507,10 @@ describe('ChatApp', () => {
 			await fireEvent.click(screen.getByText('eng'));
 			await waitFor(() => expect(screen.getByTestId('composer-input')).toBeTruthy());
 
-			expect(screen.getByTitle('Permanently delete messages older than 30 days')).toBeTruthy();
-			expect(screen.queryByTitle('Compliance channel — messages cannot be edited or deleted')).toBeNull();
+			const retention = screen.getByLabelText('Permanently delete messages older than 30 days');
+			expect(retention).toBeTruthy();
+			expect(retention.hasAttribute('title')).toBe(false);
+			expect(screen.queryByLabelText('Compliance channel — messages cannot be edited or deleted')).toBeNull();
 		});
 	});
 

@@ -9,6 +9,11 @@ import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessToke
 import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/util/base64url';
 import { disconnect } from '$lib/jmap/websocket';
 import { resetJmapAuthContext } from '$lib/jmap/client';
+import {
+	purgeDraftSnapshot,
+	purgeDraftSnapshotIfNotOwner,
+	registerDraftRecoveryAuthContext
+} from '$lib/stores/draftRecovery';
 
 // All /auth/* calls route through schema-first openapi-fetch clients backed by
 // $lib/http's DPoP / timeout / abort machinery with loginRedirect: null so
@@ -175,6 +180,17 @@ export function authIdentity(value: Pick<AuthUser, 'email' | 'userId'>): string 
 	return value.userId != null ? `user:${value.userId}` : `email:${value.email.toLowerCase()}`;
 }
 
+registerDraftRecoveryAuthContext(() => {
+	const currentUser = get(user);
+	return {
+		authenticated: get(authenticated),
+		user: currentUser,
+		ownerIdentity: currentUser ? authIdentity(currentUser) : null,
+		impersonating: get(impersonating),
+		isGuestSession: get(jmapSession)?.isGuest === true
+	};
+});
+
 export const adminConsoles = derived(jmapSession, ($session): ConsoleId[] => {
 	const mailCaps = $session?.capabilities?.['urn:setjoin:params:jmap:mail'];
 	if (mailCaps && typeof mailCaps === 'object' && mailCaps !== null) {
@@ -260,7 +276,15 @@ function applyProbe(probe: AuthProbe): boolean {
 	authResolution.set(resolution);
 	if (resolution.state === 'authenticated' || resolution.state === 'offline-authorized-native') {
 		const priorUser = get(user);
-		if (priorUser && authIdentity(priorUser) !== authIdentity(resolution.user)) teardownAuthSession();
+		const nextIdentity = authIdentity(resolution.user);
+		if (priorUser && authIdentity(priorUser) !== nextIdentity) {
+			purgeDraftSnapshot();
+			teardownAuthSession();
+		} else if (resolution.user.accountType === 'guest' || probe.impersonating) {
+			purgeDraftSnapshot();
+		} else {
+			purgeDraftSnapshotIfNotOwner(nextIdentity);
+		}
 		user.set(resolution.user);
 		authenticated.set(true);
 		impersonating.set(probe.impersonating);
@@ -1045,6 +1069,7 @@ export async function logout(): Promise<void> {
 		checkAuthController?.abort();
 		checkAuthController = null;
 		teardownAuthSession();
+		purgeDraftSnapshot();
 		user.set(null);
 		authenticated.set(false);
 		authResolution.set({ state: 'anonymous', attempt, status: 401 });
@@ -1063,6 +1088,7 @@ export async function impersonateUser(userId: number): Promise<string> {
 		'Impersonation failed'
 	);
 	if (data === undefined) throw new Error('Impersonation failed');
+	purgeDraftSnapshot();
 	rememberAccessTokenForProofs(null);
 	bumpAuthGeneration();
 	await checkAuth();

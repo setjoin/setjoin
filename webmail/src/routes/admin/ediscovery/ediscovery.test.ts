@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { toasts, clearToasts } from '$lib/components/ui';
 
 const api = vi.hoisted(() => ({ fetch: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ adminFetch: api.fetch }));
@@ -22,12 +23,12 @@ async function renderPage() {
 
 describe('admin eDiscovery', () => {
 	beforeEach(() => {
-		resetStores(); vi.clearAllMocks();
-		vi.stubGlobal('confirm', vi.fn(() => true));
-		vi.stubGlobal('alert', vi.fn());
+		resetStores(); clearToasts(); vi.clearAllMocks();
+		vi.stubGlobal('confirm', vi.fn(() => { throw new Error('confirm() must not be called'); }));
+		vi.stubGlobal('alert', vi.fn(() => { throw new Error('alert() must not be called'); }));
 		vi.stubGlobal('open', vi.fn());
 	});
-	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+	afterEach(() => { clearToasts(); vi.unstubAllGlobals(); resetStores(); });
 
 	it('runs and polls a bounded search with all filters', async () => {
 		api.fetch.mockResolvedValueOnce(res({ id: 12 })).mockResolvedValueOnce(res({ search: { status: 'complete' }, results: rows }));
@@ -65,8 +66,10 @@ describe('admin eDiscovery', () => {
 		const checkbox = screen.getByRole('checkbox');
 		await fireEvent.click(checkbox);
 		await fireEvent.click(screen.getByRole('button', { name: 'Hold (1)' }));
-		await waitFor(() => expect(alert).toHaveBeenCalledWith('Held 1 of 1 messages'));
-		expect(confirm).toHaveBeenCalledWith('Place 1 messages on litigation hold?');
+		const holdDialog = await screen.findByRole('dialog');
+		expect(holdDialog).toHaveTextContent('Place 1 message(s) on litigation hold?');
+		await fireEvent.click(within(holdDialog).getByRole('button', { name: 'Place on hold' }));
+		await waitFor(() => expect(toasts.some((item) => item.message === 'Held 1 of 1 messages')).toBe(true));
 		await fireEvent.click(screen.getByRole('button', { name: 'Export (1)' }));
 		expect(open).toHaveBeenCalledWith('/admin/ediscovery/export?ids=4', '_blank');
 		await fireEvent.click(checkbox);
@@ -96,12 +99,14 @@ describe('admin eDiscovery', () => {
 		await callbacks.shift()?.();
 		await screen.findByText('Evidence');
 		await fireEvent.click(screen.getByRole('checkbox'));
-		vi.mocked(confirm).mockReturnValueOnce(false);
 		await fireEvent.click(screen.getByRole('button', { name: 'Hold (1)' }));
+		const cancelHoldDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(cancelHoldDialog).getByRole('button', { name: 'Cancel' }));
 		expect(api.fetch).toHaveBeenCalledTimes(5);
-		vi.mocked(confirm).mockReturnValueOnce(true);
 		api.fetch.mockRejectedValueOnce(new Error('hold offline'));
 		await fireEvent.click(screen.getByRole('button', { name: 'Hold (1)' }));
+		const retryHoldDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(retryHoldDialog).getByRole('button', { name: 'Place on hold' }));
 		expect(await screen.findByRole('alert')).toHaveTextContent('hold offline');
 	});
 });

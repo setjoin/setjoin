@@ -9,6 +9,8 @@
 	import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
 	import type { DirectoryMember } from '$lib/stores/directory';
 	import { Card, Switch, Input, Button, showToast, Toast, Spinner } from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	// Wire shape for GET/PUT /user/approval-delegation (matches Go ApprovalDelegation).
 	// Identity (the delegator) is derived server-side from the JWT — never sent here.
@@ -36,6 +38,14 @@
 	let loading = $state(true);
 	let saving = $state(false);
 	let error = $state('');
+	let savedSnapshot = $state<string | null>(null);
+
+	function snapshot(): string {
+		return JSON.stringify({ enabled, delegateId, startsAt, endsAt });
+	}
+
+	const isDirty = $derived(!loading && savedSnapshot !== null && snapshot() !== savedSnapshot);
+	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	onMount(async () => {
 		try {
@@ -56,6 +66,7 @@
 			logger.error('settings/approval-delegation: failed to load', e);
 		}
 		loading = false;
+		savedSnapshot = snapshot();
 	});
 
 	async function runSearch() {
@@ -118,6 +129,7 @@
 				body: JSON.stringify(body)
 			});
 			if (res.ok) {
+				savedSnapshot = snapshot();
 				showToast(t('approvalDelegation.saved'));
 			} else {
 				const data = (await res.json().catch(() => ({}))) as { detail?: string };
@@ -221,6 +233,8 @@
 </div>
 
 <Toast />
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-ad-page {

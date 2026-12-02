@@ -9,7 +9,7 @@
 	// authority a viewer can trust).
 	import { onDestroy } from 'svelte';
 	import { ConnectionQuality, Track, type Participant } from 'livekit-client';
-	import { Avatar, Badge } from '$lib/components/ui';
+	import { Avatar, Badge, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
@@ -128,8 +128,10 @@
 		{/if}
 	</div>
 
-	<span class="ptile__quality ptile__quality--{qualityClass}" role="img" aria-label={qualityLabel} title={qualityLabel}
-	></span>
+	<Tooltip text={qualityLabel} class="ptile__quality-wrap">
+		<span class="ptile__quality ptile__quality--{qualityClass}" role="img" aria-label={qualityLabel}
+		></span>
+	</Tooltip>
 </div>
 
 <style>
@@ -178,10 +180,13 @@
 		display: inline-flex;
 		flex: none;
 	}
-	.ptile__quality {
+	:global(.ptile__quality-wrap) {
 		position: absolute;
 		top: var(--space-2);
 		right: var(--space-2);
+	}
+	.ptile__quality {
+		display: block;
 		width: 8px;
 		height: 8px;
 		border-radius: 50%;

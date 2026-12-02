@@ -2,7 +2,7 @@
 
 <script lang="ts">
 	import { onMount, tick, untrack } from 'svelte';
-	import { Spinner, EmptyState, Button, IconButton, Tabs } from '$lib/components/ui';
+	import { ListSkeleton, EmptyState, Button, IconButton, Tabs } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import MailRow from './MailRow.svelte';
 	import { setOpenSwipeRowId } from './mailRowSwipe.svelte';
@@ -522,7 +522,7 @@
 	{/if}
 	{#if loading}
 		<div class="sj-msglist__loading">
-			<Spinner size={28} label="Loading messages" />
+			<ListSkeleton rows={6} variant="list" label={t('loading.messages')} />
 		</div>
 	{:else if virtualItems.length === 0}
 		<div class="sj-msglist__empty">

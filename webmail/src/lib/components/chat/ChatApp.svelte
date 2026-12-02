@@ -17,7 +17,7 @@
 	import { subscribeGuestChatEvents } from '$lib/chat/guestEventSource';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createChatChannelSyncAdapter } from '$lib/sync/webmail/adapters/chatOnline';
-	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, showToast } from '$lib/components/ui';
+	import { Button, Dialog, Input, Select, EmptyState, Spinner, IconButton, Badge, Tooltip, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import ChannelList from './ChannelList.svelte';
@@ -650,15 +650,19 @@
 						     inline text (Task 13's own "small badge" spec); classification
 						     is never rendered raw. -->
 						{#if conv.classification === 'gxp'}
-							<span class="chat-app__worm-badge" title={t('chat.compliance.wormChannel')} aria-label={t('chat.compliance.wormChannel')}>
-								<Icon name="ShieldCheck" size={14} />
-							</span>
+							<Tooltip text={t('chat.compliance.wormChannel')}>
+								<span class="chat-app__worm-badge" aria-label={t('chat.compliance.wormChannel')}>
+									<Icon name="ShieldCheck" size={14} />
+								</span>
+							</Tooltip>
 						{/if}
 						{#if retentionNotice(conv.classification, conv.retentionDays)}
 							{@const notice = retentionNotice(conv.classification, conv.retentionDays) ?? ''}
-							<span class="chat-app__retention-badge" title={notice} aria-label={notice}>
-								<Icon name="Clock" size={14} />
-							</span>
+							<Tooltip text={notice}>
+								<span class="chat-app__retention-badge" aria-label={notice}>
+									<Icon name="Clock" size={14} />
+								</span>
+							</Tooltip>
 						{/if}
 						<div class="chat-app__conv-actions">
 							{#if !guestSession && conv.kind !== 'channel'}

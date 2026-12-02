@@ -1,0 +1,106 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+
+const api = vi.hoisted(() => ({
+	featureList: vi.fn(),
+	featureSet: vi.fn(),
+	getDefaults: vi.fn(),
+	putDefaults: vi.fn(),
+}));
+
+vi.mock('$lib/admin/client', () => ({
+	adminFeatureList: api.featureList,
+	adminFeatureSet: api.featureSet,
+	adminGetJitDefaults: api.getDefaults,
+	adminPutJitDefaults: api.putDefaults,
+}));
+
+import JitSettingsPanel from './JitSettingsPanel.svelte';
+
+describe('JitSettingsPanel', () => {
+	beforeEach(() => {
+		vi.clearAllMocks();
+		api.featureList.mockResolvedValue([{ key: 'rbac.jit', enabled: false }]);
+		api.getDefaults.mockResolvedValue({
+			defaultMaxDurationMinutes: 480,
+			defaultRequireJustification: false,
+		});
+		api.featureSet.mockResolvedValue(undefined);
+		api.putDefaults.mockResolvedValue(undefined);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+	});
+
+	it('prompts for an audit reason inside a Dialog (never window.prompt) when enabling JIT', async () => {
+		const promptSpy = vi.fn(() => {
+			throw new Error('prompt() must not be called');
+		});
+		vi.stubGlobal('prompt', promptSpy);
+
+		render(JitSettingsPanel);
+		const toggle = (await screen.findByRole('switch', {
+			name: /Just-in-time activation/i,
+		})) as HTMLInputElement;
+		expect(toggle.checked).toBe(false);
+
+		await fireEvent.click(toggle);
+		const dialog = await screen.findByRole('dialog');
+		expect(dialog).toHaveTextContent(/every eligible admin/i);
+
+		const reasonBox = within(dialog).getByRole('textbox');
+		await fireEvent.input(reasonBox, { target: { value: 'Enable JIT for quarterly audit' } });
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Turn on' }));
+
+		await waitFor(() =>
+			expect(api.featureSet).toHaveBeenCalledWith(
+				'rbac.jit',
+				true,
+				'Enable JIT for quarterly audit'
+			)
+		);
+		expect(promptSpy).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(toggle.checked).toBe(true);
+	});
+
+	it('reverts the toggle when cancelling the enable or disable Dialog', async () => {
+		api.featureList.mockResolvedValueOnce([{ key: 'rbac.jit', enabled: true }]);
+		render(JitSettingsPanel);
+		const toggle = (await screen.findByRole('switch', {
+			name: /Just-in-time activation/i,
+		})) as HTMLInputElement;
+		expect(toggle.checked).toBe(true);
+
+		await fireEvent.click(toggle);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+		expect(api.featureSet).not.toHaveBeenCalled();
+		expect(toggle.checked).toBe(true);
+	});
+
+	it('prompts for an audit reason inside a Dialog when disabling JIT', async () => {
+		api.featureList.mockResolvedValueOnce([{ key: 'rbac.jit', enabled: true }]);
+		render(JitSettingsPanel);
+		const toggle = (await screen.findByRole('switch', {
+			name: /Just-in-time activation/i,
+		})) as HTMLInputElement;
+
+		await fireEvent.click(toggle);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.input(within(dialog).getByRole('textbox'), {
+			target: { value: 'Emergency incident response' },
+		});
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }));
+
+		await waitFor(() =>
+			expect(api.featureSet).toHaveBeenCalledWith(
+				'rbac.jit',
+				false,
+				'Emergency incident response'
+			)
+		);
+		expect(toggle.checked).toBe(false);
+	});
+});

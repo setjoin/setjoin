@@ -33,6 +33,8 @@ const en: Record<string, string> = {
   "login.error.invalid_credentials": "Invalid email or password",
   "login.error.must_change_password":
     "You must change your password before continuing",
+  "login.session_expired_notice":
+    "Your session expired. Sign in again to continue.",
 
   // ── Guest invitation acceptance ──
   "guest_accept.page_title": "Accept guest invitation · setjoin",
@@ -548,6 +550,12 @@ const en: Record<string, string> = {
     "Could not load mailboxes. Please refresh the page.",
   "compose.draftLoadError": "Could not load draft.",
   "compose.draftRestored": "Your unsent message was restored",
+  "compose.recovery_banner":
+    "{count, plural, one {You have 1 unsent draft from your previous session.} other {You have # unsent drafts from your previous session.}}",
+  "compose.recovery_restore": "Restore",
+  "compose.recovery_dismiss": "Dismiss",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximum of {max} open compose windows reached. Close one to restore the remaining draft.} other {Maximum of {max} open compose windows reached. Close one to restore the remaining # drafts.}}",
   "compose.dock_label": "Minimized messages",
   "compose.draftSaveErrorBadge": "Draft couldn't be saved",
   "compose.auto_minimized_announce": "Your other message was minimized",
@@ -843,9 +851,14 @@ const en: Record<string, string> = {
   "settings.profile_saved": "Profile saved",
   "settings.appearance_card": "Appearance & language",
   "settings.theme": "Theme",
+  "settings.theme_desc": "Choose how SetJoin looks.",
   "settings.theme_light": "Light",
   "settings.theme_dark": "Dark",
   "settings.theme_system": "System",
+  "settings.density": "Density",
+  "settings.density_desc": "Control the spacing and information density of list views.",
+  "settings.density_comfortable": "Comfortable",
+  "settings.density_compact": "Compact",
   "settings.compact_rows": "Compact rows",
   "settings.compact_rows_desc": "Tighter mail list density",
   "settings.mail_card": "Mail",
@@ -1091,18 +1104,24 @@ const en: Record<string, string> = {
   "common.confirm_delete_title": "Confirm Delete",
   "common.confirm_delete_message": "Are you sure? This cannot be undone.",
   "common.type_to_confirm": "Type {value} to confirm",
+  "common.unsaved_title": "Unsaved changes",
+  "common.unsaved_body": "You have unsaved changes. Leave this page and discard them?",
+  "common.unsaved_stay": "Stay on page",
+  "common.unsaved_leave": "Discard changes",
 
   // ── Common ──
   "common.loading": "Loading...",
   "common.error": "An error occurred",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
+  "toast.action_failed": "Action could not be completed. Please try again.",
   "common.success": "Success",
   "common.save": "Save",
   "common.cancel": "Cancel",
   "common.delete": "Delete",
   "common.edit": "Edit",
   "common.close": "Close",
+  "common.search": "Search",
   "common.pagination": "Pagination",
   "common.undo": "Undo",
   "common.ask": "Ask",
@@ -1714,6 +1733,20 @@ const en: Record<string, string> = {
   "admin.storage.tier": "Tier",
   "admin.storage.tier_config": "Tier Configuration",
   "admin.storage.usage_chart": "Storage Usage",
+  "admin.storage.reconcile_title": "Reconcile orphaned objects",
+  "admin.storage.reconcile_body": "Re-import {count} orphaned objects into the blobs table?",
+  "admin.storage.reconcile_confirm": "Reconcile",
+  "admin.spam.reset_title": "Reset spam model",
+  "admin.spam.reset_body": "Reset spam model for {email}? All training data will be lost.",
+  "admin.spam.reset_confirm": "Reset",
+  "admin.spam.enable_title": "Enable FTRL scoring",
+  "admin.spam.enable_body": "Re-enable FTRL scoring for {email}?",
+  "admin.spam.enable_confirm": "Enable",
+  "admin.spam.disable_title": "Disable FTRL scoring",
+  "admin.spam.disable_body": "Disable FTRL scoring for {email}?",
+  "admin.spam.disable_confirm": "Disable",
+  "admin.spam.reset_failed": "Failed to reset model",
+  "admin.spam.update_failed": "Failed to update model",
 
   // admin.alerts
   "admin.alerts": "Alerts",
@@ -1841,6 +1874,10 @@ const en: Record<string, string> = {
   "admin.ediscovery.place_hold": "Place Hold",
   "admin.ediscovery.release_hold": "Release Hold",
   "admin.ediscovery.export_results": "Export Results",
+  "admin.ediscovery.hold_title": "Place litigation hold",
+  "admin.ediscovery.hold_body": "Place {count} message(s) on litigation hold? Held messages cannot be purged while the hold is active.",
+  "admin.ediscovery.hold_confirm": "Place on hold",
+  "admin.ediscovery.hold_result": "Held {held} of {total} messages",
 
   // admin.webhooks
   "admin.webhooks": "Webhooks",
@@ -1861,6 +1898,10 @@ const en: Record<string, string> = {
   "admin.webhooks.last_delivery": "Last Delivery",
   "admin.webhooks.status.success": "Success",
   "admin.webhooks.status.failed": "Failed",
+  "admin.webhooks.delete_body": "Delete this webhook subscription? Deliveries to its endpoint will stop.",
+  "admin.webhooks.delete_confirm": "Delete",
+  "admin.webhooks.deleted": "Webhook deleted",
+  "admin.webhooks.delete_failed": "Failed to delete webhook",
 
   // admin.content_search
   "admin.content_search": "Content Search",
@@ -1892,6 +1933,24 @@ const en: Record<string, string> = {
   "admin.system.cpu": "CPU",
   "admin.system.memory": "Memory",
   "admin.system.disk": "Disk",
+  "admin.system.delete_backup_title": "Delete backup",
+  "admin.system.delete_backup_body": "Delete this backup? This cannot be undone.",
+  "admin.system.delete_backup_failed": "Failed to delete backup",
+  "admin.system.export_failed": "Export failed",
+  "admin.system.ha_title": "Enable high availability",
+  "admin.system.ha_desc": "Configure the primary node, at least two standby nodes, and SSH credentials to start cluster replication.",
+  "admin.system.ha_primary_ip": "Primary node IP (this server)",
+  "admin.system.ha_standby_ips": "Standby server IPs (comma-separated)",
+  "admin.system.ha_standby_hint": "Provide at least two standby IP addresses.",
+  "admin.system.ha_ssh_user": "SSH user for remote nodes",
+  "admin.system.ha_ssh_key": "SSH private key",
+  "admin.system.ha_ssh_key_hint": "Masked in UI and cleared from memory when this dialog closes.",
+  "admin.system.ha_err_primary": "Enter the primary node IP address.",
+  "admin.system.ha_err_standby": "Need at least 2 standby IPs",
+  "admin.system.ha_err_user": "Enter the SSH user.",
+  "admin.system.ha_err_key": "Enter the SSH private key or key path.",
+  "admin.system.ha_submit": "Start deployment",
+  "admin.system.ha_deploy_failed": "Failed to start HA deployment",
 
   // admin.updates.server
   "admin.updates.server.title": "Server updates",
@@ -4147,6 +4206,10 @@ const en: Record<string, string> = {
   "admin.jit.toggle_confirm_body":
     "This instantly dormants every eligible admin until they activate a role. Standing assignments are unaffected.",
   "admin.jit.toggle_confirm_cta": "Turn on",
+  "admin.jit.disable_confirm_title": "Turn off just-in-time activation?",
+  "admin.jit.disable_confirm_body":
+    "Eligible admins will keep standing access without time-boxed activation. This change is audited.",
+  "admin.jit.disable_confirm_cta": "Turn off",
   "admin.jit.defaults_title": "Organization defaults",
   "admin.jit.defaults_desc":
     "Applied to any role without its own activation policy.",
@@ -4372,6 +4435,7 @@ const en: Record<string, string> = {
   "rules.created": "Rule created",
   "rules.updated": "Rule saved",
   "rules.deleted": "Rule deleted",
+  "rules.restored": "Rule restored",
   "rules.needName": "Enter a name.",
   "rules.needAction": "Add at least one action.",
   "rules.and": "and",
@@ -4515,6 +4579,7 @@ const en: Record<string, string> = {
   "booking.settings.disabled": "disabled",
   "booking.settings.copyLink": "Copy public link",
   "booking.settings.delete": "Delete page",
+  "booking.settings.delete_body": "Delete \"{title}\" (/book/{slug})? Live booking links at this address will stop working.",
   "booking.settings.saved": "Saved",
   "booking.settings.noPages": "You have no booking pages yet.",
   "booking.settings.featureOff":
@@ -6245,6 +6310,111 @@ const en: Record<string, string> = {
   "auth.unavailable.title": "Sign-in service unavailable",
   "auth.unavailable.body":
     "Your session could not be verified. Check the connection and try again.",
+
+  // ── Transport & error boundaries ──
+  "errors.cancelled": "Request cancelled",
+  "errors.network": "Network error — please check your connection",
+  "errors.generic": "Something went wrong",
+  "errors.request_failed": "Request failed",
+  "errors.request_failed_status": "Request failed ({status})",
+  "errors.session_expired": "Session expired — please log in again",
+  "errors.timed_out": "Request timed out",
+  "errors.connection_lost": "Request failed — connection lost",
+  "errors.terms_required": "Terms of use acceptance required",
+  "errors.risk_reauth_required": "Risk re-auth required",
+  "errors.go_to_inbox": "Go to Inbox",
+  "errors.back_to_sign_in": "Back to sign in",
+  "errors.not_found.title": "Page not found",
+  "errors.not_found.body":
+    "The page you requested could not be found or may have moved.",
+  "errors.route.title": "Unable to load this page",
+  "errors.route.body":
+    "An unexpected error prevented this page from loading.",
+  "errors.boundary.title": "Something went wrong in this view",
+  "errors.boundary.body":
+    "Try again, or return to Inbox if the issue continues.",
+  "errors.reading_pane.title": "Unable to display this message",
+  "errors.reading_pane.body":
+    "An unexpected error occurred while rendering this conversation. Other messages in your mailbox are unaffected.",
+  "errors.compose.title": "Unable to display composer",
+  "errors.compose.body":
+    "An unexpected error occurred in this compose window. Your other open drafts remain intact.",
+  "errors.calendar.title": "Unable to display calendar",
+  "errors.calendar.body":
+    "An unexpected error occurred while rendering the calendar view.",
+  "errors.viewer.title": "Unable to display preview",
+  "errors.viewer.body":
+    "An unexpected error occurred while rendering this file preview.",
+  "errors.whiteboard.title": "Unable to display whiteboard",
+  "errors.whiteboard.body":
+    "An unexpected error occurred in the whiteboard. Your meeting audio and video remain connected.",
+  "errors.details.toggle": "Error details",
+  "errors.details.copy": "Copy error details",
+  "errors.details.copied": "Copied",
+  "errors.details.request_id": "Request ID",
+  "errors.details.status": "HTTP status",
+  "errors.details.code": "Error code",
+
+  // ── Command palette & keyboard shortcuts ──
+  "command_palette.title": "Command palette",
+  "command_palette.placeholder": "Type a command…",
+  "command_palette.empty": "No matching commands",
+  "command_palette.results_label": "Available commands",
+  "command_palette.trigger_label": "Search or jump to…",
+  "command_palette.trigger_aria": "Open command palette ({shortcut})",
+  "command_palette.esc_hint": "esc",
+  "command_palette.category.compose": "Mail",
+  "command_palette.category.navigation": "Navigation",
+  "command_palette.category.actions": "Actions",
+  "command_palette.category.admin": "Administration",
+  "command_palette.category.settings": "Preferences",
+  "command_palette.search_mail": "Search mail",
+  "command_palette.keyboard_shortcuts": "Keyboard shortcuts",
+  "command_palette.toggle_theme": "Toggle theme",
+  "shortcuts.title": "Keyboard shortcuts",
+  "shortcuts.subtitle": "Shortcuts work when focus is outside text fields.",
+  "shortcuts.category.global": "Global",
+  "shortcuts.category.mail": "Mail",
+  "shortcuts.category.meet": "Meet",
+  "shortcuts.global.command_palette": "Open command palette",
+  "shortcuts.global.shortcuts_dialog": "Show keyboard shortcuts",
+  "shortcuts.global.close_dialog": "Close dialog or palette",
+  "shortcuts.mail.compose": "Compose new message",
+  "shortcuts.mail.next_message": "Next conversation",
+  "shortcuts.mail.prev_message": "Previous conversation",
+  "shortcuts.mail.reply": "Reply",
+  "shortcuts.mail.reply_all": "Reply all",
+  "shortcuts.mail.forward": "Forward",
+  "shortcuts.mail.archive": "Archive",
+  "shortcuts.mail.delete": "Move to trash",
+  "shortcuts.mail.star": "Star or unstar",
+  "shortcuts.mail.snooze": "Snooze until tomorrow",
+  "shortcuts.mail.mark_read": "Mark as read",
+  "shortcuts.mail.mark_unread": "Mark as unread",
+  "shortcuts.mail.search": "Focus mail search",
+  "shortcuts.meet.toggle_mic": "Mute or unmute microphone",
+  "shortcuts.meet.toggle_camera": "Turn camera on or off",
+  "shortcuts.meet.slides": "Previous or next presentation slide (when stage focused)",
+
+  // ── Admin unavailable states (404 Feature-OFF / 503 Service-Unavailable) ──
+  "admin.unavailable.feature_off.title": "Feature disabled",
+  "admin.unavailable.feature_off.body":
+    "This admin console is inactive because its backing feature toggle is turned off.",
+  "admin.unavailable.service_unavailable.title": "Service temporarily unavailable",
+  "admin.unavailable.service_unavailable.body":
+    "A backing service for this console is not responding right now. Try again in a moment.",
+  "admin.unavailable.open_features": "Open Feature Registry",
+  "admin.unavailable.contact_admin":
+    "Ask an administrator with Feature Registry access to enable this feature.",
+
+  // ── Skeleton loading labels ──
+  "loading.list": "Loading items…",
+  "loading.messages": "Loading messages…",
+  "loading.calendar": "Loading calendar…",
+  "loading.contacts": "Loading contacts…",
+  "loading.tasks": "Loading tasks…",
+  "loading.drive": "Loading files…",
+  "loading.admin": "Loading records…",
 };
 
 export default en;

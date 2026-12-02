@@ -13,12 +13,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, waitFor, within } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
-import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { authenticated, user, authInitializing, authResolution, impersonating } from '$lib/stores/auth';
 import { jmapSession, effectiveCaps, firstEnabledApp } from '$lib/stores/session';
+import { composeStore } from '$lib/stores/compose';
+import { DRAFT_RECOVERY_STORAGE_KEY } from '$lib/stores/draftRecovery';
 import { touRemediation } from '$lib/stores/touRemediation';
+import { showToast, clearToasts } from '$lib/components/ui';
 import { goto } from '$app/navigation';
 import { page } from '$app/state';
 import { bootstrapLocale, locale, setLocale } from '$lib/i18n';
+import { applyTheme } from '$lib/theme/apply';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Import the layout under test
 import Layout from './+layout.svelte';
@@ -42,6 +49,7 @@ function setHash(hash = '') {
 function resetStores() {
 	authenticated.set(false);
 	user.set(null);
+	impersonating.set(false);
 	authInitializing.set(true);
 	authResolution.set({ state: 'probing', attempt: 0 });
 	jmapSession.set(null);
@@ -77,6 +85,9 @@ function setGuestAuthenticated() {
 beforeEach(() => {
 	resetStores();
 	localStorage.removeItem('locale');
+	localStorage.removeItem('sj-theme');
+	localStorage.removeItem('theme-mode');
+	delete document.documentElement.dataset.theme;
 	mockGoto.mockClear();
 	// Default: unauthenticated, on inbox
 	setPathname('/inbox');
@@ -567,5 +578,451 @@ describe('appTitle / activeApp topbar label', () => {
 		await waitFor(() => {
 			expect(container.querySelector('.sj-topbar-title')?.textContent).toBe('Drive');
 		});
+	});
+
+	it('localizes the Admin topbar title in zh and en (#693)', async () => {
+		setPathname('/admin');
+		setLocale('zh');
+		setAuthenticated(true);
+		const { container } = render(Layout);
+		await waitFor(() => {
+			expect(container.querySelector('.sj-topbar-title')?.textContent).toBe('管理');
+		});
+	});
+});
+
+// ── Theme toggle persistence & sync (#693) ───────────────────────────────────
+
+describe('theme toggle persistence and sync (#693)', () => {
+	it('toggling from AppRail persists sj-theme, never writes theme-mode, and updates dataset.theme', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText } = render(Layout);
+
+		const darkBtn = getByLabelText('Dark mode');
+		await fireEvent.click(darkBtn);
+
+		expect(document.documentElement.dataset.theme).toBe('dark');
+		expect(localStorage.getItem('sj-theme')).toBe('dark');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+
+		const lightBtn = getByLabelText('Light mode');
+		await fireEvent.click(lightBtn);
+
+		expect(document.documentElement.dataset.theme).toBeUndefined();
+		expect(localStorage.getItem('sj-theme')).toBe('light');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+	});
+
+	it('toggling from GlobalDrawer persists sj-theme and stays in sync with rail', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText, getByRole } = render(Layout);
+
+		await fireEvent.click(getByLabelText('Menu'));
+		const drawer = getByRole('dialog', { name: 'Navigation menu' });
+		const drawerThemeBtn = within(drawer).getByRole('button', { name: 'Dark mode' });
+		await fireEvent.click(drawerThemeBtn);
+
+		expect(document.documentElement.dataset.theme).toBe('dark');
+		expect(localStorage.getItem('sj-theme')).toBe('dark');
+		expect(localStorage.getItem('theme-mode')).toBeNull();
+		expect(getByLabelText('Light mode')).toBeTruthy();
+	});
+
+	it('syncs rail theme state when applyTheme() is called externally (e.g. from Appearance settings)', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByLabelText } = render(Layout);
+
+		expect(getByLabelText('Dark mode')).toBeTruthy();
+		applyTheme('dark');
+
+		await waitFor(() => {
+			expect(getByLabelText('Light mode')).toBeTruthy();
+		});
+	});
+});
+
+describe('shell styling contracts (#693)', () => {
+	const layoutSrc = readFileSync(
+		join(dirname(fileURLToPath(import.meta.url)), '+layout.svelte'),
+		'utf-8'
+	);
+
+	it('.sj-impersonation-exit:hover uses --warning-fg-on-solid over --warning-solid', () => {
+		expect(layoutSrc).toMatch(
+			/\.sj-impersonation-exit:hover\s*\{[^}]*background:\s*var\(--warning-solid\);[^}]*color:\s*var\(--warning-fg-on-solid\);/s
+		);
+	});
+
+	it('.sj-shell uses 100dvh and env(safe-area-inset-bottom, 0)', () => {
+		expect(layoutSrc).toMatch(
+			/\.sj-shell\s*\{[^}]*height:\s*100dvh;[^}]*padding-bottom:\s*env\(safe-area-inset-bottom,\s*0\);/s
+		);
+	});
+
+	it('.sj-skip-link is visually hidden until focused', () => {
+		expect(layoutSrc).toMatch(/\.sj-skip-link\s*\{[^}]*position:\s*absolute;/s);
+		expect(layoutSrc).toMatch(/\.sj-skip-link:focus[^{]*\{[^}]*box-shadow:\s*var\(--focus-ring\);/s);
+	});
+});
+
+describe('skip-to-main-content link (#693)', () => {
+	it('is the first focusable control in the authenticated shell even when impersonating', () => {
+		setPathname('/inbox');
+		impersonating.set(true);
+		setAuthenticated();
+		const { container } = render(Layout);
+
+		const focusables = container.querySelectorAll<HTMLElement>(
+			'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+		);
+		expect(focusables.length).toBeGreaterThan(0);
+		const first = focusables[0];
+		expect(first.tagName).toBe('A');
+		expect(first.classList.contains('sj-skip-link')).toBe(true);
+		expect(first.getAttribute('href')).toBe('#main-content');
+		expect(first.textContent?.trim()).toBe('Skip to content');
+	});
+
+	it('moves focus to #main-content (tabindex="-1") when activated', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { container } = render(Layout);
+
+		const skipLink = container.querySelector('a.sj-skip-link') as HTMLAnchorElement;
+		const main = container.querySelector('main#main-content') as HTMLElement;
+		expect(skipLink).toBeTruthy();
+		expect(main).toBeTruthy();
+		expect(main.getAttribute('tabindex')).toBe('-1');
+
+		await fireEvent.click(skipLink);
+		expect(document.activeElement).toBe(main);
+	});
+
+	it('localizes skip link text across zh and de', () => {
+		setPathname('/inbox');
+		setAuthenticated();
+
+		setLocale('zh');
+		const zhRender = render(Layout);
+		expect(zhRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('跳到内容');
+		zhRender.unmount();
+
+		setLocale('de');
+		const deRender = render(Layout);
+		expect(deRender.container.querySelector('a.sj-skip-link')?.textContent?.trim()).toBe('Zum Inhalt springen');
+	});
+});
+
+// ── Root Toast mount & shell inset (A2 #694) ────────────────────────────────
+
+describe('Root Toast mount', () => {
+	beforeEach(() => {
+		clearToasts();
+	});
+
+	afterEach(() => {
+		clearToasts();
+	});
+
+	it('mounts Toast with live regions on public unauthenticated routes without shell rail inset', async () => {
+		setPathname('/book/alice');
+		setUnauthenticated();
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
+		expect(container.querySelector('[aria-live="polite"]')).toBeTruthy();
+		expect(container.querySelector('[aria-live="assertive"]')).toBeTruthy();
+		expect(container.querySelector('.sj-layout-root--shell')).toBeNull();
+
+		showToast('Booking confirmed');
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain('Booking confirmed');
+		});
+	});
+
+	it('applies the shell rail-inset class when the authenticated shell is mounted', () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { container } = render(Layout);
+		expect(container.querySelector('.sj-toast-stack')).toBeTruthy();
+		expect(container.querySelector('.sj-layout-root--shell')).toBeTruthy();
+	});
+});
+
+describe('401 draft recovery banner in authenticated shell (A5 #697)', () => {
+	function seedSnapshot(
+		ownerIdentity = 'email:alice@test.local',
+		drafts: Array<Record<string, unknown>> = [{ to: 'bob@test.local', subject: 'Recovered A', body: '<p>Draft A</p>' }],
+		expiresAt = Date.now() + 30 * 60 * 1000
+	) {
+		sessionStorage.setItem(
+			DRAFT_RECOVERY_STORAGE_KEY,
+			JSON.stringify({ version: 1, ownerIdentity, expiresAt, drafts })
+		);
+	}
+
+	beforeEach(() => {
+		sessionStorage.clear();
+		composeStore.reset();
+		clearToasts();
+	});
+
+	afterEach(() => {
+		composeStore.reset();
+		sessionStorage.clear();
+		clearToasts();
+	});
+
+	it('surfaces Restore banner for same-user sign-in in authenticated shell (not /blocked or /security-event)', () => {
+		seedSnapshot();
+		setAuthenticated();
+
+		setPathname('/blocked');
+		const rBlocked = render(Layout);
+		expect(rBlocked.queryByTestId('draft-recovery-banner')).toBeNull();
+		rBlocked.unmount();
+
+		setPathname('/security-event');
+		const rSec = render(Layout);
+		expect(rSec.queryByTestId('draft-recovery-banner')).toBeNull();
+		rSec.unmount();
+
+		setPathname('/inbox');
+		const rInbox = render(Layout);
+		const banner = rInbox.getByTestId('draft-recovery-banner');
+		expect(banner).toHaveTextContent('You have 1 unsent draft from your previous session.');
+	});
+
+	it('clicking Restore opens recovered drafts with isRecoveredSnapshot and purges snapshot', async () => {
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Draft 1', body: '<p>Body 1</p>' },
+			{ to: 'carol@test.local', subject: 'Draft 2', body: '<p>Body 2</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(2);
+		expect(sessions[0].opts.isRecoveredSnapshot).toBe(true);
+		expect(sessions[0].opts.restored).toBe(true);
+		expect(sessions[0].opts.subject).toBe('Draft 1');
+		expect(sessions[1].opts.subject).toBe('Draft 2');
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('clicking Dismiss purges snapshot and hides banner without opening compose', async () => {
+		seedSnapshot();
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, queryByTestId } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Dismiss' }));
+
+		expect(get(composeStore).sessions).toHaveLength(0);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(queryByTestId('draft-recovery-banner')).toBeNull();
+	});
+
+	it('MAX_COMPOSE_SESSIONS slot collision restores what fits and preserves remaining drafts with warning', async () => {
+		composeStore.open({ subject: 'Existing 1' });
+		composeStore.open({ subject: 'Existing 2' });
+		seedSnapshot('email:alice@test.local', [
+			{ to: 'bob@test.local', subject: 'Recovered 1', body: '<p>One</p>' },
+			{ to: 'carol@test.local', subject: 'Recovered 2', body: '<p>Two</p>' }
+		]);
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByTestId, container } = render(Layout);
+
+		const banner = getByTestId('draft-recovery-banner');
+		await fireEvent.click(within(banner).getByRole('button', { name: 'Restore' }));
+
+		// Only 1 slot was available (2 + 1 = 3)
+		const sessions = get(composeStore).sessions;
+		expect(sessions).toHaveLength(3);
+		expect(sessions[2].opts.subject).toBe('Recovered 1');
+
+		// Remaining draft stays in sessionStorage & banner, and warning toast appears
+		const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+		expect(stored.drafts).toHaveLength(1);
+		expect(stored.drafts[0].subject).toBe('Recovered 2');
+		expect(getByTestId('draft-recovery-banner')).toBeInTheDocument();
+		await waitFor(() => {
+			expect(container.querySelector('.sj-toast')?.textContent).toContain('Maximum of 3 open compose windows reached');
+		});
+	});
+
+	it('immediately purges snapshot on different-user sign-in, expired TTL, malformed JSON, and guest session', () => {
+		// 1. Different user
+		seedSnapshot('email:other@test.local');
+		setPathname('/inbox');
+		setAuthenticated();
+		const r1 = render(Layout);
+		expect(r1.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r1.unmount();
+
+		// 2. Expired TTL (> 30 min)
+		seedSnapshot('email:alice@test.local', [{ subject: 'Old' }], Date.now() - 1000);
+		const r2 = render(Layout);
+		expect(r2.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r2.unmount();
+
+		// 3. Malformed JSON
+		sessionStorage.setItem(DRAFT_RECOVERY_STORAGE_KEY, '{broken');
+		const r3 = render(Layout);
+		expect(r3.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r3.unmount();
+
+		// 4. Guest accountType
+		seedSnapshot('email:pat@partner.example');
+		setGuestAuthenticated();
+		setPathname('/chat');
+		const r4 = render(Layout);
+		expect(r4.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r4.unmount();
+
+		// 5. Guest via jmapSession.isGuest
+		resetStores();
+		setAuthenticated();
+		jmapSession.set({ isGuest: true } as never);
+		seedSnapshot('email:alice@test.local');
+		setPathname('/inbox');
+		const r5 = render(Layout);
+		expect(r5.queryByTestId('draft-recovery-banner')).toBeNull();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		r5.unmount();
+	});
+});
+
+// ── Command Palette topbar trigger, Ctrl/Cmd+K toggle & ? Shortcuts (A7 #699) ─
+
+describe('Command Palette & Keyboard Shortcuts integration (#699)', () => {
+	it('opens Command Palette when clicking the topbar trigger pill and toggles closed via Ctrl/Cmd+K while input is focused', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+
+		const trigger = getByRole('button', { name: /Open command palette/i });
+		await fireEvent.click(trigger);
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		const input = within(palette).getByRole('combobox');
+		input.focus();
+
+		await fireEvent.keyDown(input, { key: 'k', ctrlKey: true });
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+	});
+
+	it('opens Keyboard Shortcuts dialog on ? outside text inputs and ignores ? inside inputs', async () => {
+		setPathname('/inbox');
+		setAuthenticated();
+		const { findByRole, queryByRole } = render(Layout);
+
+		const input = document.createElement('input');
+		document.body.appendChild(input);
+		input.focus();
+		await fireEvent.keyDown(input, { key: '?', shiftKey: true });
+		expect(queryByRole('dialog', { name: 'Keyboard shortcuts' })).toBeNull();
+		input.remove();
+
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+		const shortcutsDialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Mail' })).toBeInTheDocument();
+		expect(within(shortcutsDialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+	});
+
+	it('opens Keyboard Shortcuts dialog from Command Palette and wires permitted admin consoles', async () => {
+		setPathname('/inbox');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'abc',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'alice@test.local',
+			capabilities: {
+				'urn:setjoin:params:jmap:mail': {
+					admin: { consoles: ['mail', 'logs'], permissions: [] },
+				},
+			},
+			effectiveCapabilities: {
+				apps: {
+					mail: true,
+					calendar: false,
+					contacts: false,
+					tasks: false,
+					approvals: true,
+					drive: true,
+					chat: false,
+					meet: true,
+				},
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setAuthenticated(true);
+
+		const { getByRole, findByRole, queryByRole } = render(Layout);
+		await fireEvent.click(getByRole('button', { name: /Open command palette/i }));
+
+		const palette = await findByRole('dialog', { name: 'Command palette' });
+		expect(within(palette).getByText('Approvals')).toBeInTheDocument();
+		expect(within(palette).getByText('Drive')).toBeInTheDocument();
+		expect(within(palette).getByText('Meet')).toBeInTheDocument();
+		expect(within(palette).getByText('Mail admin')).toBeInTheDocument();
+		expect(within(palette).getByText('Logs & threats')).toBeInTheDocument();
+		expect(within(palette).queryByText('Calendar')).toBeNull();
+		expect(within(palette).queryByText('System')).toBeNull();
+
+		await fireEvent.click(within(palette).getByText('Keyboard shortcuts'));
+		await waitFor(() => {
+			expect(queryByRole('dialog', { name: 'Command palette' })).toBeNull();
+		});
+		expect(await findByRole('dialog', { name: 'Keyboard shortcuts' })).toBeInTheDocument();
+	});
+
+	it('keeps Guest Keyboard Shortcuts dialog fail-closed (no Mail section)', async () => {
+		setPathname('/meet');
+		jmapSession.set({
+			apiUrl: '/jmap',
+			downloadUrl: '/blobs/{blobId}',
+			uploadUrl: '/upload',
+			eventSourceUrl: '/events',
+			state: 'guest',
+			accounts: {},
+			primaryAccounts: {},
+			username: 'pat@partner.example',
+			capabilities: {},
+			isGuest: true,
+			effectiveCapabilities: {
+				apps: { mail: false, calendar: false, contacts: false, tasks: false, approvals: false, drive: false, chat: true, meet: true },
+				features: { assist: false, bundles: false },
+			},
+		} as never);
+		setGuestAuthenticated();
+
+		const { findByRole } = render(Layout);
+		await fireEvent.keyDown(document.body, { key: '?', shiftKey: true });
+
+		const dialog = await findByRole('dialog', { name: 'Keyboard shortcuts' });
+		expect(within(dialog).getByRole('heading', { name: 'Global' })).toBeInTheDocument();
+		expect(within(dialog).getByRole('heading', { name: 'Meet' })).toBeInTheDocument();
+		expect(within(dialog).queryByRole('heading', { name: 'Mail' })).toBeNull();
 	});
 });

@@ -31,6 +31,8 @@ const de: Record<string, string> = {
   "login.error.invalid_credentials": "Ungültige E-Mail oder Passwort",
   "login.error.must_change_password":
     "Sie müssen Ihr Passwort ändern, bevor Sie fortfahren",
+  "login.session_expired_notice":
+    "Ihre Sitzung ist abgelaufen. Melden Sie sich erneut an, um fortzufahren.",
 
   // ── Gast-Einladung annehmen ──
   "guest_accept.page_title": "Gast-Einladung annehmen · setjoin",
@@ -570,6 +572,12 @@ const de: Record<string, string> = {
   "compose.draftLoadError": "Entwurf konnte nicht geladen werden.",
   "compose.draftRestored":
     "Ihre nicht gesendete Nachricht wurde wiederhergestellt",
+  "compose.recovery_banner":
+    "{count, plural, one {Sie haben 1 ungesendeten Entwurf aus Ihrer vorherigen Sitzung.} other {Sie haben # ungesendete Entwürfe aus Ihrer vorherigen Sitzung.}}",
+  "compose.recovery_restore": "Wiederherstellen",
+  "compose.recovery_dismiss": "Schließen",
+  "compose.recovery_slots_full":
+    "{count, plural, one {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um den verbleibenden Entwurf wiederherzustellen.} other {Maximal {max} geöffnete Verfassen-Fenster erreicht. Schließen Sie eines, um die verbleibenden # Entwürfe wiederherzustellen.}}",
   "compose.dock_label": "Minimierte Nachrichten",
   "compose.draftSaveErrorBadge": "Entwurf konnte nicht gespeichert werden",
   "compose.auto_minimized_announce": "Ihre andere Nachricht wurde minimiert",
@@ -870,9 +878,14 @@ const de: Record<string, string> = {
   "settings.profile_saved": "Profil gespeichert",
   "settings.appearance_card": "Erscheinungsbild & Sprache",
   "settings.theme": "Design",
+  "settings.theme_desc": "Wählen Sie das Erscheinungsbild von SetJoin.",
   "settings.theme_light": "Hell",
   "settings.theme_dark": "Dunkel",
   "settings.theme_system": "System",
+  "settings.density": "Dichte",
+  "settings.density_desc": "Abstände und Informationsdichte von Listenansichten anpassen.",
+  "settings.density_comfortable": "Komfortabel",
+  "settings.density_compact": "Kompakt",
   "settings.compact_rows": "Kompakte Zeilen",
   "settings.compact_rows_desc": "Engere Dichte der E-Mail-Liste",
   "settings.mail_card": "E-Mail",
@@ -1088,18 +1101,24 @@ const de: Record<string, string> = {
   "common.confirm_delete_message":
     "Sind Sie sicher? Dies kann nicht rückgängig gemacht werden.",
   "common.type_to_confirm": "{value} zur Bestätigung eingeben",
+  "common.unsaved_title": "Ungespeicherte Änderungen",
+  "common.unsaved_body": "Sie haben ungespeicherte Änderungen. Diese Seite verlassen und verwerfen?",
+  "common.unsaved_stay": "Auf der Seite bleiben",
+  "common.unsaved_leave": "Änderungen verwerfen",
 
   // ── Common ──
   "common.loading": "Lädt...",
   "common.error": "Ein Fehler ist aufgetreten",
   "common.retry": "Erneut versuchen",
   "common.dismiss": "Schließen",
+  "toast.action_failed": "Aktion konnte nicht abgeschlossen werden. Bitte erneut versuchen.",
   "common.success": "Erfolg",
   "common.save": "Speichern",
   "common.cancel": "Abbrechen",
   "common.delete": "Löschen",
   "common.edit": "Bearbeiten",
   "common.close": "Schließen",
+  "common.search": "Suchen",
   "common.pagination": "Seitennavigation",
   "common.undo": "Rückgängig",
   "common.ask": "Fragen",
@@ -1723,6 +1742,20 @@ const de: Record<string, string> = {
   "admin.storage.tier": "Stufe",
   "admin.storage.tier_config": "Stufenkonfiguration",
   "admin.storage.usage_chart": "Speichernutzung",
+  "admin.storage.reconcile_title": "Verwaiste Objekte abgleichen",
+  "admin.storage.reconcile_body": "{count} verwaiste Objekte wieder in die Blobs-Tabelle importieren?",
+  "admin.storage.reconcile_confirm": "Abgleichen",
+  "admin.spam.reset_title": "Spam-Modell zurücksetzen",
+  "admin.spam.reset_body": "Spam-Modell für {email} zurücksetzen? Alle Trainingsdaten gehen verloren.",
+  "admin.spam.reset_confirm": "Zurücksetzen",
+  "admin.spam.enable_title": "FTRL-Bewertung aktivieren",
+  "admin.spam.enable_body": "FTRL-Bewertung für {email} wieder aktivieren?",
+  "admin.spam.enable_confirm": "Aktivieren",
+  "admin.spam.disable_title": "FTRL-Bewertung deaktivieren",
+  "admin.spam.disable_body": "FTRL-Bewertung für {email} deaktivieren?",
+  "admin.spam.disable_confirm": "Deaktivieren",
+  "admin.spam.reset_failed": "Zurücksetzen des Modells fehlgeschlagen",
+  "admin.spam.update_failed": "Aktualisieren des Modells fehlgeschlagen",
 
   // admin.alerts
   "admin.alerts": "Alarme",
@@ -1852,6 +1885,10 @@ const de: Record<string, string> = {
   "admin.ediscovery.place_hold": "Aufbewahrung aktivieren",
   "admin.ediscovery.release_hold": "Aufbewahrung aufheben",
   "admin.ediscovery.export_results": "Ergebnisse exportieren",
+  "admin.ediscovery.hold_title": "Aufbewahrungspflicht aktivieren",
+  "admin.ediscovery.hold_body": "{count} Nachricht(en) unter gesetzliche Aufbewahrung stellen? Gesicherte Nachrichten können währenddessen nicht gelöscht werden.",
+  "admin.ediscovery.hold_confirm": "Aufbewahren",
+  "admin.ediscovery.hold_result": "{held} von {total} Nachrichten gesichert",
 
   // admin.webhooks
   "admin.webhooks": "Webhooks",
@@ -1872,6 +1909,10 @@ const de: Record<string, string> = {
   "admin.webhooks.last_delivery": "Letzte Zustellung",
   "admin.webhooks.status.success": "Erfolg",
   "admin.webhooks.status.failed": "Fehlgeschlagen",
+  "admin.webhooks.delete_body": "Dieses Webhook-Abonnement löschen? Zustellungen an diesen Endpunkt werden beendet.",
+  "admin.webhooks.delete_confirm": "Löschen",
+  "admin.webhooks.deleted": "Webhook gelöscht",
+  "admin.webhooks.delete_failed": "Löschen des Webhooks fehlgeschlagen",
 
   // admin.content_search
   "admin.content_search": "Inhaltssuche",
@@ -1903,6 +1944,24 @@ const de: Record<string, string> = {
   "admin.system.cpu": "CPU",
   "admin.system.memory": "Arbeitsspeicher",
   "admin.system.disk": "Festplatte",
+  "admin.system.delete_backup_title": "Sicherung löschen",
+  "admin.system.delete_backup_body": "Diese Sicherung löschen? Dies kann nicht rückgängig gemacht werden.",
+  "admin.system.delete_backup_failed": "Löschen der Sicherung fehlgeschlagen",
+  "admin.system.export_failed": "Export fehlgeschlagen",
+  "admin.system.ha_title": "Hochverfügbarkeit aktivieren",
+  "admin.system.ha_desc": "Konfigurieren Sie den Primärknoten, mindestens zwei Standby-Knoten und die SSH-Zugangsdaten für die Cluster-Replikation.",
+  "admin.system.ha_primary_ip": "IP des Primärknotens (dieser Server)",
+  "admin.system.ha_standby_ips": "IPs der Standby-Server (kommagetrennt)",
+  "admin.system.ha_standby_hint": "Mindestens zwei Standby-IP-Adressen angeben.",
+  "admin.system.ha_ssh_user": "SSH-Benutzer für Remote-Knoten",
+  "admin.system.ha_ssh_key": "Privater SSH-Schlüssel",
+  "admin.system.ha_ssh_key_hint": "Im Eingabefeld maskiert und beim Schließen dieses Dialogs aus dem Speicher gelöscht.",
+  "admin.system.ha_err_primary": "Bitte die IP-Adresse des Primärknotens eingeben.",
+  "admin.system.ha_err_standby": "Mindestens 2 Standby-IPs erforderlich",
+  "admin.system.ha_err_user": "Bitte den SSH-Benutzer eingeben.",
+  "admin.system.ha_err_key": "Bitte den privaten SSH-Schlüssel oder Pfad eingeben.",
+  "admin.system.ha_submit": "Bereitstellung starten",
+  "admin.system.ha_deploy_failed": "Start der Hochverfügbarkeits-Bereitstellung fehlgeschlagen",
 
   // admin.updates.server
   "admin.updates.server.title": "Server-Updates",
@@ -4291,6 +4350,10 @@ const de: Record<string, string> = {
   "admin.jit.toggle_confirm_body":
     "Dies setzt sofort alle berechtigten Admins inaktiv, bis sie eine Rolle aktivieren. Dauerhafte Zuweisungen sind nicht betroffen.",
   "admin.jit.toggle_confirm_cta": "Einschalten",
+  "admin.jit.disable_confirm_title": "Just-in-time-Aktivierung ausschalten?",
+  "admin.jit.disable_confirm_body":
+    "Berechtigte Admins behalten dauerhaften Zugriff ohne befristete Aktivierung. Diese Änderung wird protokolliert.",
+  "admin.jit.disable_confirm_cta": "Ausschalten",
   "admin.jit.defaults_title": "Organisationsstandards",
   "admin.jit.defaults_desc":
     "Gilt für jede Rolle ohne eigene Aktivierungsrichtlinie.",
@@ -4523,6 +4586,7 @@ const de: Record<string, string> = {
   "rules.created": "Regel erstellt",
   "rules.updated": "Regel gespeichert",
   "rules.deleted": "Regel gelöscht",
+  "rules.restored": "Regel wiederhergestellt",
   "rules.needName": "Bitte einen Namen eingeben.",
   "rules.needAction": "Mindestens eine Aktion hinzufügen.",
   "rules.and": "und",
@@ -4669,6 +4733,7 @@ const de: Record<string, string> = {
   "booking.settings.disabled": "deaktiviert",
   "booking.settings.copyLink": "Öffentlichen Link kopieren",
   "booking.settings.delete": "Seite löschen",
+  "booking.settings.delete_body": "„{title}“ (/book/{slug}) löschen? Aktive Buchungslinks unter dieser Adresse funktionieren dann nicht mehr.",
   "booking.settings.saved": "Gespeichert",
   "booking.settings.noPages": "Sie haben noch keine Buchungsseiten.",
   "booking.settings.featureOff":
@@ -6441,6 +6506,111 @@ const de: Record<string, string> = {
   "auth.unavailable.title": "Anmeldedienst nicht verfügbar",
   "auth.unavailable.body":
     "Deine Sitzung konnte nicht überprüft werden. Prüfe die Verbindung und versuche es erneut.",
+
+  // ── Transport & Fehlerseiten ──
+  "errors.cancelled": "Anfrage abgebrochen",
+  "errors.network": "Netzwerkfehler — bitte prüfen Sie Ihre Verbindung",
+  "errors.generic": "Etwas ist schiefgelaufen",
+  "errors.request_failed": "Anfrage fehlgeschlagen",
+  "errors.request_failed_status": "Anfrage fehlgeschlagen ({status})",
+  "errors.session_expired": "Sitzung abgelaufen — bitte melden Sie sich erneut an",
+  "errors.timed_out": "Zeitüberschreitung der Anfrage",
+  "errors.connection_lost": "Anfrage fehlgeschlagen — Verbindung unterbrochen",
+  "errors.terms_required": "Zustimmung zu den Nutzungsbedingungen erforderlich",
+  "errors.risk_reauth_required": "Erneute Risiko-Authentifizierung erforderlich",
+  "errors.go_to_inbox": "Zum Posteingang",
+  "errors.back_to_sign_in": "Zurück zur Anmeldung",
+  "errors.not_found.title": "Seite nicht gefunden",
+  "errors.not_found.body":
+    "Die angeforderte Seite wurde nicht gefunden oder wurde verschoben.",
+  "errors.route.title": "Diese Seite konnte nicht geladen werden",
+  "errors.route.body":
+    "Ein unerwarteter Fehler hat das Laden dieser Seite verhindert.",
+  "errors.boundary.title": "In dieser Ansicht ist ein Fehler aufgetreten",
+  "errors.boundary.body":
+    "Versuchen Sie es erneut oder kehren Sie zum Posteingang zurück, falls das Problem weiterhin besteht.",
+  "errors.reading_pane.title": "Diese Nachricht kann nicht angezeigt werden",
+  "errors.reading_pane.body":
+    "Beim Darstellen dieser Unterhaltung ist ein unerwarteter Fehler aufgetreten. Andere Nachrichten in Ihrem Postfach sind nicht betroffen.",
+  "errors.compose.title": "Nachrichteneditor konnte nicht angezeigt werden",
+  "errors.compose.body":
+    "In diesem Entwurfsfenster ist ein unerwarteter Fehler aufgetreten. Ihre anderen geöffneten Entwürfe bleiben erhalten.",
+  "errors.calendar.title": "Kalender kann nicht angezeigt werden",
+  "errors.calendar.body":
+    "Beim Darstellen der Kalenderansicht ist ein unerwarteter Fehler aufgetreten.",
+  "errors.viewer.title": "Vorschau kann nicht angezeigt werden",
+  "errors.viewer.body":
+    "Beim Darstellen dieser Dateivorschau ist ein unerwarteter Fehler aufgetreten.",
+  "errors.whiteboard.title": "Whiteboard kann nicht angezeigt werden",
+  "errors.whiteboard.body":
+    "Im Whiteboard ist ein unerwarteter Fehler aufgetreten. Ihre Audio- und Videoverbindung im Meeting bleibt bestehen.",
+  "errors.details.toggle": "Fehlerdetails",
+  "errors.details.copy": "Fehlerdetails kopieren",
+  "errors.details.copied": "Kopiert",
+  "errors.details.request_id": "Anfrage-ID",
+  "errors.details.status": "HTTP-Status",
+  "errors.details.code": "Fehlercode",
+
+  // ── Befehlspalette & Tastaturkürzel ──
+  "command_palette.title": "Befehlspalette",
+  "command_palette.placeholder": "Befehl eingeben…",
+  "command_palette.empty": "Keine passenden Befehle",
+  "command_palette.results_label": "Verfügbare Befehle",
+  "command_palette.trigger_label": "Suchen oder springen…",
+  "command_palette.trigger_aria": "Befehlspalette öffnen ({shortcut})",
+  "command_palette.esc_hint": "esc",
+  "command_palette.category.compose": "E-Mail",
+  "command_palette.category.navigation": "Navigation",
+  "command_palette.category.actions": "Aktionen",
+  "command_palette.category.admin": "Verwaltung",
+  "command_palette.category.settings": "Präferenzen",
+  "command_palette.search_mail": "E-Mails suchen",
+  "command_palette.keyboard_shortcuts": "Tastaturkürzel",
+  "command_palette.toggle_theme": "Design wechseln",
+  "shortcuts.title": "Tastaturkürzel",
+  "shortcuts.subtitle": "Tastaturkürzel funktionieren außerhalb von Textfeldern.",
+  "shortcuts.category.global": "Global",
+  "shortcuts.category.mail": "E-Mail",
+  "shortcuts.category.meet": "Meet",
+  "shortcuts.global.command_palette": "Befehlspalette öffnen",
+  "shortcuts.global.shortcuts_dialog": "Tastaturkürzel anzeigen",
+  "shortcuts.global.close_dialog": "Dialog oder Befehlspalette schließen",
+  "shortcuts.mail.compose": "Neue Nachricht verfassen",
+  "shortcuts.mail.next_message": "Nächste Unterhaltung",
+  "shortcuts.mail.prev_message": "Vorherige Unterhaltung",
+  "shortcuts.mail.reply": "Antworten",
+  "shortcuts.mail.reply_all": "Allen antworten",
+  "shortcuts.mail.forward": "Weiterleiten",
+  "shortcuts.mail.archive": "Archivieren",
+  "shortcuts.mail.delete": "In den Papierkorb verschieben",
+  "shortcuts.mail.star": "Markieren oder Markierung aufheben",
+  "shortcuts.mail.snooze": "Bis morgen zurückstellen",
+  "shortcuts.mail.mark_read": "Als gelesen markieren",
+  "shortcuts.mail.mark_unread": "Als ungelesen markieren",
+  "shortcuts.mail.search": "E-Mail-Suche fokussieren",
+  "shortcuts.meet.toggle_mic": "Mikrofon stummschalten oder aktivieren",
+  "shortcuts.meet.toggle_camera": "Kamera ein- oder ausschalten",
+  "shortcuts.meet.slides": "Vorherige oder nächste Präsentationsfolie (bei Fokus auf Bühne)",
+
+  // ── Admin-Nichtverfügbarkeit (404 Funktion deaktiviert / 503 Dienst nicht verfügbar) ──
+  "admin.unavailable.feature_off.title": "Funktion deaktiviert",
+  "admin.unavailable.feature_off.body":
+    "Diese Verwaltungskonsole ist inaktiv, da der zugehörige Funktionsschalter deaktiviert ist.",
+  "admin.unavailable.service_unavailable.title": "Dienst vorübergehend nicht verfügbar",
+  "admin.unavailable.service_unavailable.body":
+    "Ein zugrunde liegender Dienst für diese Konsole antwortet derzeit nicht. Bitte versuchen Sie es gleich erneut.",
+  "admin.unavailable.open_features": "Funktionsschalter öffnen",
+  "admin.unavailable.contact_admin":
+    "Bitten Sie einen Administrator mit Berechtigung für Funktionsschalter, diese Funktion zu aktivieren.",
+
+  // ── Lade-Skelett-Hinweise ──
+  "loading.list": "Einträge werden geladen…",
+  "loading.messages": "Nachrichten werden geladen…",
+  "loading.calendar": "Kalender wird geladen…",
+  "loading.contacts": "Kontakte werden geladen…",
+  "loading.tasks": "Aufgaben werden geladen…",
+  "loading.drive": "Dateien werden geladen…",
+  "loading.admin": "Datensätze werden geladen…",
 };
 
 export default de;

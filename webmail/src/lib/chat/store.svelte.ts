@@ -17,6 +17,7 @@
 // messageId, so replaying the same event twice (or a reconcile racing an
 // already-applied optimistic-send ack) is a no-op merge, never a duplicate row.
 import * as chatApi from './api';
+import type { HttpOptions } from '$lib/http';
 import type {
 	AttachmentPayload,
 	ChatMessage,
@@ -333,10 +334,10 @@ export class ChatStore {
 		this.scheduled = [];
 	}
 
-	async loadConversations(): Promise<void> {
+	async loadConversations(opts?: HttpOptions): Promise<void> {
 		const generation = this.#sessionGeneration;
 		const loadGeneration = ++this.#conversationLoadGeneration;
-		const env = await chatApi.listConversations();
+		const env = await chatApi.listConversations(opts);
 		if (generation !== this.#sessionGeneration || loadGeneration !== this.#conversationLoadGeneration) return;
 		for (const conversation of env.conversations) {
 			if (this.#federationRevokedChannels.has(conversation.channelId)) {

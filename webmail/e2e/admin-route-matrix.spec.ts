@@ -14,7 +14,7 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
     {
       status: 503,
       url: /\/api\/admin\/storage\/status$/,
-      visible: /Request failed \(503\)/,
+      visible: /Service temporarily unavailable|服务暂时不可用/,
     },
   ],
   "/admin/migration": [
@@ -35,46 +35,50 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
     {
       status: 404,
       url: /\/api\/admin\/system\/logs\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/recovery": [
     {
       status: 404,
       url: /\/api\/admin\/system\/recovery\/signals\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
     {
       status: 404,
       url: /\/api\/admin\/system\/recovery\/incidents\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/guests": [
-    { status: 404, url: /\/api\/admin\/guests$/, visible: /not found/i },
+    {
+      status: 404,
+      url: /\/api\/admin\/guests$/,
+      visible: /Feature disabled|功能已关闭/,
+    },
     {
       status: 404,
       url: /\/api\/admin\/guest-profiles$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
     {
       status: 404,
       url: /\/api\/admin\/guest-profile-domains$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/chat-compliance": [
     {
       status: 404,
       url: /\/api\/admin\/chat-compliance\/overview$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/drive": [
     {
       status: 404,
       url: /\/api\/drive\/spaces\?admin=1$/,
-      visible: /An error occurred/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
 };

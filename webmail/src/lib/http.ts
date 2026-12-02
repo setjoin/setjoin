@@ -19,10 +19,40 @@
 //
 // See docs/specs/LOADING_STATES.md for the combined loading + error pattern.
 
-import { parseError } from '$lib/errors';
+import { parseError, translateWithFallback, type TransportError } from '$lib/errors';
 import { touRemediation } from '$lib/stores/touRemediation';
 import { riskRemediation } from '$lib/stores/riskRemediation';
 import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import { captureDraftSnapshotBeforeRedirect } from '$lib/stores/draftRecovery';
+
+export type { TransportError };
+
+function readRequestId(res: Response | undefined): string | undefined {
+	const raw = res?.headers?.get('x-request-id');
+	if (typeof raw !== 'string') return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function attachTransportMeta(err: Error, res?: Response): Error {
+	if (!res) return err;
+	const te = err as TransportError;
+	const requestId = readRequestId(res);
+	if (requestId) te.requestId = requestId;
+	if (typeof res.status === 'number') te.status = res.status;
+	return err;
+}
+
+function copyTransportMeta(target: Error, source: unknown): Error {
+	if (source && typeof source === 'object') {
+		const src = source as Partial<TransportError>;
+		const dst = target as TransportError;
+		if (typeof src.requestId === 'string' && src.requestId.length > 0) dst.requestId = src.requestId;
+		if (typeof src.status === 'number') dst.status = src.status;
+		if (typeof src.code === 'string' && src.code.length > 0) dst.code = src.code;
+	}
+	return target;
+}
 
 /** Default request timeout (ms). Matches the legacy jmapCall/adminFetch value. */
 export const DEFAULT_TIMEOUT_MS = 30000;
@@ -33,8 +63,8 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	/** Override the timeout (ms). Defaults to {@link DEFAULT_TIMEOUT_MS}. */
 	timeoutMs?: number;
 	/**
-	 * Where to redirect the browser on a 401. Defaults to '/'. Pass null to
-	 * skip the redirect entirely (the error is still thrown).
+	 * Where to redirect the browser on a 401. Defaults to '/?reason=session_expired'.
+	 * Pass null to skip the redirect entirely (the error is still thrown).
 	 */
 	loginRedirect?: string | null;
 	/** Message thrown on a 401 (after the redirect). */
@@ -60,7 +90,9 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 function responseProblemDetail(body: Record<string, unknown>, status: number): string {
 	if (typeof body.detail === 'string') return body.detail;
 	if (typeof body.title === 'string') return body.title;
-	return `Request failed (${status})`;
+	return translateWithFallback('errors.request_failed_status', 'Request failed ({status})', {
+		status: String(status)
+	});
 }
 
 /**
@@ -88,7 +120,12 @@ export class HttpBodyTransportError extends Error {
 	/** `timeout` = this request's own bound; `unavailable` = network/mid-stream. */
 	readonly reason: 'timeout' | 'unavailable';
 	constructor(reason: 'timeout' | 'unavailable', cause?: unknown) {
-		super(reason === 'timeout' ? 'Request timed out' : 'Request failed — connection lost', { cause });
+		super(
+			reason === 'timeout'
+				? translateWithFallback('errors.timed_out', 'Request timed out')
+				: translateWithFallback('errors.connection_lost', 'Request failed — connection lost'),
+			{ cause }
+		);
 		this.name = 'HttpBodyTransportError';
 		this.reason = reason;
 	}
@@ -132,7 +169,7 @@ async function isDpopAdmissionRefusal(
 		// Classification order mirrors the recovery block (r5): the caller's
 		// cancellation wins, then this request's own timeout bound.
 		if (externalSignal?.aborted) {
-			throw new DOMException('Request cancelled', 'AbortError');
+			throw new DOMException(translateWithFallback('errors.cancelled', 'Request cancelled'), 'AbortError');
 		}
 		if (effectiveSignal.aborted) {
 			throw new HttpBodyTransportError('timeout', err);
@@ -140,7 +177,7 @@ async function isDpopAdmissionRefusal(
 		if (err instanceof DOMException && err.name === 'AbortError') {
 			// An AbortError from the wire without our signals firing is still
 			// a cancellation — preserve its identity either way.
-			throw new DOMException('Request cancelled', 'AbortError');
+			throw new DOMException(translateWithFallback('errors.cancelled', 'Request cancelled'), 'AbortError');
 		}
 		throw new HttpBodyTransportError('unavailable', err);
 	}
@@ -181,8 +218,8 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 	const {
 		signal: externalSignal,
 		timeoutMs = DEFAULT_TIMEOUT_MS,
-		loginRedirect = '/',
-		unauthorizedMessage = 'Session expired — please log in again',
+		loginRedirect = '/?reason=session_expired',
+		unauthorizedMessage = translateWithFallback('errors.session_expired', 'Session expired — please log in again'),
 		forbiddenMessage,
 		onError,
 		allowStatuses,
@@ -321,7 +358,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 				// AbortError shape the rest of this seam preserves so callers
 				// keep branching on `e.name === 'AbortError'`.
 				if (effectiveSignal.aborted || recovery?.reason === 'aborted') {
-					throw new DOMException('Request cancelled', 'AbortError');
+					throw new DOMException(translateWithFallback('errors.cancelled', 'Request cancelled'), 'AbortError');
 				}
 				// A timeout/network failure of the recovery itself is a typed
 				// transport error (DpopRecoveryError), NOT session-expired: the
@@ -343,9 +380,10 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 
 		if (res.status === 401) {
 			if (loginRedirect !== null && typeof window !== 'undefined') {
+				captureDraftSnapshotBeforeRedirect();
 				window.location.href = loginRedirect;
 			}
-			throw new Error(unauthorizedMessage);
+			throw attachTransportMeta(new Error(unauthorizedMessage), res);
 		}
 		if (res.status === 403) {
 			// Parse remediation hint from the body without consuming res (clone preserves it
@@ -361,7 +399,10 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			if (remediation === 'terms') {
 				// Signal the layout to mount TermsAcceptance; do NOT just throw.
 				touRemediation.set({ pending: true, touId: remediationTouId });
-				throw new Error('Terms of use acceptance required');
+				throw attachTransportMeta(
+					new Error(translateWithFallback('errors.terms_required', 'Terms of use acceptance required')),
+					res
+				);
 			}
 			if (remediation === 'risk') {
 				// Signal the layout to mount RiskRemediation; do NOT just throw.
@@ -373,10 +414,13 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 					if (typeof rb.correlation_id === 'string') correlationId = rb.correlation_id;
 				} catch { /* non-JSON body — signals/correlationId stay undefined */ }
 				riskRemediation.set({ pending: true, signals, correlationId });
-				throw new Error('Risk re-auth required');
+				throw attachTransportMeta(
+					new Error(translateWithFallback('errors.risk_reauth_required', 'Risk re-auth required')),
+					res
+				);
 			}
 			if (forbiddenMessage !== undefined) {
-				throw new Error(forbiddenMessage);
+				throw attachTransportMeta(new Error(forbiddenMessage), res);
 			}
 			// No remediation + no forbiddenMessage: fall through to !res.ok handler.
 		}
@@ -387,8 +431,10 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			// assumption. Callers opt into reading the body via onError.
 			const message = onError
 				? await onError(res)
-				: `Request failed (${res.status})`;
-			throw new Error(message);
+				: translateWithFallback('errors.request_failed_status', 'Request failed ({status})', {
+						status: String(res.status)
+					});
+			throw attachTransportMeta(new Error(message), res);
 		}
 		return res;
 	} catch (err) {
@@ -418,8 +464,7 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// session-expired, and the redirect must not fire on it.
 		if (err instanceof HttpBodyTransportError) throw err;
 		// Callers consume the normalized transport message, not the raw body/error.
-		// eslint-disable-next-line preserve-caught-error
-		throw new Error(parseError(err).message);
+		throw copyTransportMeta(new Error(parseError(err).message), err);
 	}
 }
 
@@ -434,8 +479,7 @@ export async function typedFetch<T>(input: string, opts: HttpOptions = {}): Prom
 		return (await res.json()) as T;
 	} catch (err) {
 		// JSON parse failures are normalized to the same public transport error.
-		// eslint-disable-next-line preserve-caught-error
-		throw new Error(parseError(err).message);
+		throw attachTransportMeta(new Error(parseError(err).message), res);
 	}
 }
 
@@ -458,6 +502,8 @@ export interface ProblemShape {
 	status: number;
 	code: string;
 	detail: string;
+	/** Server correlation ID from `x-request-id` response header, if present. */
+	requestId?: string;
 	/** Extension members beyond the RFC 7807 standard fields — e.g. drive's
 	 *  BZ149 `holderId` (problem.go's `HolderID` extension). Omitted/empty for
 	 *  a caller with no extensions of its own (every direct `new
@@ -469,12 +515,14 @@ export class ProblemError extends Error {
 	status: number;
 	code: string;
 	detail: string;
+	requestId?: string;
 	extensions: Record<string, unknown>;
 	constructor(shape: ProblemShape) {
 		super(shape.detail);
 		this.status = shape.status;
 		this.code = shape.code;
 		this.detail = shape.detail;
+		this.requestId = shape.requestId;
 		this.extensions = shape.extensions ?? {};
 	}
 }
@@ -489,10 +537,12 @@ async function problemOnError(res: Response): Promise<string> {
 	for (const [k, v] of Object.entries(body)) {
 		if (!PROBLEM_STANDARD_FIELDS.has(k)) extensions[k] = v;
 	}
+	const requestId = readRequestId(res);
 	const shape: ProblemShape = {
 		status: res.status,
 		code: typeof body.code === 'string' ? body.code : '',
 		detail: responseProblemDetail(body, res.status),
+		...(requestId ? { requestId } : {}),
 		extensions,
 	};
 	return JSON.stringify(shape);
@@ -519,38 +569,36 @@ export function problemFetch(base: string): {
 	fetchVoid: (path: string, opts?: HttpOptions) => Promise<void>;
 	fetchResponse: (path: string, opts?: HttpOptions) => Promise<Response>;
 } {
+	const rethrowProblem = (err: unknown): never => {
+		if (err instanceof Error) {
+			const shape = decodeProblem(err.message);
+			if (shape) {
+				const requestId = shape.requestId ?? (err as Partial<TransportError>).requestId;
+				throw new ProblemError(requestId ? { ...shape, requestId } : shape);
+			}
+		}
+		throw err;
+	};
 	return {
 		async fetch<T>(path: string, opts: HttpOptions = {}): Promise<T> {
 			try {
 				return await typedFetch<T>(base + path, { ...opts, onError: problemOnError });
 			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
+				return rethrowProblem(err);
 			}
 		},
 		async fetchVoid(path: string, opts: HttpOptions = {}): Promise<void> {
 			try {
 				await httpRequest(base + path, { ...opts, onError: problemOnError });
 			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
+				rethrowProblem(err);
 			}
 		},
 		async fetchResponse(path: string, opts: HttpOptions = {}): Promise<Response> {
 			try {
 				return await httpRequest(base + path, { ...opts, onError: problemOnError });
 			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
+				return rethrowProblem(err);
 			}
 		},
 	};

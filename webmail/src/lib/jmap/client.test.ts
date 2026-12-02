@@ -3,6 +3,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { get } from 'svelte/store';
 import { deviceBlock } from '$lib/stores/deviceBlock';
+import { composeStore } from '$lib/stores/compose';
+import {
+	DRAFT_RECOVERY_STORAGE_KEY,
+	registerDraftRecoveryAuthContext
+} from '$lib/stores/draftRecovery';
 import {
 	jmapCall,
 	loadSession,
@@ -92,7 +97,36 @@ describe('jmap client', () => {
 			expect(body.using).toEqual(['urn:ietf:params:jmap:calendars']);
 		});
 
-		it('redirects on 401', async () => {
+		it('redirects on 401 to /?reason=session_expired and snapshots live drafts', async () => {
+			sessionStorage.clear();
+			composeStore.reset();
+			registerDraftRecoveryAuthContext(() => ({
+				authenticated: true,
+				user: { email: 'alice@example.com', hasMailbox: true, accountType: 'member' },
+				ownerIdentity: 'email:alice@example.com',
+				impersonating: false,
+				isGuestSession: false
+			}));
+			const id = composeStore.open()!;
+			const unreg = composeStore.registerSnapshotReader(id, () => ({
+				to: 'bob@example.com',
+				cc: '',
+				bcc: '',
+				from: 'alice@example.com',
+				accountId: null,
+				replyToAddr: '',
+				subject: 'JMAP 401 draft',
+				body: '<p>Live JMAP body</p>',
+				priority: 'normal',
+				sensitivity: 'normal',
+				categories: [],
+				scheduledAt: '',
+				readReceipt: false,
+				useVoting: false,
+				voteOptions: [''],
+				voteResponse: '',
+				editingDraftId: null
+			}));
 			const mockFetch = vi.fn().mockResolvedValue({
 				ok: false,
 				status: 401
@@ -100,7 +134,12 @@ describe('jmap client', () => {
 			vi.stubGlobal('fetch', mockFetch);
 
 			await expect(jmapCall([])).rejects.toThrow('Session expired');
-			expect(window.location.href).toBe('/');
+			expect(window.location.href).toBe('/?reason=session_expired');
+			const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+			expect(stored.drafts[0].subject).toBe('JMAP 401 draft');
+			unreg();
+			composeStore.reset();
+			sessionStorage.clear();
 		});
 
 		it('throws on non-ok status', async () => {

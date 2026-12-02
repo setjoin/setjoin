@@ -11,9 +11,10 @@
 	import { parseError } from '$lib/errors';
 	import { formatBytes } from '$lib/utils/display';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { Card, Table, Badge, Button, Input, Switch, Dialog, EmptyState, Spinner } from '$lib/components/ui';
+	import { Card, Table, Badge, Button, Input, Switch, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { t } from '$lib/i18n';
 
 	let mailboxes = $state<AdminMailbox[]>([]);
 	let users = $state<AdminUser[]>([]);
@@ -162,7 +163,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<EmptyState title="Loading…" />
+			<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
 		{:else if mailboxes.length === 0}
 			<EmptyState title="No mailboxes found." />
 		{:else}

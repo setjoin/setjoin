@@ -20,7 +20,7 @@
 
 <script lang="ts">
 	import type { ComponentProps } from 'svelte';
-	import { Button, SidebarItem, IconButton, Input, TAG_COLORS } from '$lib/components/ui';
+	import { Button, SidebarItem, IconButton, Input, Tooltip, TAG_COLORS } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { userTags, buildTagTree } from '$lib/stores/tagHelpers';
 	import { t } from '$lib/i18n';
@@ -229,17 +229,18 @@
 
 	<!-- Compose button (mail-kit §3). #13 DANGER STATE: disabled (not hidden)
 	     with a tooltip on a read-only shared-mailbox grant. -->
-	<Button
-		variant="primary"
-		class="sj-mail-sidebar__compose"
-		data-tour="compose"
-		onclick={onCompose}
-		disabled={composeDisabled}
-		title={composeDisabled ? composeDisabledReason : undefined}
-	>
-		{#snippet icon()}<Icon name="Pencil" size={15} />{/snippet}
-		{t('inbox.compose')}
-	</Button>
+	<Tooltip text={composeDisabled ? composeDisabledReason : ''} class="sj-mail-sidebar__compose-wrap">
+		<Button
+			variant="primary"
+			class="sj-mail-sidebar__compose"
+			data-tour="compose"
+			onclick={onCompose}
+			disabled={composeDisabled}
+		>
+			{#snippet icon()}<Icon name="Pencil" size={15} />{/snippet}
+			{t('inbox.compose')}
+		</Button>
+	</Tooltip>
 
 	<!-- Fixed VIEWS (mail-kit §3) — the shared-mailbox workspace collapses this
 	     to Inbox/Drafts/Sent/Trash only (#13 design pin: personal features —
@@ -430,7 +431,13 @@
 		color: var(--text-tertiary);
 	}
 
+	.sj-mail-sidebar :global(.sj-mail-sidebar__compose-wrap) {
+		display: flex;
+		width: 100%;
+	}
+
 	.sj-mail-sidebar :global(.sj-mail-sidebar__compose) {
+		flex: 1;
 		margin: 0 4px 12px;
 		justify-content: flex-start;
 	}

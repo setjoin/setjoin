@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { t } from '$lib/i18n';
-	import { Card, Badge, Button, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Badge, Button, Dialog, EmptyState, ListSkeleton, Spinner, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 
 	interface TrustAnchor {
@@ -136,7 +136,7 @@
 	<Card title={t('admin.smime_trust.title')}>
 		{#snippet children()}
 			{#if loading}
-				<div class="sj-center"><Spinner /></div>
+				<ListSkeleton rows={4} variant="table" label={t('loading.admin')} />
 			{:else if anchors.length === 0}
 				<EmptyState title={t('admin.smime_trust.none')} />
 			{:else}
@@ -261,7 +261,6 @@
 	.sj-page-head-left p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--text-secondary); }
 	.sj-alert { padding: 10px 14px; border-radius: var(--radius-md); font-size: var(--text-sm); margin-bottom: 12px; }
 	.sj-alert--danger { background: var(--danger-bg); color: var(--danger-fg); border: 1px solid var(--danger-fg); }
-	.sj-center { display: flex; justify-content: center; padding: 24px 0; }
 	.sj-table { width: 100%; border-collapse: collapse; }
 	.sj-table th { text-align: left; padding: 8px 12px; font-size: var(--text-2xs); letter-spacing: var(--tracking-caps); text-transform: uppercase; color: var(--text-tertiary); font-weight: 600; border-bottom: 1px solid var(--border-default); }
 	.sj-table td { padding: 8px 12px; font-size: var(--text-sm); border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }

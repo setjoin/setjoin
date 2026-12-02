@@ -11,7 +11,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Button, Spinner, Tabs, showToast } from '$lib/components/ui';
+	import { Card, Button, ListSkeleton, Spinner, Tabs, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import PolicyEditor from './PolicyEditor.svelte';
@@ -242,7 +242,7 @@
 	{#if activeTab !== 'audit'}
 		<!-- Policy list tab content -->
 		{#if loading}
-			<div class="ap-loading"><Spinner /></div>
+			<div class="ap-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 		{:else if policies.length === 0}
 			<Card>
 				<div class="ap-empty">
@@ -344,7 +344,7 @@
 		<!-- Audit log tab content -->
 		<h2 class="ap-audit-title">{t('admin.approvals.audit.title')}</h2>
 		{#if auditLoading && auditRows.length === 0}
-			<div class="ap-loading"><Spinner /> {t('admin.approvals.audit.loading')}</div>
+			<div class="ap-loading"><ListSkeleton rows={5} variant="table" label={t('admin.approvals.audit.loading')} /></div>
 		{:else if auditRows.length === 0}
 			<Card><p class="ap-audit-empty">{t('admin.approvals.audit.empty')}</p></Card>
 		{:else}

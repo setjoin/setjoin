@@ -46,6 +46,7 @@
 	import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 	import MessageList, { type MessageListActions } from '$lib/components/mail/MessageList.svelte';
 	import ReadingPane, { type ReadingPaneActions } from '$lib/components/mail/ReadingPane.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import NewsletterBundle from '$lib/components/NewsletterBundle.svelte';
 	import NudgeBanner from '$lib/components/NudgeBanner.svelte';
 	import type { EmailNudge } from '$lib/types/jmap';
@@ -1448,23 +1449,35 @@
 
 		<section class="sj-inbox__reading" class:sj-inbox__reading--active={!!store.selectedEmail}>
 			{#if store.selectedEmail}
-				<ReadingPane
-					email={store.selectedEmail}
-					emails={store.threadEmails.length ? store.threadEmails : [store.selectedEmail]}
-					mailboxes={store.mailboxes}
-					currentRole={store.selectedRole}
-					quickSteps={inSharedContext ? [] : store.quickSteps}
-					applyingQuickStep={store.applyingQuickStep}
-					readReceiptPolicy={store.readReceiptPolicy}
-					onBack={closeReadingPane}
-					actions={readingActions}
-					accountId={mbxParam ?? accountIdVal}
-					senderControlEnabled={!inSharedContext}
-					mailWorkEnabled={inSharedContext}
-					mailWorkCanCollaborate={!sharedReadOnly}
-					composeDisabled={sharedReadOnly}
-					composeDisabledReason={t('inbox.shared.read_only_tooltip')}
-				/>
+				{#key store.selectedEmail.id}
+					<svelte:boundary>
+						<ReadingPane
+							email={store.selectedEmail}
+							emails={store.threadEmails.length ? store.threadEmails : [store.selectedEmail]}
+							mailboxes={store.mailboxes}
+							currentRole={store.selectedRole}
+							quickSteps={inSharedContext ? [] : store.quickSteps}
+							applyingQuickStep={store.applyingQuickStep}
+							readReceiptPolicy={store.readReceiptPolicy}
+							onBack={closeReadingPane}
+							actions={readingActions}
+							accountId={mbxParam ?? accountIdVal}
+							senderControlEnabled={!inSharedContext}
+							mailWorkEnabled={inSharedContext}
+							mailWorkCanCollaborate={!sharedReadOnly}
+							composeDisabled={sharedReadOnly}
+							composeDisabledReason={t('inbox.shared.read_only_tooltip')}
+						/>
+						{#snippet failed(error, reset)}
+							<ErrorFallback
+								{error}
+								onRetry={reset}
+								title={t('errors.reading_pane.title')}
+								description={t('errors.reading_pane.body')}
+							/>
+						{/snippet}
+					</svelte:boundary>
+				{/key}
 			{:else}
 				<div class="sj-inbox__empty-reading">
 					<EmptyState title="Select a conversation" watermark={true} />

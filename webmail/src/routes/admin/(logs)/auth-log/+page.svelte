@@ -6,7 +6,7 @@
 	import { parseError } from '$lib/errors';
 	import {
 		Card, Table, Button, Input,
-		EmptyState, Spinner, type TableColumn,
+		EmptyState, ListSkeleton, type TableColumn,
 	} from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
@@ -111,10 +111,7 @@
 </div>
 
 {#if loading}
-	<div class="auth-log-empty">
-		<Spinner size={28} />
-		<div>{t('admin.dashboard.loading_health')}</div>
-	</div>
+	<ListSkeleton rows={6} variant="table" label={t('admin.dashboard.loading_health')} />
 {:else if error}
 	<div class="auth-log-error">
 		<Icon name="Key" size={24} strokeWidth={1.75} />
@@ -165,17 +162,6 @@
 		flex: 1 1 160px;
 		max-width: 200px;
 		min-width: 140px;
-	}
-
-	.auth-log-empty {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 64px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
 	}
 
 	.auth-log-error {

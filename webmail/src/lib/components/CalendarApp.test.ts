@@ -484,31 +484,43 @@ describe('CalendarApp', () => {
 		expect(screen.getByLabelText('Share')).toBeTruthy();
 	});
 
-	it('clicking Unsubscribe, after confirming, calls calendarSubscriptions.unsubscribe with the subscription id', async () => {
+	it('clicking Unsubscribe opens a localized Dialog and confirms unsubscribe with the subscription id', async () => {
 		calendarSubscriptionsMock.subscriptions = [{
 			id: 42, calendarId: 'cal1', calendarName: 'Personal', url: 'https://ex.test/a.ics',
 			lastFetchAt: null, lastStatus: 'pending', lastError: null, refreshIntervalMinutes: 15
 		}];
-		vi.spyOn(window, 'confirm').mockReturnValue(true);
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('window.confirm must not be called');
+		});
 		const { container } = render(CalendarApp);
 		await waitFor(() => expect(container.querySelector('.cal-sub-icon')).toBeTruthy());
-		fireEvent.click(screen.getByLabelText('Unsubscribe'));
+		await fireEvent.click(screen.getByLabelText('Unsubscribe'));
+		expect(confirmSpy).not.toHaveBeenCalled();
+		const dialog = await screen.findByRole('dialog', { name: 'Unsubscribe' });
+		expect(dialog).toHaveTextContent('Unsubscribe from "Personal"? Its events will be removed.');
+		await fireEvent.click(dialog.querySelector('button.sj-btn--danger')!);
 		await waitFor(() => {
 			expect(calendarSubscriptionsMock.unsubscribe).toHaveBeenCalledWith(42);
 		});
+		expect(screen.queryByRole('dialog', { name: 'Unsubscribe' })).toBeNull();
 	});
 
-	it('declining the unsubscribe confirmation does not call unsubscribe', async () => {
+	it('declining the unsubscribe Dialog does not call unsubscribe', async () => {
 		calendarSubscriptionsMock.subscriptions = [{
 			id: 42, calendarId: 'cal1', calendarName: 'Personal', url: 'https://ex.test/a.ics',
 			lastFetchAt: null, lastStatus: 'pending', lastError: null, refreshIntervalMinutes: 15
 		}];
-		vi.spyOn(window, 'confirm').mockReturnValue(false);
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('window.confirm must not be called');
+		});
 		const { container } = render(CalendarApp);
 		await waitFor(() => expect(container.querySelector('.cal-sub-icon')).toBeTruthy());
-		fireEvent.click(screen.getByLabelText('Unsubscribe'));
-		await new Promise((r) => setTimeout(r, 0));
+		await fireEvent.click(screen.getByLabelText('Unsubscribe'));
+		const dialog = await screen.findByRole('dialog', { name: 'Unsubscribe' });
+		await fireEvent.click(dialog.querySelector('button:not(.sj-btn--danger)')!);
+		expect(confirmSpy).not.toHaveBeenCalled();
 		expect(calendarSubscriptionsMock.unsubscribe).not.toHaveBeenCalled();
+		expect(screen.queryByRole('dialog', { name: 'Unsubscribe' })).toBeNull();
 	});
 
 	it('renders week, work-week, and day time grids and opens a time-specific editor', async () => {
@@ -569,5 +581,17 @@ describe('CalendarApp', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
 		await waitFor(() => expect(screen.getByRole('dialog', { name: 'Edit event' })).toBeInTheDocument());
 		expect(screen.getByLabelText('Location')).toHaveValue('Board room');
+	});
+
+	it('renders ListSkeleton instead of a centered spinner while calendar events load', () => {
+		calendarEvents.loading = true;
+		try {
+			const { container } = render(CalendarApp);
+			expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+			expect(container.querySelector('.sj-spinner')).toBeNull();
+			expect(screen.getByRole('status', { name: 'Loading calendar…' }).getAttribute('aria-busy')).toBe('true');
+		} finally {
+			calendarEvents.loading = false;
+		}
 	});
 });

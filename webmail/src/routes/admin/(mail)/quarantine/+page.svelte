@@ -5,7 +5,8 @@
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { sanitizeHTML } from '$lib/sanitize';
-	import { Card, Badge, Button, Select, Input, Dialog, EmptyState, Spinner } from '$lib/components/ui';
+	import { Card, Badge, Button, Select, Input, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	// Resource layer (3): block every fetch the sandboxed preview could fire
 	// (tracking beacons, remote CSS, fonts). Prepended AFTER sanitize because
@@ -94,7 +95,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<EmptyState title="Loading…" />
+			<ListSkeleton rows={5} variant="table" label={t('loading.admin')} />
 		{:else if items.length === 0}
 			<EmptyState title="No quarantined messages found." />
 		{:else}

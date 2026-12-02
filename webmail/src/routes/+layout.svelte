@@ -7,30 +7,38 @@
   import { page } from '$app/state';
   import { version as buildVersion } from '$app/environment';
   import { onMount, setContext } from 'svelte';
-  import { authenticated, user, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
+  import { authenticated, user, authIdentity, logout, checkAuth, ensureInitialAuthProbe, authInitializing, authResolution, impersonating, adminConsoles } from '$lib/stores/auth';
   import { deviceBlock } from '$lib/stores/deviceBlock';
   import { touRemediation } from '$lib/stores/touRemediation';
   import { riskRemediation } from '$lib/stores/riskRemediation';
   import { typedFetch } from '$lib/http';
   import TermsAcceptance from '$lib/components/TermsAcceptance.svelte';
   import RiskRemediation from '$lib/components/RiskRemediation.svelte';
-  import { effectiveCaps, firstEnabledApp, jmapSession } from '$lib/stores/session';
+  import { effectiveCaps, firstEnabledApp, jmapSession, sessionResolved } from '$lib/stores/session';
   import { approvalsCount } from '$lib/stores/approvals.svelte';
-  // ponytail: mirrors approvalsCount's own pattern — updated by ChatApp on load/
-  // push, not globally polled from here; the badge shows 0/stale until the
-  // user has opened Chat at least once this session (same tradeoff approvals
-  // already accepted).
+  import { scheduleRailBadgeHydration } from '$lib/nav/railBadges';
+  import type { ApprovalsResponse } from '$lib/types/approvals';
   import { chatStore } from '$lib/chat/store.svelte';
-  import { composeStore } from '$lib/stores/compose';
+  import { composeStore, MAX_COMPOSE_SESSIONS } from '$lib/stores/compose';
+  import {
+    readValidDraftSnapshotForOwner,
+    purgeDraftSnapshot,
+    updateRemainingDraftSnapshot,
+    type DraftRecoverySnapshot,
+    type RecoveredDraft,
+  } from '$lib/stores/draftRecovery';
   import { t } from '$lib/i18n';
+  import { Toast, Button } from '$lib/components/ui';
   import Icon from '$lib/components/Icon.svelte';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';
   import CommandPalette from '$lib/components/CommandPalette.svelte';
+  import KeyboardShortcutsDialog from '$lib/components/KeyboardShortcutsDialog.svelte';
   import WelcomeTour from '$lib/components/WelcomeTour.svelte';
   import DeviceNotApprovedBanner from '$lib/components/DeviceNotApprovedBanner.svelte';
   import RemindersWindow from '$lib/components/RemindersWindow.svelte';
+  import ErrorFallback from '$lib/components/ErrorFallback.svelte';
   import { requestTour, shouldAutoRequestTour } from '$lib/onboarding/tour.svelte';
   import {
     TOUR_HOST_CONTEXT,
@@ -47,6 +55,8 @@
   import { registerNativePush } from '$lib/push/subscribe';
   import type { AppId } from '$lib/types/jmap';
   import { GUEST_APPS, appForPath, type AdminConsoleId } from '$lib/nav/navConfig';
+  import { applyTheme } from '$lib/theme/apply';
+  import { showToast } from '$lib/components/ui';
 
   let { children } = $props();
 
@@ -73,9 +83,10 @@
     prevComposeCount = n;
   });
   let showCommandPalette = $state(false);
+  let showShortcutsDialog = $state(false);
   let loggingOut = $state(false);
+  let recoverableDraftsSnapshot = $state<DraftRecoverySnapshot | null>(null);
 	let swGenerationCoordinator: ServiceWorkerGenerationCoordinator | null = null;
-  let logoutError = $state('');
   let theme = $state<'light' | 'dark'>('light');
   // Guest identity comes from authenticated server state, independently of
   // capability loading. This keeps the shell constrained while JMAP caps are
@@ -101,6 +112,7 @@
   let tourHostBlocked = $derived(
     drawerOpen ||
     showCommandPalette ||
+    showShortcutsDialog ||
     composeSurfaceOpen ||
     (touPendingList !== null && touPendingList.length > 0) ||
     $riskRemediation.pending
@@ -224,6 +236,53 @@
     if ($authenticated && !$authInitializing) markProductReady('shell-visible');
   });
 
+  // Lazily hydrate Approvals & Chat rail unread badges after shell interactive/idle.
+  let badgeHydrationIdentity: string | null = null;
+  let badgeHydratedApprovals = false;
+  let badgeHydratedChat = false;
+
+  $effect(() => {
+    const activeIdentity =
+      showAuthenticatedShell && !publicRoute && ($sessionResolved || $jmapSession !== null) && $user
+        ? authIdentity($user)
+        : null;
+    if (!activeIdentity) {
+      badgeHydrationIdentity = null;
+      badgeHydratedApprovals = false;
+      badgeHydratedChat = false;
+      return;
+    }
+    if (badgeHydrationIdentity !== activeIdentity) {
+      badgeHydrationIdentity = activeIdentity;
+      badgeHydratedApprovals = false;
+      badgeHydratedChat = false;
+    }
+    const wantApprovals = !guestSession && shellEnabledApps.includes('approvals') && !badgeHydratedApprovals;
+    const wantChat = shellEnabledApps.includes('chat') && !badgeHydratedChat;
+    if (!wantApprovals && !wantChat) return;
+
+    const approvalGen = approvalsCount.generation;
+    const userEmail = $user?.email ?? '';
+    return scheduleRailBadgeHydration({
+      approvalsEnabled: wantApprovals,
+      chatEnabled: wantChat,
+      guestSession,
+      userEmail,
+      fetchApprovals: (signal) =>
+        typedFetch<ApprovalsResponse>('/api/me/approvals', { signal, loginRedirect: null }),
+      fetchChat: (signal) => chatStore.loadConversations({ signal, loginRedirect: null }),
+      onApprovalsStarted: () => {
+        badgeHydratedApprovals = true;
+      },
+      onChatStarted: () => {
+        badgeHydratedChat = true;
+      },
+      onApprovalsCount: (count) => {
+        approvalsCount.setForGeneration(approvalGen, count);
+      },
+    });
+  });
+
   // Auth guard
   $effect(() => {
     if (!$authInitializing && !$authenticated && $authResolution.state === 'anonymous') {
@@ -319,16 +378,46 @@
 
   // Theme
   onMount(() => {
-    theme = (document.documentElement.dataset.theme as 'light' | 'dark') ?? 'light';
+    const syncTheme = () => {
+      theme = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+    };
+    syncTheme();
+    const themeObserver = new MutationObserver(syncTheme);
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    window.addEventListener('sj-theme-change', syncTheme);
 
-    // Cmd+K / Ctrl+K
+    function isTypingTarget(el: HTMLElement | null): boolean {
+      if (!el) return false;
+      const tag = el.tagName;
+      const contentEditableAttr = el.getAttribute?.('contenteditable');
+      const editable =
+        el.isContentEditable ||
+        contentEditableAttr === '' ||
+        contentEditableAttr === 'true' ||
+        contentEditableAttr === 'plaintext-only' ||
+        Boolean(el.closest?.('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]'));
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || editable;
+    }
+
+    // Cmd+K / Ctrl+K & ? keyboard shortcuts
     function onKeydown(e: KeyboardEvent) {
+      if (!$authenticated) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        const tag = (e.target as HTMLElement)?.tagName;
-        const editable = (e.target as HTMLElement)?.isContentEditable;
-        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !editable) {
+        if (showCommandPalette || !isTypingTarget(e.target as HTMLElement | null)) {
           e.preventDefault();
           showCommandPalette = !showCommandPalette;
+        }
+        return;
+      }
+      if (e.key === '?' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (
+          !showCommandPalette &&
+          !drawerOpen &&
+          !isTypingTarget(e.target as HTMLElement | null) &&
+          !isTypingTarget(document.activeElement as HTMLElement | null)
+        ) {
+          e.preventDefault();
+          showShortcutsDialog = !showShortcutsDialog;
         }
       }
     }
@@ -343,6 +432,8 @@
 		swGenerationCoordinator = installServiceWorkerGenerationCoordinator(buildVersion, swActivationSafe);
 
     return () => {
+      themeObserver.disconnect();
+      window.removeEventListener('sj-theme-change', syncTheme);
       document.removeEventListener('keydown', onKeydown);
       offPushAction();
 			swGenerationCoordinator?.dispose();
@@ -351,21 +442,19 @@
   });
 
   function toggleTheme() {
-    theme = theme === 'light' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem('theme-mode', theme);
+    const next = theme === 'light' ? 'dark' : 'light';
+    theme = next;
+    applyTheme(next);
   }
 
   async function doLogout() {
     if (loggingOut) return;
     loggingOut = true;
-    logoutError = '';
     try {
       await logout();
       goto('/');
     } catch {
-      logoutError = t('apps.logout_error');
-      goto('/');
+      showToast(t('apps.logout_error'), { variant: 'danger' });
     } finally {
       loggingOut = false;
     }
@@ -391,10 +480,86 @@
     if (activeApp === 'meet')      return t('app.meet') || 'Meet';
     if (activeApp === 'drive')     return t('app.drive') || 'Drive';
     if (activeApp === 'settings')  return t('app.settings') || 'Settings';
-    return 'Admin';
+    return t('app.admin') || 'Admin';
+  }
+
+  function focusMainContent(e: Event) {
+    e.preventDefault();
+    document.getElementById('main-content')?.focus();
+  }
+
+  let showAuthenticatedShell = $derived(
+    !($authInitializing && !publicRoute) &&
+    $authenticated &&
+    !page.url.pathname.startsWith('/blocked') &&
+    !page.url.pathname.startsWith('/security-event')
+  );
+
+  // A5 (#697): validate and surface 401 draft recovery snapshot only inside the
+  // authenticated non-guest, non-impersonating shell; purge immediately on
+  // guest session, owner mismatch, expired TTL, or malformed JSON.
+  $effect(() => {
+    if ($authInitializing) return;
+    const inAuthedShell =
+      $authenticated &&
+      !page.url.pathname.startsWith('/blocked') &&
+      !page.url.pathname.startsWith('/security-event');
+    if (!inAuthedShell) {
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    const currentUser = $user;
+    if (!currentUser || guestSession || $impersonating) {
+      if (guestSession || $impersonating) {
+        purgeDraftSnapshot();
+      }
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    if (!currentUser.hasMailbox) {
+      recoverableDraftsSnapshot = null;
+      return;
+    }
+    recoverableDraftsSnapshot = readValidDraftSnapshotForOwner(authIdentity(currentUser));
+  });
+
+  function restoreRecoveredDrafts() {
+    if (!recoverableDraftsSnapshot) return;
+    const remaining: RecoveredDraft[] = [];
+    for (let i = 0; i < recoverableDraftsSnapshot.drafts.length; i++) {
+      const draft = recoverableDraftsSnapshot.drafts[i];
+      const openedId = composeStore.open({
+        ...draft,
+        restored: true,
+        isRecoveredSnapshot: true,
+      });
+      if (openedId === null) {
+        remaining.push(...recoverableDraftsSnapshot.drafts.slice(i));
+        break;
+      }
+    }
+    if (remaining.length === 0) {
+      purgeDraftSnapshot();
+      recoverableDraftsSnapshot = null;
+    } else {
+      recoverableDraftsSnapshot = updateRemainingDraftSnapshot(recoverableDraftsSnapshot, remaining);
+      showToast(
+        t('compose.recovery_slots_full', {
+          max: String(MAX_COMPOSE_SESSIONS),
+          count: String(remaining.length),
+        }),
+        { durationMs: 6000 }
+      );
+    }
+  }
+
+  function dismissRecoveredDrafts() {
+    purgeDraftSnapshot();
+    recoverableDraftsSnapshot = null;
   }
 </script>
 
+<div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
 {#if $authInitializing && !publicRoute}
   <div class="sj-shell-loading" role="status" aria-label={t('loading') || 'Loading'}>
     {#await import('$lib/components/ui/Spinner.svelte') then Mod}
@@ -402,6 +567,10 @@
     {/await}
   </div>
 {:else if $authenticated && !page.url.pathname.startsWith('/blocked') && !page.url.pathname.startsWith('/security-event')}
+  <a class="sj-skip-link" href="#main-content" onclick={focusMainContent}>
+    {t('layout.skip_to_content')}
+  </a>
+
   {#if $impersonating}
     <div class="sj-impersonation-banner" role="alert">
       <span>{t('shell.impersonation_banner', { email: $user?.email ?? '' })}</span>
@@ -450,7 +619,24 @@
         title={appTitle()}
         showBurger={true}
         onBurger={() => (drawerOpen = true)}
+        onCommandPalette={() => (showCommandPalette = true)}
       />
+
+      {#if recoverableDraftsSnapshot && !guestSession && !$impersonating}
+        <div class="sj-draft-recovery-banner" role="status" aria-live="polite" data-testid="draft-recovery-banner">
+          <span class="sj-draft-recovery-banner__text">
+            {t('compose.recovery_banner', { count: String(recoverableDraftsSnapshot.drafts.length) })}
+          </span>
+          <div class="sj-draft-recovery-banner__actions">
+            <Button size="sm" variant="primary" onclick={restoreRecoveredDrafts}>
+              {t('compose.recovery_restore')}
+            </Button>
+            <Button size="sm" variant="ghost" onclick={dismissRecoveredDrafts}>
+              {t('compose.recovery_dismiss')}
+            </Button>
+          </div>
+        </div>
+      {/if}
 
       <!-- Primary app content. (UX #19: this used to be pane A of an outer
            SplitPane whose pane B mounted SideDock — a keep-alive split-view
@@ -469,12 +655,42 @@
           {#if !guestSession && $composeStore.sessions.length > 0}
             {#await import('$lib/components/ComposeScreen.svelte') then Mod}
               {#each $composeStore.sessions as composeSession (composeSession.id)}
-                <Mod.default session={composeSession} />
+                <svelte:boundary>
+                  <Mod.default session={composeSession} />
+                  {#snippet failed(error, reset)}
+                    <div
+                      class="sj-compose-error-overlay"
+                      class:sj-compose-error-overlay--minimized={composeSession.minimized}
+                      role="dialog"
+                      aria-modal="true"
+                      aria-label={t('errors.compose.title')}
+                    >
+                      <ErrorFallback
+                        {error}
+                        onRetry={reset}
+                        onDismiss={() => composeStore.close(composeSession.id)}
+                        title={t('errors.compose.title')}
+                        description={t('errors.compose.body')}
+                      />
+                    </div>
+                  {/snippet}
+                </svelte:boundary>
               {/each}
             {/await}
           {/if}
-          <main class="sj-main-content" id="main-content">
-            {@render children?.()}
+          <main class="sj-main-content" id="main-content" tabindex="-1">
+            <svelte:boundary>
+              {@render children?.()}
+              {#snippet failed(error, reset)}
+                <ErrorFallback
+                  {error}
+                  onRetry={reset}
+                  showInboxLink={true}
+                  inboxHref={guestSession ? (shellEnabledApps.includes('chat') ? '/chat' : '/meet') : '/inbox'}
+                  surface={activeApp === 'admin' ? 'admin' : 'user'}
+                />
+              {/snippet}
+            </svelte:boundary>
           </main>
         </div>
       </div>
@@ -485,13 +701,17 @@
     open={showCommandPalette}
     guest={guestSession}
     enabledApps={shellEnabledApps}
+    adminConsoles={adminConsoleIds}
     onclose={() => (showCommandPalette = false)}
+    onShowShortcuts={() => (showShortcutsDialog = true)}
   />
 
-  <!-- Toast stack (M1 Toast component renders itself via toasts.svelte.ts store) -->
-  {#await import('$lib/components/ui/Toast.svelte') then Mod}
-    <Mod.default />
-  {/await}
+  <KeyboardShortcutsDialog
+    open={showShortcutsDialog}
+    guest={guestSession}
+    enabledApps={shellEnabledApps}
+    onclose={() => (showShortcutsDialog = false)}
+  />
 
   <!-- Multi-compose (QoL #18): minimized-compose dock + a polite live region that
        announces the auto-minimize swap when a new compose opens over existing ones. -->
@@ -534,10 +754,36 @@
   </main>
 {:else}
   <!-- Unauthenticated: login, setup, recover pages render without shell -->
-  <main class="sj-unauthenticated-content">{@render children?.()}</main>
+  <main class="sj-unauthenticated-content">
+    <svelte:boundary>
+      {@render children?.()}
+      {#snippet failed(error, reset)}
+        <ErrorFallback
+          {error}
+          onRetry={reset}
+          showInboxLink={true}
+          inboxHref="/"
+          inboxLabel={t('errors.back_to_sign_in')}
+        />
+      {/snippet}
+    </svelte:boundary>
+  </main>
 {/if}
 
+  <!-- Root Toast stack serves both authenticated shell and public routes -->
+  <Toast />
+</div>
+
 <style>
+  .sj-layout-root {
+    height: 100%;
+  }
+
+  @media (min-width: 768px) {
+    .sj-layout-root--shell {
+      --sj-toast-left-inset: calc(56px + var(--space-4));
+    }
+  }
   .sj-shell-loading {
     position: fixed;
     inset: 0;
@@ -572,6 +818,40 @@
     cursor: pointer;
   }
 
+  .sj-skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    z-index: 1200;
+  }
+
+  .sj-skip-link:visited {
+    color: var(--text-primary);
+  }
+
+  .sj-skip-link:focus,
+  .sj-skip-link:focus-visible {
+    position: fixed;
+    left: var(--space-3);
+    top: var(--space-3);
+    width: auto;
+    height: auto;
+    overflow: visible;
+    padding: var(--space-2) var(--space-3);
+    background: var(--surface-card);
+    color: var(--text-primary);
+    border: 1px solid var(--border-accent);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--focus-ring);
+    font-size: var(--text-sm);
+    font-weight: 600;
+    text-decoration: none;
+    outline: none;
+  }
+
   .sj-impersonation-banner {
     display: flex;
     align-items: center;
@@ -598,11 +878,14 @@
 
   .sj-impersonation-exit:hover {
     background: var(--warning-solid);
+    color: var(--warning-fg-on-solid);
   }
 
   .sj-shell {
     display: flex;
     height: 100vh;
+    height: 100dvh;
+    padding-bottom: env(safe-area-inset-bottom, 0);
     overflow: hidden;
     background: var(--surface-page);
   }
@@ -633,10 +916,27 @@
     position: relative; /* anchors ComposeScreen overlay */
   }
 
+  .sj-compose-error-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-card);
+  }
+
+  .sj-compose-error-overlay--minimized {
+    display: none;
+  }
+
   .sj-main-content {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
+  }
+
+  .sj-main-content:focus {
+    outline: none;
   }
 
   .sj-unauthenticated-content {
@@ -645,5 +945,30 @@
     min-height: 0;
     overflow-y: auto;
     overscroll-behavior-y: contain;
+  }
+
+  .sj-draft-recovery-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-4);
+    padding: var(--space-2) var(--space-4);
+    background: var(--info-bg);
+    border-bottom: 1px solid var(--border-default);
+    color: var(--info-fg);
+    font-size: var(--text-sm);
+  }
+
+  .sj-draft-recovery-banner__text {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .sj-draft-recovery-banner__actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    flex-shrink: 0;
   }
 </style>

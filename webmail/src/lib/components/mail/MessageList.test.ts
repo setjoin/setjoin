@@ -55,9 +55,12 @@ describe('MessageList', () => {
 		onLoadMore: vi.fn(),
 	};
 
-	it('renders Spinner when loading', () => {
-		const { container } = render(MessageList, { ...baseProps, loading: true });
-		expect(container.querySelector('.sj-spinner')).not.toBeNull();
+	it('renders ListSkeleton when loading', () => {
+		const { container, getByRole } = render(MessageList, { ...baseProps, loading: true });
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		const status = getByRole('status', { name: 'Loading messages…' });
+		expect(status.getAttribute('aria-busy')).toBe('true');
 	});
 
 	it('shows EmptyState when list is empty and not loading', () => {

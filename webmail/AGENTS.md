@@ -1,15 +1,14 @@
 # Webmail — AGENTS.md (DOX child)
 
-Owns the SvelteKit SPA (`webmail/`): presentation, routes, stores, client seams, i18n, and design tokens. Gateway/PL/pgSQL reducers own authority (`../sql/`, `../server/`).
+Owns SvelteKit presentation, routes/stores/clients/i18n/tokens; reducers/gateway own authority. Preserve accessibility, focus-stack ownership, and async loading/error/success/duplicate-submit behavior (`ListSkeleton`, `ErrorFallback`, `AdminUnavailableState`, lazy capability-gated rail badges, zero native `alert`/`confirm`/`prompt`, `useUnsavedGuard`, identity-fenced 401 draft recovery).
 
 ## Navigation Triggers
 
-- **Editing any UI or component**: read [DESIGN.md](DESIGN.md) for flat/indigo token, contrast, and interaction contracts, and [ui/AGENTS.md](src/lib/components/ui/AGENTS.md) before adding/modifying shared primitives.
+- **Editing any UI or component**: read [DESIGN.md](DESIGN.md) for flat/indigo token, contrast, and interaction contracts, and [ui/AGENTS.md](src/lib/components/ui/AGENTS.md) before adding/modifying shared primitives. Use Svelte 5 runes, strict TS, `onclick`, UI barrel, and semantic tokens.
 - **Calling backend/edge APIs**: route JSON calls through `$lib/http.ts`, `$lib/admin/client.ts`, `$lib/jmap/client.ts`, `$lib/composables/settings-resource.svelte.ts`, or schema-first `$lib/edge/client.ts` (generated from `contracts/edge/openapi/edge.v1.yaml`; guarded by `scripts/guards/check-edge-contract-drift.sh` and `check-edge-contract-ratchet.sh`); preserve mailbox selection and auth-generation fencing (`route-raw-fetch` ESLint ratchet enforces route seams; see [DOX.md](DOX.md)).
 - **Adding DOM selectors**: query locale-independent `data-*` attributes instead of `[aria-label=...]` (`webmail-i18n/no-aria-label-dom-query` in `eslint.config.mjs`).
 - **Changing capability visibility, Guest mode, i18n, CSP, offline, or native bridge**: capability checks control visibility only (never authorization); preserve Guest secrecy, bounded OIDC continuation, `$lib/native` version gating, SW public-asset scope, and lazy EN/ZH/DE catalog loading ([DOX.md](DOX.md)).
 - **Children**: [src/lib/components/ui/AGENTS.md](src/lib/components/ui/AGENTS.md) and [e2e/AGENTS.md](e2e/AGENTS.md).
-
 ## DOX sections
 
 - [1. Purpose](DOX.md#1-purpose)

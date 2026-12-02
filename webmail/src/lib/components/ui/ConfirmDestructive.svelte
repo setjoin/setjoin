@@ -55,6 +55,13 @@
 	});
 
 	let matches = $derived(typed.length > 0 && typed === confirmWord);
+
+	function handleInputKeydown(e: KeyboardEvent) {
+		if (e.key === 'Enter' && matches && !busy) {
+			e.preventDefault();
+			onConfirm();
+		}
+	}
 </script>
 
 <Dialog {open} {title} onClose={onCancel}>
@@ -65,6 +72,7 @@
 			bind:value={typed}
 			disabled={busy}
 			autocomplete="off"
+			onkeydown={handleInputKeydown}
 		/>
 		{#if error}
 			<p class="cd-error" role="alert">{error}</p>
@@ -92,8 +100,8 @@
 		margin: 0 0 var(--space-3);
 	}
 	.cd-error {
-		font-size: var(--text-xs);
-		color: var(--text-danger);
+		font-size: var(--text-sm);
+		color: var(--danger-fg);
 		margin: var(--space-2) 0 0;
 	}
 </style>

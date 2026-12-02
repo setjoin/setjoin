@@ -11,7 +11,7 @@
 	} from '$lib/drive/api';
 	import { uploadFile } from '$lib/drive/upload';
 	import { user } from '$lib/stores/auth';
-	import { Button, Dialog, Input, Select, Spinner, showToast } from '$lib/components/ui';
+	import { Button, Dialog, Input, Select, Spinner, ListSkeleton, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -32,6 +32,7 @@
 	import SubscriptionsSheet from './SubscriptionsSheet.svelte';
 	import NodeAccessDrawer from './NodeAccessDrawer.svelte';
 	import DriveQuickView from './DriveQuickView.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { inAppRenderer } from '$lib/drive/opener.svelte';
 	import { DriveSearchStore } from '$lib/drive/search.svelte';
 	import { driveWatches } from '$lib/drive/watches.svelte';
@@ -719,7 +720,7 @@
 	</div>
 
 	{#if spacesLoading}
-		<div class="drive-app__loading"><Spinner /></div>
+		<div class="drive-app__loading"><ListSkeleton rows={5} variant="list" label={t('loading.drive')} /></div>
 	{:else}
 		<div class="drive-app__body">
 			<SpaceList {spaces} selectedId={quickView ? null : selectedSpaceId} {quickView} {governanceEnabled} onSelect={selectSpace} onSelectQuickView={selectQuickView} onNewSpace={() => (showNewSpaceDialog = true)} />
@@ -849,7 +850,7 @@
 						{:else if asOfMode}
 							<div class="drive-app__asof-list">
 								{#if asOfLoading}
-									<div class="fl__loading"><Spinner /></div>
+									<div class="fl__loading"><ListSkeleton rows={5} variant="list" label={t('loading.drive')} /></div>
 								{:else}
 									<ul class="drive-app__search-list">
 										{#each asOfItems as item (item.id)}
@@ -992,11 +993,24 @@
 {/if}
 
 {#if inAppRenderer.current}
-	<SecureViewer
-		version={inAppRenderer.current.version}
-		source={inAppRenderer.current.source}
-		onclose={() => inAppRenderer.close()}
-	/>
+	<svelte:boundary>
+		<SecureViewer
+			version={inAppRenderer.current.version}
+			source={inAppRenderer.current.source}
+			onclose={() => inAppRenderer.close()}
+		/>
+		{#snippet failed(error, reset)}
+			<Dialog open={true} title={inAppRenderer.current?.version.name ?? t('errors.viewer.title')} wide onClose={() => inAppRenderer.close()}>
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					onDismiss={() => inAppRenderer.close()}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			</Dialog>
+		{/snippet}
+	</svelte:boundary>
 {/if}
 
 <ChangeNoteDialog

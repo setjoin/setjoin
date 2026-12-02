@@ -476,8 +476,8 @@ export default tseslint.config(
 		}
 	},
 	{
-		// Locale-independent DOM hook enforcement: forbid [aria-label=...] selectors
-		// in production source (test files stay exempt).
+		// Locale-independent DOM hook enforcement (#689 retro) + browser-native
+		// popup ban (#698) in production source (test files stay exempt).
 		files: ['src/**/*.{svelte,js,mjs,ts}'],
 		ignores: [
 			'src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}',
@@ -485,7 +485,33 @@ export default tseslint.config(
 		],
 		plugins: { 'webmail-i18n': noAriaLabelDomQueryPlugin },
 		rules: {
-			'webmail-i18n/no-aria-label-dom-query': 'error'
+			'webmail-i18n/no-aria-label-dom-query': 'error',
+			'no-restricted-globals': [
+				'error',
+				...[
+					'alert',
+					'confirm',
+					'prompt'
+				].map((name) => ({
+					name,
+					message: 'Browser-native popups (alert/confirm/prompt) are banned in production code; use Dialog, ConfirmDestructive, or showToast().'
+				}))
+			],
+			'no-restricted-properties': [
+				'error',
+				...[
+					['window', 'alert'],
+					['window', 'confirm'],
+					['window', 'prompt'],
+					['globalThis', 'alert'],
+					['globalThis', 'confirm'],
+					['globalThis', 'prompt']
+				].map(([object, property]) => ({
+					object,
+					property,
+					message: 'Browser-native popups (alert/confirm/prompt) are banned in production code; use Dialog, ConfirmDestructive, or showToast().'
+				}))
+			]
 		}
 	}
 );

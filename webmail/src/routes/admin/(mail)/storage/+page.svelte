@@ -5,11 +5,14 @@
 	import { formatBytes } from '$lib/utils/display';
 	import Icon from '$lib/components/Icon.svelte';
 	import {
-		Card, Table, Tabs, Badge, Button, Progress,
+		Card, Table, Tabs, Badge, Button, Dialog, Progress,
 		EmptyState, Spinner, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
 		adminStorageStatus,
@@ -28,8 +31,11 @@
 	let activeScan = $state<DRScan | null>(null);
 	let loading = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let tab = $state<'status' | 'dr'>('status');
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
+	let pendingReconcileScan = $state<DRScan | null>(null);
+	let reconciling = $state(false);
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'status', label: 'Cluster status' },
@@ -65,7 +71,16 @@
 	async function loadStatus() {
 		try {
 			status = await adminStorageStatus();
-		} catch (e) { error = parseError(e).message; }
+			unavailableError = null;
+			error = '';
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+				error = '';
+			} else {
+				error = parseError(e).message;
+			}
+		}
 	}
 
 	async function loadScans() {
@@ -78,7 +93,20 @@
 			} else if (activeScan?.status === 'running') {
 				activeScan = scans.find(s => s.id === activeScan!.id) || null;
 			}
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				if (!unavailableError) unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
+		}
+	}
+
+	function retryLoad() {
+		unavailableError = null;
+		error = '';
+		void loadStatus();
+		void loadScans();
 	}
 
 	function startPolling() {
@@ -109,16 +137,28 @@
 		finally { loading = false; }
 	}
 
-	async function reconcileScan(scan: DRScan) {
-		if (!confirm(`Re-import ${scan.orphanedCount} orphaned objects into the blobs table?`)) return;
+	function reconcileScan(scan: DRScan) {
+		pendingReconcileScan = scan;
+	}
+
+	async function confirmReconcile() {
+		if (!pendingReconcileScan || reconciling) return;
+		const scan = pendingReconcileScan;
+		reconciling = true;
 		try {
 			const res = await adminStorageDRScanReconcile(scan.id);
+			pendingReconcileScan = null;
 			await loadScans();
 			if (activeScan?.id === scan.id) {
 				activeScan = await adminStorageDRScanGet(scan.id);
 			}
 			showToast(`Re-imported ${res.reimported} objects.`);
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			error = parseError(e).message;
+			pendingReconcileScan = null;
+		} finally {
+			reconciling = false;
+		}
 	}
 
 	function driveStateVariant(state: string): BadgeVariant {
@@ -154,16 +194,20 @@
 <h2 class="sr-only">{tab === 'status' ? 'Cluster status' : 'Disaster recovery'}</h2>
 <Tabs items={TAB_ITEMS} active={tab} onChange={(id: string) => (tab = id as 'status' | 'dr')} />
 
-{#if error}
+{#if unavailableError}
+	<AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
+{:else if error}
 	<p class="storage-error" role="alert">{error}</p>
 {/if}
 
 {#if tab === 'status'}
 	{#if !status}
-		<div class="storage-loading">
-			<Spinner size={28} />
-			<div>Loading cluster status…</div>
-		</div>
+		{#if !unavailableError && !error}
+			<div class="storage-loading">
+				<Spinner size={28} />
+				<div>Loading cluster status…</div>
+			</div>
+		{/if}
 	{:else}
 		{@const s = status}
 		<div class="stat-grid">
@@ -368,6 +412,27 @@
 			</Card>
 		</div>
 	{/if}
+{/if}
+
+{#if pendingReconcileScan}
+	{@const reconcileTarget = pendingReconcileScan}
+	<Dialog
+		open={true}
+		title={t('admin.storage.reconcile_title')}
+		onClose={() => { if (!reconciling) pendingReconcileScan = null; }}
+	>
+		{#snippet children()}
+			<p class="dr-intro">{t('admin.storage.reconcile_body', { count: String(reconcileTarget.orphanedCount) })}</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={reconciling} onclick={() => (pendingReconcileScan = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="primary" disabled={reconciling} onclick={confirmReconcile}>
+				{t('admin.storage.reconcile_confirm')}
+			</Button>
+		{/snippet}
+	</Dialog>
 {/if}
 
 <style>

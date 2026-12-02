@@ -4,12 +4,19 @@ import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 
 const api = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), send: vi.fn() }));
+const nav = vi.hoisted(() => ({
+	callbacks: [] as Array<(arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void>,
+	beforeNavigate: vi.fn((cb: (arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void) => {
+		nav.callbacks.push(cb);
+	}),
+	goto: vi.fn(async () => {}),
+}));
 vi.mock('$lib/admin/client', () => ({
 	adminGetWelcomeEmail: api.get,
 	adminPutWelcomeEmail: api.put,
 	adminTestSendWelcomeEmail: api.send,
 }));
-vi.mock('$app/navigation', () => ({ beforeNavigate: vi.fn() }));
+vi.mock('$app/navigation', () => ({ beforeNavigate: nav.beforeNavigate, goto: nav.goto }));
 
 import Page from './+page.svelte';
 
@@ -39,11 +46,12 @@ describe('admin welcome email page', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
+		nav.callbacks.length = 0;
 		api.get.mockResolvedValue(structuredClone(config));
 		api.put.mockResolvedValue(undefined);
 		api.send.mockResolvedValue(undefined);
 	});
-	afterEach(() => resetStores());
+	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
 
 	it('edits locales, inserts placeholders, discards, and keyboard-navigates tabs', async () => {
 		await renderPage();
@@ -97,5 +105,37 @@ describe('admin welcome email page', () => {
 		api.get.mockRejectedValueOnce(new Error('welcome unavailable'));
 		await renderPage();
 		expect(screen.getByRole('alert')).toHaveTextContent('welcome unavailable');
+	});
+
+	it('guards dirty navigation with useUnsavedGuard Dialog instead of native confirm', async () => {
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('confirm() must not be called');
+		});
+		await renderPage();
+		await fireEvent.input(screen.getByLabelText('Subject'), { target: { value: 'Changed subject' } });
+		expect(nav.callbacks.length).toBeGreaterThan(0);
+
+		const cancel = vi.fn();
+		nav.callbacks[0]({
+			cancel,
+			to: { url: new URL('/admin/system', window.location.origin) },
+			type: 'link',
+		});
+		expect(confirmSpy).not.toHaveBeenCalled();
+		expect(cancel).toHaveBeenCalledTimes(1);
+
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Stay on page' }));
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(nav.goto).not.toHaveBeenCalled();
+
+		nav.callbacks[0]({
+			cancel: vi.fn(),
+			to: { url: new URL('/admin/system', window.location.origin) },
+			type: 'link',
+		});
+		const leaveDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(leaveDialog).getByRole('button', { name: 'Discard changes' }));
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/admin/system'));
 	});
 });

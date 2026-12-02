@@ -1,6 +1,6 @@
 <svelte:options runes={true} />
 <script lang="ts">
-	import { IconButton, Tag, Button, Textarea, Input, Menu } from '$lib/components/ui';
+	import { IconButton, Tag, Button, Textarea, Input, Menu, Tooltip } from '$lib/components/ui';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
 	import MessageCard from './MessageCard.svelte';
 	import type { TagColor } from '$lib/components/ui/tag';
@@ -780,17 +780,18 @@
 						<Icon name="CalendarClock" size={14} strokeWidth={1.75} />
 					</IconButton>
 				</div>
-				<Button
-					size="sm"
-					variant="primary"
-					disabled={composeDisabled || !replyText.trim()}
-					title={composeDisabled ? composeDisabledReason : undefined}
-					onclick={handleSendReply}
-					aria-label="Send"
-				>
-					<Icon name="Send" size={13} strokeWidth={1.75} />
-					Send
-				</Button>
+				<Tooltip text={composeDisabled ? composeDisabledReason : ''}>
+					<Button
+						size="sm"
+						variant="primary"
+						disabled={composeDisabled || !replyText.trim()}
+						onclick={handleSendReply}
+						aria-label="Send"
+					>
+						<Icon name="Send" size={13} strokeWidth={1.75} />
+						Send
+					</Button>
+				</Tooltip>
 			</div>
 			{#if composeDisabled && composeDisabledReason}
 				<p class="sj-reading-body__reply-disabled-note">{composeDisabledReason}</p>

@@ -609,20 +609,38 @@ describe('Composer — A3 QoL Task 15: send-later + scheduled queue', () => {
 });
 
 describe('Composer — Pillar C2 Task 7: noAttachments (federated room content-scope, Q11)', () => {
-	it('a federated room disables the attach button with a tooltip — the global attachmentsEnabled flag alone would let a user compose an attachment only to hit the BZ212 toast at send time', () => {
-		chatStore.attachmentsEnabled = true;
-		render(Composer, { channelId: 1, noAttachments: true });
-		const button = screen.getByLabelText('Attach files') as HTMLButtonElement;
-		expect(button.disabled).toBe(true);
-		expect(button.title).toBe('Attachments cannot be sent in a federated room');
+	it('a federated room disables the attach button with a tooltip — the global attachmentsEnabled flag alone would let a user compose an attachment only to hit the BZ212 toast at send time', async () => {
+		vi.useFakeTimers();
+		try {
+			chatStore.attachmentsEnabled = true;
+			render(Composer, { channelId: 1, noAttachments: true });
+			const button = screen.getByLabelText('Attach files') as HTMLButtonElement;
+			expect(button.disabled).toBe(true);
+			expect(button.hasAttribute('title')).toBe(false);
+			await fireEvent.mouseEnter(button.closest('.tooltip-root')!);
+			vi.advanceTimersByTime(500);
+			await waitFor(() =>
+				expect(screen.getByRole('tooltip')).toHaveTextContent('Attachments cannot be sent in a federated room')
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
-	it('an ordinary (non-room) channel keeps the attach button enabled, no tooltip — unchanged pre-C2 behavior', () => {
-		chatStore.attachmentsEnabled = true;
-		render(Composer, { channelId: 1, noAttachments: false });
-		const button = screen.getByLabelText('Attach files') as HTMLButtonElement;
-		expect(button.disabled).toBe(false);
-		expect(button.title).toBe('');
+	it('an ordinary (non-room) channel keeps the attach button enabled, no tooltip — unchanged pre-C2 behavior', async () => {
+		vi.useFakeTimers();
+		try {
+			chatStore.attachmentsEnabled = true;
+			render(Composer, { channelId: 1, noAttachments: false });
+			const button = screen.getByLabelText('Attach files') as HTMLButtonElement;
+			expect(button.disabled).toBe(false);
+			expect(button.hasAttribute('title')).toBe(false);
+			await fireEvent.mouseEnter(button.closest('.tooltip-root')!);
+			vi.advanceTimersByTime(500);
+			expect(screen.queryByRole('tooltip')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	// Task 7 review (M2): the Paperclip button was the ONLY intake path
@@ -655,26 +673,54 @@ describe('Composer — Pillar C2 Task 7: noAttachments (federated room content-s
 		expect(chatStore.addAttachments).not.toHaveBeenCalled();
 	});
 
-	it('the Mic (voice) button is disabled with the same tooltip in a federated room', () => {
-		render(Composer, { channelId: 1, noAttachments: true });
-		const mic = screen.getByLabelText('Record voice message') as HTMLButtonElement;
-		expect(mic.disabled).toBe(true);
-		expect(mic.title).toBe('Attachments cannot be sent in a federated room');
+	it('the Mic (voice) button is disabled with the same tooltip in a federated room', async () => {
+		vi.useFakeTimers();
+		try {
+			render(Composer, { channelId: 1, noAttachments: true });
+			const mic = screen.getByLabelText('Record voice message') as HTMLButtonElement;
+			expect(mic.disabled).toBe(true);
+			expect(mic.hasAttribute('title')).toBe(false);
+			await fireEvent.mouseEnter(mic.closest('.tooltip-root')!);
+			vi.advanceTimersByTime(500);
+			await waitFor(() =>
+				expect(screen.getByRole('tooltip')).toHaveTextContent('Attachments cannot be sent in a federated room')
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
-	it('the mic button stays enabled, no tooltip, in an ordinary channel', () => {
-		render(Composer, { channelId: 1, noAttachments: false });
-		const mic = screen.getByLabelText('Record voice message') as HTMLButtonElement;
-		expect(mic.disabled).toBe(false);
-		expect(mic.title).toBe('');
+	it('the mic button stays enabled, no tooltip, in an ordinary channel', async () => {
+		vi.useFakeTimers();
+		try {
+			render(Composer, { channelId: 1, noAttachments: false });
+			const mic = screen.getByLabelText('Record voice message') as HTMLButtonElement;
+			expect(mic.disabled).toBe(false);
+			expect(mic.hasAttribute('title')).toBe(false);
+			await fireEvent.mouseEnter(mic.closest('.tooltip-root')!);
+			vi.advanceTimersByTime(500);
+			expect(screen.queryByRole('tooltip')).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it('the "Create poll" entry in the + menu is disabled with the same tooltip in a federated room', async () => {
-		render(Composer, { channelId: 1, noAttachments: true });
-		await fireEvent.click(screen.getByLabelText('Add to message'));
-		const pollItem = screen.getByText('Create poll').closest('button') as HTMLButtonElement;
-		expect(pollItem.disabled).toBe(true);
-		expect(pollItem.title).toBe('Attachments cannot be sent in a federated room');
+		vi.useFakeTimers();
+		try {
+			render(Composer, { channelId: 1, noAttachments: true });
+			await fireEvent.click(screen.getByLabelText('Add to message'));
+			const pollItem = screen.getByText('Create poll').closest('button') as HTMLButtonElement;
+			expect(pollItem.disabled).toBe(true);
+			expect(pollItem.hasAttribute('title')).toBe(false);
+			await fireEvent.mouseEnter(pollItem.closest('.tooltip-root')!);
+			vi.advanceTimersByTime(500);
+			await waitFor(() =>
+				expect(screen.getByRole('tooltip')).toHaveTextContent('Attachments cannot be sent in a federated room')
+			);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });
 

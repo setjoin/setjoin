@@ -12,6 +12,8 @@
 	import { switchLocale, type Locale } from '$lib/i18n';
 	import { t } from '$lib/i18n';
 	import { Card, Switch, Select, Input, Button, Badge, Avatar, showToast, Toast } from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { applyTheme as applyThemeShared, applyDensity as applyDensityShared } from '$lib/theme/apply';
 	import type { OfflineCaps } from '$lib/offline/caps';
 	import { offlineReason, cappedWindow } from '$lib/offline/caps';
@@ -57,6 +59,7 @@
 	let displayName = $state('');
 	let profileSaving = $state(false);
 	let profileError = $state('');
+	const savedDisplayName = $derived($user?.displayName || ($user?.email?.split('@')[0] ?? ''));
 
 	// ── Appearance & language state ──
 	let theme = $state('light');
@@ -174,6 +177,9 @@
 		void e5ui.settingsRevision;
 		return e5Active ? e5ui.settings.view() : null;
 	});
+	const unsavedGuard = useUnsavedGuard(
+		() => Boolean(e5SettingsView?.dirty) || displayName !== savedDisplayName
+	);
 	const e5SaveConfigured = $derived(e5ui.settingsSaver !== null);
 	// Crossed-settings explanation (CAS-E5-CROSSED-NETWORK-ATTACHMENT): composed
 	// ONLY from server-resolved effective values — the EFFECTIVE background
@@ -254,6 +260,29 @@
 		}
 		// Sync TOTP status from auth store (server-enforced state)
 		totpEnabled = $user?.totp_enabled ?? false;
+	});
+
+	$effect(() => {
+		if (typeof window === 'undefined') return;
+		const onThemeChange = (e: Event) => {
+			const next = (e as CustomEvent<string>).detail;
+			if (next === 'dark' || next === 'light' || next === 'system') {
+				theme = next;
+			} else {
+				theme = localStorage.getItem('sj-theme') || 'light';
+			}
+		};
+		const onStorage = (e: StorageEvent) => {
+			if (e.key === 'sj-theme' || e.key === null) {
+				theme = localStorage.getItem('sj-theme') || 'light';
+			}
+		};
+		window.addEventListener('sj-theme-change', onThemeChange);
+		window.addEventListener('storage', onStorage);
+		return () => {
+			window.removeEventListener('sj-theme-change', onThemeChange);
+			window.removeEventListener('storage', onStorage);
+		};
 	});
 
 	onMount(async () => {
@@ -1074,6 +1103,8 @@
 </div>
 
 <Toast />
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	/* ── Page shell ── */

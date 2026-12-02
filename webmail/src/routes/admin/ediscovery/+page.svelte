@@ -1,10 +1,11 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-    import { Checkbox } from '$lib/components/ui';
+    import { Button, Checkbox, Dialog, showToast } from '$lib/components/ui';
     import Icon from '$lib/components/Icon.svelte';
     import { adminFetch } from '$lib/admin/client';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
+    import { t } from '$lib/i18n';
 
     let keywords = $state('');
     let fromAddr = $state('');
@@ -16,6 +17,8 @@
     let searchID = $state<number | null>(null);
     let searchStatus = $state('');
     let selected = $state<Set<number>>(new Set());
+    let confirmHoldOpen = $state(false);
+    let holding = $state(false);
 
     async function startSearch() {
         if (!keywords && !fromAddr) return;
@@ -66,9 +69,14 @@
         selected = s;
     }
 
-    async function holdSelected() {
+    function holdSelected() {
         if (selected.size === 0) return;
-        if (!confirm(`Place ${selected.size} messages on litigation hold?`)) return;
+        confirmHoldOpen = true;
+    }
+
+    async function confirmHold() {
+        if (selected.size === 0 || holding) return;
+        holding = true;
         error = '';
         try {
             const res = await adminFetch('/admin/ediscovery/hold', {
@@ -76,10 +84,15 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ ids: Array.from(selected) }),
             });
+            confirmHoldOpen = false;
             if (!res.ok) throw new Error(`Hold failed (${res.status})`);
-            const data = await res.json(); alert(`Held ${data.held} of ${data.total} messages`);
+            const data = await res.json();
+            showToast(t('admin.ediscovery.hold_result', { held: String(data.held), total: String(data.total) }), { variant: 'success' });
         } catch (e) {
+            confirmHoldOpen = false;
             error = e instanceof Error ? e.message : 'Hold failed';
+        } finally {
+            holding = false;
         }
     }
 
@@ -142,4 +155,16 @@
             </tbody>
         </table>
     </div>
+{/if}
+
+{#if confirmHoldOpen}
+    <Dialog open={true} title={t('admin.ediscovery.hold_title')} onClose={() => { if (!holding) confirmHoldOpen = false; }}>
+        {#snippet children()}
+            <p>{t('admin.ediscovery.hold_body', { count: String(selected.size) })}</p>
+        {/snippet}
+        {#snippet footer()}
+            <Button variant="ghost" disabled={holding} onclick={() => (confirmHoldOpen = false)}>{t('common.cancel')}</Button>
+            <Button variant="danger" disabled={holding} onclick={confirmHold}>{t('admin.ediscovery.hold_confirm')}</Button>
+        {/snippet}
+    </Dialog>
 {/if}

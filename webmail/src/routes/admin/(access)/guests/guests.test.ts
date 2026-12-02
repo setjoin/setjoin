@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 import { page } from '$app/state';
 import { createRawSnippet } from 'svelte';
 import GuestsPage from './+page.svelte';
@@ -102,7 +103,7 @@ describe('admin guests console', () => {
 		api.transferGuest.mockResolvedValue({ channelOwnersTransferred: 0, driveSpacesTransferred: 0 });
 	});
 
-	afterEach(() => vi.restoreAllMocks());
+	afterEach(() => { setLocale('en'); vi.restoreAllMocks(); });
 
 	it('lists External identity, effective expired status, and grant count; detail shows seven derived apps', async () => {
 		await renderPage();
@@ -418,5 +419,32 @@ describe('admin guests console', () => {
 		expect(await screen.findByText('Direct message')).toBeInTheDocument();
 		expect(screen.getByText('Channel policy')).toBeInTheDocument();
 		expect(screen.getByText('Full history')).toBeInTheDocument();
+	});
+
+	it('renders Feature-OFF on 404 (hiding Feature Registry link without system.config) and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
+		api.listGuests.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404, requestId: 'req-guest-404' }));
+		const { unmount } = await renderPage(['guests.view']);
+		expect(await screen.findByText('Feature disabled')).toBeInTheDocument();
+		expect(screen.queryByRole('link', { name: 'Open Feature Registry' })).not.toBeInTheDocument();
+		expect(screen.queryByText(/^not found$/i)).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		api.listGuests.mockRejectedValueOnce(Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-guest-503' }));
+		await renderPage(['guests.view', 'system.config']);
+		expect(await screen.findByText('服务暂时不可用')).toBeInTheDocument();
+		expect(screen.getByText('req-guest-503')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
+		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
+	});
+
+	it('renders ListSkeleton while the guest table is loading', async () => {
+		const pending = deferred<typeof summary[]>();
+		api.listGuests.mockReturnValueOnce(pending.promise);
+		const { container } = await renderPage(['guests.view']);
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
+		pending.resolve([summary]);
+		await waitFor(() => expect(screen.getByText('Pat Guest')).toBeInTheDocument());
 	});
 });

@@ -42,6 +42,7 @@ export default defineConfig(({ mode }) => ({
 	server: {
 		port: 5173,
 		proxy: {
+			'/api': 'http://localhost:8080',
 			'/jmap': 'http://localhost:8080',
 			'/.well-known': 'http://localhost:8080',
 			'/auth': 'http://localhost:8080',

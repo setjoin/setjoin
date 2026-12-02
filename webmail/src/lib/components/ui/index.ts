@@ -25,6 +25,8 @@ export type { TabItem } from './Tabs.svelte';
 export { default as SidebarItem } from './SidebarItem.svelte';
 export { default as Menu } from './Menu.svelte';
 export { default as Tooltip } from './Tooltip.svelte';
+export { computeTooltipPosition } from './tooltipPosition';
+export type { TooltipPosition, TooltipRect, TooltipSize, TooltipViewport } from './tooltipPosition';
 export { default as Resizer } from './Resizer.svelte';
 export { default as SplitPane } from './SplitPane.svelte';
 
@@ -35,6 +37,7 @@ export { default as Toast } from './Toast.svelte';
 export { showToast, dismissToast, clearToasts, toasts } from './toasts.svelte';
 export type { ToastHandle, ToastItem, ToastOptions } from './toasts.svelte';
 export { default as Spinner } from './Spinner.svelte';
+export { default as ListSkeleton } from './ListSkeleton.svelte';
 export { default as Progress } from './Progress.svelte';
 export { default as EmptyState } from './EmptyState.svelte';
 export { default as Pagination } from './Pagination.svelte';

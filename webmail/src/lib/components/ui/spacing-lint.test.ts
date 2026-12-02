@@ -65,7 +65,7 @@ const BASELINE: Record<string, number> = {
 	'Checkbox.svelte': 3,
 	'DateTimePicker.svelte': 6,
 	'Dialog.svelte': 14,
-	'EmptyState.svelte': 5,
+	'EmptyState.svelte': 1,
 	'Input.svelte': 3,
 	'Menu.svelte': 9,
 	'Pagination.svelte': 4,
@@ -81,8 +81,8 @@ const BASELINE: Record<string, number> = {
 	'Tabs.svelte': 6,
 	'Tag.svelte': 16,
 	'Textarea.svelte': 2,
-	'Toast.svelte': 13,
-	'Tooltip.svelte': 5
+	'Toast.svelte': 2,
+	'Tooltip.svelte': 1
 };
 
 const primitives = readdirSync(uiDir)

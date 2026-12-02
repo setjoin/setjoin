@@ -1,0 +1,205 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, waitFor } from '@testing-library/svelte/svelte5';
+import { page } from '$app/state';
+import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { jmapSession, sessionResolved } from '$lib/stores/session';
+import { approvalsCount } from '$lib/stores/approvals.svelte';
+import { chatStore } from '$lib/chat/store.svelte';
+import { clearToasts, toasts } from '$lib/components/ui/toasts.svelte';
+import { setLocale } from '$lib/i18n';
+import Layout from './+layout.svelte';
+
+const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
+
+function makeSession(apps: Record<string, boolean>, isGuest = false) {
+	return {
+		apiUrl: '/jmap',
+		downloadUrl: '/blobs/{blobId}',
+		uploadUrl: '/upload',
+		eventSourceUrl: '/events',
+		state: 's1',
+		accounts: {},
+		primaryAccounts: {},
+		username: 'alice@test.local',
+		capabilities: {},
+		isGuest,
+		effectiveCapabilities: {
+			apps,
+			features: { assist: false, bundles: false },
+		},
+	} as never;
+}
+
+describe('Layout lazy rail badge hydration (#700)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.stubGlobal('requestIdleCallback', undefined);
+		clearToasts();
+		setLocale('en');
+		mockPage.url.pathname = '/inbox';
+		mockPage.url.searchParams = new URLSearchParams();
+		mockPage.url.hash = '';
+		approvalsCount.reset();
+		chatStore.reset();
+		jmapSession.set(null);
+		sessionResolved.set(false);
+		authenticated.set(false);
+		user.set(null);
+		authInitializing.set(false);
+		authResolution.set({ state: 'anonymous', attempt: 1, status: 401 });
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+		clearToasts();
+		approvalsCount.reset();
+		chatStore.reset();
+	});
+
+	it('hydrates Approvals and Chat rail badges after idle when enabled', async () => {
+		const mockFetch = vi.fn(async (input: string) => {
+			if (input === '/api/me/approvals') {
+				return new Response(
+					JSON.stringify({
+						pendingForMe: [
+							{ id: 1, requesterEmail: 'bob@test.local', status: 'pending' },
+							{ id: 2, requesterEmail: 'alice@test.local', status: 'pending' },
+							{ id: 3, requesterEmail: 'carol@test.local', status: 'pending' },
+						],
+						myRequests: [],
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			if (input === '/api/chat/conversations') {
+				return new Response(
+					JSON.stringify({
+						conversations: [
+							{ channelId: 1, unreadCount: 4, notifLevel: 'all', hasMention: false },
+							{ channelId: 2, unreadCount: 9, notifLevel: 'none', hasMention: false },
+							{ channelId: 3, unreadCount: 2, notifLevel: 'mentions', hasMention: true },
+						],
+						attachmentsEnabled: true,
+					}),
+					{ status: 200, headers: { 'Content-Type': 'application/json' } }
+				);
+			}
+			return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: true }));
+		sessionResolved.set(true);
+
+		const { container } = render(Layout);
+
+		// Not fetched eagerly during synchronous initial render
+		expect(mockFetch.mock.calls.filter(([u]) => u === '/api/me/approvals' || u === '/api/chat/conversations')).toHaveLength(0);
+
+		await vi.advanceTimersByTimeAsync(250);
+
+		await waitFor(() => {
+			const badges = Array.from(container.querySelectorAll('.sj-rail-badge')).map((el) => el.textContent?.trim());
+			expect(badges).toContain('2');
+			expect(badges).toContain('6');
+		});
+	});
+
+	it('makes zero probe requests when approvals and chat are disabled for the tenant', async () => {
+		const mockFetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: false, chat: false }));
+		sessionResolved.set(true);
+
+		render(Layout);
+		await vi.advanceTimersByTimeAsync(500);
+
+		const probed = mockFetch.mock.calls.filter(
+			([u]) => u === '/api/me/approvals' || u === '/api/chat/conversations'
+		);
+		expect(probed).toHaveLength(0);
+	});
+
+	it('makes zero approvals requests in Guest mode and zero chat requests if chat is disabled for guest', async () => {
+		const mockFetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+		vi.stubGlobal('fetch', mockFetch);
+
+		const guestUser = { email: 'pat@partner.example', isAdmin: false, hasMailbox: false, accountType: 'guest' as const };
+		authenticated.set(true);
+		user.set(guestUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: guestUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: false, meet: true }, true));
+		sessionResolved.set(true);
+		mockPage.url.pathname = '/meet';
+
+		render(Layout);
+		await vi.advanceTimersByTimeAsync(500);
+
+		const probed = mockFetch.mock.calls.filter(
+			([u]) => u === '/api/me/approvals' || u === '/api/chat/conversations'
+		);
+		expect(probed).toHaveLength(0);
+	});
+
+	it('silently swallows background probe failures without toasts or redirects', async () => {
+		const mockFetch = vi.fn(async (input: string) => {
+			if (input === '/api/me/approvals') {
+				return new Response('unavailable', { status: 503 });
+			}
+			if (input === '/api/chat/conversations') {
+				throw new Error('network error');
+			}
+			return new Response('{}', { status: 200 });
+		});
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: true }));
+		sessionResolved.set(true);
+
+		const { container } = render(Layout);
+		await vi.advanceTimersByTimeAsync(250);
+
+		expect(toasts).toHaveLength(0);
+		expect(container.querySelector('.sj-rail-badge')).toBeNull();
+	});
+
+	it('cancels scheduled idle hydration on unmount', async () => {
+		const mockFetch = vi.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+		vi.stubGlobal('fetch', mockFetch);
+
+		const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+		authenticated.set(true);
+		user.set(nextUser);
+		authInitializing.set(false);
+		authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+		jmapSession.set(makeSession({ mail: true, approvals: true, chat: true }));
+		sessionResolved.set(true);
+
+		const { unmount } = render(Layout);
+		unmount();
+		await vi.advanceTimersByTimeAsync(500);
+
+		const probed = mockFetch.mock.calls.filter(
+			([u]) => u === '/api/me/approvals' || u === '/api/chat/conversations'
+		);
+		expect(probed).toHaveLength(0);
+	});
+});

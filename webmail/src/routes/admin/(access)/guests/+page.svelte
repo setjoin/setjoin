@@ -1,12 +1,14 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Badge, Button, Card, Dialog, EmptyState, Input, Select, Spinner, Switch, Table, showToast } from '$lib/components/ui';
+	import { Badge, Button, Card, Dialog, EmptyState, Input, ListSkeleton, Select, Spinner, Switch, Table, showToast } from '$lib/components/ui';
 	import AppAccessEditor from '$lib/components/admin/AppAccessEditor.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { formatDate, formatDateTime, t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import {
 		assignGuestProfile, createGuestProfile, deleteGuestProfile, disableGuest, enableGuest,
@@ -45,6 +47,7 @@
 	let loading = $state(false);
 	let detailLoading = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let loaded = $state(false);
 	let assignedProfile = $state('');
 	let lifecycle = $state<'disable' | 'enable' | 'extend' | null>(null);
@@ -107,12 +110,17 @@
 	async function loadAll() {
 		loading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			[guests, profiles, profileDomains] = await Promise.all([
 				listGuests(), listGuestProfiles(), listGuestProfileDomains(),
 			]);
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
 		} finally {
 			loading = false;
 		}
@@ -352,10 +360,12 @@
 
 	{#if !canView}
 		<EmptyState title={t('admin.guests.noAccess')} />
+	{:else if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={loadAll} />
 	{:else if error}
 		<p class="guest-admin__error" role="alert">{error}</p>
 	{:else if loading}
-		<div class="guest-admin__loading"><Spinner /></div>
+		<div class="guest-admin__loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 	{:else}
 		<Card title={t('admin.guests.listTitle')} flush>
 			{#if guests.length === 0}

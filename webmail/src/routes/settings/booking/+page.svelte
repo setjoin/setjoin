@@ -9,7 +9,9 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Card, Button, Input, Textarea, Switch, showToast } from '$lib/components/ui';
+	import { Card, Button, Input, Textarea, Switch, Dialog, showToast } from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import { t } from '$lib/i18n';
 	import {
 		listBookingPages,
@@ -74,6 +76,15 @@
 	let announce = $state('');
 	let editing = $state<BookingPage | null>(null);
 	let days = $state<DayRow[]>(emptyDays());
+	let editSnapshot = $state<string | null>(null);
+	let pendingDeletePage = $state<BookingPage | null>(null);
+
+	const isDirty = $derived(
+		editing !== null &&
+			editSnapshot !== null &&
+			JSON.stringify({ editing, days }) !== editSnapshot
+	);
+	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	onMount(load);
 
@@ -95,17 +106,24 @@
 	}
 
 	function startCreate() {
-		editing = emptyForm();
-		days = emptyDays();
+		const nextEditing = emptyForm();
+		const nextDays = emptyDays();
+		editing = nextEditing;
+		days = nextDays;
+		editSnapshot = JSON.stringify({ editing: nextEditing, days: nextDays });
 	}
 
 	function startEdit(page: BookingPage) {
-		editing = { ...page, questions: [...page.questions] };
-		days = daysFromAvailability(page.availability);
+		const nextEditing = { ...page, questions: [...page.questions] };
+		const nextDays = daysFromAvailability(page.availability);
+		editing = nextEditing;
+		days = nextDays;
+		editSnapshot = JSON.stringify({ editing: nextEditing, days: nextDays });
 	}
 
 	function cancelEdit() {
 		editing = null;
+		editSnapshot = null;
 	}
 
 	function addQuestion() {
@@ -131,6 +149,7 @@
 			await upsertBookingPage(payload);
 			announce = t('booking.settings.saved');
 			editing = null;
+			editSnapshot = null;
 			await load();
 		} catch (e) {
 			loadError = parseError(e).message;
@@ -139,18 +158,25 @@
 		}
 	}
 
-	async function remove(page: BookingPage) {
+	function remove(page: BookingPage) {
 		if (!page.id || saving) return;
 		// Destructive-confirm parity (S19): rules/storage/security gate their
 		// deletes; a booking-page delete (users' live /book/ links stop working)
 		// must not fire on a single click.
-		if (typeof window !== 'undefined' && !window.confirm(t('common.confirm_delete_message'))) return;
+		pendingDeletePage = page;
+	}
+
+	async function confirmRemove() {
+		const target = pendingDeletePage;
+		if (!target?.id || saving) return;
 		saving = true;
 		try {
-			await deleteBookingPage(page.id);
+			await deleteBookingPage(target.id);
+			pendingDeletePage = null;
 			await load();
 		} catch (e) {
 			loadError = parseError(e).message;
+			pendingDeletePage = null;
 		} finally {
 			saving = false;
 		}
@@ -312,6 +338,31 @@
 		{/if}
 	</div>
 </div>
+
+{#if pendingDeletePage}
+	{@const deleteTarget = pendingDeletePage}
+	<Dialog
+		open={true}
+		title={t('booking.settings.delete')}
+		onClose={() => { if (!saving) pendingDeletePage = null; }}
+	>
+		{#snippet children()}
+			<p class="sj-booking-empty">
+				{t('booking.settings.delete_body', { title: deleteTarget.title, slug: deleteTarget.slug })}
+			</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={saving} onclick={() => (pendingDeletePage = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="danger" disabled={saving} onclick={confirmRemove}>
+				{t('booking.settings.delete')}
+			</Button>
+		{/snippet}
+	</Dialog>
+{/if}
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-booking-page {

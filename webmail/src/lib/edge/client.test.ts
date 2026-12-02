@@ -411,4 +411,36 @@ describe('edge openapi-fetch client over DPoP httpRequest seam', () => {
 
 		await expect(listRules()).rejects.toThrow('personal rule edits disabled by policy');
 	});
+
+	it('preserves x-request-id on EdgeProblemError from toEdgeProblemError', async () => {
+		const response = new Response(
+			JSON.stringify({
+				type: 'about:blank',
+				title: 'Service Unavailable',
+				status: 503,
+				detail: 'backend unavailable',
+				code: 'BZ100'
+			}),
+			{
+				status: 503,
+				headers: {
+					'content-type': 'application/problem+json',
+					'x-request-id': 'req-edge-503'
+				}
+			}
+		);
+		const err = toEdgeProblemError(
+			{
+				type: 'about:blank',
+				title: 'Service Unavailable',
+				status: 503,
+				detail: 'backend unavailable',
+				code: 'BZ100'
+			},
+			response
+		);
+		expect(err).toBeInstanceOf(EdgeProblemError);
+		expect(err.status).toBe(503);
+		expect(err.requestId).toBe('req-edge-503');
+	});
 });

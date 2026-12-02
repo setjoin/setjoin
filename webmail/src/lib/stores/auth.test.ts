@@ -6,6 +6,8 @@ vi.mock('$lib/jmap/websocket', () => ({ disconnect: disconnectMock }));
 import {
 	authenticated,
 	user,
+	impersonating,
+	impersonateUser,
 	login,
 	logout,
 	changePassword,
@@ -42,6 +44,11 @@ import {
 	reset,
 } from './auth';
 import { Base64UrlDecodeError } from '$lib/util/base64url';
+import {
+	DRAFT_RECOVERY_STORAGE_KEY,
+	captureDraftSnapshotBeforeRedirect
+} from './draftRecovery';
+import { composeStore } from './compose';
 import { jmapSession } from './session';
 import type { JmapSession } from '$lib/types/jmap';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs } from '$lib/auth/dpop';
@@ -1613,5 +1620,151 @@ describe('auth store — possession proof endpoints', () => {
 			{ type: 'https://setjoin.com/errors/reauth-required', code: 'reauth_required' }, 403
 		)));
 		await expect(enrollPasskey()).rejects.toBeInstanceOf(ReauthRequiredError);
+	});
+});
+
+describe('auth store 401 draft recovery lifecycle & security fences (A5 #697)', () => {
+	function seedSnapshot(ownerIdentity = 'email:alice@test.local') {
+		sessionStorage.setItem(
+			DRAFT_RECOVERY_STORAGE_KEY,
+			JSON.stringify({
+				version: 1,
+				ownerIdentity,
+				expiresAt: Date.now() + 30 * 60 * 1000,
+				drafts: [{ to: 'bob@test.local', subject: 'Unsent', body: '<p>Draft</p>' }]
+			})
+		);
+	}
+
+	function jsonResp(body: unknown, status = 200) {
+		return new Response(JSON.stringify(body), {
+			status,
+			headers: { 'content-type': 'application/json' }
+		});
+	}
+
+	beforeEach(() => {
+		reset();
+		sessionStorage.clear();
+		composeStore.reset();
+	});
+
+	afterEach(() => {
+		composeStore.reset();
+		sessionStorage.clear();
+	});
+
+	it('explicit logout() immediately purges draft recovery snapshot', async () => {
+		seedSnapshot();
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResp({}, 200)));
+		await logout();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+	});
+
+	it('impersonateUser() purges snapshot and impersonating===true blocks snapshotting', async () => {
+		seedSnapshot('user:1');
+		vi.stubGlobal(
+			'fetch',
+			vi
+				.fn()
+				.mockResolvedValueOnce(jsonResp({ target_email: 'target@test.local' }))
+				.mockResolvedValueOnce(
+					jsonResp({
+						email: 'target@test.local',
+						is_admin: false,
+						has_mailbox: true,
+						user_id: 2,
+						impersonating: true
+					})
+				)
+				.mockResolvedValueOnce(jsonResp({}))
+		);
+
+		await impersonateUser(2);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		expect(get(impersonating)).toBe(true);
+
+		const cid = composeStore.open()!;
+		const unreg = composeStore.registerSnapshotReader(cid, () => ({
+			to: 'x@test.local',
+			cc: '',
+			bcc: '',
+			from: 'target@test.local',
+			accountId: null,
+			replyToAddr: '',
+			subject: 'Impersonated secret',
+			body: '<p>Admin note</p>',
+			priority: 'normal',
+			sensitivity: 'normal',
+			categories: [],
+			scheduledAt: '',
+			readReceipt: false,
+			useVoting: false,
+			voteOptions: [''],
+			voteResponse: '',
+			editingDraftId: null
+		}));
+		expect(captureDraftSnapshotBeforeRedirect()).toBe(false);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+		unreg();
+	});
+
+	it('checkAuth() purges snapshot on identity switch or guest account', async () => {
+		seedSnapshot('user:1');
+		user.set({ email: 'alice@test.local', isAdmin: false, hasMailbox: true, userId: 1 });
+		authenticated.set(true);
+
+		// Identity switch to user:2
+		vi.stubGlobal(
+			'fetch',
+			vi
+				.fn()
+				.mockResolvedValueOnce(
+					jsonResp({ email: 'bob@test.local', is_admin: false, has_mailbox: true, user_id: 2 })
+				)
+				.mockResolvedValueOnce(jsonResp({}))
+		);
+		await checkAuth();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+
+		// Guest account purges existing snapshot
+		seedSnapshot('user:1');
+		vi.stubGlobal(
+			'fetch',
+			vi
+				.fn()
+				.mockResolvedValueOnce(
+					jsonResp({
+						email: 'guest@partner.test',
+						is_admin: false,
+						has_mailbox: false,
+						user_id: 50,
+						account_type: 'guest'
+					})
+				)
+				.mockResolvedValueOnce(jsonResp({}))
+		);
+		await checkAuth();
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+	});
+
+	it('checkAuth() hitting 401 or offline (teardownAuthSession) does NOT purge a freshly captured snapshot', async () => {
+		seedSnapshot('user:1');
+		user.set({ email: 'alice@test.local', isAdmin: false, hasMailbox: true, userId: 1 });
+		authenticated.set(true);
+		const genBefore = get(authGeneration);
+
+		// 1. 401 anonymous probe -> triggers teardownAuthSession
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+		expect(await checkAuth()).toBe(false);
+		expect(get(authGeneration)).toBeGreaterThan(genBefore);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).not.toBeNull();
+
+		// 2. Network/offline failure -> triggers teardownAuthSession when user was set
+		user.set({ email: 'alice@test.local', isAdmin: false, hasMailbox: true, userId: 1 });
+		authenticated.set(true);
+		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('Failed to fetch')));
+		expect(await checkAuth()).toBe(false);
+		expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).not.toBeNull();
 	});
 });

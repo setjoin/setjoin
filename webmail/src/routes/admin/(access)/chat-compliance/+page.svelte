@@ -14,11 +14,13 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Card, Button, Spinner, Tabs, Badge, Input, showToast } from '$lib/components/ui';
+	import { Card, Button, ListSkeleton, Tabs, Badge, Input, showToast } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import {
 		adminGetChatComplianceOverview,
 		adminPreviewChatPurge,
@@ -62,6 +64,7 @@
 	let activeTab = $state<TabId>('overview');
 
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 
 	// ── overview ──────────────────────────────────────────────────────────────
 	let overview = $state<ChatComplianceOverview | null>(null);
@@ -72,10 +75,15 @@
 	async function loadOverview() {
 		overviewLoading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			overview = await adminGetChatComplianceOverview();
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
 		} finally {
 			overviewLoading = false;
 		}
@@ -106,10 +114,15 @@
 	async function loadPolicies() {
 		policiesLoading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			policies = await adminListChatRetentionPolicies();
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
 		} finally {
 			policiesLoading = false;
 		}
@@ -189,10 +202,15 @@
 	async function loadChannels() {
 		channelsLoading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			channels = await adminListChatChannels({ q: channelQuery || undefined, userId: userIdParam ?? undefined });
 		} catch (e) {
-			error = parseError(e).message;
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
 		} finally {
 			channelsLoading = false;
 		}
@@ -211,6 +229,7 @@
 	function changeTab(id: string) {
 		activeTab = id as TabId;
 		error = '';
+		unavailableError = null;
 		loadTab(activeTab);
 	}
 
@@ -242,13 +261,19 @@
 
 	<Tabs items={TABS} active={activeTab} onChange={changeTab} />
 
-	{#if error}<p class="cc-error" role="alert">{error}</p>{/if}
+	{#if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={() => loadTab(activeTab)} />
+	{:else if error}
+		<p class="cc-error" role="alert">{error}</p>
+	{/if}
 
 	{#if !canView}
 		<Card><p class="cc-empty">{t('admin.chatCompliance.title')}</p></Card>
+	{:else if unavailableError}
+		<!-- Handled by AdminUnavailableState above -->
 	{:else if activeTab === 'overview'}
 		{#if overviewLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={4} variant="list" label={t('loading.admin')} /></div>
 		{:else if overview}
 			<div class="cc-stats">
 				<Card>
@@ -296,7 +321,7 @@
 		{/if}
 	{:else if activeTab === 'policies'}
 		{#if policiesLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 		{:else if policies.length === 0}
 			<Card>
 				<div class="cc-empty-block">
@@ -366,7 +391,7 @@
 		</div>
 
 		{#if channelsLoading}
-			<div class="cc-loading"><Spinner /></div>
+			<div class="cc-loading"><ListSkeleton rows={5} variant="table" label={t('loading.admin')} /></div>
 		{:else if channels.length === 0}
 			<Card><p class="cc-empty">{t('admin.chatCompliance.channels.empty')}</p></Card>
 		{:else}
