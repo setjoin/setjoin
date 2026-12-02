@@ -6,6 +6,17 @@ under `webmail/`. It is the "why" behind the tokens; the tokens in
 `src/lib/theme/` are the "what". When the two disagree, fix the code — this is
 the authority.
 
+For mid-level interaction, layout, and component pattern contracts (token layering,
+`forced-colors`, `DataTable` batch actions & filtering, `Drawer` vs. `Dialog`,
+3-pane collapse, `CommandBar`/`SplitButton`, `Local presence`, and expanded
+density) and the canonical UI vocabulary (`Base token`, `Semantic token`,
+`Component token`, `UI primitive`, `UI pattern`, `Density`), see
+[`DESIGN_PATTERNS.md`](DESIGN_PATTERNS.md). Together, `DESIGN.md` and
+`DESIGN_PATTERNS.md` form Setjoin's **Design contract** and always win any
+conflict with curated external **Reference specs** in
+[`docs/ref/design-systems/MANIFEST.md`](../docs/ref/design-systems/MANIFEST.md)
+([ADR DES-013](../docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
+
 Scope: the SvelteKit webmail SPA (user mail client, PIM, settings, admin
 console) and the shared UI primitive library (`src/lib/components/ui/`). Owned by
 `webmail/AGENTS.md` (local contracts) and `src/lib/components/ui/AGENTS.md`

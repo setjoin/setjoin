@@ -366,3 +366,21 @@ A single-user, revocable delegated credential binding an AI assistant or CLI cli
 A server-enforced, out-of-band human confirmation checkpoint created when an agent invokes any high-impact `*:act` tool (`send`, `delete`/`trash`, shared calendar mutation, Drive share/delete, Chat post/edit/delete). Holds an immutable canonical payload, SHA-256 digest, human preview, and short TTL, surfaced via MCP URL-mode elicitation (`-32042`) or `confirm_url` and resolvable only by Approve/Reject in a real human Setjoin UI session, which re-checks [[PolicyGate]] and executes at most once (`ARCH-039`).
 
 - _Avoid_: client-side or LLM-trusted confirmation prompts, or conflating with [[ScheduledAction]] (user-scheduled deferred intent).
+
+## Design contract
+
+Binding visual, token, accessibility, and interaction specification owned by Setjoin (`webmail/DESIGN.md` and `webmail/DESIGN_PATTERNS.md`) for the single UI shared across web, Electron, Tauri mobile, and HarmonyOS ArkWeb. Always takes precedence over any upstream [[Reference spec]] (see [ADR DES-013](docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
+
+- _Avoid_: **style guide** or **guideline** when referring to binding rules.
+
+## Reference spec
+
+Curated, license-attributed external design-system documentation (`docs/ref/design-systems/`) consulted by domain (Primer, Fluent 2, Carbon) for interaction patterns, token discipline, and accessibility mechanics. Informative input only — never overrides the [[Design contract]] and never authorizes importing external UI component frameworks.
+
+- _Avoid_: **upstream standard**, **adopted design system**.
+
+## Local presence
+
+Same-organization user availability status (`available`, `busy`, `dnd`, `away`, `offline`) displayed on intra-org Directory, local Chat, and Meet surfaces using color plus a distinct shape/glyph. Strictly intra-org: presence UI is structurally omitted (never rendered even as "offline" or "unknown") on [[Federated DM]]s, [[Federated room]]s, and external email identities; cross-org activity remains [[Federated room]]'s non-attributed federated typing only.
+
+- _Avoid_: bare **presence** in federated/cross-org contexts, **federated presence**.
