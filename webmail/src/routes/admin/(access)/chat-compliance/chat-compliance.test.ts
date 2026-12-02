@@ -19,7 +19,7 @@ import type {
 	ChatEDiscoveryReadResult,
 } from '$lib/admin/client';
 import en from '$lib/i18n/en';
-import { formatDateTime } from '$lib/i18n';
+import { formatDateTime, setLocale } from '$lib/i18n';
 
 // ── fixtures ─────────────────────────────────────────────────────────────────
 
@@ -1082,5 +1082,63 @@ describe('pure helpers', () => {
 
 	it('retentionLabel uses the WORM-floor copy for a gxp channel', () => {
 		expect(retentionLabel({ classification: 'gxp', effectiveRetentionDays: 3650 })).toContain('cannot be edited or deleted');
+	});
+});
+
+describe('unavailable 404/503 handling', () => {
+	beforeEach(() => {
+		resetStores();
+		channelCache.reset();
+	});
+	afterEach(() => {
+		setLocale('en');
+		vi.unstubAllGlobals();
+	});
+
+	it('renders Feature-OFF on 404 and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes('/admin/chat-compliance/overview')) {
+				return new Response(JSON.stringify({ detail: 'not found' }), {
+					status: 404,
+					headers: { 'content-type': 'application/problem+json', 'x-request-id': 'req-cc-404' }
+				});
+			}
+			return jsonRes({});
+		}));
+
+		const { getByText, queryByText, unmount } = await renderPage(true);
+		await waitFor(() => expect(getByText('Feature disabled')).toBeTruthy());
+		expect(queryByText(/^not found$/i)).toBeNull();
+		expect(queryByText(/Request failed \(404\)/)).toBeNull();
+		unmount();
+
+		setLocale('zh');
+		let failOnce = true;
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url.includes('/admin/chat-compliance/overview')) {
+				if (failOnce) {
+					failOnce = false;
+					return new Response(JSON.stringify({ detail: 'unavailable' }), {
+						status: 503,
+						headers: { 'content-type': 'application/problem+json', 'x-request-id': 'req-cc-503' }
+					});
+				}
+				return jsonRes({
+					channelsUnderHold: [],
+					gxpChannels: [],
+					channelsWithOverrides: [],
+					lastPurgeRun: null,
+					nextRunAt: '2026-01-08T02:50:00Z',
+				});
+			}
+			return jsonRes({});
+		}));
+		const zhRes = await renderPage(true);
+		await waitFor(() => expect(zhRes.getByText('服务暂时不可用')).toBeTruthy());
+		expect(zhRes.getByText('req-cc-503')).toBeTruthy();
+		await fireEvent.click(zhRes.getByRole('button', { name: '重试' }));
+		await waitFor(() => expect(zhRes.getByText(/尚未运行过清除任务/)).toBeTruthy());
 	});
 });

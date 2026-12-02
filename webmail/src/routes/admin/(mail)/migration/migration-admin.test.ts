@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
+import { setLocale } from '$lib/i18n';
 
 const api = vi.hoisted(() => ({ getConfig: vi.fn(), saveIMAP: vi.fn(), saveEWS: vi.fn(), saveM365: vi.fn(), deleteConfig: vi.fn(), connectUrl: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({
@@ -50,7 +51,7 @@ describe('admin migration workflows', () => {
 			throw new Error(`Unstubbed fetch: ${url}`);
 		}));
 	});
-	afterEach(() => { vi.unstubAllGlobals(); resetStores(); });
+	afterEach(() => { setLocale('en'); vi.unstubAllGlobals(); resetStores(); });
 
 	it('loads, edits, saves, tests, and explains an IMAP source', async () => {
 		await renderPage();
@@ -122,5 +123,50 @@ describe('admin migration workflows', () => {
 		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/2/retry', { method: 'POST', credentials: 'include' }));
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Cancel' })[0]);
 		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/1/cancel', { method: 'POST', credentials: 'include' }));
+	});
+
+	it('renders Feature-OFF on 404 and Service-Unavailable on 503 for migration jobs (EN & ZH)', async () => {
+		vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === '/auth/me') return ok({ id: 1, email: 'admin@test', isAdmin: true, hasMailbox: true });
+			if (url === '/api/admin/migration/jobs') {
+				return Promise.resolve({
+					ok: false,
+					status: 404,
+					headers: new Headers({ 'x-request-id': 'req-mig-404' }),
+					json: async () => ({}),
+					text: async () => ''
+				});
+			}
+			throw new Error(`Unstubbed fetch: ${url}`);
+		}));
+		api.getConfig.mockResolvedValueOnce(null);
+
+		const { unmount } = await renderAsUser(Page, {}, { isAdmin: true });
+		jmapSession.set({ accounts: {}, primaryAccounts: {}, capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: ['system.config'] } } } } as never);
+		await waitFor(() => expect(screen.getByText('Feature disabled')).toBeInTheDocument());
+		expect(screen.getByRole('link', { name: 'Open Feature Registry' })).toHaveAttribute('href', '/admin/features');
+		expect(screen.queryByText(/Request failed \(404\)/)).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+			const url = String(input);
+			if (url === '/auth/me') return ok({ id: 1, email: 'admin@test', isAdmin: true, hasMailbox: true });
+			if (url === '/api/admin/migration/jobs') {
+				return Promise.resolve({
+					ok: false,
+					status: 503,
+					headers: new Headers({ 'x-request-id': 'req-mig-503' }),
+					json: async () => ({}),
+					text: async () => ''
+				});
+			}
+			throw new Error(`Unstubbed fetch: ${url}`);
+		}));
+		api.getConfig.mockRejectedValueOnce(Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-mig-503' }));
+		await renderAsUser(Page, {}, { isAdmin: true });
+		await waitFor(() => expect(screen.getByText('服务暂时不可用')).toBeInTheDocument());
+		expect(screen.getByText('req-mig-503')).toBeInTheDocument();
 	});
 });

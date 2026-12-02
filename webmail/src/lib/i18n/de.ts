@@ -6492,6 +6492,17 @@ const de: Record<string, string> = {
   "errors.details.request_id": "Anfrage-ID",
   "errors.details.status": "HTTP-Status",
   "errors.details.code": "Fehlercode",
+
+  // ── Admin-Nichtverfügbarkeit (404 Funktion deaktiviert / 503 Dienst nicht verfügbar) ──
+  "admin.unavailable.feature_off.title": "Funktion deaktiviert",
+  "admin.unavailable.feature_off.body":
+    "Diese Verwaltungskonsole ist inaktiv, da der zugehörige Funktionsschalter deaktiviert ist.",
+  "admin.unavailable.service_unavailable.title": "Dienst vorübergehend nicht verfügbar",
+  "admin.unavailable.service_unavailable.body":
+    "Ein zugrunde liegender Dienst für diese Konsole antwortet derzeit nicht. Bitte versuchen Sie es gleich erneut.",
+  "admin.unavailable.open_features": "Funktionsschalter öffnen",
+  "admin.unavailable.contact_admin":
+    "Bitten Sie einen Administrator mit Berechtigung für Funktionsschalter, diese Funktion zu aktivieren.",
 };
 
 export default de;

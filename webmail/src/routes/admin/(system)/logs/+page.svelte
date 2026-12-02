@@ -3,6 +3,9 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
+	import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
+	import { parseError } from '$lib/errors';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { Button, Checkbox, Badge, Input, Select, Tabs, Table, Spinner, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import type { TabItem } from '$lib/components/ui/Tabs.svelte';
@@ -19,6 +22,7 @@
 	let loading = $state(true);
 	let exporting = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let timer: ReturnType<typeof setInterval> | null = null;
 	let authProvider = $state('all');
 	let authEvent = $state('all');
@@ -57,26 +61,48 @@
 
 	async function load() {
 		error = '';
+		unavailableError = null;
 		try {
 			const params = new URLSearchParams({ since, limit: '200' });
 			if (level !== 'all') params.set('level', level);
 			if (search) params.set('search', search);
 			const res = await adminFetch('/admin/system/logs?' + params.toString());
-			if (res.ok) entries = await res.json();
-		} catch (e) { error = e instanceof Error ? e.message : 'Failed to load'; }
+			if (res.ok) {
+				entries = await res.json();
+			} else if (res.status === 404 || res.status === 503) {
+				unavailableError = createResponseStatusError(res);
+			}
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
+		}
 		finally { loading = false; }
 	}
 
 	async function loadAuthLog() {
 		error = '';
+		unavailableError = null;
 		try {
 			const params = new URLSearchParams({ since, limit: '200' });
 			if (authProvider !== 'all') params.set('provider', authProvider);
 			if (authEvent !== 'all') params.set('event', authEvent);
 			if (search) params.set('email', search);
 			const res = await adminFetch('/admin/auth-log?' + params.toString());
-			if (res.ok) authEntries = await res.json();
-		} catch (e) { error = e instanceof Error ? e.message : 'Failed to load'; }
+			if (res.ok) {
+				authEntries = await res.json();
+			} else if (res.status === 404 || res.status === 503) {
+				unavailableError = createResponseStatusError(res);
+			}
+		} catch (e) {
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = parseError(e).message;
+			}
+		}
 		finally { loading = false; }
 	}
 
@@ -134,7 +160,9 @@
 
 	<Tabs items={TABS} active={activeTab} onChange={onTabChange} />
 
-	{#if error}
+	{#if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={applyFilters} />
+	{:else if error}
 		<div class="sj-alert-danger" role="alert">{error}</div>
 	{/if}
 
@@ -156,9 +184,9 @@
 			<div class="sj-loading">
 				<Spinner size={20} label="Loading logs..." />
 			</div>
-		{:else if entries.length === 0}
+		{:else if !unavailableError && entries.length === 0}
 			<EmptyState title="No log entries found" />
-		{:else}
+		{:else if !unavailableError}
 			{@const rows = entries.map((e: any) => ({
 				timestamp: formatTimestamp(e.timestamp),
 				level: e.level || '—',
@@ -194,9 +222,9 @@
 			<div class="sj-loading">
 				<Spinner size={20} label="Loading auth log..." />
 			</div>
-		{:else if authEntries.length === 0}
+		{:else if !unavailableError && authEntries.length === 0}
 			<EmptyState title="No auth log entries found" />
-		{:else}
+		{:else if !unavailableError}
 			{@const rows = authEntries.map((e: any) => ({
 				timestamp: formatTimestamp(e.timestamp),
 				email: e.email || '—',

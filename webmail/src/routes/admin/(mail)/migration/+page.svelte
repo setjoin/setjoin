@@ -6,6 +6,8 @@
     import Icon from '$lib/components/Icon.svelte';
     import { logger } from '$lib/logger';
     import { parseError } from '$lib/errors';
+    import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
+    import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
     import { downloadBlob } from '$lib/utils/downloadBlob';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
     import {
@@ -84,6 +86,7 @@
     // Save state for IMAP/EWS config
     let savingSourceConfig = $state(false);
     let sourceConfigError = $state('');
+    let unavailableError = $state<unknown>(null);
 
     // Testing connection
     let testingConnection = $state(false);
@@ -151,7 +154,10 @@
                 m365TenantId = c.tenant_id || '';
                 m365Cloud = (c.cloud as 'global' | 'china') || 'global';
             }
-        } catch {
+        } catch (err) {
+            if (isUnavailableError(err)) {
+                unavailableError = err;
+            }
             // Config may not be saved yet — fields stay at defaults
         }
     }
@@ -232,13 +238,30 @@
     async function loadJobs() {
         try {
             const res = await fetch('/api/admin/migration/jobs', { credentials: 'include' });
-            if (!res.ok) return;
+            if (!res.ok) {
+                if (res.status === 404 || res.status === 503) {
+                    unavailableError = createResponseStatusError(res);
+                }
+                return;
+            }
+            unavailableError = null;
             jobs = await res.json();
         } catch (err) {
-            logger.error('load migration jobs', err);
+            if (isUnavailableError(err)) {
+                unavailableError = err;
+            } else {
+                logger.error('load migration jobs', err);
+            }
         } finally {
             loading = false;
         }
+    }
+
+    function retryLoad() {
+        unavailableError = null;
+        loading = true;
+        void loadJobs();
+        void loadSourceConfig();
     }
 
     async function testConnection() {
@@ -468,6 +491,9 @@
         </div>
     </header>
 
+    {#if unavailableError}
+        <AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
+    {:else}
     <!-- Summary bar -->
     <div class="stat-grid">
         <div class="stat-card">
@@ -1021,6 +1047,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
             {/if}
         </div>
     </div>
+    {/if}
 
 </div>
 

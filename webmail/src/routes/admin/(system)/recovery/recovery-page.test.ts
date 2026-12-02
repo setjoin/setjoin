@@ -1,5 +1,8 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { setLocale } from '$lib/i18n';
+import { jmapSession } from '$lib/stores/session';
+import { resetStores } from '$lib/test-utils';
 
 const api = vi.hoisted(() => ({
 	status: vi.fn(),
@@ -42,6 +45,7 @@ function recoveryStatus(withSignal = true) {
 
 describe('mail recovery admin console', () => {
 	beforeEach(() => {
+		resetStores();
 		vi.clearAllMocks();
 		api.status.mockResolvedValue(recoveryStatus());
 		api.incidents.mockResolvedValue([]);
@@ -49,6 +53,10 @@ describe('mail recovery admin console', () => {
 		api.open.mockResolvedValue({ id: 'incident-1' });
 		api.action.mockResolvedValue(undefined);
 		api.accept.mockResolvedValue(undefined);
+	});
+	afterEach(() => {
+		setLocale('en');
+		resetStores();
 	});
 
 	it('requires selected signed evidence and opens only a bounded incident', async () => {
@@ -99,5 +107,29 @@ describe('mail recovery admin console', () => {
 		await waitFor(() => expect(api.accept).toHaveBeenCalledWith(
 			'artifact-1', 'accept', 'Reviewed recovery evidence and quarantine result',
 		));
+	});
+
+	it('renders Feature-OFF on 404 and Service-Unavailable on 503 with Retry (EN & ZH)', async () => {
+		jmapSession.set({
+			accounts: {},
+			primaryAccounts: {},
+			capabilities: { 'urn:setjoin:params:jmap:mail': { admin: { consoles: ['system'], permissions: ['system.config'] } } },
+		} as never);
+		api.status.mockRejectedValueOnce(Object.assign(new Error('Request failed (404)'), { status: 404 }));
+		api.incidents.mockRejectedValueOnce(Object.assign(new Error('Request failed (404)'), { status: 404 }));
+		const { unmount } = render(Page);
+		expect(await screen.findByText('Feature disabled')).toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Open Feature Registry' })).toHaveAttribute('href', '/admin/features');
+		expect(screen.queryByText(/Request failed \(404\)/)).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		api.status.mockRejectedValueOnce(Object.assign(new Error('Request failed (503)'), { status: 503, requestId: 'req-rec-503' }));
+		api.incidents.mockResolvedValueOnce([]);
+		render(Page);
+		expect(await screen.findByText('服务暂时不可用')).toBeInTheDocument();
+		expect(screen.getByText('req-rec-503')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
+		await waitFor(() => expect(screen.getByText('owner@example.test')).toBeInTheDocument());
 	});
 });

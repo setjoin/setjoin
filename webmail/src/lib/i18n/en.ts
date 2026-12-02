@@ -6296,6 +6296,17 @@ const en: Record<string, string> = {
   "errors.details.request_id": "Request ID",
   "errors.details.status": "HTTP status",
   "errors.details.code": "Error code",
+
+  // ── Admin unavailable states (404 Feature-OFF / 503 Service-Unavailable) ──
+  "admin.unavailable.feature_off.title": "Feature disabled",
+  "admin.unavailable.feature_off.body":
+    "This admin console is inactive because its backing feature toggle is turned off.",
+  "admin.unavailable.service_unavailable.title": "Service temporarily unavailable",
+  "admin.unavailable.service_unavailable.body":
+    "A backing service for this console is not responding right now. Try again in a moment.",
+  "admin.unavailable.open_features": "Open Feature Registry",
+  "admin.unavailable.contact_admin":
+    "Ask an administrator with Feature Registry access to enable this feature.",
 };
 
 export default en;
