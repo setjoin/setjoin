@@ -48,6 +48,7 @@
 	import MeetChatPanel from './MeetChatPanel.svelte';
 	import BreakoutsPanel from './BreakoutsPanel.svelte';
 	import WhiteboardPanel from './WhiteboardPanel.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import PresentationPicker from './PresentationPicker.svelte';
 	import PresentationStage from './PresentationStage.svelte';
 	import RecordingBanner from './RecordingBanner.svelte';
@@ -550,12 +551,23 @@
 				     ever reads as broken rather than just small. -->
 				{#if store.whiteboardOpen}
 					<div class="meet-app__whiteboard-stage">
-						<WhiteboardPanel
-							room={store.room}
-							theme={currentTheme()}
-							chatChannelId={chatEnabled ? (store.meeting.chatChannelId ?? null) : null}
-							onClose={() => (store.whiteboardOpen = false)}
-						/>
+						<svelte:boundary>
+							<WhiteboardPanel
+								room={store.room}
+								theme={currentTheme()}
+								chatChannelId={chatEnabled ? (store.meeting.chatChannelId ?? null) : null}
+								onClose={() => (store.whiteboardOpen = false)}
+							/>
+							{#snippet failed(error, reset)}
+								<ErrorFallback
+									{error}
+									onRetry={reset}
+									onDismiss={() => (store.whiteboardOpen = false)}
+									title={t('errors.whiteboard.title')}
+									description={t('errors.whiteboard.body')}
+								/>
+							{/snippet}
+						</svelte:boundary>
 					</div>
 				{:else if presentationVisible}
 					<!-- MEET plan M3: the document-presentation main stage (mutually

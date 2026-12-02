@@ -6441,6 +6441,50 @@ const de: Record<string, string> = {
   "auth.unavailable.title": "Anmeldedienst nicht verfügbar",
   "auth.unavailable.body":
     "Deine Sitzung konnte nicht überprüft werden. Prüfe die Verbindung und versuche es erneut.",
+
+  // ── Transport & Fehlerseiten ──
+  "errors.cancelled": "Anfrage abgebrochen",
+  "errors.network": "Netzwerkfehler — bitte prüfen Sie Ihre Verbindung",
+  "errors.generic": "Etwas ist schiefgelaufen",
+  "errors.request_failed": "Anfrage fehlgeschlagen",
+  "errors.request_failed_status": "Anfrage fehlgeschlagen ({status})",
+  "errors.session_expired": "Sitzung abgelaufen — bitte melden Sie sich erneut an",
+  "errors.timed_out": "Zeitüberschreitung der Anfrage",
+  "errors.connection_lost": "Anfrage fehlgeschlagen — Verbindung unterbrochen",
+  "errors.terms_required": "Zustimmung zu den Nutzungsbedingungen erforderlich",
+  "errors.risk_reauth_required": "Erneute Risiko-Authentifizierung erforderlich",
+  "errors.go_to_inbox": "Zum Posteingang",
+  "errors.back_to_sign_in": "Zurück zur Anmeldung",
+  "errors.not_found.title": "Seite nicht gefunden",
+  "errors.not_found.body":
+    "Die angeforderte Seite wurde nicht gefunden oder wurde verschoben.",
+  "errors.route.title": "Diese Seite konnte nicht geladen werden",
+  "errors.route.body":
+    "Ein unerwarteter Fehler hat das Laden dieser Seite verhindert.",
+  "errors.boundary.title": "In dieser Ansicht ist ein Fehler aufgetreten",
+  "errors.boundary.body":
+    "Versuchen Sie es erneut oder kehren Sie zum Posteingang zurück, falls das Problem weiterhin besteht.",
+  "errors.reading_pane.title": "Diese Nachricht kann nicht angezeigt werden",
+  "errors.reading_pane.body":
+    "Beim Darstellen dieser Unterhaltung ist ein unerwarteter Fehler aufgetreten. Andere Nachrichten in Ihrem Postfach sind nicht betroffen.",
+  "errors.compose.title": "Nachrichteneditor konnte nicht angezeigt werden",
+  "errors.compose.body":
+    "In diesem Entwurfsfenster ist ein unerwarteter Fehler aufgetreten. Ihre anderen geöffneten Entwürfe bleiben erhalten.",
+  "errors.calendar.title": "Kalender kann nicht angezeigt werden",
+  "errors.calendar.body":
+    "Beim Darstellen der Kalenderansicht ist ein unerwarteter Fehler aufgetreten.",
+  "errors.viewer.title": "Vorschau kann nicht angezeigt werden",
+  "errors.viewer.body":
+    "Beim Darstellen dieser Dateivorschau ist ein unerwarteter Fehler aufgetreten.",
+  "errors.whiteboard.title": "Whiteboard kann nicht angezeigt werden",
+  "errors.whiteboard.body":
+    "Im Whiteboard ist ein unerwarteter Fehler aufgetreten. Ihre Audio- und Videoverbindung im Meeting bleibt bestehen.",
+  "errors.details.toggle": "Fehlerdetails",
+  "errors.details.copy": "Fehlerdetails kopieren",
+  "errors.details.copied": "Kopiert",
+  "errors.details.request_id": "Anfrage-ID",
+  "errors.details.status": "HTTP-Status",
+  "errors.details.code": "Fehlercode",
 };
 
 export default de;
