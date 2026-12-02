@@ -4102,6 +4102,17 @@ const de: Record<string, string> = {
   "risk.reset_failed":
     "Risiko konnte nicht zurückgesetzt werden. Erneut versuchen.",
   "risk.reset_announce": "Risiko für {email} zurückgesetzt.",
+  "risk.bulk_reset_action": "Auswahl zurücksetzen",
+  "risk.bulk_reset_page_title": "Risiko für {count} ausgewählte Benutzer zurücksetzen?",
+  "risk.bulk_reset_page_body":
+    "Damit werden Punktzahl und Signale für die {count} ausgewählten Benutzer gelöscht und diese Konten als behoben markiert. Der nächste Bewertungslauf kann sie erneut markieren, wenn das Verhalten wiederkehrt.",
+  "risk.bulk_reset_all_title": "Risiko für alle {count} passenden Benutzer zurücksetzen?",
+  "risk.bulk_reset_all_body":
+    "Damit werden Punktzahl und Signale für alle {count} passenden Benutzer über alle Seiten gelöscht und diese Konten als behoben markiert. Der nächste Bewertungslauf kann sie erneut markieren, wenn das Verhalten wiederkehrt.",
+  "risk.bulk_reset_confirm": "{count} Benutzer zurücksetzen",
+  "risk.bulk_reset_done": "Risiko für {count} Benutzer zurückgesetzt.",
+  "risk.bulk_reset_announce": "Risiko für {count} Benutzer zurückgesetzt.",
+  "risk.table_label": "Benutzerrisiko-Tabelle",
   "common.list_sep": ", ",
 
   // ── Terms of Use acceptance gate (CA-3b T12) ──
@@ -6615,6 +6626,24 @@ const de: Record<string, string> = {
   // ── CommandBar & SplitButton UI-Komponenten (#739) ──
   "commandBar.moreActions": "Weitere Aktionen",
   "splitButton.moreOptions": "Weitere Optionen",
+
+  // ── Tabellen-Mehrfachauswahl (#737) ──
+  "table.selectAllPage": "Alle Zeilen auf dieser Seite auswählen",
+  "table.selectRow": "Zeile {label} auswählen",
+  "table.scrollRegion": "Datentabelle",
+  "table.batch.toolbar": "Stapelaktionen",
+  "table.batch.selectedCount": "{count} ausgewählt",
+  "table.batch.cancel": "Abbrechen",
+  "table.crossPagePrompt": "Alle {pageCount} Elemente auf dieser Seite sind ausgewählt.",
+  "table.crossPageAction": "Alle {totalCount} passenden Elemente auswählen",
+  "table.crossPageSelected": "Alle {totalCount} passenden Elemente ausgewählt.",
+
+  // ── Organisationsinterne lokale Präsenz ──
+  "presence.available": "Verfügbar",
+  "presence.busy": "Beschäftigt",
+  "presence.dnd": "Bitte nicht stören",
+  "presence.away": "Abwesend",
+  "presence.offline": "Offline",
 };
 
 export default de;

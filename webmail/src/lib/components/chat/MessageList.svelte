@@ -24,6 +24,7 @@
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import MessageRow, { sameGroup } from './MessageRow.svelte';
+	import type { LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDate } from '$lib/i18n';
 
@@ -49,11 +50,13 @@
 		channelId,
 		roster = [],
 		selfUserId = null,
+		presenceByUserId = {},
 		onOpenThread,
 	}: {
 		channelId: number;
 		roster?: RosterMember[];
 		selfUserId?: number | null;
+		presenceByUserId?: Record<number, LocalPresence | null>;
 		onOpenThread?: (messageId: number) => void;
 	} = $props();
 
@@ -66,8 +69,10 @@
 	// a federated room (a plain channel/DM keeps its existing, warning-free
 	// flow). Read the same way ChatApp/ThreadPane already read
 	// chatStore.conversations for their own per-channel federation state.
-	let isFederatedRoom = $derived(
-		chatStore.conversations.find((c) => c.channelId === channelId)?.federatedRoomId != null,
+	let activeConv = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
+	let isFederatedRoom = $derived(activeConv?.federatedRoomId != null);
+	let conversationFederated = $derived(
+		!!(activeConv?.federatedPeerDomain || activeConv?.federatedRemoteId || activeConv?.federatedRoomId),
 	);
 	// Pillar C1 Task 3: authorId is null for a federated inbound message —
 	// fall back to the remote address (federatedSenderAddr) instead of the
@@ -257,6 +262,10 @@
 							{canModerate}
 							{roster}
 							{isFederatedRoom}
+							{conversationFederated}
+							presence={!conversationFederated && !m.authorExternal && m.authorId != null
+								? (presenceByUserId[m.authorId] ?? null)
+								: null}
 							{onOpenThread}
 						/>
 					</li>

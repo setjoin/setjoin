@@ -9,7 +9,7 @@
 	// authority a viewer can trust).
 	import { onDestroy } from 'svelte';
 	import { ConnectionQuality, Track, type Participant } from 'livekit-client';
-	import { Avatar, Badge, Tooltip } from '$lib/components/ui';
+	import { Avatar, Badge, Tooltip, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { isExternalParticipant } from '$lib/meet/participantAttributes';
@@ -19,11 +19,13 @@
 		isLocal = false,
 		quality = ConnectionQuality.Unknown,
 		raisedHand = false,
+		presence = null,
 	}: {
 		participant: Participant;
 		isLocal?: boolean;
 		quality?: ConnectionQuality;
 		raisedHand?: boolean;
+		presence?: LocalPresence | null;
 	} = $props();
 
 	let isGuest = $derived(participant.identity.startsWith('g:'));
@@ -101,7 +103,12 @@
 		></video>
 	{:else}
 		<div class="ptile__avatar-wrap">
-			<Avatar name={displayName} size="lg" />
+			<Avatar
+				name={displayName}
+				size="lg"
+				presence={!isGuest && !isExternal ? presence : null}
+				external={isGuest || isExternal}
+			/>
 		</div>
 	{/if}
 	{#if !isLocal}

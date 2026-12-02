@@ -97,4 +97,18 @@ describe('SenderCard', () => {
 		await fireEvent.click(getByLabelText('Mark as VIP'));
 		expect(mocks.vipSet).toHaveBeenCalledWith('Bob@Acme.com', true);
 	});
+
+	it('structurally omits local presence badge DOM on email sender cards (even when opened)', async () => {
+		const { container, getByLabelText } = render(SenderCard, {
+			name: 'External Sender',
+			email: 'sender@external.example',
+			external: true,
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+
+		await fireEvent.click(getByLabelText('Sender details'));
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
 });

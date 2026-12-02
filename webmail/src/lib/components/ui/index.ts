@@ -21,6 +21,8 @@ export { TAG_COLORS } from './tag';
 // — Display & navigation (part 3) —
 export { default as Badge } from './Badge.svelte';
 export { default as Avatar } from './Avatar.svelte';
+export { resolveLocalPresence, LOCAL_PRESENCE_META } from './presence';
+export type { LocalPresence, LocalPresenceGlyph, LocalPresenceMeta } from './presence';
 export { default as Card } from './Card.svelte';
 export { default as Tabs } from './Tabs.svelte';
 export type { TabItem } from './Tabs.svelte';
@@ -57,8 +59,14 @@ export { formatRange, pageCount } from './pagination';
 export { default as DateTimePicker } from './DateTimePicker.svelte';
 export { buildTimeSlots, combineDateTime, isFuture, toDateStr, toTimeSlot } from './datetime';
 export { default as Table } from './Table.svelte';
-export { nextSort, ariaSort } from './table';
-export type { TableColumn, SortDir } from './table';
+export {
+	nextSort,
+	ariaSort,
+	computeSelectAllState,
+	toggleRowSelection,
+	togglePageSelection,
+} from './table';
+export type { TableColumn, SortDir, SelectionScope, SelectAllState } from './table';
 
 // — Controls (part 5) —
 export { default as Slider } from './Slider.svelte';

@@ -55,4 +55,32 @@ describe('ParticipantTile', () => {
 		render(ParticipantTile, { participant: fakeParticipant('u:1'), quality: ConnectionQuality.Poor });
 		expect(screen.getByLabelText('Connection: poor')).toBeTruthy();
 	});
+
+	it('renders local presence for intra-org participants and structurally omits it for guests and external participants', () => {
+		const { container, rerender } = render(ParticipantTile, {
+			participant: fakeParticipant('u:1', { name: 'Alice' }),
+			presence: 'busy',
+		});
+		expect(container.querySelector('[data-presence="busy"]')).not.toBeNull();
+		expect(screen.getByRole('img', { name: 'Alice, Busy' })).toBeTruthy();
+
+		// Guest participant (g: identity) structurally omits presence even if passed
+		rerender({
+			participant: fakeParticipant('g:42', { name: 'Guest Sam' }),
+			presence: 'available',
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+
+		// External participant (setjoin.external=true) structurally omits presence even if passed
+		rerender({
+			participant: fakeParticipant('u:99', {
+				name: 'External Bob',
+				attributes: { 'setjoin.external': 'true' },
+			}),
+			presence: 'available',
+		});
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
 });
