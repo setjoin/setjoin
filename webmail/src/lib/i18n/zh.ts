@@ -6063,6 +6063,10 @@ const zh: Record<string, string> = {
   "loading.tasks": "正在加载任务…",
   "loading.drive": "正在加载文件…",
   "loading.admin": "正在加载记录…",
+
+  // ── CommandBar & SplitButton 基础组件 (#739) ──
+  "commandBar.moreActions": "更多操作",
+  "splitButton.moreOptions": "更多选项",
 };
 
 export default zh;

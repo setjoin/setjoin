@@ -6415,6 +6415,10 @@ const en: Record<string, string> = {
   "loading.tasks": "Loading tasks…",
   "loading.drive": "Loading files…",
   "loading.admin": "Loading records…",
+
+  // ── CommandBar & SplitButton primitives (#739) ──
+  "commandBar.moreActions": "More actions",
+  "splitButton.moreOptions": "More options",
 };
 
 export default en;

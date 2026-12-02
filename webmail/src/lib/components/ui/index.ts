@@ -4,6 +4,8 @@
 // — Buttons (part 1) —
 export { default as Button } from './Button.svelte';
 export { default as IconButton } from './IconButton.svelte';
+export { default as SplitButton } from './SplitButton.svelte';
+export type { SplitButtonItem } from './SplitButton.svelte';
 
 // — Forms (part 2) —
 export { default as Input } from './Input.svelte';
@@ -29,6 +31,16 @@ export { computeTooltipPosition } from './tooltipPosition';
 export type { TooltipPosition, TooltipRect, TooltipSize, TooltipViewport } from './tooltipPosition';
 export { default as Resizer } from './Resizer.svelte';
 export { default as SplitPane } from './SplitPane.svelte';
+export { default as CommandBar } from './CommandBar.svelte';
+export { partitionCommandItems, nextToolbarIndex } from './commandBar';
+export type {
+	CommandBarItem,
+	CommandBarItemBase,
+	CommandBarItemKind,
+	CommandBarMenuOption,
+	PartitionCommandOptions,
+	PartitionCommandResult
+} from './commandBar';
 
 // — Feedback & data display (part 4) —
 export { default as Dialog } from './Dialog.svelte';

@@ -31,7 +31,11 @@ const expectedExports = [
 	'EmptyState',
 	'Pagination',
 	'DateTimePicker',
-	'Table'
+	'Table',
+	'CommandBar',
+	'partitionCommandItems',
+	'nextToolbarIndex',
+	'SplitButton'
 ];
 
 describe('ui barrel', () => {

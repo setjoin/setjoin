@@ -1,0 +1,364 @@
+<!--
+	CommandBar — single-Tab-stop roving toolbar with deterministic priority-based
+	overflow into Menu and at most one primary button per visible bar.
+-->
+<svelte:options runes={true} />
+
+<script lang="ts">
+	import { t } from '$lib/i18n';
+	import Button from './Button.svelte';
+	import IconButton from './IconButton.svelte';
+	import Menu, { type MenuItem } from './Menu.svelte';
+	import {
+		nextToolbarIndex,
+		partitionCommandItems,
+		type CommandBarItem
+	} from './commandBar';
+
+	interface Props {
+		items: CommandBarItem[];
+		/** Accessible name for role="toolbar". */
+		label: string;
+		/** Button/IconButton height: 'sm' (26px, default for toolbars) or 'md' (32px). */
+		size?: 'sm' | 'md';
+		/** Optional deterministic available-width override (useful in unit tests). */
+		maxVisibleWidth?: number;
+		/** Optional extra items rendered directly in the trailing overflow Menu. */
+		overflowItems?: CommandBarItem[];
+		/** Accessible label for the trailing overflow Menu trigger. */
+		overflowLabel?: string;
+		/** Optional CSS class on the toolbar root. */
+		class?: string;
+	}
+
+	let {
+		items,
+		label,
+		size = 'sm',
+		maxVisibleWidth,
+		overflowItems = [],
+		overflowLabel,
+		class: className = ''
+	}: Props = $props();
+
+	const OVERFLOW_ENTRY_ID = '__sj_cmdbar_overflow__';
+
+	let toolbarEl = $state<HTMLDivElement | null>(null);
+	let measuredWidth = $state(0);
+	let activeId = $state<string | null>(null);
+	let slotEls = $state<Record<string, HTMLElement | null>>({});
+
+	const resolvedOverflowLabel = $derived(overflowLabel ?? t('commandBar.moreActions'));
+	const effectiveWidth = $derived(
+		maxVisibleWidth !== undefined
+			? maxVisibleWidth
+			: measuredWidth > 0
+				? measuredWidth
+				: Number.POSITIVE_INFINITY
+	);
+
+	const partitioned = $derived(
+		partitionCommandItems(items, effectiveWidth, {
+			gap: 4,
+			overflowButtonWidth: 32
+		})
+	);
+
+	const visibleItems = $derived(partitioned.visible);
+	const allOverflowItems = $derived([...partitioned.overflow, ...overflowItems]);
+	const hasOverflow = $derived(allOverflowItems.length > 0);
+	const firstEndAlignIndex = $derived(visibleItems.findIndex((item) => item.align === 'end'));
+
+	interface NavEntry {
+		id: string;
+		kind: 'button' | 'icon' | 'menu' | 'separator';
+		disabled?: boolean;
+	}
+
+	const navEntries = $derived.by<NavEntry[]>(() => {
+		const entries: NavEntry[] = visibleItems.map((it) => ({
+			id: it.id,
+			kind: it.kind ?? 'button',
+			disabled: it.disabled
+		}));
+		if (hasOverflow) {
+			entries.push({ id: OVERFLOW_ENTRY_ID, kind: 'menu', disabled: false });
+		}
+		return entries;
+	});
+
+	const activeNavIndex = $derived.by(() => {
+		if (activeId) {
+			const idx = navEntries.findIndex(
+				(e) => e.id === activeId && e.kind !== 'separator' && !e.disabled
+			);
+			if (idx !== -1) return idx;
+		}
+		return nextToolbarIndex(-1, 'ArrowRight', navEntries);
+	});
+
+	const overflowMenuEntries = $derived.by(() => {
+		const entries: Array<{
+			menuItem: MenuItem;
+			run: () => void;
+		}> = [];
+		for (const item of allOverflowItems) {
+			if (item.kind === 'menu' && item.menuItems && item.menuItems.length > 0) {
+				for (const sub of item.menuItems) {
+					entries.push({
+						menuItem: {
+							id: `${item.id}::${sub.id}`,
+							label: sub.label,
+							destructive: sub.destructive,
+							disabled: item.disabled || sub.disabled
+						},
+						run: () => item.onMenuSelect?.(sub.id)
+					});
+				}
+			} else {
+				entries.push({
+					menuItem: {
+						id: item.id,
+						label: item.label,
+						destructive: item.destructive,
+						disabled: item.disabled
+					},
+					run: () => item.onclick?.()
+				});
+			}
+		}
+		return entries;
+	});
+
+	const overflowMenuItems = $derived<MenuItem[]>(
+		overflowMenuEntries.map((entry) => entry.menuItem)
+	);
+
+	function handleOverflowSelect(selectedId: string) {
+		const match = overflowMenuEntries.find((entry) => entry.menuItem.id === selectedId);
+		match?.run();
+	}
+
+	function focusSlotButton(entryId: string) {
+		const slot = slotEls[entryId];
+		const btn = slot?.querySelector('button:not([disabled])') as HTMLButtonElement | null;
+		btn?.focus();
+	}
+
+	function handleToolbarKeydown(e: KeyboardEvent) {
+		const target = e.target as HTMLElement | null;
+		if (target?.closest('[role="menu"], [role="dialog"]')) return;
+
+		if (
+			e.key !== 'ArrowRight' &&
+			e.key !== 'ArrowLeft' &&
+			e.key !== 'Home' &&
+			e.key !== 'End'
+		) {
+			return;
+		}
+
+		const nextIdx = nextToolbarIndex(activeNavIndex, e.key, navEntries);
+		if (nextIdx === -1) return;
+
+		e.preventDefault();
+		const targetEntry = navEntries[nextIdx];
+		activeId = targetEntry.id;
+		focusSlotButton(targetEntry.id);
+	}
+
+	function recordSlotFocus(entry: NavEntry) {
+		if (entry.kind !== 'separator' && !entry.disabled) {
+			activeId = entry.id;
+		}
+	}
+
+	$effect(() => {
+		const el = toolbarEl;
+		if (!el) return;
+
+		function measure() {
+			if (!el) return;
+			const w = el.clientWidth;
+			if (w > 0) measuredWidth = w;
+		}
+
+		measure();
+		let ro: ResizeObserver | undefined;
+		if (typeof ResizeObserver !== 'undefined') {
+			ro = new ResizeObserver((entries) => {
+				const rectW = entries[0]?.contentRect?.width ?? 0;
+				const w = rectW > 0 ? Math.round(rectW) : el.clientWidth;
+				if (w > 0) measuredWidth = w;
+			});
+			ro.observe(el);
+		}
+		window.addEventListener('resize', measure);
+		return () => {
+			ro?.disconnect();
+			window.removeEventListener('resize', measure);
+		};
+	});
+</script>
+
+<!-- svelte-ignore a11y_interactive_supports_focus -->
+<div
+	bind:this={toolbarEl}
+	role="toolbar"
+	aria-label={label}
+	class="sj-cmdbar {className}"
+	onkeydown={handleToolbarKeydown}
+>
+	{#each visibleItems as item, idx (item.id)}
+		{#if idx === firstEndAlignIndex}
+			<div class="sj-cmdbar__spacer" aria-hidden="true"></div>
+		{/if}
+		{#if item.kind === 'separator'}
+			<span
+				class="sj-cmdbar__separator"
+				role="separator"
+				aria-orientation="vertical"
+			></span>
+		{:else}
+			{@const isTabStop = navEntries[activeNavIndex]?.id === item.id}
+			<span
+				class="sj-cmdbar__slot"
+				bind:this={slotEls[item.id]}
+				onfocusin={() => recordSlotFocus({ id: item.id, kind: item.kind ?? 'button', disabled: item.disabled })}
+			>
+				{#if item.kind === 'icon'}
+					<IconButton
+						label={item.label}
+						tooltip={item.tooltip}
+						shortcut={item.shortcut}
+						{size}
+						active={item.active}
+						disabled={item.disabled}
+						tabindex={isTabStop ? 0 : -1}
+						aria-expanded={item.popover ? !!item.expanded : undefined}
+						onclick={item.onclick}
+					>
+						{#if item.icon}{@render item.icon()}{/if}
+					</IconButton>
+					{#if item.popover}{@render item.popover()}{/if}
+				{:else if item.kind === 'menu'}
+					<Menu
+						items={item.menuItems ?? []}
+						onSelect={item.onMenuSelect}
+						label={item.label}
+						align={item.align ?? 'start'}
+						disabled={item.disabled}
+						triggerTabIndex={isTabStop ? 0 : -1}
+						triggerClass="sj-cmdbar__menu-trigger"
+					>
+						{#snippet children()}
+							{#if item.icon}{@render item.icon()}{:else}{item.label}{/if}
+						{/snippet}
+					</Menu>
+				{:else}
+					<Button
+						variant={item.variant ?? 'secondary'}
+						{size}
+						disabled={item.disabled}
+						icon={item.icon}
+						tabindex={isTabStop ? 0 : -1}
+						aria-pressed={item.active !== undefined ? item.active : undefined}
+						onclick={item.onclick}
+					>
+						{item.label}
+					</Button>
+				{/if}
+			</span>
+		{/if}
+	{/each}
+
+	{#if hasOverflow}
+		{@const overflowTabStop = navEntries[activeNavIndex]?.id === OVERFLOW_ENTRY_ID}
+		{#if firstEndAlignIndex === -1}
+			<div class="sj-cmdbar__spacer" aria-hidden="true"></div>
+		{/if}
+		<span
+			class="sj-cmdbar__slot sj-cmdbar__overflow"
+			bind:this={slotEls[OVERFLOW_ENTRY_ID]}
+			onfocusin={() => recordSlotFocus({ id: OVERFLOW_ENTRY_ID, kind: 'menu' })}
+		>
+			<Menu
+				items={overflowMenuItems}
+				onSelect={handleOverflowSelect}
+				label={resolvedOverflowLabel}
+				align="end"
+				triggerTabIndex={overflowTabStop ? 0 : -1}
+				triggerClass="sj-cmdbar__overflow-trigger"
+			>
+				{#snippet children()}
+					<svg
+						width="16"
+						height="16"
+						viewBox="0 0 16 16"
+						fill="currentColor"
+						aria-hidden="true"
+					>
+						<circle cx="3.5" cy="8" r="1.25" />
+						<circle cx="8" cy="8" r="1.25" />
+						<circle cx="12.5" cy="8" r="1.25" />
+					</svg>
+				{/snippet}
+			</Menu>
+		</span>
+	{/if}
+</div>
+
+<style>
+	.sj-cmdbar {
+		display: flex;
+		align-items: center;
+		gap: var(--space-1);
+		min-width: 0;
+		width: 100%;
+	}
+
+	.sj-cmdbar__slot {
+		position: relative;
+		display: inline-flex;
+		align-items: center;
+		flex: none;
+	}
+
+	.sj-cmdbar__spacer {
+		flex: 1;
+		min-width: 0;
+	}
+
+	.sj-cmdbar__separator {
+		width: 1px;
+		height: var(--space-4);
+		background: var(--border-default);
+		margin: 0 var(--space-1);
+		flex: none;
+	}
+
+	.sj-cmdbar :global(.sj-cmdbar__menu-trigger),
+	.sj-cmdbar :global(.sj-cmdbar__overflow-trigger) {
+		height: var(--control-height-sm);
+		padding: 0 var(--space-1);
+		color: var(--text-secondary);
+	}
+
+	.sj-cmdbar :global(.sj-cmdbar__menu-trigger:hover),
+	.sj-cmdbar :global(.sj-cmdbar__overflow-trigger:hover) {
+		color: var(--text-primary);
+	}
+
+	@media (forced-colors: active) {
+		.sj-cmdbar {
+			border-color: ButtonBorder;
+		}
+		.sj-cmdbar__separator {
+			background: ButtonBorder;
+		}
+		.sj-cmdbar :global(button:focus-visible) {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+	}
+</style>

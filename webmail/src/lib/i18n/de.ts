@@ -6611,6 +6611,10 @@ const de: Record<string, string> = {
   "loading.tasks": "Aufgaben werden geladen…",
   "loading.drive": "Dateien werden geladen…",
   "loading.admin": "Datensätze werden geladen…",
+
+  // ── CommandBar & SplitButton UI-Komponenten (#739) ──
+  "commandBar.moreActions": "Weitere Aktionen",
+  "splitButton.moreOptions": "Weitere Optionen",
 };
 
 export default de;

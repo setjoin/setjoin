@@ -69,6 +69,9 @@ body {
   .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
   .sj-btn--md     { min-height: 44px; }
   .sj-btn--lg     { min-height: 48px; }
+  .sj-splitbtn--md .sj-splitbtn__primary,
+  .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }
+  .sj-splitbtn__menuitem { min-height: 44px; }
   .sbitem         { min-height: 44px; }
   .tab            { min-height: 44px; }
   .menu__item     { min-height: 44px; }
@@ -91,6 +94,9 @@ body {
   .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
   .sj-btn--md     { min-height: 44px; }
   .sj-btn--lg     { min-height: 48px; }
+  .sj-splitbtn--md .sj-splitbtn__primary,
+  .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }
+  .sj-splitbtn__menuitem { min-height: 44px; }
   .sbitem,
   .tab,
   .menu__item,

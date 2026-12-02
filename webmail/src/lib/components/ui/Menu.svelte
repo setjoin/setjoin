@@ -7,6 +7,7 @@
 		label: string;
 		/** Destructive items render in --danger-fg (e.g. Delete). */
 		destructive?: boolean;
+		disabled?: boolean;
 	}
 </script>
 
@@ -21,11 +22,26 @@
 		label?: string;
 		/** Popover horizontal alignment relative to the trigger. */
 		align?: 'start' | 'end';
+		/** Optional tabindex override on the trigger button (used by CommandBar roving focus). */
+		triggerTabIndex?: number;
+		/** Optional extra CSS class on the trigger button. */
+		triggerClass?: string;
+		/** Disables the menu trigger button. */
+		disabled?: boolean;
 		/** Custom trigger content (rendered inside the trigger button). */
 		children?: Snippet;
 	}
 
-	let { items, onSelect, label = 'Menu', align = 'start', children }: Props = $props();
+	let {
+		items,
+		onSelect,
+		label = 'Menu',
+		align = 'start',
+		triggerTabIndex,
+		triggerClass = '',
+		disabled = false,
+		children
+	}: Props = $props();
 
 	let open = $state(false);
 	let activeIndex = $state(0);
@@ -51,11 +67,13 @@
 	}
 
 	function onTriggerClick() {
+		if (disabled) return;
 		if (open) close(true);
 		else void openMenu(0);
 	}
 
 	function onTriggerKeydown(e: KeyboardEvent) {
+		if (disabled) return;
 		if (e.key === 'ArrowDown') {
 			e.preventDefault();
 			void openMenu(0);
@@ -86,8 +104,9 @@
 		}
 	}
 
-	function onItemClick(id: string) {
-		onSelect?.(id);
+	function onItemClick(item: MenuItem) {
+		if (disabled || item.disabled) return;
+		onSelect?.(item.id);
 		close(true);
 	}
 
@@ -104,8 +123,10 @@
 <div class="menu-root" bind:this={root}>
 	<button
 		type="button"
-		class="menu-trigger"
+		class="menu-trigger {triggerClass}"
 		bind:this={triggerEl}
+		{disabled}
+		tabindex={triggerTabIndex}
 		aria-haspopup="menu"
 		aria-expanded={open}
 		aria-label={children ? label : undefined}
@@ -122,9 +143,10 @@
 					role="menuitem"
 					class="menu__item"
 					class:menu__item--destructive={item.destructive}
+					disabled={item.disabled}
 					tabindex={i === activeIndex ? 0 : -1}
 					bind:this={itemEls[i]}
-					onclick={() => onItemClick(item.id)}
+					onclick={() => onItemClick(item)}
 					onkeydown={onItemKeydown}
 				>
 					{item.label}
