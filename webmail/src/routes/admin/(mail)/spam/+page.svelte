@@ -1,11 +1,18 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Card, Badge, Button, EmptyState, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Badge, Button, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
+	import { t } from '$lib/i18n';
+
+	type PendingSpamAction =
+		| { kind: 'reset'; userId: number; email: string }
+		| { kind: 'toggle'; userId: number; email: string; disabled: boolean };
 
 	let d = $state<any>({});
+	let pendingAction = $state<PendingSpamAction | null>(null);
+	let actionBusy = $state(false);
 
 	async function loadStats() {
 		const res = await adminFetch('/admin/spam');
@@ -14,20 +21,38 @@
 
 	onMount(loadStats);
 
-	async function resetModel(userId: number, email: string) {
-		if (!confirm(`Reset spam model for ${email}? All training data will be lost.`)) return;
-		const res = await adminFetch(`/admin/spam/models/${userId}`, { method: 'DELETE' });
-		if (!res.ok) { showToast('Failed to reset model'); return; }
-		await loadStats();
+	function resetModel(userId: number, email: string) {
+		pendingAction = { kind: 'reset', userId, email };
 	}
 
-	async function toggleModel(userId: number, email: string, disabled: boolean) {
-		const label = disabled ? 're-enable FTRL scoring' : 'disable FTRL scoring';
-		if (!confirm(`${label} for ${email}?`)) return;
-		const action = disabled ? 'enable' : 'disable';
-		const res = await adminFetch(`/admin/spam/models/${userId}/${action}`, { method: 'POST' });
-		if (!res.ok) { showToast('Failed to update model'); return; }
-		await loadStats();
+	function toggleModel(userId: number, email: string, disabled: boolean) {
+		pendingAction = { kind: 'toggle', userId, email, disabled };
+	}
+
+	async function confirmAction() {
+		if (!pendingAction || actionBusy) return;
+		const target = pendingAction;
+		actionBusy = true;
+		try {
+			if (target.kind === 'reset') {
+				const res = await adminFetch(`/admin/spam/models/${target.userId}`, { method: 'DELETE' });
+				if (!res.ok) {
+					showToast(t('admin.spam.reset_failed'), { variant: 'danger' });
+					return;
+				}
+			} else {
+				const action = target.disabled ? 'enable' : 'disable';
+				const res = await adminFetch(`/admin/spam/models/${target.userId}/${action}`, { method: 'POST' });
+				if (!res.ok) {
+					showToast(t('admin.spam.update_failed'), { variant: 'danger' });
+					return;
+				}
+			}
+			pendingAction = null;
+			await loadStats();
+		} finally {
+			actionBusy = false;
+		}
 	}
 </script>
 
@@ -130,6 +155,43 @@
 		{/snippet}
 	</Card>
 </div>
+
+{#if pendingAction}
+	{@const actionTarget = pendingAction}
+	{@const isReset = actionTarget.kind === 'reset'}
+	{@const isEnable = actionTarget.kind === 'toggle' && actionTarget.disabled}
+	<Dialog
+		open={true}
+		title={isReset
+			? t('admin.spam.reset_title')
+			: isEnable
+				? t('admin.spam.enable_title')
+				: t('admin.spam.disable_title')}
+		onClose={() => { if (!actionBusy) pendingAction = null; }}
+	>
+		{#snippet children()}
+			<p>
+				{isReset
+					? t('admin.spam.reset_body', { email: actionTarget.email })
+					: isEnable
+						? t('admin.spam.enable_body', { email: actionTarget.email })
+						: t('admin.spam.disable_body', { email: actionTarget.email })}
+			</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={actionBusy} onclick={() => (pendingAction = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant={isReset || !isEnable ? 'danger' : 'primary'} disabled={actionBusy} onclick={confirmAction}>
+				{isReset
+					? t('admin.spam.reset_confirm')
+					: isEnable
+						? t('admin.spam.enable_confirm')
+						: t('admin.spam.disable_confirm')}
+			</Button>
+		{/snippet}
+	</Dialog>
+{/if}
 
 <style>
 	.sj-page { max-width: 980px; }

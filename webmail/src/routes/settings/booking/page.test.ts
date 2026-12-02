@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
 import BookingSettingsPage from './+page.svelte';
 
 const { listBookingPages, upsertBookingPage, deleteBookingPage, BookingFeatureOffError } = vi.hoisted(() => {
@@ -37,6 +37,7 @@ const SAMPLE_PAGE = {
 
 describe('/settings/booking (feature #6 owner settings)', () => {
 	beforeEach(() => vi.clearAllMocks());
+	afterEach(() => vi.unstubAllGlobals());
 
 	it('shows the feature-off notice when the list call 404s (toggle disabled)', async () => {
 		listBookingPages.mockRejectedValue(new BookingFeatureOffError('off'));
@@ -80,5 +81,26 @@ describe('/settings/booking (feature #6 owner settings)', () => {
 		const payload = call[0];
 		expect(payload.slug).toBe('intro-call');
 		expect(payload.title).toBe('Intro call');
+	});
+
+	it('confirms deleting a booking page via localized Dialog instead of window.confirm', async () => {
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('window.confirm must not be called');
+		});
+		listBookingPages.mockResolvedValue([SAMPLE_PAGE]);
+		render(BookingSettingsPage);
+		await waitFor(() => expect(screen.getByText('30 min chat')).toBeTruthy());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete page' }));
+		const cancelDialog = await screen.findByRole('dialog');
+		expect(cancelDialog).toHaveTextContent('/book/jane-30');
+		await fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
+		expect(deleteBookingPage).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete page' }));
+		const confirmDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Delete page' }));
+		await waitFor(() => expect(deleteBookingPage).toHaveBeenCalledWith('1'));
+		expect(confirmSpy).not.toHaveBeenCalled();
 	});
 });

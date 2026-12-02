@@ -1,0 +1,105 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte/svelte5';
+import { toasts, clearToasts } from '$lib/components/ui';
+
+const api = vi.hoisted(() => ({
+	listRules: vi.fn(),
+	createRule: vi.fn(),
+	updateRule: vi.fn(),
+	deleteRule: vi.fn(),
+	applyRuleRetro: vi.fn(),
+	getApplyStatus: vi.fn(),
+}));
+
+const nav = vi.hoisted(() => ({
+	callbacks: [] as Array<(arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void>,
+	beforeNavigate: vi.fn((cb: (arg: { cancel: () => void; to: { url: URL } | null; type: string }) => void) => {
+		nav.callbacks.push(cb);
+	}),
+	goto: vi.fn(async () => {}),
+}));
+
+vi.mock('$lib/api/rules', () => api);
+vi.mock('$app/navigation', () => ({ beforeNavigate: nav.beforeNavigate, goto: nav.goto }));
+vi.mock('$app/stores', async () => {
+	const { readable } = await import('svelte/store');
+	return {
+		page: readable({ url: new URL('http://localhost/settings/rules') }),
+	};
+});
+
+import RulesPage from './+page.svelte';
+
+const sampleRule = {
+	id: 7,
+	name: 'Archive receipts',
+	enabled: true,
+	priority: 10,
+	runOn: 'server' as const,
+	conditions: [{ field: 'subject', op: 'contains', value: 'receipt' }],
+	actions: [{ type: 'move_to', params: { folder: 'Archive' } }],
+	stopProcessing: false,
+};
+
+describe('/settings/rules', () => {
+	beforeEach(() => {
+		clearToasts();
+		vi.clearAllMocks();
+		nav.callbacks.length = 0;
+		api.listRules.mockResolvedValue([sampleRule]);
+		api.deleteRule.mockResolvedValue(undefined);
+		api.createRule.mockResolvedValue(8);
+	});
+
+	afterEach(() => {
+		clearToasts();
+		vi.unstubAllGlobals();
+	});
+
+	it('deletes a rule directly with act-then-undo toast (never window.confirm)', async () => {
+		const confirmSpy = vi.spyOn(window, 'confirm').mockImplementation(() => {
+			throw new Error('window.confirm must not be called');
+		});
+
+		render(RulesPage);
+		await waitFor(() => expect(screen.getByText('Archive receipts')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Delete rule' }));
+		await waitFor(() => expect(api.deleteRule).toHaveBeenCalledWith(7));
+		expect(confirmSpy).not.toHaveBeenCalled();
+
+		const undoToast = toasts.find((item) => item.message === 'Rule deleted');
+		expect(undoToast?.actionLabel).toBe('Undo');
+		expect(undoToast?.onAction).toBeTypeOf('function');
+
+		await undoToast!.onAction!();
+		expect(api.createRule).toHaveBeenCalledWith({
+			name: 'Archive receipts',
+			enabled: true,
+			priority: 10,
+			runOn: 'server',
+			conditions: [{ field: 'subject', op: 'contains', value: 'receipt' }],
+			actions: [{ type: 'move_to', params: { folder: 'Archive' } }],
+			stopProcessing: false,
+		});
+	});
+
+	it('guards dirty rule edits via useUnsavedGuard Dialog', async () => {
+		render(RulesPage);
+		await waitFor(() => expect(screen.getByText('Archive receipts')).toBeInTheDocument());
+
+		await fireEvent.click(screen.getByRole('button', { name: 'New rule' }));
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Unsaved draft' } });
+
+		const cancel = vi.fn();
+		nav.callbacks[0]({
+			cancel,
+			to: { url: new URL('/settings', window.location.origin) },
+			type: 'link',
+		});
+		expect(cancel).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }));
+		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/settings'));
+	});
+});

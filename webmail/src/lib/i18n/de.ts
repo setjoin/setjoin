@@ -1101,6 +1101,10 @@ const de: Record<string, string> = {
   "common.confirm_delete_message":
     "Sind Sie sicher? Dies kann nicht rückgängig gemacht werden.",
   "common.type_to_confirm": "{value} zur Bestätigung eingeben",
+  "common.unsaved_title": "Ungespeicherte Änderungen",
+  "common.unsaved_body": "Sie haben ungespeicherte Änderungen. Diese Seite verlassen und verwerfen?",
+  "common.unsaved_stay": "Auf der Seite bleiben",
+  "common.unsaved_leave": "Änderungen verwerfen",
 
   // ── Common ──
   "common.loading": "Lädt...",
@@ -1738,6 +1742,20 @@ const de: Record<string, string> = {
   "admin.storage.tier": "Stufe",
   "admin.storage.tier_config": "Stufenkonfiguration",
   "admin.storage.usage_chart": "Speichernutzung",
+  "admin.storage.reconcile_title": "Verwaiste Objekte abgleichen",
+  "admin.storage.reconcile_body": "{count} verwaiste Objekte wieder in die Blobs-Tabelle importieren?",
+  "admin.storage.reconcile_confirm": "Abgleichen",
+  "admin.spam.reset_title": "Spam-Modell zurücksetzen",
+  "admin.spam.reset_body": "Spam-Modell für {email} zurücksetzen? Alle Trainingsdaten gehen verloren.",
+  "admin.spam.reset_confirm": "Zurücksetzen",
+  "admin.spam.enable_title": "FTRL-Bewertung aktivieren",
+  "admin.spam.enable_body": "FTRL-Bewertung für {email} wieder aktivieren?",
+  "admin.spam.enable_confirm": "Aktivieren",
+  "admin.spam.disable_title": "FTRL-Bewertung deaktivieren",
+  "admin.spam.disable_body": "FTRL-Bewertung für {email} deaktivieren?",
+  "admin.spam.disable_confirm": "Deaktivieren",
+  "admin.spam.reset_failed": "Zurücksetzen des Modells fehlgeschlagen",
+  "admin.spam.update_failed": "Aktualisieren des Modells fehlgeschlagen",
 
   // admin.alerts
   "admin.alerts": "Alarme",
@@ -1867,6 +1885,10 @@ const de: Record<string, string> = {
   "admin.ediscovery.place_hold": "Aufbewahrung aktivieren",
   "admin.ediscovery.release_hold": "Aufbewahrung aufheben",
   "admin.ediscovery.export_results": "Ergebnisse exportieren",
+  "admin.ediscovery.hold_title": "Aufbewahrungspflicht aktivieren",
+  "admin.ediscovery.hold_body": "{count} Nachricht(en) unter gesetzliche Aufbewahrung stellen? Gesicherte Nachrichten können währenddessen nicht gelöscht werden.",
+  "admin.ediscovery.hold_confirm": "Aufbewahren",
+  "admin.ediscovery.hold_result": "{held} von {total} Nachrichten gesichert",
 
   // admin.webhooks
   "admin.webhooks": "Webhooks",
@@ -1887,6 +1909,10 @@ const de: Record<string, string> = {
   "admin.webhooks.last_delivery": "Letzte Zustellung",
   "admin.webhooks.status.success": "Erfolg",
   "admin.webhooks.status.failed": "Fehlgeschlagen",
+  "admin.webhooks.delete_body": "Dieses Webhook-Abonnement löschen? Zustellungen an diesen Endpunkt werden beendet.",
+  "admin.webhooks.delete_confirm": "Löschen",
+  "admin.webhooks.deleted": "Webhook gelöscht",
+  "admin.webhooks.delete_failed": "Löschen des Webhooks fehlgeschlagen",
 
   // admin.content_search
   "admin.content_search": "Inhaltssuche",
@@ -1918,6 +1944,23 @@ const de: Record<string, string> = {
   "admin.system.cpu": "CPU",
   "admin.system.memory": "Arbeitsspeicher",
   "admin.system.disk": "Festplatte",
+  "admin.system.delete_backup_title": "Sicherung löschen",
+  "admin.system.delete_backup_body": "Diese Sicherung löschen? Dies kann nicht rückgängig gemacht werden.",
+  "admin.system.delete_backup_failed": "Löschen der Sicherung fehlgeschlagen",
+  "admin.system.export_failed": "Export fehlgeschlagen",
+  "admin.system.ha_title": "Hochverfügbarkeit aktivieren",
+  "admin.system.ha_desc": "Konfigurieren Sie den Primärknoten, mindestens zwei Standby-Knoten und die SSH-Zugangsdaten für die Cluster-Replikation.",
+  "admin.system.ha_primary_ip": "IP des Primärknotens (dieser Server)",
+  "admin.system.ha_standby_ips": "IPs der Standby-Server (kommagetrennt)",
+  "admin.system.ha_standby_hint": "Mindestens zwei Standby-IP-Adressen angeben.",
+  "admin.system.ha_ssh_user": "SSH-Benutzer für Remote-Knoten",
+  "admin.system.ha_ssh_key": "Privater SSH-Schlüssel",
+  "admin.system.ha_ssh_key_hint": "Im Eingabefeld maskiert und beim Schließen dieses Dialogs aus dem Speicher gelöscht.",
+  "admin.system.ha_err_primary": "Bitte die IP-Adresse des Primärknotens eingeben.",
+  "admin.system.ha_err_standby": "Mindestens 2 Standby-IPs erforderlich",
+  "admin.system.ha_err_user": "Bitte den SSH-Benutzer eingeben.",
+  "admin.system.ha_err_key": "Bitte den privaten SSH-Schlüssel oder Pfad eingeben.",
+  "admin.system.ha_submit": "Bereitstellung starten",
 
   // admin.updates.server
   "admin.updates.server.title": "Server-Updates",
@@ -4306,6 +4349,10 @@ const de: Record<string, string> = {
   "admin.jit.toggle_confirm_body":
     "Dies setzt sofort alle berechtigten Admins inaktiv, bis sie eine Rolle aktivieren. Dauerhafte Zuweisungen sind nicht betroffen.",
   "admin.jit.toggle_confirm_cta": "Einschalten",
+  "admin.jit.disable_confirm_title": "Just-in-time-Aktivierung ausschalten?",
+  "admin.jit.disable_confirm_body":
+    "Berechtigte Admins behalten dauerhaften Zugriff ohne befristete Aktivierung. Diese Änderung wird protokolliert.",
+  "admin.jit.disable_confirm_cta": "Ausschalten",
   "admin.jit.defaults_title": "Organisationsstandards",
   "admin.jit.defaults_desc":
     "Gilt für jede Rolle ohne eigene Aktivierungsrichtlinie.",
@@ -4538,6 +4585,7 @@ const de: Record<string, string> = {
   "rules.created": "Regel erstellt",
   "rules.updated": "Regel gespeichert",
   "rules.deleted": "Regel gelöscht",
+  "rules.restored": "Regel wiederhergestellt",
   "rules.needName": "Bitte einen Namen eingeben.",
   "rules.needAction": "Mindestens eine Aktion hinzufügen.",
   "rules.and": "und",
@@ -4684,6 +4732,7 @@ const de: Record<string, string> = {
   "booking.settings.disabled": "deaktiviert",
   "booking.settings.copyLink": "Öffentlichen Link kopieren",
   "booking.settings.delete": "Seite löschen",
+  "booking.settings.delete_body": "„{title}“ (/book/{slug}) löschen? Aktive Buchungslinks unter dieser Adresse funktionieren dann nicht mehr.",
   "booking.settings.saved": "Gespeichert",
   "booking.settings.noPages": "Sie haben noch keine Buchungsseiten.",
   "booking.settings.featureOff":

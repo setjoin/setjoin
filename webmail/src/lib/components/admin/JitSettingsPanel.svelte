@@ -3,6 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { Card, Select, Switch, Button, Dialog, Spinner, showToast } from '$lib/components/ui';
+	import ReasonPrompt from './ReasonPrompt.svelte';
 	import {
 		adminFeatureList,
 		adminFeatureSet,
@@ -16,7 +17,7 @@
 	let loading = $state(true);
 	let error = $state('');
 	let jitEnabled = $state(false);
-	let confirmEnable = $state(false);
+	let pendingToggle = $state<boolean | null>(null);
 	let savingDefaults = $state(false);
 
 	let defaultMaxStr = $state('480');
@@ -46,21 +47,13 @@
 		}
 	});
 
-	// Turning ON dormants every eligible admin → confirm first. OFF is the strict no-op.
+	// Turning ON dormants every eligible admin; both directions require an audited reason.
 	function onToggle(e: Event & { currentTarget: EventTarget & HTMLInputElement }) {
-		if (e.currentTarget.checked) {
-			confirmEnable = true; // jitEnabled is already true (bound); apply only after confirm
-		} else {
-			void apply(false);
-		}
+		pendingToggle = e.currentTarget.checked;
 	}
 
-	async function apply(enabled: boolean) {
-		const reason = prompt(`${enabled ? 'Enable' : 'Disable'} JIT activation — audit reason (required):`)?.trim();
-		if (!reason) {
-			jitEnabled = !enabled;
-			return;
-		}
+	async function apply(enabled: boolean, reason: string) {
+		pendingToggle = null;
 		try {
 			await adminFeatureSet('rbac.jit', enabled, reason);
 			jitEnabled = enabled;
@@ -70,14 +63,11 @@
 		}
 	}
 
-	function doConfirmEnable() {
-		confirmEnable = false;
-		void apply(true);
-	}
-
-	function cancelEnable() {
-		confirmEnable = false;
-		jitEnabled = false; // revert the optimistic flip
+	function cancelToggle() {
+		if (pendingToggle !== null) {
+			jitEnabled = !pendingToggle; // revert the optimistic flip
+		}
+		pendingToggle = null;
 	}
 
 	async function saveDefaults() {
@@ -134,14 +124,22 @@
 	</Card>
 {/if}
 
-{#if confirmEnable}
-	<Dialog open={true} title={t('admin.jit.toggle_confirm_title')} onClose={cancelEnable}>
+{#if pendingToggle !== null}
+	<Dialog
+		open={true}
+		title={pendingToggle ? t('admin.jit.toggle_confirm_title') : t('admin.jit.disable_confirm_title')}
+		onClose={cancelToggle}
+	>
 		{#snippet children()}
-			<p>{t('admin.jit.toggle_confirm_body')}</p>
-		{/snippet}
-		{#snippet footer()}
-			<Button variant="ghost" onclick={cancelEnable}>{t('common.cancel')}</Button>
-			<Button variant="primary" onclick={doConfirmEnable}>{t('admin.jit.toggle_confirm_cta')}</Button>
+			<p class="jit-confirm-body">
+				{pendingToggle ? t('admin.jit.toggle_confirm_body') : t('admin.jit.disable_confirm_body')}
+			</p>
+			<ReasonPrompt
+				area="rbac"
+				submitLabel={pendingToggle ? t('admin.jit.toggle_confirm_cta') : t('admin.jit.disable_confirm_cta')}
+				onSubmit={(reason) => void apply(pendingToggle!, reason)}
+				onCancel={cancelToggle}
+			/>
 		{/snippet}
 	</Dialog>
 {/if}
@@ -173,5 +171,8 @@
 		display: flex;
 		justify-content: center;
 		padding: var(--space-5);
+	}
+	.jit-confirm-body {
+		margin: 0 0 var(--space-3);
 	}
 </style>

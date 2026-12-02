@@ -27,7 +27,7 @@ describe('admin webhooks workflows', () => {
 	beforeEach(() => {
 		resetStores();
 		vi.clearAllMocks();
-		vi.stubGlobal('confirm', vi.fn(() => true));
+		vi.stubGlobal('confirm', vi.fn(() => { throw new Error('confirm() must not be called'); }));
 		api.fetch.mockImplementation(async (path: string, init?: RequestInit) => {
 			if (path === '/admin/webhooks' && !init) return response(subscriptions);
 			if (path === '/admin/webhooks/events') return response([
@@ -103,15 +103,20 @@ describe('admin webhooks workflows', () => {
 
 		api.fetch.mockResolvedValueOnce(response({}, false));
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
+		const deleteDialog = await screen.findByRole('dialog');
+		expect(deleteDialog).toHaveTextContent(/Deliveries to its endpoint will stop/i);
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Delete' }));
 		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/webhooks/7', { method: 'DELETE' }));
 	});
 
-	it('honors a cancelled deletion and reports rotate failure', async () => {
-		vi.mocked(confirm).mockReturnValueOnce(false);
+	it('honors a cancelled deletion Dialog and reports rotate failure', async () => {
 		await renderAsUser(Page, {}, { isAdmin: true });
 		grant();
 		await screen.findByText('https://hooks.example.test/active');
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0]);
+		const deleteDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(deleteDialog).getByRole('button', { name: 'Cancel' }));
+		expect(screen.queryByRole('dialog')).toBeNull();
 		expect(api.fetch).not.toHaveBeenCalledWith('/admin/webhooks/7', expect.anything());
 
 		api.fetch.mockResolvedValueOnce(response({}, false));

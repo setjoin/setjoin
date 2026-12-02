@@ -6,6 +6,7 @@
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
     import { Card, Badge, Button, Input, Dialog, Tabs, EmptyState, Spinner, showToast } from '$lib/components/ui';
     import type { TabItem } from '$lib/components/ui';
+    import { t } from '$lib/i18n';
 
     let subscriptions = $state<any[]>([]);
     let deliveries = $state<any[]>([]);
@@ -20,6 +21,8 @@
     let createdSecret = $state('');
     let createError = $state('');
     let rotatedSecret = $state('');
+    let pendingDeleteId = $state<number | null>(null);
+    let deletingWebhook = $state(false);
 	interface EventCatalogItem { type: string; category: string; source: string }
 	let eventCatalog = $state<EventCatalogItem[]>([]);
 	let catalogError = $state('');
@@ -70,15 +73,26 @@
         }
     }
 
-    async function deleteWebhook(id: number) {
-        if (!confirm('Delete this webhook subscription? Deliveries to its endpoint will stop.')) return;
-        const res = await adminFetch(`/admin/webhooks/${id}`, { method: 'DELETE' });
-        if (!res.ok) {
-            showToast('Failed to delete webhook');
-            return;
+    function deleteWebhook(id: number) {
+        pendingDeleteId = id;
+    }
+
+    async function confirmDeleteWebhook() {
+        if (pendingDeleteId === null || deletingWebhook) return;
+        const id = pendingDeleteId;
+        deletingWebhook = true;
+        try {
+            const res = await adminFetch(`/admin/webhooks/${id}`, { method: 'DELETE' });
+            pendingDeleteId = null;
+            if (!res.ok) {
+                showToast(t('admin.webhooks.delete_failed'), { variant: 'danger' });
+                return;
+            }
+            loadSubscriptions();
+            showToast(t('admin.webhooks.deleted'));
+        } finally {
+            deletingWebhook = false;
         }
-        loadSubscriptions();
-        showToast('Webhook deleted');
     }
 
     async function rotateSecret(id: number) {
@@ -253,6 +267,18 @@
             {/snippet}
             {#snippet footer()}
                 <Button variant="primary" onclick={() => rotatedSecret = ''}>Done</Button>
+            {/snippet}
+        </Dialog>
+        {/if}
+
+        {#if pendingDeleteId !== null}
+        <Dialog open={true} title={t('admin.webhooks.delete')} onClose={() => { if (!deletingWebhook) pendingDeleteId = null; }}>
+            {#snippet children()}
+                <p>{t('admin.webhooks.delete_body')}</p>
+            {/snippet}
+            {#snippet footer()}
+                <Button variant="ghost" disabled={deletingWebhook} onclick={() => (pendingDeleteId = null)}>{t('common.cancel')}</Button>
+                <Button variant="danger" disabled={deletingWebhook} onclick={confirmDeleteWebhook}>{t('admin.webhooks.delete_confirm')}</Button>
             {/snippet}
         </Dialog>
         {/if}

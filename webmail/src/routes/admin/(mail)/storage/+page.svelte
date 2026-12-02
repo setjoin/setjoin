@@ -5,10 +5,11 @@
 	import { formatBytes } from '$lib/utils/display';
 	import Icon from '$lib/components/Icon.svelte';
 	import {
-		Card, Table, Tabs, Badge, Button, Progress,
+		Card, Table, Tabs, Badge, Button, Dialog, Progress,
 		EmptyState, Spinner, showToast,
 		type TableColumn, type TabItem,
 	} from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { isUnavailableError } from '$lib/admin/unavailable';
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
@@ -33,6 +34,8 @@
 	let unavailableError = $state<unknown>(null);
 	let tab = $state<'status' | 'dr'>('status');
 	let pollInterval: ReturnType<typeof setInterval> | null = null;
+	let pendingReconcileScan = $state<DRScan | null>(null);
+	let reconciling = $state(false);
 
 	const TAB_ITEMS: TabItem[] = [
 		{ id: 'status', label: 'Cluster status' },
@@ -134,16 +137,28 @@
 		finally { loading = false; }
 	}
 
-	async function reconcileScan(scan: DRScan) {
-		if (!confirm(`Re-import ${scan.orphanedCount} orphaned objects into the blobs table?`)) return;
+	function reconcileScan(scan: DRScan) {
+		pendingReconcileScan = scan;
+	}
+
+	async function confirmReconcile() {
+		if (!pendingReconcileScan || reconciling) return;
+		const scan = pendingReconcileScan;
+		reconciling = true;
 		try {
 			const res = await adminStorageDRScanReconcile(scan.id);
+			pendingReconcileScan = null;
 			await loadScans();
 			if (activeScan?.id === scan.id) {
 				activeScan = await adminStorageDRScanGet(scan.id);
 			}
 			showToast(`Re-imported ${res.reimported} objects.`);
-		} catch (e) { error = parseError(e).message; }
+		} catch (e) {
+			error = parseError(e).message;
+			pendingReconcileScan = null;
+		} finally {
+			reconciling = false;
+		}
 	}
 
 	function driveStateVariant(state: string): BadgeVariant {
@@ -397,6 +412,27 @@
 			</Card>
 		</div>
 	{/if}
+{/if}
+
+{#if pendingReconcileScan}
+	{@const reconcileTarget = pendingReconcileScan}
+	<Dialog
+		open={true}
+		title={t('admin.storage.reconcile_title')}
+		onClose={() => { if (!reconciling) pendingReconcileScan = null; }}
+	>
+		{#snippet children()}
+			<p class="dr-intro">{t('admin.storage.reconcile_body', { count: String(reconcileTarget.orphanedCount) })}</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={reconciling} onclick={() => (pendingReconcileScan = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="primary" disabled={reconciling} onclick={confirmReconcile}>
+				{t('admin.storage.reconcile_confirm')}
+			</Button>
+		{/snippet}
+	</Dialog>
 {/if}
 
 <style>

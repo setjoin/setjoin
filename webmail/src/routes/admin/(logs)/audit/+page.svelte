@@ -17,6 +17,8 @@
 	import { t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	// ── verify state ──────────────────────────────────────────────────────
 	type VerifyState = 'idle' | 'verifying' | 'intact' | 'tamper';
@@ -87,6 +89,8 @@
 			JSON.stringify([...draftAreas].sort()) !== JSON.stringify([...policy.reasonRequiredAreas].sort())
 		)
 	);
+
+	const unsavedGuard = useUnsavedGuard(() => policyDirty);
 
 	// "Lowering" = full→lean or removing a reason-required area
 	const isLowering = $derived(
@@ -539,6 +543,8 @@
 		<Button variant="ghost" onclick={() => (showConfirmLower = false)}>{t('common.cancel')}</Button>
 	{/snippet}
 </Dialog>
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.page-header {

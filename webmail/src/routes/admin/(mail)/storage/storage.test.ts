@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, screen, waitFor, within } from '@testing-library/svelte/svelte5';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { jmapSession } from '$lib/stores/session';
 import { setLocale } from '$lib/i18n';
@@ -41,7 +41,7 @@ describe('admin storage workflows', () => {
 		api.status.mockResolvedValue(status); api.list.mockResolvedValue([completed]);
 		api.start.mockResolvedValue({ id: 9 }); api.get.mockResolvedValue({ ...completed, id: 9, status: 'running', orphanedCount: 0, missingCount: 0, details: [] });
 		api.reconcile.mockResolvedValue({ reimported: 2 });
-		vi.stubGlobal('confirm', vi.fn(() => true));
+		vi.stubGlobal('confirm', vi.fn(() => { throw new Error('confirm() must not be called'); }));
 	});
 	afterEach(() => { setLocale('en'); vi.unstubAllGlobals(); resetStores(); });
 
@@ -55,16 +55,24 @@ describe('admin storage workflows', () => {
 		await waitFor(() => expect(api.status).toHaveBeenCalledTimes(2));
 	});
 
-	it('shows completed scan evidence, opens details, and reconciles after confirmation', async () => {
+	it('shows completed scan evidence, opens details, and reconciles via Dialog confirmation', async () => {
 		await renderPage();
 		await fireEvent.click(screen.getByRole('tab', { name: 'Disaster recovery' }));
 		expect(screen.getByText('#4')).toBeInTheDocument();
 		await fireEvent.click(screen.getByRole('button', { name: 'Details' }));
 		expect(screen.getByText('abc')).toBeInTheDocument();
 		expect(screen.getByText('def')).toBeInTheDocument();
+
 		await fireEvent.click(screen.getByRole('button', { name: 'Reconcile' }));
+		const cancelDialog = await screen.findByRole('dialog');
+		expect(cancelDialog).toHaveTextContent('Re-import 2 orphaned objects into the blobs table?');
+		await fireEvent.click(within(cancelDialog).getByRole('button', { name: 'Cancel' }));
+		expect(api.reconcile).not.toHaveBeenCalled();
+
+		await fireEvent.click(screen.getByRole('button', { name: 'Reconcile' }));
+		const confirmDialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Reconcile' }));
 		await waitFor(() => expect(api.reconcile).toHaveBeenCalledWith(4));
-		expect(confirm).toHaveBeenCalledWith('Re-import 2 orphaned objects into the blobs table?');
 	});
 
 	it('starts a DR scan and renders progress while preventing duplicates', async () => {

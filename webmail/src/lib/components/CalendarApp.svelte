@@ -1011,13 +1011,26 @@
 		}
 	}
 
-	async function unsubscribeCalendar(subscriptionId: number, calendarName: string) {
-		if (typeof window !== 'undefined' && !window.confirm(t('calendar.subscribe.unsubscribe_confirm', { name: calendarName }))) return;
+	let pendingUnsubscribe = $state<{ id: number; name: string } | null>(null);
+	let unsubscribing = $state(false);
+
+	function unsubscribeCalendar(subscriptionId: number, calendarName: string) {
+		pendingUnsubscribe = { id: subscriptionId, name: calendarName };
+	}
+
+	async function confirmUnsubscribe() {
+		if (!pendingUnsubscribe || unsubscribing) return;
+		unsubscribing = true;
+		const target = pendingUnsubscribe;
 		try {
-			await calendarSubscriptions.unsubscribe(subscriptionId);
+			await calendarSubscriptions.unsubscribe(target.id);
+			pendingUnsubscribe = null;
 			await loadCalendars();
 		} catch (e) {
 			error = parseError(e).message;
+			pendingUnsubscribe = null;
+		} finally {
+			unsubscribing = false;
 		}
 	}
 
@@ -1955,6 +1968,27 @@
 			size="md"
 			onclick={() => applyScope('series')}
 		>{t('calendar.scope.series')}</Button>
+	{/snippet}
+</Dialog>
+
+<!-- Unsubscribe external webcal/ICS subscription confirmation -->
+<Dialog
+	open={pendingUnsubscribe !== null}
+	title={t('calendar.subscribe.unsubscribe')}
+	onClose={() => { if (!unsubscribing) pendingUnsubscribe = null; }}
+>
+	{#snippet children()}
+		<p class="scope-prompt">
+			{pendingUnsubscribe ? t('calendar.subscribe.unsubscribe_confirm', { name: pendingUnsubscribe.name }) : ''}
+		</p>
+	{/snippet}
+	{#snippet footer()}
+		<Button type="button" variant="ghost" size="md" disabled={unsubscribing} onclick={() => (pendingUnsubscribe = null)}>
+			{t('common.cancel')}
+		</Button>
+		<Button type="button" variant="danger" size="md" disabled={unsubscribing} onclick={confirmUnsubscribe}>
+			{t('calendar.subscribe.unsubscribe')}
+		</Button>
 	{/snippet}
 </Dialog>
 
