@@ -1097,6 +1097,7 @@ const en: Record<string, string> = {
   "common.error": "An error occurred",
   "common.retry": "Retry",
   "common.dismiss": "Dismiss",
+  "toast.action_failed": "Action could not be completed. Please try again.",
   "common.success": "Success",
   "common.save": "Save",
   "common.cancel": "Cancel",

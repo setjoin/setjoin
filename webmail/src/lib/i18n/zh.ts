@@ -1011,6 +1011,7 @@ const zh: Record<string, string> = {
   "common.error": "发生错误",
   "common.retry": "重试",
   "common.dismiss": "关闭",
+  "toast.action_failed": "无法完成该操作，请重试。",
   "common.success": "操作成功",
   "common.save": "保存",
   "common.cancel": "取消",

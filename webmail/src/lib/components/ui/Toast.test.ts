@@ -1,8 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+import { setLocale } from '$lib/i18n';
 import Toast from './Toast.svelte';
 import { showToast, clearToasts } from './toasts.svelte';
+
+const uiDir = dirname(fileURLToPath(import.meta.url));
 
 describe('Toast renderer', () => {
 	beforeEach(() => {
@@ -88,7 +94,7 @@ describe('Toast renderer', () => {
 		await vi.waitFor(() => expect(screen.queryByText('Task deleted')).toBeNull());
 	});
 
-	it('keeps the action available when its promise rejects', async () => {
+	it('keeps the action available when its promise rejects and surfaces a fallback error toast', async () => {
 		const onAction = vi.fn().mockRejectedValue(new Error('restore failed'));
 		render(Toast);
 		showToast('Task deleted', { actionLabel: 'Restore copy', onAction });
@@ -96,5 +102,64 @@ describe('Toast renderer', () => {
 		await fireEvent.click(screen.getByRole('button', { name: 'Restore copy' }));
 		await vi.waitFor(() => expect(screen.getByRole('button', { name: 'Restore copy' })).toBeEnabled());
 		expect(screen.queryByText('Task deleted')).toBeTruthy();
+		const alert = screen.getByRole('alert');
+		expect(alert.textContent).toContain('restore failed');
+	});
+
+	it('falls back to a localized error message when onAction rejects without a message', async () => {
+		const onAction = vi.fn().mockRejectedValue(new Error(''));
+		render(Toast);
+		showToast('Archived', { actionLabel: 'Undo', onAction });
+		await tick();
+		await fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
+		await vi.waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument());
+		expect(screen.getByRole('alert').textContent).toContain('Action could not be completed');
+	});
+
+	it('renders persistent polite and assertive live regions before any toast is shown', async () => {
+		const { container } = render(Toast);
+		const polite = container.querySelector('[aria-live="polite"]');
+		const assertive = container.querySelector('[aria-live="assertive"]');
+		expect(polite).toBeTruthy();
+		expect(assertive).toBeTruthy();
+		expect(screen.queryByRole('status')).toBeNull();
+		expect(screen.queryByRole('alert')).toBeNull();
+
+		showToast('Saved', { variant: 'success' });
+		showToast('Failed', { variant: 'danger' });
+		await tick();
+		expect(polite!.querySelector('[role="status"]')?.textContent).toContain('Saved');
+		expect(assertive!.querySelector('[role="alert"]')?.textContent).toContain('Failed');
+	});
+
+	it('localizes the dismiss button aria-label for zh and de', async () => {
+		try {
+			await setLocale('zh');
+			const first = render(Toast);
+			showToast('已保存');
+			await tick();
+			expect(screen.getByLabelText('关闭')).toBeTruthy();
+			first.unmount();
+			clearToasts();
+
+			await setLocale('de');
+			render(Toast);
+			showToast('Gespeichert');
+			await tick();
+			expect(screen.getByLabelText('Schließen')).toBeTruthy();
+		} finally {
+			await setLocale('en');
+		}
+	});
+
+	it('uses layout-scoped --sj-toast-left-inset, 360px clamping, and AA variant colors', () => {
+		const src = readFileSync(join(uiDir, 'Toast.svelte'), 'utf-8');
+		expect(src).toContain('var(--sj-toast-left-inset, var(--space-4))');
+		expect(src).toContain('max-width: calc(100vw - var(--sj-toast-left-inset, var(--space-4)) - var(--space-4))');
+		// Default close button must not use --gray-400/--gray-200 which fail on dark --surface-inverse
+		expect(src).not.toContain('var(--gray-400)');
+		expect(src).not.toContain('var(--gray-200)');
+		expect(src).toContain('.sj-toast--success .sj-toast__action');
+		expect(src).toContain('.sj-toast--danger .sj-toast__action');
 	});
 });

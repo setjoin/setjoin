@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createRawSnippet } from 'svelte';
-import { render, fireEvent } from '@testing-library/svelte/svelte5';
+import { createRawSnippet, tick } from 'svelte';
+import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
 import AppTopbar from './AppTopbar.svelte';
 
 describe('AppTopbar', () => {
@@ -34,11 +34,17 @@ describe('AppTopbar', () => {
 		expect(burger).toBeTruthy();
 	});
 
-	it('burger IconButton has class sj-burger-lg when showBurger=true', () => {
+	it('burger IconButton has class sj-burger-lg when showBurger=true and uses Tooltip without native title', async () => {
 		const { container } = render(AppTopbar, { title: 'Mail', showBurger: true });
-		const burger = container.querySelector('[aria-label="Menu"]');
+		const burger = container.querySelector('[aria-label="Menu"]') as HTMLButtonElement;
 		expect(burger).toBeTruthy();
-		expect(burger!.classList.contains('sj-burger-lg')).toBe(true);
+		expect(burger.classList.contains('sj-burger-lg')).toBe(true);
+		expect(burger.hasAttribute('title')).toBe(false);
+		expect(container.querySelector('.sj-burger-lg .tooltip-root')).toBeTruthy();
+
+		await fireEvent.focusIn(burger);
+		await tick();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Menu');
 	});
 
 	it('does not render burger IconButton when showBurger=false', () => {

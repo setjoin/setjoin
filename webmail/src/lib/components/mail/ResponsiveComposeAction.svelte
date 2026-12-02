@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Button, IconButton } from '$lib/components/ui';
+	import { Button, IconButton, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 
@@ -17,16 +17,17 @@
 </script>
 
 <span class="sj-inbox__compose-tablet">
-	<Button
-		data-tour="compose"
-		aria-label={t('inbox.compose')}
-		onclick={onCompose}
-		{disabled}
-		title={disabled ? disabledReason : undefined}
-	>
-		{#snippet icon()}<Icon name="Pencil" size={15} strokeWidth={1.75} />{/snippet}
-		{t('inbox.compose')}
-	</Button>
+	<Tooltip text={disabled ? disabledReason : ''}>
+		<Button
+			data-tour="compose"
+			aria-label={t('inbox.compose')}
+			onclick={onCompose}
+			{disabled}
+		>
+			{#snippet icon()}<Icon name="Pencil" size={15} strokeWidth={1.75} />{/snippet}
+			{t('inbox.compose')}
+		</Button>
+	</Tooltip>
 </span>
 
 <span class="sj-inbox__compose-mobile">

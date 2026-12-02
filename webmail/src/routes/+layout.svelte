@@ -23,6 +23,7 @@
   import { chatStore } from '$lib/chat/store.svelte';
   import { composeStore } from '$lib/stores/compose';
   import { t } from '$lib/i18n';
+  import { Toast } from '$lib/components/ui';
   import Icon from '$lib/components/Icon.svelte';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
@@ -393,8 +394,16 @@
     if (activeApp === 'settings')  return t('app.settings') || 'Settings';
     return 'Admin';
   }
+
+  let showAuthenticatedShell = $derived(
+    !($authInitializing && !publicRoute) &&
+    $authenticated &&
+    !page.url.pathname.startsWith('/blocked') &&
+    !page.url.pathname.startsWith('/security-event')
+  );
 </script>
 
+<div class="sj-layout-root" class:sj-layout-root--shell={showAuthenticatedShell}>
 {#if $authInitializing && !publicRoute}
   <div class="sj-shell-loading" role="status" aria-label={t('loading') || 'Loading'}>
     {#await import('$lib/components/ui/Spinner.svelte') then Mod}
@@ -488,11 +497,6 @@
     onclose={() => (showCommandPalette = false)}
   />
 
-  <!-- Toast stack (M1 Toast component renders itself via toasts.svelte.ts store) -->
-  {#await import('$lib/components/ui/Toast.svelte') then Mod}
-    <Mod.default />
-  {/await}
-
   <!-- Multi-compose (QoL #18): minimized-compose dock + a polite live region that
        announces the auto-minimize swap when a new compose opens over existing ones. -->
   {#if !guestSession && $composeStore.sessions.some((s) => s.minimized)}
@@ -537,7 +541,20 @@
   <main class="sj-unauthenticated-content">{@render children?.()}</main>
 {/if}
 
+  <!-- Root Toast stack serves both authenticated shell and public routes -->
+  <Toast />
+</div>
+
 <style>
+  .sj-layout-root {
+    height: 100%;
+  }
+
+  @media (min-width: 768px) {
+    .sj-layout-root--shell {
+      --sj-toast-left-inset: calc(56px + var(--space-4));
+    }
+  }
   .sj-shell-loading {
     position: fixed;
     inset: 0;

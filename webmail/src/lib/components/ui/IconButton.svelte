@@ -1,6 +1,6 @@
 <!--
 	IconButton — square icon-only control for toolbars and row hover-actions.
-	Always pass `label` (becomes aria-label + title tooltip).
+	Always pass `label` (becomes aria-label + accessible Tooltip).
 	variant="outline" adds border + card background for standalone use.
 	`active` shows the indigo selected tint (toggled tools, current filter).
 -->
@@ -8,12 +8,15 @@
 	import type { Snippet } from 'svelte';
 	import type { HTMLButtonAttributes } from 'svelte/elements';
 	import type { IconButtonSize, IconButtonVariant } from './types';
+	import Tooltip from './Tooltip.svelte';
 
-	interface Props extends HTMLButtonAttributes {
-		/** Required accessible name; also shown as tooltip via title. */
+	interface Props extends Omit<HTMLButtonAttributes, 'title'> {
+		/** Required accessible name; also shown in Tooltip unless `tooltip` is provided. */
 		label: string;
 		/** Optional tooltip text when it should differ from the accessible name. */
 		tooltip?: string;
+		/** Optional keyboard shortcut badge displayed in the tooltip. */
+		shortcut?: string;
 		/** ghost (default) for toolbars; outline for standalone placement. */
 		variant?: IconButtonVariant;
 		/** sm=26px for dense list rows, md=32px (default). */
@@ -27,6 +30,7 @@
 	let {
 		label,
 		tooltip,
+		shortcut,
 		variant = 'ghost',
 		size = 'md',
 		active = false,
@@ -45,21 +49,22 @@
   synthetically on disabled elements, so the disabled-click test needs
   this explicit guard (same pattern as Button).
 -->
-<button
-	{...rest}
-	{type}
-	{disabled}
-	onclick={disabled ? undefined : onclick}
-	aria-label={label}
-	title={tooltip ?? label}
-	class="sj-iconbtn {className}"
-	class:sj-iconbtn--sm={size === 'sm'}
-	class:sj-iconbtn--md={size === 'md'}
-	class:sj-iconbtn--outline={variant === 'outline'}
-	class:sj-iconbtn--active={active}
->
-	{@render children()}
-</button>
+<Tooltip text={tooltip ?? label} {shortcut}>
+	<button
+		{...rest}
+		{type}
+		{disabled}
+		onclick={disabled ? undefined : onclick}
+		aria-label={label}
+		class="sj-iconbtn {className}"
+		class:sj-iconbtn--sm={size === 'sm'}
+		class:sj-iconbtn--md={size === 'md'}
+		class:sj-iconbtn--outline={variant === 'outline'}
+		class:sj-iconbtn--active={active}
+	>
+		{@render children()}
+	</button>
+</Tooltip>
 
 <style>
 	.sj-iconbtn {

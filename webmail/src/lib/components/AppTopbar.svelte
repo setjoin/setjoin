@@ -40,9 +40,11 @@
 
 <header class="sj-topbar">
 	{#if showBurger}
-		<IconButton label={t('shell.menu')} size="md" variant="ghost" class="sj-burger-lg" data-tour="apps" onclick={onBurger}>
-			<Icon name="Menu" size={18} strokeWidth={1.75} />
-		</IconButton>
+		<span class="sj-burger-lg">
+			<IconButton label={t('shell.menu')} size="md" variant="ghost" class="sj-burger-lg" data-tour="apps" onclick={onBurger}>
+				<Icon name="Menu" size={18} strokeWidth={1.75} />
+			</IconButton>
+		</span>
 	{/if}
 
 	<span class="sj-topbar-title">{title}</span>
