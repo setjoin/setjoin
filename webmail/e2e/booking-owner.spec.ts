@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./fixtures/test";
 import { apiToken, loginAsUser, reloadAfterServiceWorkerControl } from "./helpers";
 import { TEST_USERS } from "./fixtures/test-data";
 import {
@@ -193,7 +193,16 @@ test.describe("Booking owner settings @user", () => {
     page,
     request,
     playwright,
+    allowExpectedErrors,
   }) => {
+    allowExpectedErrors({
+      reason: "Invalid booking page slug validation test expects a 4xx response from PUT /api/booking/pages",
+      http: {
+        status: (status) => status >= 400 && status < 500,
+        method: "PUT",
+        url: /\/api\/booking\/pages$/,
+      },
+    });
     await loginAsUser(page);
     await page.goto("/settings/booking");
     await page

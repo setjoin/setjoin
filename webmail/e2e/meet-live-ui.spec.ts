@@ -16,7 +16,7 @@
 // role-route re-admit -> rejoin OK -> guest-access switch -> public guest
 // knock -> admit -> in-room -> sealed guest kick (denied; fresh request only)
 // -> blur (probe-dependent) -> end-for-all (B + guest terminal states).
-import { test, expect, chromium, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { test, expect, chromium, type Browser, type BrowserContext, type Page } from './fixtures/test';
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';

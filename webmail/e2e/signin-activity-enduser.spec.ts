@@ -9,7 +9,7 @@
  *
  * Gate: E2E_CA_LIVE=1 (self-skips otherwise).
  */
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 const LIVE = !!process.env.E2E_CA_LIVE;
 

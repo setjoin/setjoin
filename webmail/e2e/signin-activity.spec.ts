@@ -10,7 +10,7 @@
  *  - Tier-2 dangerous-action arc: commit disabled until SECURE typed
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { AUTH_FILE_LIMITED_ADMIN } from './fixtures/test-data';
 
 // Use the admin session the global setup writes (e2e/global.setup.ts →

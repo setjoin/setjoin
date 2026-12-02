@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures/test";
 import { apiLogin } from "./helpers";
 
 const SEEN_KEY = "sj-welcome-tour:alice@test.local";

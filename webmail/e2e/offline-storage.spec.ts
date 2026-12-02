@@ -11,7 +11,7 @@
  * green. Runs against the real gateway (the Cloud card's /offline/size-estimate +
  * /settings/view loads must succeed for the page to leave its loading state).
  */
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 const LIVE = !!process.env.E2E_CA_LIVE;
 

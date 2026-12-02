@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test";
 import { CONSOLES } from "../src/lib/admin/consoles";
 
 interface ExpectedHTTPFailure {
@@ -93,13 +93,22 @@ test.describe("Canonical admin route matrix @admin", () => {
   for (const item of CONSOLES.flatMap((console) => console.items)) {
     test(`${item.path} loads with its exact browser and API state`, async ({
       page,
+      allowExpectedErrors,
     }) => {
       const httpFailures: Array<{
         status: number;
         method: string;
         url: string;
       }> = [];
-      const consoleErrors: string[] = [];
+      const expectedFailures = EXPECTED_HTTP_FAILURES[item.path] ?? [];
+      if (expectedFailures.length > 0) {
+        allowExpectedErrors(
+          ...expectedFailures.map((expected) => ({
+            reason: `${item.path} expects default-stack HTTP ${expected.status} for ${expected.url}`,
+            http: { status: expected.status, url: expected.url },
+          })),
+        );
+      }
 
       await page.addInitScript(() => {
         const trackedWindow = window as typeof window & {
@@ -130,9 +139,6 @@ test.describe("Canonical admin route matrix @admin", () => {
           });
         }
       });
-      page.on("console", (message) => {
-        if (message.type() === "error") consoleErrors.push(message.text());
-      });
 
       const response = await page.goto(item.path, {
         waitUntil: "domcontentloaded",
@@ -156,7 +162,6 @@ test.describe("Canonical admin route matrix @admin", () => {
         return (trackedWindow.__setjoinPendingFetches ?? 0) === 0;
       });
 
-      const expectedFailures = EXPECTED_HTTP_FAILURES[item.path] ?? [];
       const unexpectedFailures = httpFailures.filter(
         (failure) =>
           !expectedFailures.some(
@@ -183,13 +188,6 @@ test.describe("Canonical admin route matrix @admin", () => {
         ).toBeVisible();
       }
 
-      const actionableConsoleErrors = consoleErrors.filter(
-        (message) =>
-          !/^Failed to load resource: the server responded with a status of (404|503)/.test(
-            message,
-          ),
-      );
-      expect(actionableConsoleErrors).toEqual([]);
       await expect(page).toHaveURL(
         new RegExp(
           `${item.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:/|\\?|$)`,

@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext } from './fixtures/test';
 import { createHash } from 'node:crypto';
 import { apiLogin, apiToken, loginAsAdmin, loginAsUser, psql, setFeature } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';

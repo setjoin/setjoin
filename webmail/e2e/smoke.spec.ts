@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { TEST_USERS } from './fixtures/test-data';
 import { loginAsUser } from './helpers';
 
@@ -28,7 +28,11 @@ test.describe('Login flow @user', () => { // once per run — its deliberate bad
     await expect(page.getByLabel(/password/i)).toHaveCount(0);
   });
 
-  test('invalid credentials show error message', async ({ page }) => {
+  test('invalid credentials show error message', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'Invalid credentials login test expects HTTP 401 from POST /auth/login',
+      http: { status: 401, method: 'POST', url: /\/auth\/login(\?|$)/ },
+    });
     await page.goto('/');
     await page.getByLabel(/email/i).fill('nobody@nowhere.local');
     await page.getByLabel(/password/i).fill('not-a-real-password');

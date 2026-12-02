@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from "@playwright/test";
+import { expect, test, type Page, type Route } from "./fixtures/test";
 import { reloadAfterServiceWorkerControl } from "./helpers";
 
 type RegistryMode = "observe" | "enforce";
@@ -82,6 +82,7 @@ async function installMocks(
   await page.addInitScript(() => {
     localStorage.setItem("sj-welcome-tour:admin@test.local", "1");
   });
+  await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
   await page.route(/^https?:\/\/[^/]+\/(auth|jmap|api)\b/, (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: "{}" }),
   );

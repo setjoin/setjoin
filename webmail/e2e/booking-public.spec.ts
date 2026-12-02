@@ -3,7 +3,7 @@ import {
   test,
   type APIRequestContext,
   type Page,
-} from "@playwright/test";
+} from "./fixtures/test";
 import {
   bookingRequestCount,
   bookingPage,
@@ -64,7 +64,12 @@ test.describe("Booking public page @user", () => {
   test("unknown and disabled slugs have the same non-enumerating public state", async ({
     page,
     request,
+    allowExpectedErrors,
   }) => {
+    allowExpectedErrors({
+      reason: "Unknown and disabled public booking slugs intentionally return HTTP 404",
+      http: { status: 404, method: "GET", url: /\/api\/public\/booking\/e2e-public-/ },
+    });
     const publicRequests: string[] = [];
     page.on("request", (requestEvent) =>
       publicRequests.push(requestEvent.url()),
@@ -96,8 +101,23 @@ test.describe("Booking public page @user", () => {
   test("shows a visible network error and retries the failed slot request", async ({
     page,
     request,
+    allowExpectedErrors,
   }) => {
     const created = await makePage(request, `retry-${Date.now()}`);
+    allowExpectedErrors(
+      {
+        reason: "Test aborts the initial public booking slots request with internetdisconnected",
+        requestFailed: {
+          method: "GET",
+          url: new RegExp(`/api/public/booking/${created.slug}/slots\\?`),
+          errorText: "net::ERR_INTERNET_DISCONNECTED",
+        },
+      },
+      {
+        reason: "Aborted slots fetch emits Chromium net::ERR_INTERNET_DISCONNECTED console error",
+        consoleError: /^Failed to load resource: net::ERR_INTERNET_DISCONNECTED$/,
+      },
+    );
     let injectedFailures = 0;
     await page.route(
       `**/api/public/booking/${created.slug}/slots?*`,
