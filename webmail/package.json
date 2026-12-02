@@ -19,6 +19,8 @@
 		"test:e2e": "playwright test",
 		"test:e2e:ui": "playwright test --ui",
 		"test:e2e:csp": "playwright test --config playwright.csp.config.ts",
+		"test:e2e:pr": "playwright test --config playwright.pr-browser.config.ts",
+		"test:e2e:selftest": "node e2e/scripts/selftest-fail-closed-fixture.mjs",
 		"lint": "eslint . --max-warnings 0",
 		"lint:fix": "npm run lint -- --fix",
 		"lint:css": "stylelint \"src/**/*.{css,svelte}\" --cache --cache-strategy content --max-warnings 0",

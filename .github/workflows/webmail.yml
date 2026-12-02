@@ -1,4 +1,4 @@
-# webmail.yml — SPA merge gate: svelte-check (0/0) + Vitest coverage ratchet.
+# webmail.yml — SPA merge gate: svelte-check (0/0), lint, Vitest coverage ratchet, and static PR browser checks.
 # Extracted from the retired xinchuang-ci.yml; Go and Rust lanes live elsewhere.
 name: Webmail
 
@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   webmail-tests:
-    name: Webmail (svelte-check + coverage)
+    name: Webmail (svelte-check + coverage + static PR browser)
     runs-on: ubuntu-24.04
     # The SPA's merge gate (npm run check must be 0/0, npm run test:coverage) previously ran
     # only on developer laptops — CI shipped webmail changes untested. The
@@ -66,3 +66,43 @@ jobs:
             webmail/test-results/test-evidence.json
             webmail/test-results/changed-coverage.json
             webmail/coverage/coverage-summary.json
+      - name: Production build
+        working-directory: webmail
+        run: npm run build
+      - name: Static SPA server unit tests
+        working-directory: webmail
+        run: node --test e2e/scripts/static-spa-server.test.mjs
+      - name: Resolve Playwright version
+        id: playwright-version
+        working-directory: webmail
+        run: |
+          version="$(node -e "const lock = require('./package-lock.json'); console.log(lock.packages['node_modules/@playwright/test'].version)")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+      - name: Install Playwright Chromium
+        working-directory: webmail
+        run: npx playwright install --with-deps chromium
+      - name: CSP static build browser check
+        working-directory: webmail
+        run: npm run test:e2e:csp
+      - name: PR static browser gate
+        working-directory: webmail
+        run: npm run test:e2e:pr
+      - name: Playwright fail-closed fixture selftest
+        working-directory: webmail
+        run: npm run test:e2e:selftest
+      - name: Upload Webmail browser evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: webmail-browser-evidence-${{ github.run_attempt }}
+          if-no-files-found: warn
+          path: |
+            webmail/test-results/playwright-csp.json
+            webmail/test-results/playwright-pr-browser.json
+            webmail/test-results/playwright-pr-artifacts
+            webmail/test-results/playwright-csp-artifacts
