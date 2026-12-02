@@ -7,12 +7,16 @@ Every workflow runs on GitHub-hosted runners. `scripts/guards/check-workflow-log
 
 | Label | Used by |
 |---|---|
-| `ubuntu-24.04` | webmail, rust-floor (x86_64, loongarch64), meet-renderer-qualification |
+| `ubuntu-24.04` | webmail, clients, rust-floor (x86_64, loongarch64), meet-renderer-qualification |
 | `ubuntu-24.04-arm` | rust-floor (aarch64) |
 
 `webmail.yml` runs svelte-check and the Vitest coverage ratchet on `webmail/**` changes
-(pull_request, push to main, manual). The legacy Go `xinchuang-ci.yml` was removed (#142); the
-structural guards run in the server-rust lane's `guards` job (below) and locally (`scripts/run-guards.sh`).
+(pull_request, push to main, manual). `clients.yml` runs path-filtered host-runnable `clients/`
+Rust workspace tests/clippy, Electron typecheck/build/Vitest/patch-cadence, and native/MAM/supply-chain
+conformance guards on `clients/**` and shared contract changes (pull_request, push to main, manual);
+HarmonyOS and iOS/Android SDK builds remain in `scripts/verify-all.sh`. The legacy Go `xinchuang-ci.yml`
+was removed (#142); the structural guards run in the server-rust lane's `guards` job (below) and locally
+(`scripts/run-guards.sh`).
 
 rust-floor runs on push to main and manual dispatch only (no pull_request trigger) and runs `scripts/ci/cross-build.sh --rust` in glibc 2.28 (x86_64/arm64) and a glibc 2.36 loong64
 sysroot, checks ELF version needs and smokes the gateway in a scratch loong64 runtime.

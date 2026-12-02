@@ -1,7 +1,7 @@
 # ADR: ARCH-011 — Repository layout: canonical `setjoin.com/` modules, a `go.work` workspace, and a flat one-dir-per-concern tree
 
-**Status:** Accepted
-**Date:** 2026-06-01
+**Status:** Accepted (Go modules/paths superseded by [ARCH-031](ARCH-031-go-is-deleted.md) and `#577`; `clients/` monorepo placement reaffirmed 2026-11-30, closing `#336`)
+**Date:** 2026-06-01 (updated 2026-11-30)
 
 ## Context
 
@@ -23,3 +23,12 @@ The repository grew non-canonical Go module paths (`module authserver`, `module 
 - The flat tree maps one concern to one directory, which the per-area `AGENTS.md` DOX rail and architecture-review skills navigate directly.
 - Calendar/Contacts stay in `mailserver/internal/{caldav,carddav}/` (already built; an `apps/` copy would duplicate); `apps/` is for genuinely new services only.
 - Reversibility: layout is structural and load-bearing; changing module paths again is a mechanical-but-wide `sed` over imports plus a `go.work` edit.
+
+## Post-Go Reaffirmation: Keep `clients/` in the Monorepo (2026-11-30, closes `#336`)
+
+Following Go deletion ([ARCH-031](ARCH-031-go-is-deleted.md)) and the top-level repository layout reorganization (`#577`), `#336` evaluated splitting `clients/` (`desktop/electron/`, `desktop/src-tauri/` mobile host, `harmonyos/`, `mam/`, and `rust/`) into separate repositories. **Decision: keep all of `clients/` in the monorepo.**
+
+- **Single UI & shared sync coupling:** Electron and Tauri mobile both package `webmail/build` directly; Electron bundles TypeScript modules directly across the package boundary from `webmail/src/lib/{drive/sync,sync/core,native}` (`SyncCoordinator`, `ARCH-032`); and `clients/rust/offline-core` compile-time tests `include_str!` `webmail/src/lib/offline/migrations.ts`.
+- **Cross-tree guards & license policy:** `scripts/guards/check-native-contract-conformance.sh`, `check-mam-lifecycle-conformance.sh`, `check-clients-licenses.sh`, and `check-cargo-supply-chain.sh` enforce ABI, DDL, golden-vector, and `PolyForm-Noncommercial-1.0.0` (`publish = false`) invariants atomically across `clients/`, `webmail/`, and `server/`.
+- **Per-path CI isolation:** `.github/workflows/clients.yml` runs the path-filtered host-runnable `clients/` Rust, Electron, and conformance-guard lane on `pull_request` and `push` to `main` (closing the CI gap left when `xinchuang-ci.yml` was retired in `#142`). Platform-SDK device builds (`harmony`, `mobile`) remain in `scripts/verify-all.sh`.
+- **Out-of-scope record:** Recorded in [`.out-of-scope/split-client-repositories.md`](../../.out-of-scope/split-client-repositories.md).

@@ -634,13 +634,10 @@ fn fetch_does_not_follow_a_redirect_off_the_approved_origin() {
     let srv = target.clone();
     let counter = hits.clone();
     let target_payload = payload.clone();
-    std::thread::spawn(move || loop {
-        match srv.recv() {
-            Ok(req) => {
-                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = req.respond(tiny_http::Response::from_data(target_payload.clone()));
-            }
-            Err(_) => break,
+    std::thread::spawn(move || {
+        while let Ok(req) = srv.recv() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = req.respond(tiny_http::Response::from_data(target_payload.clone()));
         }
     });
     // The APPROVED origin answers the first request with a 302 to the target.
