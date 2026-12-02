@@ -429,3 +429,136 @@ test.describe('Forced Colors (#734) @admin', () => {
 		await expectVisibleForcedColorsFocus(page, page.locator('.sj-btn--md').first());
 	});
 });
+
+test.describe('Enterprise Table Batch Selection (#737) @admin', () => {
+	test.use({
+		storageState: { cookies: [], origins: [] },
+		reducedMotion: 'reduce',
+		serviceWorkers: 'block',
+	});
+
+	test('supports zero-shift toolbar swap, page-scoped select-all, cross-page opt-in, bulk confirm scope, Escape/Cancel focus restoration, and zero axe violations', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'Mocked shell returns 503 for background /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
+		await page.setViewportSize({ width: 1280, height: 800 });
+		await installShellMocks(page, 'comfortable');
+
+		const thirtyUsers = Array.from({ length: 30 }, (_, i) => ({
+			user_id: i + 1,
+			email: `user${i + 1}@test.local`,
+			score: 95 - i,
+			level: 'high',
+			signals: ['impossible_travel'],
+			updated_at: NOW,
+		}));
+		const resetRequests: string[] = [];
+
+		await page.route(/\/api\/admin\/user-risk(?:\?|$)/, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(thirtyUsers),
+			}),
+		);
+		await page.route(/\/api\/admin\/user-risk\/\d+\/reset(?:\?|$)/, (route) => {
+			resetRequests.push(route.request().url());
+			return route.fulfill({ status: 204 });
+		});
+
+		await page.goto('/admin/user-risk');
+		await expect(page.locator('.sj-table tbody tr').first()).toBeVisible();
+
+		// 1. Keyboard-scrollable table region + native button sortable header
+		const scrollRegion = page.locator('.sj-table-scroll');
+		await expect(scrollRegion).toHaveAttribute('role', 'region');
+		await expect(scrollRegion).toHaveAttribute('tabindex', '0');
+		await expect(scrollRegion).toHaveAttribute('aria-label', 'User risk table');
+
+		const scoreSortTh = page.locator('th', { has: page.getByRole('button', { name: 'Score' }) });
+		await expect(scoreSortTh).toHaveAttribute('aria-sort', 'descending');
+
+		// 2. Measure toolbar slot height before selection
+		const before = await measureRect(page, '.sj-table__toolbar-slot');
+		await expect(page.locator('[data-utility-toolbar="true"]')).toBeVisible();
+		await expect(page.locator('[data-batch-toolbar="true"]')).toBeHidden();
+
+		// 3. Select first row via its visible Checkbox label -> zero-shift swap + indeterminate header
+		const row1Checkbox = page.getByRole('checkbox', { name: /user1@test\.local/i });
+		const headerCheckbox = page.getByRole('checkbox', { name: /select all rows on this page/i });
+		await page.locator('label.sj-check', { has: row1Checkbox }).click();
+
+		const batchBar = page.locator('[data-batch-toolbar="true"]');
+		await expect(batchBar).toBeVisible();
+		await expect(batchBar).toContainText('1 selected');
+		await expect(page.locator('[data-utility-toolbar="true"]')).toBeHidden();
+		await expect(page.locator('[data-cross-page-banner="true"]')).toBeHidden();
+
+		const after = await measureRect(page, '.sj-table__toolbar-slot');
+		expect(after.height).toBe(before.height);
+
+		const isIndeterminate = await headerCheckbox.evaluate((el) => (el as HTMLInputElement).indeterminate);
+		expect(isIndeterminate).toBe(true);
+
+		// 4. Zero WCAG AA axe violations on the table & batch toolbar surface
+		const axe = await new AxeBuilder({ page })
+			.include('.risk-dash')
+			.withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'])
+			.analyze();
+		const serious = axe.violations.filter((v) =>
+			['critical', 'serious', 'moderate'].includes(v.impact ?? ''),
+		);
+		expect(serious).toEqual([]);
+
+		// 5. Escape inside batch toolbar clears selection and restores focus
+		await batchBar.locator('[data-batch-cancel="true"]').focus();
+		await page.keyboard.press('Escape');
+		await expect(batchBar).toBeHidden();
+		await expect(page.locator('[data-utility-toolbar="true"]')).toBeVisible();
+		await expect(row1Checkbox).toBeFocused();
+
+		// 6. Header select-all selects ONLY the 25 current page rows and offers cross-page opt-in
+		await page.locator('label.sj-check', { has: headerCheckbox }).click();
+		await expect(batchBar).toBeVisible();
+		await expect(batchBar).toContainText('25 selected');
+
+		const banner = page.locator('[data-cross-page-banner="true"]');
+		await expect(banner).toBeVisible();
+		await expect(banner).toContainText('All 25 items on this page are selected.');
+
+		// Cancel button restores focus cleanly to header select-all checkbox
+		await batchBar.locator('[data-batch-cancel="true"]').click();
+		await expect(batchBar).toBeHidden();
+		await expect(headerCheckbox).toBeFocused();
+
+		// 7. Re-select page, verify page-scoped confirm dialog, then opt in to all 30 and confirm
+		await page.locator('label.sj-check', { has: headerCheckbox }).click();
+		await batchBar.getByRole('button', { name: 'Reset selected' }).click();
+		const pageDialog = page.getByRole('dialog');
+		await expect(pageDialog).toBeVisible();
+		await expect(pageDialog).toContainText('25 selected users');
+		const dialogAxe = await new AxeBuilder({ page })
+			.include('.sj-dialog')
+			.withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22a', 'wcag22aa'])
+			.analyze();
+		expect(
+			dialogAxe.violations.filter((v) => ['critical', 'serious', 'moderate'].includes(v.impact ?? '')),
+		).toEqual([]);
+		await pageDialog.getByRole('button', { name: 'Cancel' }).click();
+		await expect(pageDialog).toBeHidden();
+
+		await banner.getByRole('button', { name: 'Select all 30 matching items' }).click();
+		await expect(batchBar).toContainText('30 selected');
+		await expect(banner).toContainText('All 30 matching items selected.');
+
+		await batchBar.getByRole('button', { name: 'Reset selected' }).click();
+		const allDialog = page.getByRole('dialog');
+		await expect(allDialog).toBeVisible();
+		await expect(allDialog).toContainText('all 30 matching users');
+		await allDialog.getByRole('button', { name: 'Reset 30 users' }).click();
+		await expect(allDialog).toBeHidden();
+		await expect(batchBar).toBeHidden();
+		expect(resetRequests.length).toBe(30);
+	});
+});

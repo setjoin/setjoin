@@ -3743,6 +3743,17 @@ const zh: Record<string, string> = {
   "risk.reset_done": "已重置 {email} 的风险。",
   "risk.reset_failed": "无法重置风险。请重试。",
   "risk.reset_announce": "已重置 {email} 的风险。",
+  "risk.bulk_reset_action": "重置所选",
+  "risk.bulk_reset_page_title": "重置所选 {count} 名用户的风险？",
+  "risk.bulk_reset_page_body":
+    "这将清除所选 {count} 名用户的当前分数和信号，并将这些账户标记为已处置。如果行为重复，下次评分仍可重新标记。",
+  "risk.bulk_reset_all_title": "重置全部 {count} 名匹配用户的风险？",
+  "risk.bulk_reset_all_body":
+    "这将清除所有分页中全部 {count} 名匹配用户的当前分数和信号，并将这些账户标记为已处置。如果行为重复，下次评分仍可重新标记。",
+  "risk.bulk_reset_confirm": "重置 {count} 名用户",
+  "risk.bulk_reset_done": "已重置 {count} 名用户的风险。",
+  "risk.bulk_reset_announce": "已重置 {count} 名用户的风险。",
+  "risk.table_label": "用户风险表",
   "common.list_sep": "、",
 
   // ── Terms of Use acceptance gate (CA-3b T12) ──
@@ -6063,6 +6074,17 @@ const zh: Record<string, string> = {
   "loading.tasks": "正在加载任务…",
   "loading.drive": "正在加载文件…",
   "loading.admin": "正在加载记录…",
+
+  // ── 企业表格批量选择 (#737) ──
+  "table.selectAllPage": "选择当前页全部行",
+  "table.selectRow": "选择行 {label}",
+  "table.scrollRegion": "数据表",
+  "table.batch.toolbar": "批量操作",
+  "table.batch.selectedCount": "已选择 {count} 项",
+  "table.batch.cancel": "取消",
+  "table.crossPagePrompt": "当前页全部 {pageCount} 项已选择。",
+  "table.crossPageAction": "选择全部 {totalCount} 个匹配项",
+  "table.crossPageSelected": "已选择全部 {totalCount} 个匹配项。",
 };
 
 export default zh;

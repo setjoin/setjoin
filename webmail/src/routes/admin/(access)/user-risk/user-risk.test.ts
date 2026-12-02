@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, fireEvent, waitFor } from '@testing-library/svelte';
+import { render, fireEvent, waitFor, within } from '@testing-library/svelte';
 import Risk from './+page.svelte';
 
 const mockFetch = (impl: (url: string, init?: any) => any) => vi.stubGlobal('fetch', vi.fn(impl));
@@ -53,5 +53,84 @@ describe('user-risk dashboard', () => {
 		const { findByText, getAllByText } = render(Risk);
 		expect((await findByText(/showing 25 of 30/i))).toBeTruthy(); // risk.showing_of, pagination honesty
 		expect(getAllByText(/high/i).length).toBeGreaterThan(0); // badge label text present
+	});
+
+	it('swaps toolbar to batch bar on single-row select and restores focus on Cancel', async () => {
+		const many = Array.from({ length: 3 }, (_, i) => ({
+			user_id: i + 1,
+			email: `user${i + 1}@corp`,
+			score: 90 - i,
+			level: 'high',
+			signals: ['impossible_travel'],
+			updated_at: '2026-06-23T00:00:00Z',
+		}));
+		mockFetch(() => ({ ok: true, status: 200, headers: new Headers(), json: async () => many }));
+		const { findByRole, getByRole, container, queryByLabelText } = render(Risk);
+
+		const rowCheck = await findByRole('checkbox', { name: /user1@corp/i });
+		expect(queryByLabelText(/filter by level/i)).not.toBeNull();
+
+		await fireEvent.click(rowCheck);
+		const batchBar = container.querySelector('[data-batch-toolbar="true"]') as HTMLElement;
+		expect(batchBar).not.toBeNull();
+		expect(batchBar.textContent).toContain('1 selected');
+		expect(queryByLabelText(/filter by level/i)).toBeNull();
+
+		await fireEvent.click(getByRole('button', { name: /^cancel$/i }));
+		expect(container.querySelector('[data-batch-toolbar="true"]')).toBeNull();
+		expect(queryByLabelText(/filter by level/i)).not.toBeNull();
+		expect(document.activeElement).toBe(rowCheck);
+	});
+
+	it('enforces page-scoped select-all, explicit cross-page opt-in, and exact scope in bulk confirm dialog', async () => {
+		const many = Array.from({ length: 30 }, (_, i) => ({
+			user_id: i + 1,
+			email: `u${i + 1}@corp`,
+			score: 95 - i,
+			level: 'high',
+			signals: [],
+			updated_at: '2026-06-23T00:00:00Z',
+		}));
+		const resetIds: string[] = [];
+		mockFetch((url: string) => {
+			const m = url.match(/\/api\/admin\/user-risk\/(\d+)\/reset/);
+			if (m) {
+				resetIds.push(m[1]);
+				return { ok: true, status: 204 };
+			}
+			return { ok: true, status: 200, headers: new Headers(), json: async () => many };
+		});
+
+		const { findByRole, getByRole, container } = render(Risk);
+		const selectAll = await findByRole('checkbox', { name: /select all rows on this page/i });
+		await fireEvent.click(selectAll);
+
+		// Only 25 rows on page 1 selected initially; cross-page banner offered
+		const batchBar = container.querySelector('[data-batch-toolbar="true"]') as HTMLElement;
+		expect(batchBar.textContent).toContain('25 selected');
+		const banner = container.querySelector('[data-cross-page-banner="true"]') as HTMLElement;
+		expect(banner).not.toBeNull();
+		expect(banner.textContent).toContain('All 25 items on this page are selected.');
+
+		// Open bulk confirm at page scope -> states 25 selected users
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		let dialog = await findByRole('dialog');
+		expect(dialog.textContent).toContain('25 selected users');
+		await fireEvent.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+		// Opt in to all 30 matching items across pages
+		await fireEvent.click(getByRole('button', { name: /select all 30 matching items/i }));
+		expect(batchBar.textContent).toContain('30 selected');
+		expect(banner.textContent).toContain('All 30 matching items selected.');
+
+		// Open bulk confirm at all-matching scope -> states all 30 matching users and executes reset
+		await fireEvent.click(getByRole('button', { name: /reset selected/i }));
+		dialog = await findByRole('dialog');
+		expect(dialog.textContent).toContain('all 30 matching users');
+		await fireEvent.click(getByRole('button', { name: /reset 30 users/i }));
+
+		await waitFor(() => expect(resetIds.length).toBe(30));
+		const live = container.querySelector('[aria-live="polite"]');
+		expect(live?.textContent).toContain('30');
 	});
 });

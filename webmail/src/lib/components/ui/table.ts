@@ -35,3 +35,52 @@ export function ariaSort(
 	if (column.key !== sortKey) return 'none';
 	return sortDir === 'asc' ? 'ascending' : 'descending';
 }
+
+export type SelectionScope = 'page' | 'all';
+export type SelectAllState = 'none' | 'some' | 'all';
+
+/** Compute header select-all checkbox state for the currently rendered page keys. */
+export function computeSelectAllState(
+	pageKeys: readonly string[],
+	selectedKeys: ReadonlySet<string>
+): SelectAllState {
+	if (pageKeys.length === 0) return 'none';
+	let matched = 0;
+	for (const key of pageKeys) {
+		if (selectedKeys.has(key)) matched += 1;
+	}
+	if (matched === 0) return 'none';
+	if (matched === pageKeys.length) return 'all';
+	return 'some';
+}
+
+/** Immutably toggle a single row key in the selection set. */
+export function toggleRowSelection(selectedKeys: ReadonlySet<string>, key: string): Set<string> {
+	const next = new Set(selectedKeys);
+	if (next.has(key)) {
+		next.delete(key);
+	} else {
+		next.add(key);
+	}
+	return next;
+}
+
+/**
+ * Page-scoped select-all toggle:
+ * - Selects ONLY current rendered page keys when none/some are selected.
+ * - Clears ONLY current rendered page keys when all page keys are selected.
+ */
+export function togglePageSelection(
+	pageKeys: readonly string[],
+	selectedKeys: ReadonlySet<string>
+): Set<string> {
+	const next = new Set(selectedKeys);
+	if (pageKeys.length === 0) return next;
+	const state = computeSelectAllState(pageKeys, selectedKeys);
+	if (state === 'all') {
+		for (const key of pageKeys) next.delete(key);
+	} else {
+		for (const key of pageKeys) next.add(key);
+	}
+	return next;
+}
