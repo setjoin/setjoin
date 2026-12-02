@@ -6092,6 +6092,24 @@ const zh: Record<string, string> = {
   "presence.dnd": "请勿打扰",
   "presence.away": "离开",
   "presence.offline": "离线",
+
+  // ── 结构化筛选栏与抽屉 (#738) ──
+  "filter.bar_label": "当前筛选条件",
+  "filter.clear_all": "全部清除",
+  "filter.open_filters": "筛选",
+  "filter.drawer_title": "筛选条件",
+  "filter.apply": "应用筛选",
+  "filter.reset": "重置",
+  "filter.results_count": "{count} 条结果",
+  "admin.threats.filter_risk": "风险",
+  "admin.threats.filter_query": "搜索",
+  "admin.threats.filter_window": "时间范围",
+  "admin.threats.filter_drawer_title": "筛选威胁流量",
+  "admin.threats.window.1h": "最近 1 小时",
+  "admin.threats.window.6h": "最近 6 小时",
+  "admin.threats.window.24h": "最近 24 小时",
+  "admin.threats.window.7d": "最近 7 天",
+  "admin.threats.result_summary": "{count} 条结果 · {window}",
 };
 
 export default zh;

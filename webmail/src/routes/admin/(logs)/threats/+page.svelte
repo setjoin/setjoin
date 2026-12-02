@@ -2,15 +2,16 @@
 
 <script lang="ts">
 	import {
-		Table, Card, Badge, Button, Input, Tabs, Pagination,
-		EmptyState, ListSkeleton, type TableColumn, type SortDir, type TabItem,
+		Table, Card, Badge, Button, Input, Select, Tabs, Pagination,
+		EmptyState, ListSkeleton, FilterBar, FilterDrawer,
+		type TableColumn, type SortDir, type TabItem, type FilterChip,
 	} from '$lib/components/ui';
 	import { fetchThreatFlows, type ThreatQueryParams } from '$lib/admin/client';
 	import { parseThreatResponse, riskBars, actionBadgeVariant, type ThreatFlow } from '$lib/admin/threat';
 	import { parseError } from '$lib/errors';
 	import Icon from '$lib/components/Icon.svelte';
 	import IPRulesDialog from '$lib/components/admin/IPRulesDialog.svelte';
-	import { t } from '$lib/i18n';
+	import { t, formatNumber } from '$lib/i18n';
 
 	// ── View tabs ──
 	const VIEW_TABS: TabItem[] = [
@@ -23,6 +24,10 @@
 	// Risk options — values sent to backend; labels are translated at render time.
 	const RISK_OPTIONS = ['All', 'Low', 'Medium', 'High'] as const;
 	type RiskFilter = (typeof RISK_OPTIONS)[number];
+
+	// Time window options — values sent to backend `since` query param.
+	const SINCE_OPTIONS = ['1h', '6h', '24h', '7d'] as const;
+	type SinceFilter = (typeof SINCE_OPTIONS)[number];
 
 	// ── Table columns (8 columns, admin-kit §5.1) ──
 	const COLUMNS: TableColumn[] = [
@@ -43,13 +48,22 @@
 	let activeView = $state('attempts');
 	let riskFilter = $state<RiskFilter>('All');
 	let textFilter = $state('');
+	let appliedTextFilter = $state('');
+	let sinceFilter = $state<SinceFilter>('1h');
 	let total = $state(0);
 	let page = $state(1);
 	let pageSize = $state(25);
 	let sortKey = $state<string | undefined>('time');
 	let sortDir = $state<SortDir>('desc');
 	let debounceId: ReturnType<typeof setTimeout> | null = null;
+	let loadSeq = 0;
 	let showIPRules = $state(false);
+	let filterDrawerOpen = $state(false);
+	let draftRisk = $state<RiskFilter>('All');
+	let draftText = $state('');
+	let draftSince = $state<SinceFilter>('1h');
+	let searchInputWrap = $state<HTMLElement | null>(null);
+	const searchInputEl = $derived(searchInputWrap?.querySelector('input') ?? null);
 
 	// ── Sort column name mapping (display key → backend column) ──
 	const SORT_MAP: Record<string, string> = {
@@ -59,10 +73,48 @@
 		service: 'protocol',
 	};
 
+	const activeChips = $derived.by<FilterChip[]>(() => {
+		const list: FilterChip[] = [];
+		if (riskFilter !== 'All') {
+			list.push({
+				id: 'risk',
+				key: 'risk',
+				label: t('admin.threats.filter_risk'),
+				value: riskLabel(riskFilter),
+				color: riskFilter === 'High' ? 'rose' : riskFilter === 'Medium' ? 'amber' : 'green',
+			});
+		}
+		const q = appliedTextFilter.trim();
+		if (q) {
+			list.push({
+				id: 'q',
+				key: 'q',
+				label: t('admin.threats.filter_query'),
+				value: q,
+				color: 'blue',
+			});
+		}
+		if (sinceFilter !== '1h') {
+			list.push({
+				id: 'since',
+				key: 'since',
+				label: t('admin.threats.filter_window'),
+				value: sinceLabel(sinceFilter),
+				color: 'teal',
+			});
+		}
+		return list;
+	});
+
+	const resultSummary = $derived(
+		t('admin.threats.result_summary', { count: formatNumber(total), window: sinceLabel(sinceFilter) }),
+	);
+
 	// ── Data loading ──
 	// The risk filter is sent to the backend so pagination and the result count
 	// reflect the full filtered corpus, not just the rows on the current page.
 	async function load() {
+		const seq = ++loadSeq;
 		loading = true;
 		error = '';
 		try {
@@ -70,51 +122,61 @@
 				limit: pageSize,
 				offset: (page - 1) * pageSize,
 			};
-			if (textFilter) params.q = textFilter;
+			if (appliedTextFilter.trim()) params.q = appliedTextFilter.trim();
 			if (riskFilter !== 'All') params.risk = riskFilter.toLowerCase();
+			if (sinceFilter !== '1h') params.since = sinceFilter;
 			if (sortKey && SORT_MAP[sortKey]) {
 				params.sort = SORT_MAP[sortKey];
 				params.dir = sortDir;
 			}
 			const data = await fetchThreatFlows(activeView, params);
+			if (seq !== loadSeq) return;
 			const result = parseThreatResponse(data);
 			flows = result.flows;
 			total = result.total;
 		} catch (e) {
+			if (seq !== loadSeq) return;
 			error = parseError(e).message;
 		} finally {
-			loading = false;
+			if (seq === loadSeq) {
+				loading = false;
+			}
 		}
 	}
 
-	// Initial load + reload on view, pagination, sort change.
-	// The $effect runs once after first render (replacing onMount for fetch) and
-	// re-runs whenever a tracked dependency changes. Text filtering goes through
-	// the debounced handler, which suppresses this effect's load via debounceId.
+	// Initial load + reload on view, filter, pagination, sort change.
+	// Inline text input debounces writes to `appliedTextFilter`; drawer Apply and
+	// chip removal update `appliedTextFilter` synchronously so Svelte batches one load().
 	$effect(() => {
-		// Track dependencies explicitly
 		void activeView;
 		void riskFilter;
+		void appliedTextFilter;
+		void sinceFilter;
 		void page;
 		void pageSize;
 		void sortKey;
 		void sortDir;
-		// textFilter triggers via debounced handler
-		if (debounceId === null) {
-			load();
-		}
+		load();
 	});
 
-	function onTextInput() {
-		if (debounceId) clearTimeout(debounceId);
-		debounceId = setTimeout(() => {
-			page = 1;
-			load();
+	function clearPendingDebounce() {
+		if (debounceId) {
+			clearTimeout(debounceId);
 			debounceId = null;
+		}
+	}
+
+	function onTextInput() {
+		clearPendingDebounce();
+		debounceId = setTimeout(() => {
+			debounceId = null;
+			appliedTextFilter = textFilter;
+			page = 1;
 		}, 300);
 	}
 
 	function onViewChange(id: string) {
+		clearPendingDebounce();
 		activeView = id;
 		page = 1;
 		riskFilter = 'All';
@@ -140,6 +202,55 @@
 		page = 1;
 	}
 
+	function openFilterDrawer() {
+		draftRisk = riskFilter;
+		draftText = textFilter;
+		draftSince = sinceFilter;
+		filterDrawerOpen = true;
+	}
+
+	function closeFilterDrawer() {
+		filterDrawerOpen = false;
+	}
+
+	function resetFilterDrawer() {
+		draftRisk = 'All';
+		draftText = '';
+		draftSince = '1h';
+	}
+
+	function applyFilterDrawer() {
+		clearPendingDebounce();
+		riskFilter = draftRisk;
+		textFilter = draftText;
+		appliedTextFilter = draftText;
+		sinceFilter = draftSince;
+		page = 1;
+		filterDrawerOpen = false;
+	}
+
+	function handleRemoveChip(chip: FilterChip) {
+		clearPendingDebounce();
+		if (chip.id === 'risk') {
+			riskFilter = 'All';
+		} else if (chip.id === 'q') {
+			textFilter = '';
+			appliedTextFilter = '';
+		} else if (chip.id === 'since') {
+			sinceFilter = '1h';
+		}
+		page = 1;
+	}
+
+	function handleClearAll() {
+		clearPendingDebounce();
+		riskFilter = 'All';
+		textFilter = '';
+		appliedTextFilter = '';
+		sinceFilter = '1h';
+		page = 1;
+	}
+
 	function onExportCSV() {
 		// Export CSV — opens the same view with text/csv accept header
 		const url = `/admin/threat/${activeView}?format=csv&limit=500`;
@@ -152,6 +263,13 @@
 		if (opt === 'Low') return t('admin.threats.risk.low');
 		if (opt === 'Medium') return t('admin.threats.risk.medium');
 		return t('admin.threats.risk.high');
+	}
+
+	function sinceLabel(opt: SinceFilter): string {
+		if (opt === '6h') return t('admin.threats.window.6h');
+		if (opt === '24h') return t('admin.threats.window.24h');
+		if (opt === '7d') return t('admin.threats.window.7d');
+		return t('admin.threats.window.1h');
 	}
 </script>
 
@@ -177,47 +295,52 @@
 <Tabs items={VIEW_TABS} active={activeView} onChange={onViewChange} />
 
 <!-- ── Filter bar ── -->
-<div class="filter-bar">
-	<div class="sec-segment" role="radiogroup" aria-label={t('admin.threats.risk_filter_label')}>
-		{#each RISK_OPTIONS as opt}
-			<button
-				class="sec-segment-btn"
-				class:sec-segment-btn--active={riskFilter === opt}
-				role="radio"
-				aria-checked={riskFilter === opt}
-				tabindex={riskFilter === opt ? 0 : -1}
-				onclick={() => onRiskChange(opt)}
-				onkeydown={(e) => {
-					const opts = RISK_OPTIONS;
-					const idx = opts.indexOf(opt);
-					if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-						e.preventDefault();
-						onRiskChange(opts[(idx + 1) % opts.length]);
-					} else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-						e.preventDefault();
-						onRiskChange(opts[(idx - 1 + opts.length) % opts.length]);
-					}
-				}}
-			>
-				{riskLabel(opt)}
-			</button>
-		{/each}
-	</div>
+<FilterBar
+	chips={activeChips}
+	resultCountText={resultSummary}
+	focusFallbackEl={searchInputEl}
+	onRemoveChip={handleRemoveChip}
+	onClearAll={handleClearAll}
+	onOpenFilters={openFilterDrawer}
+>
+	{#snippet leading()}
+		<div class="sec-segment" role="radiogroup" aria-label={t('admin.threats.risk_filter_label')}>
+			{#each RISK_OPTIONS as opt}
+				<button
+					class="sec-segment-btn"
+					class:sec-segment-btn--active={riskFilter === opt}
+					role="radio"
+					aria-checked={riskFilter === opt}
+					tabindex={riskFilter === opt ? 0 : -1}
+					onclick={() => onRiskChange(opt)}
+					onkeydown={(e) => {
+						const opts = RISK_OPTIONS;
+						const idx = opts.indexOf(opt);
+						if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+							e.preventDefault();
+							onRiskChange(opts[(idx + 1) % opts.length]);
+						} else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+							e.preventDefault();
+							onRiskChange(opts[(idx - 1 + opts.length) % opts.length]);
+						}
+					}}
+				>
+					{riskLabel(opt)}
+				</button>
+			{/each}
+		</div>
 
-	<div class="filter-input-wrap">
-		<Input
-			type="text"
-			placeholder={t('admin.threats.filter_placeholder')}
-			mono={true}
-			bind:value={textFilter}
-			oninput={onTextInput}
-		/>
-	</div>
-
-	<div class="result-count">
-		{total} &middot; {t('admin.threats.last_1h')}
-	</div>
-</div>
+		<div class="filter-input-wrap" bind:this={searchInputWrap}>
+			<Input
+				type="text"
+				placeholder={t('admin.threats.filter_placeholder')}
+				mono={true}
+				bind:value={textFilter}
+				oninput={onTextInput}
+			/>
+		</div>
+	{/snippet}
+</FilterBar>
 
 <!-- ── Content area ── -->
 {#if loading}
@@ -281,6 +404,32 @@
 
 <IPRulesDialog open={showIPRules} onClose={() => { showIPRules = false; }} />
 
+<FilterDrawer
+	open={filterDrawerOpen}
+	title={t('admin.threats.filter_drawer_title')}
+	onClose={closeFilterDrawer}
+	onApply={applyFilterDrawer}
+	onReset={resetFilterDrawer}
+>
+	<Select
+		label={t('admin.threats.filter_risk')}
+		options={RISK_OPTIONS.map((opt) => ({ value: opt, label: riskLabel(opt) }))}
+		bind:value={draftRisk}
+	/>
+	<Input
+		type="text"
+		label={t('admin.threats.filter_query')}
+		placeholder={t('admin.threats.filter_placeholder')}
+		mono={true}
+		bind:value={draftText}
+	/>
+	<Select
+		label={t('admin.threats.filter_window')}
+		options={SINCE_OPTIONS.map((opt) => ({ value: opt, label: sinceLabel(opt) }))}
+		bind:value={draftSince}
+	/>
+</FilterDrawer>
+
 <style>
 	/* ── Page header ── */
 	.page-header {
@@ -318,16 +467,6 @@
 		display: flex;
 		gap: 8px;
 		flex-shrink: 0;
-	}
-
-	/* ── Filter bar ── */
-	.filter-bar {
-		display: flex;
-		align-items: center;
-		gap: 12px;
-		margin-bottom: 12px;
-		margin-top: 12px;
-		flex-wrap: wrap;
 	}
 
 	/* ── Risk segmented control ── */
@@ -375,13 +514,6 @@
 		flex: 1 1 200px;
 		max-width: 280px;
 		min-width: 160px;
-	}
-
-	.result-count {
-		font-family: var(--font-mono);
-		font-size: var(--text-xs);
-		color: var(--text-caption);
-		white-space: nowrap;
 	}
 
 	/* ── Geo code chip ── */

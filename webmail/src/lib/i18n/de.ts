@@ -6640,6 +6640,24 @@ const de: Record<string, string> = {
   "presence.dnd": "Bitte nicht stören",
   "presence.away": "Abwesend",
   "presence.offline": "Offline",
+
+  // ── Strukturierte Filterleiste & Filter-Drawer (#738) ──
+  "filter.bar_label": "Aktive Filter",
+  "filter.clear_all": "Alle löschen",
+  "filter.open_filters": "Filter",
+  "filter.drawer_title": "Filter",
+  "filter.apply": "Filter anwenden",
+  "filter.reset": "Zurücksetzen",
+  "filter.results_count": "{count} Ergebnisse",
+  "admin.threats.filter_risk": "Risiko",
+  "admin.threats.filter_query": "Suche",
+  "admin.threats.filter_window": "Zeitfenster",
+  "admin.threats.filter_drawer_title": "Bedrohungsflüsse filtern",
+  "admin.threats.window.1h": "Letzte 1 Std.",
+  "admin.threats.window.6h": "Letzte 6 Std.",
+  "admin.threats.window.24h": "Letzte 24 Std.",
+  "admin.threats.window.7d": "Letzte 7 Tage",
+  "admin.threats.result_summary": "{count} Ergebnisse · {window}",
 };
 
 export default de;
