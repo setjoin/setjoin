@@ -68,7 +68,7 @@ async fn replay(corpus_name: &str, mutant: bool) {
             .overrides
             .insert("feature.conditional_access".into(), name == "policy");
         let gate = Gate::load(
-            executor(&db),
+            common::app_pool(&db),
             setjoin_threat::WorkerPools::from_dsn(&db.dsn).unwrap(),
             config,
             None,
@@ -76,11 +76,10 @@ async fn replay(corpus_name: &str, mutant: bool) {
         .await
         .unwrap();
         let server = Server::new(
-            executor(&db),
+            common::tx_factory(&db),
             ThreatPolicy::Enforced(gate),
             WebhookPolicy::Unwired,
         )
-        .with_auth_db(worker_executor(&db))
         .with_tls(tls_server());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

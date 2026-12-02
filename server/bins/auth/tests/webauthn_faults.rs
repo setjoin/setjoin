@@ -1,6 +1,6 @@
 //! Public WebAuthn routes under lost COMMIT replies, with actor-bound recovery.
-use crate::webauthn_commit as commit;
 use crate::common;
+use crate::webauthn_commit as commit;
 use base64::Engine;
 use http_body_util::BodyExt;
 use hyper::Request;
@@ -188,7 +188,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
         cfg.worker_dsn = Some(dsn.clone());
     }
     let server = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(if work { app_base } else { &dsn }, 1).unwrap(),
+        setjoin_pg::AppPool::from_dsn(if work { app_base } else { &dsn }, 1).unwrap(),
         cfg,
     )
     .await
@@ -226,8 +226,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
             .unwrap(),
         cut
     );
-    let exec =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
+    let pool = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap();
     let legacy = setjoin_authz::legacy_jwt::LegacyKeys::new(
         f["secret"].as_str().unwrap().as_bytes(),
         &["authserver-hmac-1"],
@@ -237,7 +236,7 @@ async fn lost_reply(kind: &str, cut: commit::CommitCut) {
     let proof =
         setjoin_identity::session::Session::verify(&token, None, &legacy, "mailserver").unwrap();
     let committed = cut == commit::CommitCut::AfterCommit;
-    let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
+    let auth_db = setjoin_pg::AuthDb::app_only(pool);
     assert_eq!(
         setjoin_identity::webauthn::lookup_operation(&auth_db, &proof, op, operation)
             .await

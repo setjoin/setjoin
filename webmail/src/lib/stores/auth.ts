@@ -1,12 +1,12 @@
 import { writable, derived, get } from 'svelte/store';
 import { browser } from '$app/environment';
 import { logger } from '$lib/logger';
-import { problemDetail } from '$lib/errors';
+import { ProblemError, problemFromResponse, toProblemShape } from '$lib/http';
 import { createEdgeClient, EDGE_DEFAULT_ALLOW_STATUSES } from '$lib/edge/client';
 import { loadSessionStore, jmapSession } from '$lib/stores/session';
 import type { ConsoleId } from '$lib/admin/consoles';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs, onRecoveredAccessTokenRotation } from '$lib/auth/dpop';
-import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/util/base64url';
+import { Base64UrlDecodeError, base64urlToBuffer, bufferToBase64url } from '$lib/utils/base64url';
 import { disconnect } from '$lib/jmap/websocket';
 import { resetJmapAuthContext } from '$lib/jmap/client';
 
@@ -18,7 +18,6 @@ const ALL_STATUSES_PASSTHROUGH = [400, 401, 403, 404, 405, 409, 410, 412, 413, 4
 
 const AUTH_UNAUTHORIZED_SENTINEL = '__setjoin_auth_unauthorized__';
 const AUTH_ERROR_FALLBACK_SENTINEL = '__setjoin_auth_fallback__';
-const REAUTH_REQUIRED_MARKER = JSON.stringify({ reauth_required: true });
 
 // Pre-login / raw-response client ONLY for /auth/me, /auth/login, and
 // loginWithCaptcha where callers must inspect 202/401/403/429 bodies directly.
@@ -34,36 +33,19 @@ const authRefreshEdge = createEdgeClient({
 	allowStatuses: []
 });
 
-async function authProblemOnError(res: Response): Promise<string> {
-	if (res.status === 403) {
-		const body = (await (typeof res.clone === 'function' ? res.clone() : res)
-			.json()
-			.catch(() => null)) as { code?: unknown } | null;
-		if (body && body.code === 'reauth_required') {
-			return REAUTH_REQUIRED_MARKER;
-		}
-	}
-	return problemDetail(res, AUTH_ERROR_FALLBACK_SENTINEL);
-}
-
 // Shared authenticated /auth/* client:
 // - 401 is NOT in allowStatuses -> httpRequest runs DPoP admission recovery + replay.
 // - 403 is NOT in allowStatuses -> httpRequest runs ToU & Risk remediation hooks
-//   BEFORE falling through to authProblemOnError (reauth_required / problemDetail).
+//   BEFORE falling through to problemFromResponse (reauth_required / ProblemError).
 const authEdge = createEdgeClient({
 	loginRedirect: null,
 	unauthorizedMessage: AUTH_UNAUTHORIZED_SENTINEL,
-	onError: authProblemOnError,
+	onError: (res) => problemFromResponse(res, AUTH_ERROR_FALLBACK_SENTINEL),
 	allowStatuses: [...EDGE_DEFAULT_ALLOW_STATUSES, 423]
 });
 
-function extractAuthErrorMessage(error: unknown, fallback: string): string {
-	if (error && typeof error === 'object') {
-		const obj = error as Record<string, unknown>;
-		if (typeof obj.detail === 'string' && obj.detail.trim()) return obj.detail;
-		if (typeof obj.title === 'string' && obj.title.trim()) return obj.title;
-	}
-	return fallback;
+function isProblemError(err: unknown): err is ProblemError {
+	return err instanceof Error && err.name === 'ProblemError';
 }
 
 function mapThrownAuthError(
@@ -71,14 +53,22 @@ function mapThrownAuthError(
 	fallback: string,
 	opts: { allowReauth?: boolean; forceFallbackOnNonReauth?: boolean } = {}
 ): Error {
-	if (err instanceof Error) {
-		if (opts.allowReauth && err.message === REAUTH_REQUIRED_MARKER) {
+	if (isProblemError(err)) {
+		if (opts.allowReauth && err.code === 'reauth_required') {
 			return new ReauthRequiredError();
 		}
 		if (
+			opts.forceFallbackOnNonReauth ||
+			err.code === 'reauth_required' ||
+			err.detail === AUTH_ERROR_FALLBACK_SENTINEL
+		) {
+			return new Error(fallback);
+		}
+		return err;
+	}
+	if (err instanceof Error) {
+		if (
 			err.message === AUTH_UNAUTHORIZED_SENTINEL ||
-			err.message === AUTH_ERROR_FALLBACK_SENTINEL ||
-			err.message === REAUTH_REQUIRED_MARKER ||
 			opts.forceFallbackOnNonReauth
 		) {
 			return new Error(fallback);
@@ -103,8 +93,8 @@ async function runAuthCall<T>(
 		});
 	}
 	if (!result.response.ok || result.error !== undefined) {
-		const msg = opts.forceFallback ? fallback : extractAuthErrorMessage(result.error, fallback);
-		throw new Error(msg);
+		if (opts.forceFallback) throw new Error(fallback);
+		throw new ProblemError(toProblemShape(result.error, result.response.status, fallback));
 	}
 	return result;
 }

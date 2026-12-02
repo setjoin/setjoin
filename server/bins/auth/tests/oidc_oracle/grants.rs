@@ -81,8 +81,7 @@ impl Env {
         let auth = auth_server_armed(
             Arc::new(
                 AuthServer::load(
-                    setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-                        .unwrap(),
+                    setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap(),
                     cfg,
                 )
                 .await?

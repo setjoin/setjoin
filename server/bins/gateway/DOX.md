@@ -1,24 +1,12 @@
-# setjoin-server (package `setjoin-gateway`) — DOX
+# setjoin-server / retired gateway crate — historical DOX
 
-Parent: [server/AGENTS.md](../../AGENTS.md). Canonical Rust server binary `setjoin-server` (Cargo package `setjoin-gateway` unchanged; systemd unit name `setjoin-gateway.service` unchanged; #255/#142, [ARCH-027](../../../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../../../docs/adr/ARCH-031-go-is-deleted.md)).
+Parent: [server/AGENTS.md](../../AGENTS.md). **Retired in `#685`:** Cargo package `setjoin-gateway` was retired and replaced by `bins/setjoind` (`setjoind`, shipping `setjoin-server` and `setjoin-auth` shims; systemd unit `setjoin-gateway.service` unchanged; #255/#142/#685, [ARCH-027](../../../docs/adr/ARCH-027-rust-front-door-gateway.md), [ARCH-031](../../../docs/adr/ARCH-031-go-is-deleted.md)). See [setjoind DOX](../setjoind/DOX.md).
 
 > **Post-Go status (`#142` / `ARCH-031`):** Go `mailserverd` and `authserverd` were deleted. Every shipped HTTP route (`PENDING = 0`), protocol listener (HTTP/h2c/HTTPS/ACME, JMAP, IMAP, SMTP, CalDAV, CardDAV, LDAP, Federation), and all 51 background workers execute natively in Rust (`setjoin-server` and `setjoin-auth`) with `REHEARSAL-FORWARD-SITES = 0` and `DELETE-GATE-MATRIX` Go-hop cells `0 / 0`. Relocated golden/inventory assets live in `bins/gateway/data/{route_inventory.golden,jmap_methods.golden,worker_launch_inventory.golden,route-inventory.json}`. Legacy Go proxy flags (`GATEWAY_UPSTREAM`, `AUTHSERVER_GO_UPSTREAM`, `GATEWAY_ENABLED=false`) are retired from shipped systemd units and scripts; `GATEWAY_RUST_AUTH_UPSTREAM` is the canonical auth-upstream variable (`GATEWAY_AUTH_UPSTREAM` remains only as a deprecated Rust read-side alias during rolling upgrades, and `GO_LISTENERS_OFF` / `GO_WORKERS_OFF` remain solely as transitional deploy/test-harness compatibility variables until Wave 1 cleanup).
 
 Historical front-door and per-family qualification details below document how each surface transferred into `bins/gateway/`:
 
-Rust front door (#255). Dispatches by `bins/gateway/route-inventory.json`
-to local Rust, `setjoin-auth`, Go mailserver or Go authserver. OFF entries
-select Go; ON entries select their Rust adapter. The inventory includes
-family F01–F22, slice, method/path, listener, upstream, state and Go source
-provenance; auxiliary listeners are listed but never publicly mounted.
-Reverse-proxies unported requests unchanged
-(streamed bodies, WebSocket tunnel, unbuffered SSE); strips client
-`Forwarded`/`X-Forwarded-*`/`X-Real-IP` and sets its own by the
-`shared/clientip` rules (library default none; the executable starts with Go's
-loopback defaults and refreshes `system_config`, as described below). No
-business logic: `src/routes.rs` installs local adapters only after parity;
-a route that cannot handle a whole request forwards it to Go. Env:
-`src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
+Rust front door (#255, updated #682). Runtime HTTP dispatch uses `RouteTable` and compile-time `setjoin_edge_contract::routes` metadata (`EDGE_ROUTES`) to route to local Rust handlers or `setjoin-auth` (`bins/gateway/src/inventory.rs` and `route-inventory.json` are test/CI conformance-ratchet artifacts only, and `GATEWAY_ROUTE_INVENTORY` is retired fail-closed on both `setjoin-server` and `setjoind`). Handles HTTP identity forwarding (`Forwarded`/`X-Forwarded-*`/`X-Real-IP` stripping and `shared/clientip` normalization; library default none, executable defaults to loopback and refreshes `system_config`). Business logic lives in reducers; `src/routes.rs` binds concrete local adapters and `Upstream` forwarding is reserved for `setjoin-auth` (`RequestContext::upstream` and `Upstream::disabled()` deleted in `#682`). Env: `src/main.rs`. Socket activation: [DOX.md](../../DOX.md#socket-activation).
 See [route budgets](../../DOX.md#rate-limits-and-threat).
 `src/workers.rs` provides the cron scheduler: families explicitly register
 their own task callbacks by frozen Go task name, schedule and timeout; no
@@ -57,19 +45,16 @@ assert native refresh/version dispatch and no Go-counter contribution;
 unported SAML (#341) preserves the separate Go-auth transport check. Native RP
 login/callback/link and its mixed namespace are ON (#340); the gateway GET-link
 alias retains the auth server's POST-only405. Gateway `GET /terms/pending` and
-`POST /terms/accept` are ON -> `rust-auth` (#363); `inventory.rs` `PINNED_AND_MOUNTED`
+`POST /terms/accept` are ON -> `rust-auth` (#363); `setjoin_edge_contract::routes::MountMode::PinnedAndMounted`
 mounts `/setup/status`, `/terms/pending`, `/terms/accept`, `/auth/admin/`, and
 `/auth/admin/users/{id}/impersonate` on both root and `/api/...` (stripping `/api` on
-`Target::RustAuth` forward), so `POST /api/auth/admin/users/{id}/impersonate` outscores
+`RouteTarget::RustAuth` forward), so `POST /api/auth/admin/users/{id}/impersonate` outscores
 the wildcard subtree. `src/auth_admin.rs` (#365) owns `gateway * /auth/admin/`
 (`local-rust` ON, zero `.forward(` calls): bare `/auth/admin` and `/api/auth/admin` redirect
 `307` -> `/auth/admin/` before auth; subtree requests authenticate as `Scope::Member` via
 `deny::admit` + `deny::native_or_unauthorized`, require live `IDENTITY_WRITE` via
 `setjoin_platform::authority` (writing durable `console.denied` on 403), and return
-Go's bare `404 page not found\n` when authorized. Optional
-`GATEWAY_ROUTE_INVENTORY` loads reviewed JSON instead of the bundled file;
-the executable rejects ON entries absent or OFF in the bundled inventory,
-but accepts turning a bundled ON entry OFF for rollback.
+Go's bare `404 page not found\n` when authorized. `GATEWAY_ROUTE_INVENTORY` is retired fail-closed (`#682`); direct auth-listener mode is configured via `Gateway::with_auth_listener(bool)`.
 `GET /_gateway/metrics` exports Prometheus
 `setjoin_gateway_proxied_to_go_total` and
 `setjoin_gateway_proxied_to_go_by_family_total{family="F01"…"F22"}`
@@ -165,7 +150,7 @@ connection is down, cache cleared on reconnect (`tests/smime_trust_reconnect.rs`
   `outbound_queue` insert). Payload JSON is built with Go's key order and
   HTML-escaping; the digest `%q` is a `strconv.Quote` port. Device tokens decrypt
   in SQL, so `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` set the session GUCs
-  (`WorkerDatabase::connect_session`). Provider transports and capability-URL
+  (`WorkerPool::with_audit_keys`, replacing retired `WorkerDatabase::connect_session`). Provider transports and capability-URL
   scrubbing stay in `crates/push`; the executable refuses without an object store.
   `HOSTNAME` (default `localhost`) feeds the digest sender and webmail URL; the
   gateway resolves the same YAML/environment value before worker wiring (#414).
@@ -216,7 +201,7 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
 
 ## Meet leftovers (#410)
 
-- **`/rtc`, `/rtc/`** (plus `/api/rtc`, `/api/rtc/` alias, `src/rtc.rs`, F13, ON): reverse proxy to the
+- **`/rtc`, `/rtc/`** (plus `/api/rtc`, `/api/rtc/` alias, `src/rtc.rs` adapter over `setjoin_meet::rtc`, F13, ON): reverse proxy to the
   LiveKit SFU signal upstream derived from `LIVEKIT_URL` (defaulting to `SFU_SIGNAL` `127.0.0.1:7880`
   when unset or invalid, `#215`), never behind `requireAuth` (LiveKit checks its own
   token). Mirrors prefix strip over the decoded path (re-escaped), `SetXForwarded`, hop-by-hop
@@ -224,12 +209,12 @@ Record: `GOFREE_RECORD_DRAIN=all GOFREE_GO_SOURCE=<sha>`.
   gzip` added and the answer decoded when the client sent neither it nor `Range`), empty 502 on
   failure, `ServeMux` 307 for unclean paths, and Go's middleware envelope (security headers,
   `Cache-Control: no-store` except on a hijacked 101, `X-Request-ID`). When LiveKit is not configured, bare `/rtc` skips the outer guest belt and delegates to `CatchallRoute::serve_spa_or_404` (SPA fallback with a website, 404 without, and no non-GET 308 redirect), while `/api/rtc` (including `%72tc`) runs the guest belt and answers native API 404. When configured, it enforces Go's guest belt natively: the production executable enforces it once at the front door
-  via `SessionAdmission` (`RtcRoute::without_guest_belt`), while standalone `RtcRoute` runs
-  `admission::check_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
+  via `PolicyGateHttpAdapter` (`RtcRoute::without_guest_belt`, replacing `SessionAdmission` in `#679`), while standalone `RtcRoute` runs
+  `PolicyGate::check_optional_guest_belt` (active guests follow `guest_allowlist`; disallowed or off-program
   guests answer 404, inactive guests 401, unavailable state 503; unauthenticated or invalid JWTs
   proxy to the SFU for LiveKit token validation). Kill switch: inventory OFF or `GATEWAY_ENABLED=false`. `/meet`, `/meet/` catch-alls stay on Go with the generic
   ones (#416).
-- **`meet-reconcile`** (`src/meet_worker.rs`): `RUST_WORKERS_ON=meet-reconcile` with
+- **`meet-reconcile`** (`src/meet_worker.rs` adapter over `setjoin_meet::worker::MeetReconcileRunner`): `RUST_WORKERS_ON=meet-reconcile` with
   `GO_WORKERS_OFF=meet-reconcile` (startup refuses otherwise); worker credential, 60 s tick.
   Legs and gates are Go's (`mailserver/internal/meet/worker*.go`): unconditional drains
   (recording reconcile, ingest, staging reaper, semantic sweep and exports, Drive-History,
@@ -404,7 +389,7 @@ the executable serves them without a Go upstream.
 
 Built-in ACME (`crates/acme`, `setjoin-acme.socket`, `acme-renewal` worker, HTTP-01 / TLS-ALPN-01 / DNS-01 issuance) and Go TLS session-ticket DB rotation (`tls-ticket-keys`) were retired in Release N+1 (`#560`).
 
-- **Fail-closed startup guard (`src/acme.rs`):** `acme::retirement_error_from_env` (invoked via `vars_os()` before `std::env::vars()`, boot, DB pools, or listener binds in both `setjoin-server` and `setjoind`) refuses startup whenever any non-empty `ACME_*`, `TLS_DNS_*`, or `TLS_AUTOCERT_*` variable (exempting `TLS_AUTOCERT_CACHE_DIR` for `POST /admin/tls/import-cert`, and preserving Go/Rust bool parity on `TLS_AUTOCERT_ROLLOUT`), or `RUST_WORKERS_ON=acme-renewal`, is set — logging sorted trigger names only (never secret or non-Unicode values) and pointing operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md` and `TLS_CERT`/`TLS_KEY` (`TLS_CERT_FILE`/`TLS_KEY_FILE`). `activation::plan` also refuses the retired `acme` socket descriptor fail-closed.
+- **Fail-closed startup guard (`crates/domains/platform/src/acme.rs`, re-exported via `src/acme.rs`):** `acme::retirement_error_from_env` (invoked via `vars_os()` before `std::env::vars()`, boot, DB pools, or listener binds in both `setjoin-server` and `setjoind`) refuses startup whenever any non-empty `ACME_*`, `TLS_DNS_*`, or `TLS_AUTOCERT_*` variable (exempting `TLS_AUTOCERT_CACHE_DIR` for `POST /admin/tls/import-cert`, and preserving Go/Rust bool parity on `TLS_AUTOCERT_ROLLOUT`), or `RUST_WORKERS_ON=acme-renewal`, is set — logging sorted trigger names only (never secret or non-Unicode values) and pointing operators to `docs/guides/EDGE_TLS_ACME_MIGRATION.md` and `TLS_CERT`/`TLS_KEY` (`TLS_CERT_FILE`/`TLS_KEY_FILE`). `activation::plan` also refuses the retired `acme` socket descriptor fail-closed.
 - **Certificate monitoring (`src/tls_runtime.rs`):** `cert-monitor` remains active with `ReloadingPem`-backed `setjoin_tls::Frontend::served_chain()`.
 - **Setup control socket (`src/setup_control.rs`):** `RUST_WORKERS_ON=setup-control` serves the local setup/restore Unix socket (`setup_control_recorded.rs`). Contract: [Platform DOX](../../crates/domains/platform/DOX.md#slice-acme-control-305).
 
@@ -623,10 +608,10 @@ DB_DSN and DB_DIRECT_DSN, reads configuration through the request credential and
 uses only the direct DSN for LISTEN. It refreshes on reconnect and joins on drain.
 Go keeps its own cache task. Native Drive, CalDAV, and CardDAV authenticate HTTP
 Basic natively (#355a) via `dav_auth::DavBasicAuth` (app passwords only, shared
-`ThreatGate` with `protocol="http"`, and `RuntimeGate::enforce_basic`), with
+`ThreatGate` with `protocol="http"`, and `PolicyGate::admit_with_denied_user`), with
 `PushIdentity::from_basic` minting 12 h Drive tokens; `Negotiate` is handled
-natively (#355b) via `DavBasicAuth::authenticate_negotiate` (`libgssapi` FFI +
-`RuntimeGate::enforce_kerberos`). (`dav_basic_auth` and `dav_negotiate_auth`
+natively (#355b) via `dav_auth::DavBasicAuth` (`libgssapi` FFI +
+`PolicyGate::admit_with_denied_user`). (`dav_basic_auth` and `dav_negotiate_auth`
 integration tests cover all runtime gates.)
 
 The link-protect oracle accepts GOFREE_LINKPROTECT_DNS_IP (loopback only;
@@ -668,7 +653,7 @@ when `GATEWAY_UPSTREAM` is unset. It uses `problem::middleware` (Go's sorted-map
 wire format), retaining the security headers and request ID. Safe methods bypass
 CSRF. `tests/authz_defer_recorded.rs` exercises the front-door HTTP seam.
 
-`RouteTable::with_admission` installs deployment-owned signature verification for
+`RouteTable::with_policy_gate` installs deployment-owned `PolicyGate` verification for
 native terminal authentication answers. `Intercept::requires_session` names the
 matched shapes wrapped by Go's `RequireAuth`; public/capability adapters retain
 their own authentication. Invalid/expired session credentials get Go's 401 problem
@@ -772,7 +757,7 @@ API mounts and registered legacy mutations pass through it before routing.
 `guest-dispatch.json` pins these boundaries, live disabled/expired satellites,
 and expired-JWT mux404/method405/legacy308 versus protected Chat401.
 
-Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_admission.
+Main pairs CatchallRoute::with_terminal_auth with RouteTable::with_policy_gate.
 That builder admits user-scoped guests and lets already-gated public mux/alias
 outcomes finish locally. Its RequireAuth classification names only the outer
 Chat/Drive/Meet mounts. The existing injected with_auth builder retains its
@@ -958,11 +943,10 @@ snapshot; `smtp.env` carries the allow-listed settings (`SMTP_INBOUND_MAX_CONNS`
 `SMTP_SUBMISSION_MAX_CONNS`, `SMTP_PER_USER_MAX_CONNS`, `SMTP_INBOUND_TLS_ENFORCE`,
 `SMTP_TLS_CERT_FILE`/`SMTP_TLS_KEY_FILE` or TLS_CERT/TLS_KEY, and the derived link-protect keys; no master secret, so HS256 auth/device/attachment secrets stay unset and the /link-protect click route and forward un-rewrite use the derived keys). Submission revocation reuses `SessionDenylist::attach_protocol`.
 Contract: [SMTP crate](../../crates/protocols/smtp/DOX.md#submission-and-the-listener-swap-501).
-OIDC OP completion POST (#523, owner-approved security fix 2026-11-05):
-`Inventory::find` maps `POST /auth/oidc/op/complete` onto the census's single
-`GET /auth/oidc/op/complete` registration, so the CSRF-protected bind is served by
-the same owner (rust-auth). The inventory/census is unchanged: frozen Go never
-registered a POST, and the route-inventory guard forbids an extra entry.
+OIDC OP completion POST (#523, updated #682):
+`POST /auth/oidc/op/complete` is explicitly registered in `setjoin_edge_contract::routes::EDGE_ROUTES`
+(beside `GET /auth/oidc/op/complete`) so the CSRF-protected bind routes directly to `rust-auth`
+without a runtime `Inventory` alias. `route-inventory.json` keeps only frozen Go's single GET census row.
 
 ## Message REST routes (#469, JMAP1B)
 
@@ -1069,10 +1053,8 @@ private IMAP server migrates them through the admin API).
 ## Subtree rows and Go-proxy attribution (#472)
 
 The wildcard-method rows `/`, `/api/` (F22), `/chat/` (F12), `/drive/` (F14), `/meet` and `/meet/` (F13) are
-served by the catch-all alone (`Inventory::is_subtree_row`): a request only they claim never reaches a
-concrete adapter that merely matches it. A rolled-back F15/F16 request arrives under `/api` and is claimed
-only by the F22 `/api/` row; `Inventory::proxy_family` counts its Go forward under the owning family
-(F15/F16), not F22. Tests: `tests/subtree_dispatch.rs`.
+served by the catch-all alone (`EdgeRoute::is_subtree` in `setjoin-edge-contract`): a request only they claim never reaches a
+concrete adapter that merely matches it. Tests: `tests/subtree_dispatch.rs`.
 
 ## JMAP families (#369-#377)
 
@@ -1087,7 +1069,7 @@ audit without IP), handler.
 
 Family files reach the database only through `family::seam`:
 - `resolve` (Go `parseAccountID`, including delegate gates and the lifecycle check) is the only way to obtain a `Scope`.
-- `read` / `read_rows` / `write` / `set_batch` take static SQL that is exactly one reducer call (`read_sql!`, `write_sql!`, `set_sql!`; a single-line literal, never `concat!`, a macro or leaked text). The seam binds `$1` (scope mailbox) and `$2` (the verified actor, the session user) on every scoped statement and `$3` (operation) on a write; family params follow and `$2` may only be a reducer's second argument. `call::db::actor_arguments_are_seam_bound` checks every call to a public reducer in a family, scoped or worker statement (any argument shape; builtins and no-argument calls are skipped) against a CLOSED vocabulary, for supplied and omitted (defaulted) parameters: each parameter must be (a) an `ACTOR_ARGUMENTS` name on the actor placeholder (`$2` scoped, `$1` worker), (b) `p_mailbox_id`/`p_account_id` on `$1` (and `$1` lands nowhere else), (c) an exact `REVIEWED_PAIRS` (reducer, parameter, evidence) pair, or (d) a `REVIEWED_NEUTRAL_ARGUMENTS` (reducer, parameter, evidence) entry; anything else fails whatever its spelling, and unnamed parameters fail. `KNOWN_REDUCER_GAPS` (issue #434: reducers that recheck authorization only at the top) are tolerated only for six frozen (origin, text) literals in `GAP_GRANDFATHERED` (the delegate RSVP, calendar event self-RSVP, and four task-list worker statements); any other statement, including an edited copy of one of them, fails citing #434 until the reducer is fixed. Arguments must be a plain `$n[::cast]` (named notation, parentheses, `ROW`, `0+$3` fail) except one reviewed expression in `REVIEWED_EXPRESSIONS`. Missing signatures fail (reviewed `KNOWN_MISSING`). Adding a port adds pairs or neutral entries with reducer evidence (e.g. a self-RSVP omitting `p_on_behalf_of`). Without a database the case prints `CONFORMANCE-SKIP` and the lane turns it red under `REQUIRE_DB=1` (repo convention). The token scan forbids `Cx::new`; `ScopedExecutor::from_dsn(`, `MailboxAuthContext::from_authenticated_session(`, `Cx::new(`, the `setjoin_pg`/`setjoin_contracts` uses, `include_str!(`, `std::fs::read_dir`/`read_to_string`, `env!("CARGO_MANIFEST_DIR")` and `#[tokio::test]` are exempt only inside `family/mod.rs`'s `#[cfg(test)] mod tests`; only re-exports, `JmapServices`, `go_compact` and `metadata` are exempt file-wide. `worker_read`/`worker_write` bind `cx.primary.actor()` itself as the user.
+- `read` / `read_rows` / `write` / `set_batch` take static SQL that is exactly one reducer call (`read_sql!`, `write_sql!`, `set_sql!`; a single-line literal, never `concat!`, a macro or leaked text). The seam binds `$1` (scope mailbox) and `$2` (the verified actor, the session user) on every scoped statement and `$3` (operation) on a write; family params follow and `$2` may only be a reducer's second argument. `call::db::actor_arguments_are_seam_bound` checks every call to a public reducer in a family, scoped or worker statement (any argument shape; builtins and no-argument calls are skipped) against a CLOSED vocabulary, for supplied and omitted (defaulted) parameters: each parameter must be (a) an `ACTOR_ARGUMENTS` name on the actor placeholder (`$2` scoped, `$1` worker), (b) `p_mailbox_id`/`p_account_id` on `$1` (and `$1` lands nowhere else), (c) an exact `REVIEWED_PAIRS` (reducer, parameter, evidence) pair, or (d) a `REVIEWED_NEUTRAL_ARGUMENTS` (reducer, parameter, evidence) entry; anything else fails whatever its spelling, and unnamed parameters fail. `KNOWN_REDUCER_GAPS` (issue #434: reducers that recheck authorization only at the top) are tolerated only for six frozen (origin, text) literals in `GAP_GRANDFATHERED` (the delegate RSVP, calendar event self-RSVP, and four task-list worker statements); any other statement, including an edited copy of one of them, fails citing #434 until the reducer is fixed. Arguments must be a plain `$n[::cast]` (named notation, parentheses, `ROW`, `0+$3` fail) except one reviewed expression in `REVIEWED_EXPRESSIONS`. Missing signatures fail (reviewed `KNOWN_MISSING`). Adding a port adds pairs or neutral entries with reducer evidence (e.g. a self-RSVP omitting `p_on_behalf_of`). Without a database the case prints `CONFORMANCE-SKIP` and the lane turns it red under `REQUIRE_DB=1` (repo convention). The token scan forbids `Cx::new`; retired `ScopedExecutor::from_dsn(`, `MailboxAuthContext::from_authenticated_session(`, `Cx::new(`, the `setjoin_pg`/`setjoin_contracts` uses, `include_str!(`, `std::fs::read_dir`/`read_to_string`, `env!("CARGO_MANIFEST_DIR")` and `#[tokio::test]` are exempt only inside `family/mod.rs`'s `#[cfg(test)] mod tests`; only re-exports, `JmapServices`, `go_compact` and `metadata` are exempt file-wide. `worker_read`/`worker_write` bind `cx.primary.actor()` itself as the user.
 - A Go statement that is not one reducer call is a reviewed, method-bound `ScopedQuery` variant run by `query` (Calendar/getShared, CalendarEvent/getShared, QuickStep/apply).
 - `rsvp_on_behalf` builds the manager scope only from a `full_access`/`manage_calendar` grant on a primary mailbox the caller holds and never returns it; `Cx::email` is the verified token email.
 - iMIP egress lives in `src/jmap/imip.rs`. `deliver` requires an authorized sender (the caller or a `send_as`/`full_access` mailbox), an exact sender addr-spec, and Go's closed seven-header block with an exact From. It checks the 500-recipient limit before filtering and caps MIME at 10 MiB. Each envelope recipient that fails the ASCII dot-atom check is logged as `invalid recipient address` without the address (#398). The invite is queued for the remaining recipients, or dropped if none remain. Families reach egress through `seam::send_imip`, which counts each attempted invite toward the 100-message limit per method call (`Cx`). Bounds are recorded in `tests/conformance/jmap/seam-security-fixes.json`.
@@ -1198,12 +1180,12 @@ requires `kerberos.enabled` + readable keytab (`kerberos.keytab`, fallback
 (dynamic `libgssapi` MIT krb5 FFI, `FILE:` keytab store, `KRB5` mech only), enforces single-burn
 `ThreatGate::intercept`, IP lockout escalation on bad SPNEGO (`record_ip_failure`), targeted
 account lockout (`check_account_lockout`), fail-closed guest refusal before `event='login'`,
-TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
+TOTP refusal, and `PolicyGate::admit_with_denied_user` (`Proof::kerberos`). Tests:
 `tests/dav_negotiate_auth.rs`, `tests/delete_gate.rs`.
 
-## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs`, #550)
+## Mark-and-Sweep S3 Blob GC (`src/blob_gc.rs` adapter over `setjoin_blobs::gc`, #550, #683)
 
-`src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerDatabase::connect_session()` / `SET LOCAL`, Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
+`setjoin_blobs::gc` (`BlobGcRunner`, `BlobGcStore`) implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC logic (`BLOB_GC_MODE` env override > worker-only `blob_gc_config.mode`, default `off`), while `src/blob_gc.rs` (`GatewayBlobGcStore`) wires `WorkerPool`, fail-closed `BYPASSRLS` and `WORM_MODE` checks, Audit V3 `app.audit_hmac_key` propagation via `WorkerPool::with_audit_keys` / `SET LOCAL` (replacing retired `WorkerDatabase::connect_session()`), Shadow zero-deletion reconciliation (`blob_gc_shadow_reconcile`), and Live Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated session with `8s` idle-in-tx timeout, per-`sha256` advisory lock, `<= 4s` bounded HTTP S3 DELETE, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion). `src/blob_cleanup.rs` samples `GcMode` once per tick, drops its connection before invoking `BlobGcWorker::tick_with_mode`, runs Shadow before legacy cleanup, and disables legacy `process_cleanup_queue`/`retry_failed_reaps` while fencing bare 64-hex keys under `live`. Canonical S3 uploaders (`blobs.rs`, `jmap/upload.rs`, `chat_unfurl.rs`, `recovery.rs`, `platform_storage.rs`, `jmap/smime_outbound.rs`, `mailbox_io.rs`, `migration_runner/mod.rs`) serialize via `blob_gc_reactivate` / `blob_gc_register_and_reactivate`. See [blobs DOX](../../crates/domains/blobs/DOX.md) and `tests/blob_mark_and_sweep_gc.rs`.
 
 ## Scope-keyed `SyncWakeupHub` and live `scope_revoked` detachment (#552)
 
@@ -1213,3 +1195,15 @@ TOTP refusal, and `RuntimeGate::enforce_kerberos` (`Proof::kerberos`). Tests:
 - **Priority control rail vs coalescing wakeup rail:** `ScopeRevoked` / `SessionRevoked` / `offline.wipe` flow on a dedicated cap-64 rail that closes with `CloseCode::Restart` on overflow (never dropping revocations), while `SyncWakeup` coalesces per-connection (`MAX(seq)` for `space`/`channel`, `0` for `mailbox`, `<= 64` `dataTypes`).
 - **Live revocation & `ResyncRequired`:** Reads `public.scope_revocations` (or `drive_access_invalidations`, ignoring grants and `tree_move`) on the worker pool and re-verifies live effective access before detaching (preventing spoofed or post-regrant revokes). `ListenEvent::ResyncRequired` replays missed `scope_revocations` rows and re-verifies every attached scope (fail-closed `CloseCode::Restart` on DB error).
 - **Guest SSE & retention:** `/jmap/eventsource` auto-attaches up to 512 authorized Chat channels and Drive spaces (`drive_user_has_space_access`), emits named `sync_wakeup` and priority `scope_revoked` events exempt from the 16-event per-channel cap, and `supervisor/schedule.rs::wave2_maintenance_tasks` registers `prune-scope-revocations` (`prune_scope_revocations(90)`, aligned `>=` Drive's 90-day floor) and `prune-chat-changes` (disjoint from `cron_catalog::CATALOG`'s `prune-changes-journal`; uniform `GREATEST(configured_offline_window_days, 30)` + high-water cap, advancing `sync_tombstone_floor`, `#553`). `GET /api/chat/channels/{id}/changes` serves monotonic `chat_changes_since` deltas with strict query parsing and `BZ011` → HTTP `409` `{"type":"cannotCalculateChanges"}`. Tests: `tests/sync_wakeup_hub.rs`, `tests/chat_changes_retention.rs`.
+
+## Live `PolicyGate` Admission Cutover (#679)
+
+- **Shared `PolicyRuntime` + `http_gate::PolicyGateHttpAdapter` (`src/http_gate.rs`):** `runtime/routes.rs` builds a single `setjoin_authz::policy_runtime::PolicyRuntime` (via `build_with_pools` sharing `ListenHub` and `AdminWorkerPool`) and installs `PolicyGateHttpAdapter` on `RouteTable::with_policy_gate`. `Gateway::serve_connections` runs `PolicyGate::check_optional_guest_belt` at Step 5 and `PolicyGate::admit` (via `admit_http`) at Step 6/7 for non-self-gating routes (preserving `<= 1 MiB` `DEVICE_PROOF_HEADERS` `ChainedBody` buffering, inserting `LimitedWeb(true)`, `GET /.well-known/jmap` on `ProtocolSurface::Http`, and exact `401`/`403`/`503` Problem Details + tarpit sleeps).
+- **DAV & DriveNative (`src/dav_auth.rs`, `caldav.rs`, `carddav.rs`, `drive_native.rs`):** All three routes set `owns_policy_gate() == true` and admit JWT, Negotiate, and Basic credentials through `PolicyGate::admit_with_denied_user` under their true `ProtocolSurface` (`CalDav`, `CardDav`, `DriveNativeToken`, preserving CSRF-before-auth on `drive_native.rs`, `403 application/problem+json` + `blocked_audit` on `EntitlementDenied`, and `401 WWW-Authenticate`).
+- **JMAP WebSocket & SSE (`src/jmap/push.rs`, `src/jmap/sse.rs`):** Both set `owns_policy_gate() == true` and admit handshakes, periodic (`300s ± 20%`) revalidation (`revalidate_push_session`), and per-frame/`ScopeAttach` checks (`revalidate_push_frame`, closing revoked WS sockets with `CloseCode::Policy` rather than dropping frames, and checking `check_push_app_entitlement` for both members and guests). Legacy `runtime_access.rs`, `admission.rs`, `policy_composition.rs`, `jmap/device_cache.rs`, and `workers::SessionDenylist` were deleted in `#680`; `PolicyGate` and `http_gate::PolicyGateHttpAdapter` are the sole HTTP/DAV/WS/SSE admission path.
+
+## `EdgeContract` Dispatch Cutover, Relic Stripping, & `go_time` Collapse (#682)
+
+- **No runtime `Inventory` lookup:** `src/inventory.rs` is `#[cfg(test)]`-only; `route-inventory.json` and `data/route-inventory.json` remain CI conformance/ratchet artifacts (`check-edge-contract-ratchet.sh`, `check-openapi-*`, `inventory_guard`). Live production binaries (`setjoin-server`, `setjoind`) dispatch from `RouteTable` + compile-time `setjoin_edge_contract::routes::EDGE_ROUTES` (`match_route`, `match_mux`, `allowed_methods`, `allow_header`) and refuse `GATEWAY_ROUTE_INVENTORY` fail-closed.
+- **Explicit route registrations:** `POST /auth/oidc/op/complete` and `GET /api/chat/channels/{id}/changes` are explicit `EDGE_ROUTES` entries rather than runtime `Inventory::find` aliases.
+- **No Go-proxy `RequestContext` relics:** `RequestContext::upstream` and `Upstream::disabled()` are deleted; `go_time` now lives in `setjoin_contracts::go_time`.

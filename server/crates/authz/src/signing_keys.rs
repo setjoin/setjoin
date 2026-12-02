@@ -9,7 +9,7 @@ use ring::{
 };
 use serde_json::{json, Map, Value};
 use setjoin_config_secret::{open_column, seal_column, CryptoProfile};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -24,11 +24,11 @@ pub struct KeySet {
 }
 impl KeySet {
     pub async fn load(
-        exec: &ScopedExecutor,
+        pool: &AppPool,
         secret: &[u8],
         profile: CryptoProfile,
     ) -> Result<Self, String> {
-        let mut keys = Self::read(exec, secret).await?;
+        let mut keys = Self::read(pool, secret).await?;
         if keys.active.is_empty() {
             let rng = SystemRandom::new();
             let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
@@ -52,16 +52,16 @@ impl KeySet {
             );
             let jwk = jwk(&kid, "ES256", public).to_string();
             let enc = seal_column(der.as_ref(), secret, profile).map_err(|_| "seal signing key")?;
-            exec.protocol_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active') ON CONFLICT DO NOTHING",&[(&kid,Type::TEXT),(&jwk,Type::TEXT),(&enc,Type::BYTEA)]).await.map_err(|_| "store signing key")?;
-            keys = Self::read(exec, secret).await?;
+            pool.run_autocommit_statement("INSERT INTO signing_keys(kid,alg,public_jwk,private_key_enc,status) VALUES($1,'ES256',$2::text::jsonb,$3,'active') ON CONFLICT DO NOTHING",&[(&kid,Type::TEXT),(&jwk,Type::TEXT),(&enc,Type::BYTEA)]).await.map_err(|_| "store signing key")?;
+            keys = Self::read(pool, secret).await?;
         }
         if keys.active.is_empty() {
             return Err("keystore has no active key after generation".into());
         }
         Ok(keys)
     }
-    async fn read(exec: &ScopedExecutor, secret: &[u8]) -> Result<Self, String> {
-        let rows=exec.read("SELECT kid,alg,private_key_enc,status FROM signing_keys WHERE status IN ('active','retiring')",&[]).await.map_err(|_| "read signing keys")?;
+    async fn read(pool: &AppPool, secret: &[u8]) -> Result<Self, String> {
+        let rows=pool.run_public_read_pipelined("SELECT kid,alg,private_key_enc,status FROM signing_keys WHERE status IN ('active','retiring')",&[]).await.map_err(|_| "read signing keys")?;
         let mut keys = BTreeMap::new();
         let mut active = String::new();
         for row in rows {

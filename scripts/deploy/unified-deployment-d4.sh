@@ -173,7 +173,7 @@ rm -rf /root/setjoin/.git
 cd /root/setjoin/mailserver/webmail
 npm run build
 cd /root/setjoin/server-rust
-cargo build --release --locked -p setjoin-gateway -p setjoin-auth -p setjoin-mailctl
+cargo build --release --locked -p setjoind -p setjoin-auth -p setjoin-mailctl
 target_dir="${CARGO_TARGET_DIR:-/root/setjoin/server/target}"
 install -m 0755 "$target_dir/release/setjoin-server" /tmp/setjoin-server.d4
 install -m 0755 "$target_dir/release/setjoin-auth" /tmp/setjoin-auth.d4

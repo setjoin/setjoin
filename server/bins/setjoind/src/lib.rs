@@ -7,20 +7,166 @@
 //! pre-bind schema verification, hardened systemd socket activation +
 //! `sd_notify`, and a unified 30-second concurrent graceful shutdown drain.
 
+pub mod acme;
+pub mod activation;
+pub mod assist;
+pub mod attachment;
+pub mod auth_admin;
+pub mod blob_cleanup;
+mod blob_content;
+pub mod blob_gc;
+pub mod blobs;
+pub mod catchall;
+pub mod cert_monitor;
+pub mod chat;
+pub mod chat_b;
+pub mod chat_channels;
+pub mod chat_unfurl;
+pub mod chat_workers;
+pub mod cron_catalog;
+pub mod dav_auth;
+mod deny;
+pub mod directory_sync_workers;
+pub mod dmarc_report;
+pub mod drive;
+pub mod drive_workers;
+pub mod f15;
+pub mod f16;
+pub mod forwarded;
+mod guest_allowlist;
+pub mod http_gate;
+pub mod http_limits;
+pub mod imap_runtime;
+#[cfg(test)]
+pub mod inventory;
+pub mod jmap;
+pub mod mdm_notify;
+pub mod meet;
+pub mod meet_livekit;
+pub mod meet_worker;
+pub mod metrics;
+pub mod notify_drain;
+pub mod office;
+pub mod office_provider;
+pub mod offline;
+pub mod oidc_namespace;
+pub mod push_drain;
+pub mod secevents;
+pub mod setup_control;
+pub use setjoin_http_wire::problem;
+pub mod admin_access_reviews;
+pub mod admin_identity;
+mod admin_identity_input;
+pub mod admin_identity_v2;
+pub mod admin_identity_v2_upgrade;
+pub mod admin_job_workers;
+pub mod admin_org_policies;
+pub mod admin_scope_sets;
+pub mod admin_sod;
+mod admin_users_csv;
+pub mod admin_users_lifecycle;
+mod approval_pages;
+pub mod approvals;
+pub mod blob_retention;
+pub mod booking_mail;
+pub mod booking_worker;
+pub mod caldav;
+pub mod calendar;
+pub mod carddav;
+pub mod chat_compliance;
+mod chat_compliance_export;
+pub mod compliance;
+mod compliance_export;
+pub mod conditional_access;
+mod conditional_access_more;
+/// Layered operator configuration and native reload.
+pub mod configuration;
+pub mod contacts;
+pub mod devices;
+pub mod directory_sync;
+mod directory_sync_input;
+pub mod discovery;
+pub mod drive_native;
+pub mod exchange;
+pub mod exchange_deletion;
+pub mod federation_typing;
+mod gateway;
+mod guest_mail;
+pub mod guest_worker;
+pub mod guests;
+mod guests_input;
+pub mod health_alerts;
+mod identity_migration;
+pub mod identity_self_service;
+mod identity_smime;
+pub mod link_protect;
+pub mod mail_security;
+pub mod mail_security_smime;
+pub mod mail_security_tls;
+pub mod mail_security_trace;
+pub mod mail_workers;
+pub mod mailbox_io;
+pub mod mailboxes;
+pub mod migration;
+pub mod migration_runner;
+pub mod platform;
+pub mod platform_jobs;
+mod platform_recovery_admin;
+pub mod platform_storage;
+pub mod platform_terms;
+pub mod platform_updates;
+pub mod platform_webhooks;
+pub mod proxy;
+pub mod recovery;
+pub mod recovery_begin;
+pub mod recovery_finalize;
+pub mod recovery_worker;
+pub mod retention_audit;
+pub mod routes;
+pub mod rtc;
+pub mod rules;
+pub mod runtime;
+pub mod scim;
+pub mod search_facade;
+pub mod served_stats;
+pub mod smime_trust;
+pub mod smtp_events;
+pub mod smtp_outbound;
+pub mod smtp_runtime;
+pub mod spam_trainer;
+mod ssrf;
+pub mod subscription_sync;
+pub mod supervisor;
+pub mod surface;
+pub mod telemetry;
+pub mod tls_rpt;
+pub mod tls_runtime;
+pub mod translate;
+mod unmatched;
+pub mod user_risk_worker;
+pub mod user_settings;
+pub mod webhook;
+pub mod workers;
+
+pub use forwarded::{ClientIdentity, TrustedProxies};
+pub use gateway::{Body, BoxError, Config, Gateway, HEALTH_PATH, PUBLIC_HEALTHZ_PATH};
+pub use proxy::Upstream;
+pub use routes::{BoxFuture, Intercept, RequestContext, RouteTable};
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::activation::{Activated, SdNotify};
+use crate::configuration::{Runtime as ConfigRuntime, Settings};
+use crate::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
 use setjoin_auth::{AuthServer, InProcessAuthAuthority};
 use setjoin_authz::auth_authority::{AuthAuthority, RemoteAuthAuthority};
 use setjoin_authz::legacy_jwt::LegacyKeys;
 use setjoin_boot::Subsystems;
-use setjoin_gateway::activation::{Activated, SdNotify};
-use setjoin_gateway::configuration::{Runtime as ConfigRuntime, Settings};
-use setjoin_gateway::runtime::{run_with_options, RuntimeOptions, DEFAULT_DRAIN_TIMEOUT};
-use setjoin_pg::{ListenHub, ScopedExecutor};
+use setjoin_pg::{AdminWorkerPool, AppPool, ListenHub};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -159,7 +305,7 @@ pub fn run_cli() -> ExitCode {
 
     // Release N+1 (#560): refuse retired built-in ACME env vars BEFORE std::env::vars(),
     // boot, DB pools, ListenHub, or any listener bind.
-    if let Some(error) = setjoin_gateway::acme::retirement_error_from_env() {
+    if let Some(error) = crate::acme::retirement_error_from_env() {
         eprintln!("setjoind: {error}");
         return ExitCode::FAILURE;
     }
@@ -199,7 +345,7 @@ pub fn run_cli() -> ExitCode {
     // building the Tokio runtime or running boot/schema checks, so FD 3+ is
     // never Tokio's own epoll/eventfd and any refusal closes every descriptor
     // with zero `accept()` calls.
-    let captured = match setjoin_gateway::activation::capture_from_env() {
+    let captured = match crate::activation::capture_from_env() {
         Ok(captured) => captured,
         Err(err) => {
             eprintln!("setjoind: {err}");
@@ -320,6 +466,8 @@ struct InProcessAuthBundle {
     _saml_listener: Option<setjoin_identity::saml::Listener>,
     _rp_listener: Option<setjoin_identity::rp::Listener>,
     _ca_listener: Option<setjoin_auth::ca::CaListener>,
+    _policy_group_stop: tokio::sync::watch::Sender<bool>,
+    _policy_group_listener: Option<tokio::task::JoinHandle<()>>,
     auth_runtime: Option<setjoin_threat::RuntimeTasks>,
 }
 
@@ -333,18 +481,22 @@ async fn init_in_process_auth(
         &std::env::var("RUST_WORKERS_ON").unwrap_or_default(),
         &std::env::var("GO_WORKERS_OFF").unwrap_or_default(),
     )?;
-    let exec = ScopedExecutor::from_dsn(&config.dsn, 25)
-        .map_err(|e| format!("open auth request pool: {}", e.0))?;
+    let app_pool =
+        AppPool::from_dsn(&config.dsn, 25).map_err(|e| format!("open auth request pool: {e}"))?;
     let worker_dsn = config
         .worker_dsn
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(&config.dsn);
-    let worker_exec = ScopedExecutor::from_dsn(worker_dsn, 8)
-        .map_err(|e| format!("open auth worker pool: {}", e.0))?;
-
-    if let Err(error) =
-        setjoin_identity::rp::reseal(&config.dsn, config.secret.as_bytes(), config.profile).await
+    let admin_pool = AdminWorkerPool::from_dsn(worker_dsn, 8)
+        .map_err(|e| format!("open auth worker pool: {e}"))?;
+    let boot_auth_db = setjoin_pg::AuthDb::from_pools(app_pool.clone(), admin_pool.clone());
+    if let Err(error) = setjoin_identity::rp::reseal_with_auth_db(
+        &boot_auth_db,
+        config.secret.as_bytes(),
+        config.profile,
+    )
+    .await
     {
         eprintln!(
             "OIDC client secret re-seal migration failed; plaintext providers will fail closed: {error}"
@@ -368,9 +520,10 @@ async fn init_in_process_auth(
             }
         }
     };
-    let gate = setjoin_threat::Gate::load(exec.clone(), worker_pools, config.threat.clone(), geo)
-        .await
-        .map_err(|e| format!("auth threat gate init failed: {e}"))?;
+    let gate =
+        setjoin_threat::Gate::load(app_pool.clone(), worker_pools, config.threat.clone(), geo)
+            .await
+            .map_err(|e| format!("auth threat gate init failed: {e}"))?;
     let watchers = if let Some(hub) = listen_hub {
         setjoin_threat::Watchers::start_with_hub(gate.clone(), hub)
             .await
@@ -401,21 +554,24 @@ async fn init_in_process_auth(
     let tls_key = config.tls_key.clone();
 
     let server = Arc::new(
-        AuthServer::load_shared(exec, Some(worker_exec), config, unified_with_http)
+        AuthServer::load_shared(app_pool, Some(admin_pool), config, unified_with_http)
             .await?
             .with_gate(gate.clone())
             .with_boot_posture(boot_posture),
     );
-    let (saml_listener, rp_listener, ca_listener) = match listen_hub {
+    let (_policy_group_stop, policy_group_rx) = tokio::sync::watch::channel(false);
+    let (saml_listener, rp_listener, ca_listener, policy_group_listener) = match listen_hub {
         Some(hub) => (
             server.start_saml_listener_with_hub(hub).await,
             server.start_rp_listener_with_hub(hub).await,
             server.start_ca_listener_with_hub(hub).await,
+            server.subscribe_policy_hub(hub, policy_group_rx).await,
         ),
         None => (
             server.start_saml_listener().await,
             server.start_rp_listener().await,
             server.start_ca_listener(),
+            None,
         ),
     };
     let authority: Arc<dyn AuthAuthority> = Arc::new(InProcessAuthAuthority::new(server.clone()));
@@ -433,6 +589,8 @@ async fn init_in_process_auth(
         _saml_listener: saml_listener,
         _rp_listener: rp_listener,
         _ca_listener: ca_listener,
+        _policy_group_stop,
+        _policy_group_listener: policy_group_listener,
         auth_runtime,
     })
 }
@@ -551,12 +709,11 @@ pub async fn run_subsystems(
         });
         let auth_notify_drain = resolved_dsn
             .and_then(|dsn| {
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-                    .ok()
+                setjoin_pg::WorkerPool::from_dsns(&dsn, resolved_worker.as_deref(), 4).ok()
             })
-            .map(|db| {
+            .map(|pool| {
                 let stop = shutdown.clone();
-                let worker = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
+                let worker = setjoin_boot::NotifyIntentDrain::new(pool);
                 tokio::spawn(async move {
                     worker.run_until(stop.cancelled_owned()).await;
                 })
@@ -674,49 +831,95 @@ pub async fn run_subsystems(
 
     // Wave 2.1 (#548): run NotifyIntentDrain unconditionally whenever any
     // subsystem that can invoke app_notify is active, using resolved config DSN.
+    let resolved_dsn = auth_bundle
+        .as_ref()
+        .map(|b| b.config_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
+    let resolved_worker = auth_bundle
+        .as_ref()
+        .and_then(|b| b.config_worker_dsn.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = configuration.startup_settings().string("db.worker_dsn");
+            (!s.is_empty()).then_some(s)
+        })
+        .or_else(|| {
+            std::env::var("DB_WORKER_DSN")
+                .ok()
+                .filter(|s| !s.is_empty())
+        });
+    let enc_key = std::env::var("DB_ENCRYPTION_KEY").unwrap_or_default();
+    let hmac_key = std::env::var("AUDIT_HMAC_KEY").unwrap_or_default();
+    let pool_size = std::env::var("GATEWAY_DB_POOL")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8)
+        .max(2);
+    let injected_worker_pool = resolved_dsn.as_ref().and_then(|dsn| {
+        setjoin_pg::WorkerPool::from_dsns(dsn, resolved_worker.as_deref(), pool_size)
+            .ok()
+            .map(|p| {
+                if !enc_key.is_empty() || !hmac_key.is_empty() {
+                    p.with_audit_keys(enc_key.clone(), hmac_key.clone())
+                } else {
+                    p
+                }
+            })
+    });
     if !subsystems.workers {
-        let resolved_dsn = auth_bundle
-            .as_ref()
-            .map(|b| b.config_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| std::env::var("DB_DSN").ok().filter(|s| !s.is_empty()));
-        let resolved_worker = auth_bundle
-            .as_ref()
-            .and_then(|b| b.config_worker_dsn.clone())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                let s = configuration.startup_settings().string("db.worker_dsn");
-                (!s.is_empty()).then_some(s)
-            })
-            .or_else(|| {
-                std::env::var("DB_WORKER_DSN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-            });
-        if let Some(dsn) = resolved_dsn {
-            if let Ok(db) =
-                setjoin_pg::workers::WorkerDatabase::from_dsns(&dsn, resolved_worker.as_deref())
-            {
-                let stop = shutdown.clone();
-                let drainer = setjoin_gateway::notify_drain::NotifyIntentDrain::new(db);
-                extra_tasks.push(tokio::spawn(async move {
-                    drainer.run_until(stop.cancelled_owned()).await;
-                }));
-            }
+        if let Some(pool) = injected_worker_pool.clone() {
+            let stop = shutdown.clone();
+            let drainer = setjoin_boot::NotifyIntentDrain::new(pool);
+            extra_tasks.push(tokio::spawn(async move {
+                drainer.run_until(stop.cancelled_owned()).await;
+            }));
         }
     }
+    let injected_tx_factory = if subsystems.http || subsystems.protocols {
+        match resolved_dsn.as_ref() {
+            Some(dsn) => match setjoin_pg::AppPool::from_dsn(dsn, pool_size) {
+                Ok(mut app_pool) => {
+                    if !enc_key.is_empty() || !hmac_key.is_empty() {
+                        app_pool = app_pool.with_audit_keys(enc_key, hmac_key);
+                    }
+                    let groups =
+                        Arc::new(setjoin_authz::groups::GroupResolver::new(app_pool.clone()));
+                    if let Some(hub) = listen_hub.as_ref() {
+                        let (watch_tx, watch_rx) = tokio::sync::watch::channel(false);
+                        if let Ok(handle) = groups.clone().subscribe_listen_hub(hub, watch_rx).await
+                        {
+                            let stop = shutdown.clone();
+                            extra_tasks.push(tokio::spawn(async move {
+                                stop.cancelled().await;
+                                let _ = watch_tx.send(true);
+                                let _ = handle.await;
+                            }));
+                        }
+                    }
+                    Some(match injected_worker_pool.as_ref() {
+                        Some(wp) => setjoin_authz::principals::TxFactory::with_admin_pool(
+                            app_pool,
+                            wp.admin_pool(),
+                            groups,
+                        ),
+                        None => setjoin_authz::principals::TxFactory::with_group_resolver(
+                            app_pool, groups,
+                        ),
+                    })
+                }
+                Err(_) => None,
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
 
-    let schedule_leases = !matches!(
-        std::env::var("SETJOIN_SCHEDULE_LEASES")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("off" | "false" | "0")
-    );
     let options = RuntimeOptions {
         subsystems,
         auth_authority,
@@ -731,10 +934,14 @@ pub async fn run_subsystems(
         drain_timeout: DEFAULT_DRAIN_TIMEOUT,
         extra_tasks: extra_tasks.take(),
         boot_posture,
-        always_run_notify_drain: subsystems.workers,
+        always_run_notify_drain: subsystems.workers
+            && !(std::env::var("RUST_WORKERS_ON").as_deref() == Ok("")
+                && crate::runtime::workers::listed("GO_WORKERS_OFF", crate::notify_drain::NAME)),
         enable_work_queue: false,
-        use_schedule_leases: subsystems.workers && schedule_leases,
+        use_schedule_leases: subsystems.workers,
         require_worker_bypassrls: subsystems.workers,
+        tx_factory: injected_tx_factory,
+        worker_pool: injected_worker_pool,
     };
 
     let result = run_with_options(configuration, options).await;

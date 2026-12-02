@@ -103,7 +103,11 @@ async fn run(empty: bool) {
     drop(listener);
     let mut child = Owned(
         Command::new(env!("CARGO_BIN_EXE_setjoin-auth"))
-            .arg0(format!("{}-auth-reload", std::env::var("GOFREE_RESOURCE_PREFIX").unwrap_or_else(|_| "gofree-idlogin3".into())))
+            .arg0(format!(
+                "{}-auth-reload",
+                std::env::var("GOFREE_RESOURCE_PREFIX")
+                    .unwrap_or_else(|_| "gofree-idlogin3".into())
+            ))
             .env("DB_DSN", db.app_dsn())
             .env("DB_WORKER_DSN", db.worker_dsn())
             .env("JWT_SECRET", f["secret"].as_str().unwrap())

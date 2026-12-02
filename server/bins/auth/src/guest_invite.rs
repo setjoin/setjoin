@@ -50,10 +50,7 @@ impl AuthServer {
         if let Some(op_id) = operation {
             reply.headers_mut().insert(
                 "x-operation-id",
-                uuid::Uuid::from_bytes(op_id.0)
-                    .to_string()
-                    .parse()
-                    .unwrap(),
+                uuid::Uuid::from_bytes(op_id.0).to_string().parse().unwrap(),
             );
         }
         reply
@@ -89,7 +86,8 @@ impl AuthServer {
             .get("accept-language")
             .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .unwrap_or_default();
-        let token = go_query_first(req.uri().query().unwrap_or(""), "token").unwrap_or_default();
+        let token = setjoin_http_wire::query_param_bytes(req.uri().query().unwrap_or(""), "token")
+            .unwrap_or_default();
         drop(req);
         let mut response = if !self.recovery_ip.allow(&ip) {
             Self::guest_limited()
@@ -221,49 +219,6 @@ impl AuthServer {
     }
 }
 
-/// Go's r.URL.Query().Get: '&' pairs, ';' pairs skipped, QueryUnescape, first match.
-fn go_query_first(query: &str, name: &str) -> Option<Vec<u8>> {
-    fn unescape(s: &str) -> Option<Vec<u8>> {
-        let b = s.as_bytes();
-        let mut out = Vec::with_capacity(b.len());
-        let mut i = 0;
-        while i < b.len() {
-            match b[i] {
-                b'%' => {
-                    let h = b.get(i + 1..i + 3)?;
-                    if !h.iter().all(u8::is_ascii_hexdigit) {
-                        return None;
-                    }
-                    out.push(u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()?);
-                    i += 3;
-                }
-                b'+' => {
-                    out.push(b' ');
-                    i += 1;
-                }
-                c => {
-                    out.push(c);
-                    i += 1;
-                }
-            }
-        }
-        Some(out)
-    }
-    for pair in query.split('&') {
-        if pair.is_empty() || pair.contains(';') {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        let (Some(k), Some(v)) = (unescape(k), unescape(v)) else {
-            continue;
-        };
-        if k == name.as_bytes() {
-            return Some(v);
-        }
-    }
-    None
-}
-
 /// Go's guestDisclosureLanguage.
 fn language(header: &str) -> &'static str {
     let mut primary = header.trim();
@@ -347,11 +302,11 @@ mod tests {
         assert_eq!(language("DE;q=1"), "de");
         assert_eq!(language("fr"), "en");
         assert_eq!(
-            go_query_first("a=1;b&token=x%2By+z&token=2", "token"),
+            setjoin_http_wire::query_param_bytes("a=1;b&token=x%2By+z&token=2", "token"),
             Some(b"x+y z".to_vec())
         );
         assert_eq!(
-            go_query_first("token=%zz&token=ok", "token"),
+            setjoin_http_wire::query_param_bytes("token=%zz&token=ok", "token"),
             Some(b"ok".to_vec())
         );
         assert!(disclosure_copy("en", "Org", &[], "", "Extra").ends_with("monitoring. Extra"));

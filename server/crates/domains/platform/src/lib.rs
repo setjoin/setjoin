@@ -5,6 +5,7 @@
 //! Authority comes from sealed principals (`UserPrincipal`, `AdminPermissionProof`) minted by
 //! `TxFactory`; path ids and bodies name targets but never grant authority.
 #![forbid(unsafe_code)]
+pub mod acme;
 pub mod airgap;
 pub mod alerts;
 pub mod apps;
@@ -12,22 +13,30 @@ pub mod auth_methods;
 pub mod branding;
 pub mod config;
 pub mod deploy;
+pub mod discovery;
 pub mod dns;
 pub mod domains;
 pub mod features;
 pub mod federation;
 pub mod health;
+pub mod health_alerts;
+pub mod http;
 pub mod jit;
 pub mod jobs;
 pub mod monitor;
 mod registry_data;
+pub mod secevents;
+pub mod setup_control;
 pub mod sod;
 pub mod sql;
 pub mod storage;
+pub mod storage_runtime;
 pub mod system;
+pub mod telemetry;
 pub mod terms;
 pub mod updates;
 pub mod upgrades;
+pub mod webhook;
 pub mod webhook_secret;
 pub mod webhooks;
 pub mod welcome;
@@ -233,13 +242,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub fn go_escape(text: &str) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+pub use setjoin_http_wire::go_escape;
 
 pub(crate) fn s(text: &str) -> String {
     serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())

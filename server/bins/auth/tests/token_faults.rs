@@ -35,12 +35,9 @@ async fn check(cut: commit::CommitCut) {
     .unwrap();
     let mut config = Config::for_secret(f["secret"].as_str().unwrap().into());
     config.internal_api_key = "idlogin3-internal-test-key".into();
-    let server = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 1).unwrap(),
-        config,
-    )
-    .await
-    .unwrap();
+    let server = AuthServer::load(setjoin_pg::AppPool::from_dsn(&dsn, 1).unwrap(), config)
+        .await
+        .unwrap();
     let response = server
         .handle(
             Request::post("/auth/revoke")
@@ -75,7 +72,7 @@ async fn check(cut: commit::CommitCut) {
     let mut config = Config::for_secret(f["secret"].as_str().unwrap().into());
     config.internal_api_key = "idlogin3-internal-test-key".into();
     let clean = AuthServer::load(
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
         config,
     )
     .await

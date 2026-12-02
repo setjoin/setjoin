@@ -8,7 +8,10 @@ async fn discovery_uses_the_request_host() {
     let dsn = setjoin_conformance::harness::Db::for_case("IDLOGIN3-discovery")
         .expect("TEST_DB_DSN required")
         .dsn;
-    let server = AuthServer::new(setjoin_pg::ScopedExecutor::from_dsn(&dsn, 2).unwrap());
+    let server = AuthServer::new_with_worker(
+        setjoin_pg::AppPool::from_dsn(&dsn, 2).unwrap(),
+        setjoin_pg::AdminWorkerPool::from_dsn(&dsn, 2).unwrap(),
+    );
     let r = server
         .handle(
             Request::get("/.well-known/setjoin")
@@ -60,7 +63,7 @@ async fn token_and_session_routes_share_the_process_revocation_snapshot() {
         cfg.dsn = db.dsn.clone();
         cfg.worker_dsn = Some(db.dsn.clone());
         AuthServer::load(
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
+            setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2).unwrap(),
             cfg,
         )
     };

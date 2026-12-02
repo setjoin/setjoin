@@ -278,7 +278,7 @@ impl Store {
         }
         Ok(())
     }
-    pub async fn ping(&self, db: &setjoin_pg::workers::WorkerConnection) {
+    pub async fn ping(&self, db: &setjoin_pg::operator::OperatorConnection) {
         use setjoin_pg::Type;
         let name = self.bucket.name();
         let result = self.exists().await;

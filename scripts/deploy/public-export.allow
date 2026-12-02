@@ -12,8 +12,8 @@ server/bins/*/tests/*
 server/crates/*/tests/*
 server/crates/config-secret/src/tests.rs
 # PEM header string matches in parsing code (no key material)
-server/bins/gateway/src/jmap/recovery.rs
-server/bins/gateway/src/recovery_begin.rs
+server/crates/domains/jmap/src/http/recovery.rs
+server/crates/domains/blobs/src/http/recovery_begin.rs
 # Go and SQL tests
 *_test.go
 sql/tests/*.pg

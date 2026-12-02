@@ -16,8 +16,8 @@ use setjoin_conformance::harness::Db;
 use setjoin_pg::{ListenEvent, ListenHub, Type, WorkerPool};
 use setjoin_workqueue::{
     BackoffPolicy, ClaimSpec, FailOutcome, KindCap, ScheduledActionOutcome, WorkConsumerConfig,
-    WorkQueue, WorkRequest, WorkScheduledActionConsumer, MAX_ERROR_BYTES, SYNC_WAKEUP_CHANNEL,
-    WORK_WAKEUP_CHANNEL,
+    WorkHeartbeatGuard, WorkQueue, WorkRequest, WorkScheduledActionConsumer, MAX_ERROR_BYTES,
+    SYNC_WAKEUP_CHANNEL, WORK_WAKEUP_CHANNEL,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -636,5 +636,114 @@ async fn listen_hub_wakeup_bells_reconnect_recovery_and_fallback_poll() {
     setjoin_conformance::fixture::remove(&owner, &acct)
         .await
         .expect("cleanup fixture");
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
+async fn work_heartbeat_guard_cancels_and_flags_lease_lost_when_stolen() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-heartbeat-lease-loss") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    clean_tables(&owner).await;
+
+    let pool = WorkerPool::from_dsn(&db.dsn, 4).expect("worker pool");
+    let queue = WorkQueue::new(pool);
+
+    let receipt = queue
+        .enqueue(&WorkRequest::new("test.heartbeat_loss", json!({"n": 1})))
+        .await
+        .expect("enqueue");
+
+    let claimed = queue
+        .claim(&ClaimSpec::new("worker-1", vec!["test.heartbeat_loss".into()]).with_lease_secs(1))
+        .await
+        .expect("claim worker-1");
+    assert_eq!(claimed.len(), 1);
+    let item = &claimed[0];
+    assert_eq!(item.id, receipt.id);
+
+    let guard = WorkHeartbeatGuard::spawn_with_interval(
+        queue.clone(),
+        item.id,
+        item.claim_generation,
+        "worker-1".into(),
+        1,
+        Duration::from_millis(50),
+    );
+    assert!(!guard.is_lease_lost());
+    assert!(!guard.cancel_token().is_cancelled());
+
+    // Force lease expiry so worker-2 reclaims and steals the lease.
+    owner
+        .execute(
+            "UPDATE public.work_items SET lease_expires_at = now() - interval '5 seconds' WHERE id = $1",
+            &[&item.id],
+        )
+        .await
+        .expect("expire lease");
+    let reclaimed = queue.reclaim_expired(10).await.expect("reclaim");
+    assert_eq!(reclaimed.reclaimed, 1);
+
+    let stolen = queue
+        .claim(&ClaimSpec::new("worker-2", vec!["test.heartbeat_loss".into()]).with_lease_secs(30))
+        .await
+        .expect("claim worker-2");
+    assert_eq!(stolen.len(), 1);
+    assert!(stolen[0].claim_generation > item.claim_generation);
+
+    tokio::time::timeout(Duration::from_secs(3), guard.cancel_token().cancelled())
+        .await
+        .expect("cancel_token must cancel on lease loss");
+    assert!(guard.is_lease_lost());
+    assert!(guard
+        .lease_lost_flag()
+        .load(std::sync::atomic::Ordering::Acquire));
+
+    drop(guard);
+    clean_tables(&owner).await;
+}
+
+#[tokio::test]
+async fn work_heartbeat_guard_drop_stops_without_cancelling_active_lease() {
+    let _serial = SERIAL.lock().await;
+    let Some(db) = Db::for_case("workqueue-heartbeat-drop") else {
+        return;
+    };
+    let owner = db.connect().await.expect("owner connect");
+    clean_tables(&owner).await;
+
+    let pool = WorkerPool::from_dsn(&db.dsn, 4).expect("worker pool");
+    let queue = WorkQueue::new(pool);
+
+    queue
+        .enqueue(&WorkRequest::new("test.heartbeat_drop", json!({"n": 2})))
+        .await
+        .expect("enqueue");
+
+    let claimed = queue
+        .claim(&ClaimSpec::new("worker-1", vec!["test.heartbeat_drop".into()]).with_lease_secs(10))
+        .await
+        .expect("claim");
+    let item = &claimed[0];
+
+    let guard = WorkHeartbeatGuard::spawn_with_interval(
+        queue.clone(),
+        item.id,
+        item.claim_generation,
+        "worker-1".into(),
+        10,
+        Duration::from_millis(50),
+    );
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(!guard.is_lease_lost());
+    assert!(!guard.cancel_token().is_cancelled());
+    let flag = std::sync::Arc::clone(guard.lease_lost_flag());
+    let token = guard.cancel_token().clone();
+    drop(guard);
+    assert!(!flag.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!token.is_cancelled());
+
     clean_tables(&owner).await;
 }

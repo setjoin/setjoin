@@ -141,8 +141,8 @@ async fn arrange(
         "../../../tests/conformance/identity-login/keys.json"
     ))?;
     let cfg = Config::for_secret(keys["secret"].as_str().unwrap().into());
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let email: String = c
         .query_one("SELECT email FROM users WHERE id=$1", &[&a.user])
         .await?
@@ -552,7 +552,7 @@ impl Case {
         cfg.db_encryption_key = ENC.into();
         cfg.vapid_private_key = VAPID.into();
         let _ = upstream;
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let auth = AuthServer::load(exec, cfg)
             .await?
@@ -753,7 +753,7 @@ async fn n1_cell(
                     db.app.is_some(),
                     "flag-error cell needs a distinct app role DSN",
                 )?;
-                let probe = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap(), 1)
+                let probe = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap(), 1)
                     .map_err(|e| e.0)?;
                 feature_guard = Some(revoke::table(&db.dsn, c, &probe, "feature_toggles").await?);
             }
@@ -1120,8 +1120,7 @@ fn own_part(s: &str) -> &str {
 async fn failclosed_454_risk_fault_spends_no_factor_and_issues_no_token() {
     let (_serial, db, c) = begin("GUEST353-failclosed-risk").await.unwrap();
     let saved = save_flags(&c).await.unwrap();
-    let app =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().expect("DB_APP_DSN"), 2).unwrap();
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().expect("DB_APP_DSN"), 2).unwrap();
     let mut result: Result<(), Err> = Ok(());
     for (n, route) in ROUTES.iter().enumerate() {
         result = failclosed_risk_cell(&db, &c, &app, route, n).await;
@@ -1136,7 +1135,7 @@ async fn failclosed_454_risk_fault_spends_no_factor_and_issues_no_token() {
 async fn failclosed_risk_cell(
     db: &Db,
     c: &tokio_postgres::Client,
-    app: &setjoin_pg::ScopedExecutor,
+    app: &setjoin_pg::AppPool,
     route: &str,
     n: usize,
 ) -> Result<(), Err> {
@@ -1176,8 +1175,7 @@ async fn failclosed_risk_cell(
 async fn failclosed_454_webauthn_factor_fault_issues_no_token() {
     let (_serial, db, c) = begin("GUEST353-failclosed-factors").await.unwrap();
     let saved = save_flags(&c).await.unwrap();
-    let app =
-        setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().expect("DB_APP_DSN"), 2).unwrap();
+    let app = setjoin_pg::AppPool::from_dsn(db.app.as_deref().expect("DB_APP_DSN"), 2).unwrap();
     let result = async {
         set_flags(&c, false, false).await?;
         let case = Case::new(&db, &c, "webauthn", false, "failclosed-factors", None).await?;
@@ -1194,9 +1192,15 @@ async fn failclosed_454_webauthn_factor_fault_issues_no_token() {
                 "SELECT push_mfa_enabled FROM users LIMIT 1",
             )
             .await?;
-            let readable = app.read("SELECT email FROM users LIMIT 1", &[]).await.is_ok();
+            let readable = app
+                .run_public_read_pipelined("SELECT email FROM users LIMIT 1", &[])
+                .await
+                .is_ok();
             // S4: completion()'s own query must still succeed, so the 500 comes from factors().
-            let completion_readable = app.read("SELECT email,EXISTS(SELECT 1 FROM admin_role_assignments ara WHERE ara.user_id=u.id) FROM users u WHERE u.enabled LIMIT 1", &[]).await.is_ok();
+            let completion_readable = app
+                .run_public_read_pipelined("SELECT email,EXISTS(SELECT 1 FROM admin_role_assignments ara WHERE ara.user_id=u.id) FROM users u WHERE u.enabled LIMIT 1", &[])
+                .await
+                .is_ok();
             let (status, raw) = case.send("").await?;
             guard.restore(&c).await?;
             let after = case.snap(&c).await?;

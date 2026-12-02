@@ -36,7 +36,7 @@ impl AuthServer {
     pub(super) fn policy_engine(&self) -> &setjoin_authz::policy::eval::Engine {
         self.gate
             .as_ref()
-            .map_or(&self.ca_engine, |gate| gate.engine())
+            .map_or(self.ca_engine.as_ref(), |gate| gate.engine())
     }
 
     pub fn start_ca_listener(self: &Arc<Self>) -> Option<CaListener> {
@@ -158,8 +158,8 @@ impl AuthServer {
         }
         let payload = row.to_string();
         if let Err(err) = self
-            .exec
-            .protocol_statement(
+            .app_pool
+            .run_autocommit_statement(
                 "SELECT ca_signin_log_append($1::text::jsonb)",
                 &[(&payload, setjoin_pg::Type::TEXT)],
             )
@@ -289,19 +289,10 @@ impl AuthServer {
             return None;
         }
         let device_hash = format!("{:x}", Sha256::digest(fp.as_bytes()));
-        let actor = setjoin_contracts::ids::ActorId::new(user_id).ok()?;
-        let rows = crate::policy_composition::user_read(
-            &self.exec,
-            actor,
-            "SELECT compliance_status FROM managed_devices WHERE device_hash=$1 AND user_id=$2",
-            &[
-                (&device_hash, setjoin_pg::Type::TEXT),
-                (&user_id, setjoin_pg::Type::INT8),
-            ],
-        )
-        .await
-        .ok()?;
-        let status = rows.first()?.try_get::<_, String>(0).ok()?;
+        let status = self
+            .device_resolver
+            .managed_compliance_status(user_id, &device_hash)
+            .await?;
         map_managed_compliance_to_claim(&device_hash, &status)
     }
 
@@ -311,7 +302,7 @@ impl AuthServer {
         if policy_id == 0 {
             return (None, "always".to_owned());
         }
-        let Ok(rows) = crate::policy_composition::pre_auth_read(
+        let Ok(rows) = setjoin_authz::policy_runtime::pre_auth_read(
             self.pre_auth_pool.as_ref(),
             "SELECT policy_session_view($1)::text",
             &[(&policy_id, setjoin_pg::Type::INT8)],
@@ -498,7 +489,7 @@ mod tests {
     #[test]
     fn cookie_header_omits_max_age_without_zero_deletion() {
         let server = AuthServer::new(
-            setjoin_pg::ScopedExecutor::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap(),
+            setjoin_pg::AppPool::from_dsn("postgres://nobody@127.0.0.1:1/none", 1).unwrap(),
         );
         let always = server
             .access_cookie_header("tok", false, "always", false)

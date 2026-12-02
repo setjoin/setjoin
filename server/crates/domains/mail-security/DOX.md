@@ -1,8 +1,7 @@
 # Mail security (F06, #320..#328)
 
 `setjoin-mail-security` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`, `sql-catalog`, `mime`, `spam`, `certificates`)
-and no other family crate. The gateway adapter `bins/gateway/src/mail_security.rs`
-translates HTTP (one `Intercept`, a method/pattern `action()` table, a `gate()` per route);
+and no other family crate. Deepened in `#684`: HTTP handlers (`src/http/{mod,input,dlp,link_protect,link_protect_pages,smime,spam,threat,tls,trace}.rs`) and workers (`src/worker/{mod,dmarc_report,smime_trust,spam_trainer}.rs`) live here behind `MailSecurityWorkerPort` and worker-store traits, while `bins/setjoind/src/{mail_security*,link_protect,dmarc_report,smime_trust,spam_trainer}.rs` are thin adapters (with `Intercept` dispatch and `WorkerPool` wiring);
 business authority stays in reducers. The actor and mailbox come from sealed principals
 (`UserPrincipal`, `MailboxPrincipal` capabilities, `AdminPermissionProof`) minted through
 `TxFactory`; path ids, query strings and bodies name targets and never grant authority.
@@ -85,7 +84,7 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `spam`
 
-- HTTP side: `bins/gateway/src/mail_security_spam.rs` (handlers) and `mail_security_input.rs`
+- HTTP side: `bins/setjoind/src/mail_security_spam.rs` (handlers) and `mail_security_input.rs`
   (Go `encoding/json` decoding: folded keys, per-type `null` rules, strict 64 KiB one-object
   decoder for the sender-control action, `normalize_sender` for trusted senders).
   Reads (`dashboard`, `senders_legacy`, `trusted_list`, `external_get`) tolerate scan errors
@@ -116,7 +115,7 @@ a verified token; ownership is the token's user in the same WHERE as each write.
 
 ## Slice `tls`
 
-- HTTP side: `bins/gateway/src/mail_security_tls.rs`. Reads (`status`, `config-get`, `policy-get`)
+- HTTP side: `bins/setjoind/src/mail_security_tls.rs`. Reads (`status`, `config-get`, `policy-get`)
   need `requireMailPerm`, writes (`config-put`, `import-cert`, `policy-put`) need
   `security.write`; none is org-wide-only. Every error is Go's bare `WriteError`. `system_config`
   is global (no tenant filter).
@@ -184,7 +183,7 @@ Detail: [slices/threat.md](slices/threat.md) (moved verbatim from this file; #32
 - `auth-log`: validates `limit` (`1..=10000`) and `since` (PostgreSQL interval) returning `400`
   on bad input, handles NULL `email` safely (`""`) without truncating rows, and propagates
   DB/scan errors as `500` instead of silently returning `200 []` (#245).
-- `dmarc-report` (`bins/gateway/src/dmarc_report.rs`): gzip-compresses and base64-encodes the
+- `dmarc-report` (`bins/setjoind/src/dmarc_report.rs`): gzip-compresses and base64-encodes the
   `dmarc.xml.gz` attachment, resolves real `source_ip` from `message_trace` when present, emits
   per-row/per-outcome `<record>` blocks with accurate `dkim`/`spf` results, and orders org-name
   lookup deterministically (`ORDER BY end_time DESC, id DESC LIMIT 1`, #245).
@@ -200,7 +199,7 @@ the route's permission (list/stats `MAIL_CONSOLE`, preview `mail.export`, releas
 reject of a foreign row answer exactly like a missing one (404); stats count only reachable rows;
 release/reject repeat the rule in the UPDATE's own WHERE inside `rust_mailsec_quarantine_*` (R3).
 An organization-wide grant keeps Go's behaviour. Reviewed record: `divergences.json` (entries with
-`baseline`); test `bins/gateway/tests/secfix5.rs`; mutants `scripts/dev/test-secfix5-mutants.py`.
+`baseline`); test `bins/setjoind/tests/secfix5.rs`; mutants `scripts/dev/test-secfix5-mutants.py`.
 
 ## Spam trainer (#451)
 

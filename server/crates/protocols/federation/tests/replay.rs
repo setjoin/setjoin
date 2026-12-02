@@ -10,7 +10,7 @@ use setjoin_federation::{
     log::Logger,
     service::{Config, Service},
 };
-use setjoin_pg::workers::WorkerDatabase;
+use setjoin_pg::WorkerPool as PgWorkerPool;
 use std::{
     sync::{atomic::AtomicBool, Arc},
     time::Duration,
@@ -172,7 +172,8 @@ async fn run_case(
 
     let flag_on = req["flag_initial"].as_bool().unwrap_or(true);
     let flags = Arc::new(AtomicBool::new(flag_on));
-    let pool: Arc<dyn FedDb> = Arc::new(WorkerPool::new(WorkerDatabase::new(&db.dsn).unwrap()));
+    let pool: Arc<dyn FedDb> =
+        Arc::new(WorkerPool::new(PgWorkerPool::from_dsn(&db.dsn, 8).unwrap()));
     let mut cfg = Config::new("zulu.test");
     cfg.direct_dsn = Some(db.direct.clone());
     let svc = Service::new(

@@ -122,7 +122,7 @@ async fn listeners_replay_go_notifications_and_reconcile_after_disconnect() {
         .overrides
         .insert("feature.conditional_access".into(), true);
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(),
         setjoin_threat::WorkerPools::from_dsn(&dsn).unwrap(),
         config,
         None,
@@ -236,7 +236,7 @@ async fn denylist_tick_replays_go_positive_matches_and_failure_retention() {
         .await
         .unwrap();
     let cache = AuthDenylist::default();
-    let worker = setjoin_pg::workers::WorkerDatabase::new(&dsn).unwrap();
+    let worker = setjoin_pg::WorkerPool::from_dsn(&dsn, 2).unwrap();
     cache.refresh(&worker).await.unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -253,8 +253,7 @@ async fn denylist_tick_replays_go_positive_matches_and_failure_retention() {
     };
     let mut actual = vec![probe()];
     let unavailable =
-        setjoin_pg::workers::WorkerDatabase::new("host=127.0.0.1 port=1 connect_timeout=1")
-            .unwrap();
+        setjoin_pg::WorkerPool::from_dsn("host=127.0.0.1 port=1 connect_timeout=1", 2).unwrap();
     assert!(cache.refresh(&unavailable).await.is_err());
     actual.push(probe());
     db.execute("DELETE FROM session_revocations WHERE user_id=9420011", &[])
@@ -370,7 +369,7 @@ async fn ip_rule_lookup_uses_go_three_second_query_budget() {
         config.overrides.insert(format!("feature.{key}"), false);
     }
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn_with(
+        setjoin_pg::AppPool::from_dsn_with(
             &dsn,
             1,
             setjoin_pg::Timeouts {
@@ -458,7 +457,7 @@ async fn ip_allow_rule_short_circuits_geo_lockout_rate_and_feed() {
         config.overrides.insert(format!("feature.{key}"), true);
     }
     let gate = Gate::load(
-        setjoin_pg::ScopedExecutor::from_dsn(&dsn, 4).unwrap(),
+        setjoin_pg::AppPool::from_dsn(&dsn, 4).unwrap(),
         setjoin_threat::WorkerPools::from_dsn(&dsn).unwrap(),
         config,
         None,

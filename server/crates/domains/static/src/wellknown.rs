@@ -51,22 +51,7 @@ pub fn setjoin_document(config: &SetJoinConfig) -> String {
 }
 
 /// `html/template`'s HTML escaper (text and quoted-attribute contexts).
-fn html_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\0' => out.push('\u{FFFD}'),
-            '"' => out.push_str("&#34;"),
-            '&' => out.push_str("&amp;"),
-            '\'' => out.push_str("&#39;"),
-            '+' => out.push_str("&#43;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
+use setjoin_http_wire::html_template_escape as html_escape;
 
 /// The host part of a `Host` header, lowercased, the way `HandleAutoconfig`
 /// derives the domain (`net.SplitHostPort` when it succeeds).

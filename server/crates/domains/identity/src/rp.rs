@@ -2,7 +2,7 @@
 mod outcome;
 pub use outcome::{lookup_assertion, lookup_session, Operation};
 mod secret;
-pub use secret::reseal;
+pub use secret::{reseal, reseal_with_auth_db};
 mod link;
 pub use link::LinkFlow;
 mod listener;

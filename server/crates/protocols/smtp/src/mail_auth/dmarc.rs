@@ -11,7 +11,7 @@ use mail_auth::{
     common::parse::TxtRecordParser,
     dmarc::{Alignment, Dmarc, Policy},
 };
-use setjoin_pg::{workers::WorkerDatabase, Type};
+use setjoin_pg::{Type, WorkerPool};
 use sha2::{Digest, Sha256};
 
 struct Record {
@@ -150,7 +150,7 @@ async fn lookup(dns: &dyn Dns, domain: &str) -> Option<Record> {
 }
 pub(crate) async fn check(
     dns: &dyn Dns,
-    db: &WorkerDatabase,
+    db: &WorkerPool,
     from_domain: &str,
     message_id: &str,
     spf: &str,
@@ -195,13 +195,10 @@ pub(crate) async fn check(
         reject: result == "fail" && rec.policy == Policy::Reject,
     }
 }
-async fn report(db: &WorkerDatabase, domain: &str, result: &str, rec: &Record) {
+async fn report(db: &WorkerPool, domain: &str, result: &str, rec: &Record) {
     if rec.rua.is_empty() {
         return;
     }
-    let Ok(conn) = db.connect_session().await else {
-        return;
-    };
     let counts: [i32; 5] = [
         i32::from(result == "none"),
         i32::from(result == "pass"),
@@ -224,7 +221,7 @@ async fn report(db: &WorkerDatabase, domain: &str, result: &str, rec: &Record) {
             .strftime("%Y-%m-%dT%H:%M:%S+00:00")
             .to_string()
     };
-    let _=conn.query("INSERT INTO dmarc_reports (domain,report_uri,begin_time,end_time,total_count,count_none,count_pass,count_fail,count_temperror,count_permperror,policy_domain,policy_pct) VALUES ($1,$2,$3::text::timestamptz,$4::text::timestamptz,1,$5,$6,$7,$8,$9,$10,$11::bigint) ON CONFLICT (domain,begin_time,end_time) DO UPDATE SET total_count=dmarc_reports.total_count+1,count_none=dmarc_reports.count_none+EXCLUDED.count_none,count_pass=dmarc_reports.count_pass+EXCLUDED.count_pass,count_fail=dmarc_reports.count_fail+EXCLUDED.count_fail,count_temperror=dmarc_reports.count_temperror+EXCLUDED.count_temperror,count_permperror=dmarc_reports.count_permperror+EXCLUDED.count_permperror",&[(&domain,Type::TEXT),(&rec.rua,Type::TEXT),(&fmt(start),Type::TEXT),(&fmt(end),Type::TEXT),(&counts[0],Type::INT4),(&counts[1],Type::INT4),(&counts[2],Type::INT4),(&counts[3],Type::INT4),(&counts[4],Type::INT4),(&domain,Type::TEXT),(&rec.pct,Type::INT8)]).await;
+    let _=crate::worker_query(db, "INSERT INTO dmarc_reports (domain,report_uri,begin_time,end_time,total_count,count_none,count_pass,count_fail,count_temperror,count_permperror,policy_domain,policy_pct) VALUES ($1,$2,$3::text::timestamptz,$4::text::timestamptz,1,$5,$6,$7,$8,$9,$10,$11::bigint) ON CONFLICT (domain,begin_time,end_time) DO UPDATE SET total_count=dmarc_reports.total_count+1,count_none=dmarc_reports.count_none+EXCLUDED.count_none,count_pass=dmarc_reports.count_pass+EXCLUDED.count_pass,count_fail=dmarc_reports.count_fail+EXCLUDED.count_fail,count_temperror=dmarc_reports.count_temperror+EXCLUDED.count_temperror,count_permperror=dmarc_reports.count_permperror+EXCLUDED.count_permperror",&[(&domain,Type::TEXT),(&rec.rua,Type::TEXT),(&fmt(start),Type::TEXT),(&fmt(end),Type::TEXT),(&counts[0],Type::INT4),(&counts[1],Type::INT4),(&counts[2],Type::INT4),(&counts[3],Type::INT4),(&counts[4],Type::INT4),(&domain,Type::TEXT),(&rec.pct,Type::INT8)]).await;
 }
 
 pub(super) fn relaxed_aligned(child: &str, parent: &str) -> bool {

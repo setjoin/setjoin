@@ -1026,6 +1026,65 @@ impl TxFactory {
         &self.groups
     }
 
+    /// Borrow the underlying long-lived `AppPool` (`setjoin_app`).
+    pub fn app_pool(&self) -> &AppPool {
+        &self.pool
+    }
+
+    /// Record a JMAP dispatch `app_blocked` audit row (no IP) on the long-lived `AppPool`.
+    pub async fn audit_app_blocked_without_ip(
+        &self,
+        principal: &UserPrincipal,
+        app: &str,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .audit_app_blocked_without_ip(&principal.verified_user(), app)
+            .await
+    }
+
+    /// Record an independent best-effort `app_blocked` audit row with client IP.
+    pub async fn audit_app_blocked(
+        &self,
+        principal: &UserPrincipal,
+        app: &str,
+        ip: &str,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .audit_app_blocked(&principal.verified_user(), app, ip)
+            .await
+    }
+
+    /// Execute a read-only cross-tenant GAL directory query via `AdminWorkerPool`
+    /// (`setjoin_worker`, `BYPASSRLS`) when wired.
+    pub async fn run_gal_worker_read(
+        &self,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        let admin = self.require_admin_pool()?;
+        let mut tx = admin.begin_pre_auth_read().await?;
+        let res = tx.query(sql, params).await;
+        let finish = tx.finish().await;
+        let rows = res?;
+        finish?;
+        Ok(rows)
+    }
+
+    /// Record a best-effort authentication event in `auth_event_log` on the long-lived `AppPool`.
+    pub async fn record_auth_event(
+        &self,
+        user: Option<i64>,
+        event: &str,
+        provider: &str,
+        email: Option<&str>,
+        ip: Option<&str>,
+        details: Option<&str>,
+    ) -> Result<(), StatementFailure> {
+        self.pool
+            .record_auth_event(user, event, provider, email, ip, details)
+            .await
+    }
+
     /// Run a 1-RTT `BEGIN READ ONLY` public/system contract query (`SqlScope::AuthPreScope`)
     /// on `AppPool` (`setjoin_app`, `NOBYPASSRLS`) with empty tenant GUCs.
     pub async fn run_public_read_contract(
@@ -1553,6 +1612,34 @@ SELECT ra.role_group_id, \
             .await
     }
 
+    /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar write from a [`CalendarCapability`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_calendar_write_pipelined<C, T, P>(
+        &self,
+        cap: &CalendarCapability,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        sql: &'static str,
+        params: &[Param<'_>],
+        receipt: Option<ReceiptCommand>,
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_mailbox_write_pipelined(
+                envelope,
+                cap.verified(),
+                deadline,
+                sql,
+                params,
+                receipt,
+                project,
+            )
+            .await
+    }
+
     /// Run a 1-RTT pipelined `BEGIN READ WRITE` calendar [`SqlContract`] write.
     #[allow(clippy::too_many_arguments)]
     pub async fn run_calendar_write_contract_pipelined<C, T, P>(
@@ -1666,6 +1753,33 @@ SELECT ra.role_group_id, \
                 receipt,
                 project,
             )
+            .await
+    }
+
+    /// Record an `email_decrypt_read` audit row for a read-authorized mailbox access.
+    pub async fn record_email_decrypt_audit(
+        &self,
+        cap: &ReadCapability,
+        envelope: &CommandEnvelope<()>,
+        deadline: Instant,
+        message_id: i64,
+    ) -> CommandOutcome<(), StatementFailure> {
+        let mailbox_id = cap.mailbox().get();
+        let actor_user_id = cap.actor().get();
+        self.pool
+            .run_mailbox_write(envelope, cap.verified(), deadline, async move |tx| {
+                tx.execute(
+                    "INSERT INTO mailbox_audit_log (mailbox_id, actor_user_id, action, message_id) \
+                     VALUES ($1, $2, 'email_decrypt_read', $3)",
+                    &[
+                        (&mailbox_id, Type::INT8),
+                        (&actor_user_id, Type::INT8),
+                        (&message_id, Type::INT8),
+                    ],
+                )
+                .await
+                .map(|_| ())
+            })
             .await
     }
 

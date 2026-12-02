@@ -1,15 +1,37 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { stubFetchRoutes } from '$lib/test-utils';
+import { DEFAULT_TIMEOUT_MS } from '$lib/http';
+import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
 import { installWipeHandler, installCapsHandler } from './wipe';
 import { __handleRawMessage } from '../jmap/websocket';
 import { offline } from './state.svelte';
 
+vi.mock('$lib/auth/dpop', async (importOriginal) => {
+	const actual = await importOriginal<typeof import('$lib/auth/dpop')>();
+	return {
+		...actual,
+		peekDpopKey: vi.fn(),
+		peekDpopKeySync: vi.fn(),
+		accessTokenForProofs: vi.fn(() => null),
+		recoverAccessTokenForProofs: vi.fn(),
+	};
+});
+
 beforeEach(() => {
+	vi.mocked(peekDpopKey).mockReset().mockResolvedValue(null);
+	vi.mocked(peekDpopKeySync).mockReset().mockReturnValue(undefined);
+	vi.mocked(accessTokenForProofs).mockReset().mockReturnValue(null);
+	vi.mocked(recoverAccessTokenForProofs).mockReset();
 	delete (window as { setjoinNative?: unknown }).setjoinNative;
 	offline.capsAllowed = false;
 	offline.watermarkEnabled = false;
 	// The default postAck fires a keepalive POST /api/offline/wipe-ack.
 	stubFetchRoutes([['/api/offline/wipe-ack', {}]]);
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+	vi.restoreAllMocks();
 });
 
 // Build a native bridge mock that reports a given device_id from secureStore
@@ -112,6 +134,94 @@ describe('offline.wipe self-wipe (offline-core mail store target)', () => {
 		expect(logout).toHaveBeenCalledOnce();
 		off();
 	});
+
+	it('default postAck sends keepalive POST with DPoP proof and recovers from dpop_admission 401', async () => {
+		nativeBridge(42);
+		const sign = vi.fn().mockResolvedValue('wipe-dpop-proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: { kty: 'EC' } as JsonWebKey, sign });
+		vi.mocked(accessTokenForProofs)
+			.mockReturnValueOnce(null)
+			.mockReturnValueOnce('recovered-tok');
+		vi.mocked(recoverAccessTokenForProofs).mockResolvedValueOnce('recovered-tok');
+
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ code: 'dpop_admission' }), {
+					status: 401,
+					headers: { 'content-type': 'application/problem+json' },
+				})
+			)
+			.mockResolvedValueOnce({ ok: true, status: 200 });
+		vi.stubGlobal('fetch', fetchMock);
+
+		const logout = vi.fn();
+		const off = installWipeHandler({ logout });
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+		expect(logout).toHaveBeenCalledOnce();
+		expect(recoverAccessTokenForProofs).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/offline/wipe-ack');
+		expect(init.method).toBe('POST');
+		expect(init.keepalive).toBe(true);
+		expect(init.credentials).toBe('include');
+		expect(new Headers(init.headers).get('DPoP')).toBe('wipe-dpop-proof');
+		off();
+	});
+
+	it('default postAck logs and still logs out without redirecting on 401/500 or timeout', async () => {
+		nativeBridge(42);
+		const redirects: string[] = [];
+		const originalLoc = window.location;
+		Object.defineProperty(window, 'location', {
+			value: {
+				host: 'localhost:5173',
+				get href() { return 'http://localhost:5173/'; },
+				set href(v: string) { redirects.push(v); },
+			},
+			configurable: true,
+		});
+		const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+		try {
+			vi.stubGlobal(
+				'fetch',
+				vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: 'denied' }), { status: 401 }))
+			);
+			const logout1 = vi.fn();
+			const off1 = installWipeHandler({ logout: logout1 });
+			__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+			await vi.waitFor(() => expect(errSpy).toHaveBeenCalledTimes(1));
+			expect(logout1).toHaveBeenCalledOnce();
+			expect(redirects).toEqual([]);
+			off1();
+
+			vi.useFakeTimers();
+			vi.stubGlobal(
+				'fetch',
+				vi.fn((_url: string, init?: RequestInit) =>
+					new Promise((_resolve, reject) => {
+						init?.signal?.addEventListener(
+							'abort',
+							() => reject(new DOMException('The operation was aborted.', 'AbortError')),
+							{ once: true }
+						);
+					})
+				)
+			);
+			const logout2 = vi.fn();
+			const off2 = installWipeHandler({ logout: logout2 });
+			__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+			await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS);
+			expect(logout2).toHaveBeenCalledOnce();
+			expect(errSpy).toHaveBeenCalledTimes(2);
+			expect(redirects).toEqual([]);
+			off2();
+		} finally {
+			Object.defineProperty(window, 'location', { value: originalLoc, configurable: true });
+		}
+	});
 });
 
 describe('installCapsHandler: capsChanged → offline state', () => {
@@ -193,5 +303,99 @@ describe('installCapsHandler: capsChanged → offline state', () => {
 		expect(offline.capsAllowed).toBe(false);
 		expect(offline.watermarkEnabled).toBe(false);
 		off();
+	});
+
+	it('default fetcher attaches DPoP proof, recovers from dpop_admission 401, and applies caps', async () => {
+		const sign = vi.fn().mockResolvedValue('caps-dpop-proof');
+		vi.mocked(peekDpopKey).mockResolvedValue({ jwk: { kty: 'EC' } as JsonWebKey, sign });
+		vi.mocked(accessTokenForProofs)
+			.mockReturnValueOnce(null)
+			.mockReturnValueOnce('recovered-tok');
+		vi.mocked(recoverAccessTokenForProofs).mockResolvedValueOnce('recovered-tok');
+
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(
+				new Response(JSON.stringify({ code: 'dpop_admission' }), {
+					status: 401,
+					headers: { 'content-type': 'application/problem+json' },
+				})
+			)
+			.mockResolvedValueOnce({
+				ok: true,
+				status: 200,
+				json: async () => ({
+					allowed: true,
+					watermark: true,
+					approvalState: 'approved',
+					maxOfflineDays: 30,
+					wipeOnLogout: 'admin_default',
+					requireApproval: false,
+				}),
+			});
+		vi.stubGlobal('fetch', fetchMock);
+
+		const off = installCapsHandler({ available: () => true });
+		await vi.waitFor(() => expect(offline.capsAllowed).toBe(true));
+
+		expect(offline.watermarkEnabled).toBe(true);
+		expect(recoverAccessTokenForProofs).toHaveBeenCalledTimes(1);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+		expect(url).toBe('/api/user/offline/caps');
+		expect(new Headers(init.headers).get('DPoP')).toBe('caps-dpop-proof');
+		off();
+	});
+
+	it('default fetcher keeps state unchanged without redirecting on 401/500 or timeout', async () => {
+		const redirects: string[] = [];
+		const originalLoc = window.location;
+		Object.defineProperty(window, 'location', {
+			value: {
+				host: 'localhost:5173',
+				get href() { return 'http://localhost:5173/'; },
+				set href(v: string) { redirects.push(v); },
+			},
+			configurable: true,
+		});
+
+		try {
+			for (const status of [401, 403, 500]) {
+				const fetchMock = vi.fn().mockResolvedValue(
+					new Response(JSON.stringify({ detail: 'error' }), { status })
+				);
+				vi.stubGlobal('fetch', fetchMock);
+				const off = installCapsHandler({ available: () => true });
+				await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+				await flush();
+				expect(offline.capsAllowed).toBe(false);
+				expect(offline.watermarkEnabled).toBe(false);
+				off();
+			}
+			expect(redirects).toEqual([]);
+
+			vi.useFakeTimers();
+			let aborted = false;
+			const slowFetch = vi.fn((_url: string, init?: RequestInit) =>
+				new Promise((_resolve, reject) => {
+					init?.signal?.addEventListener(
+						'abort',
+						() => {
+							aborted = true;
+							reject(new DOMException('The operation was aborted.', 'AbortError'));
+						},
+						{ once: true }
+					);
+				})
+			);
+			vi.stubGlobal('fetch', slowFetch);
+			const offTimeout = installCapsHandler({ available: () => true });
+			await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MS);
+			expect(aborted).toBe(true);
+			expect(offline.capsAllowed).toBe(false);
+			expect(offline.watermarkEnabled).toBe(false);
+			offTimeout();
+		} finally {
+			Object.defineProperty(window, 'location', { value: originalLoc, configurable: true });
+		}
 	});
 });

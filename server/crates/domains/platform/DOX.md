@@ -1,8 +1,7 @@
 # Platform (F08, #299)
 
 `setjoin-platform` depends only on foundation crates (`authz`, `contracts`, `db`, `pg`,
-`schema`) and no other family crate. The gateway adapter `bins/gateway/src/platform.rs`
-translates HTTP; business authority stays in reducers. The actor and mailbox come from the
+`schema`) and no other family crate. Deepened in `#684`: HTTP handlers (`src/http/{mod,input,airgap,deploy,jobs,recovery_admin,updates,upgrades,webhooks,terms/*}.rs`) and services/workers (`acme`, `discovery`, `health_alerts`, `secevents`, `setup_control`, `storage_runtime`, `telemetry`, `webhook`) live here behind narrow port traits, while `bins/setjoind/src/{platform*,acme,discovery,health_alerts,secevents,setup_control,telemetry,webhook}.rs` are thin gateway adapters; business authority stays in reducers. The actor and mailbox come from the
 sealed auth context; path ids and bodies name targets and never grant authority. Later
 Platform slices (webhooks #302, config/reload #414, TLS #413 and the rest) add modules here
 and arms to the adapter's action table; they reuse `authority`, `console_denied`, `scope`,
@@ -18,8 +17,8 @@ Guard: `inventory_guard::platform_slice_ownership_is_exhaustive_and_disjoint`.
 | `updates-deploy` (#300; security fixes: [updates-security.DOX.md](updates-security.DOX.md)) | 35: `/admin/system/upgrade*`, `/admin/system/upgrades*`, `/admin/system/recovery/*`, auto-update, maintenance window, `/admin/updates/*`, `/updates/*`, `/admin/deploy/*` | ON: all 35 registrations (#300, #455) |
 | `jobs-storage` (#301) | 14: `/admin/jobs/*`, `/admin/storage/*` | 14 ON; storage execution (#459) is documented in [storage.DOX.md](storage.DOX.md) |
 | `webhooks` (#302) | 6: `/admin/webhooks*` | ON (`src/webhooks.rs`, `webhook_secret.rs`) |
-| `terms-remaining` (#303, `bins/gateway/src/platform_terms.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
-| `configuration` (#414, `bins/gateway/src/platform.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/gateway/DOX.md#gateway-configuration-414) |
+| `terms-remaining` (#303, `bins/setjoind/src/platform_terms.rs`) | 29: terms, domains, branding, federation peers, DNS, alerts, apps, monitor, reports, `/setup/status`, `/terms/*` | 29 ON (27 platform + 2 `rust-auth` #363) |
+| `configuration` (#414, `bins/setjoind/src/platform.rs`) | 1: `POST /admin/reload` | ON; [gateway configuration contract](../../../bins/gateway/DOX.md#gateway-configuration-414) |
 | `secevents` (#304) | none: worker-only slice | n/a |
 | `acme-control` (#305) | 9: the ACME :80 listener and the unix setup control socket (3 ON, see below); the 6 federation test-harness routes stay OFF | 3 ON |
 
@@ -86,7 +85,7 @@ stay at the root); `inventory.rs` mounts family 8's `/admin/` entries accordingl
 | `setup` (#364, `platform_terms.rs`) | `GET /setup/status` (1) | ON |
 | `terms` aliases (#363, `bins/auth/src/issuance.rs`) | `GET /terms/pending`, `POST /terms/accept` (2) | ON (`rust-auth`) |
 
-Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`bins/gateway/src/auth_admin.rs`).
+Gateway `/terms/*` aliases (#363): `GET /terms/pending` and `POST /terms/accept` are ON via `rust-auth` (`setjoin-auth` owns the handlers; gateway `inventory.rs` `PINNED_AND_MOUNTED` mounts both root and `/api/terms/*` and strips `/api` before forwarding). Note `IDENTITY_WRITE` is also exported in `setjoin_platform` for `#365` (`bins/setjoind/src/auth_admin.rs`).
 
 `GET /setup/status` (#364) is public (no session, no gate) under Go's `setupLimit` (60 per
 minute per IP, the front-door bucket). It counts `users` on the worker credential
@@ -94,7 +93,7 @@ minute per IP, the front-door bucket). It counts `users` on the worker credentia
 `{"initialized":false}` only for an empty table, the mux's bare 404 for any user or a failed
 count. Go pins `/setup` at the root and also serves it through the literal `/api` mount, so
 `inventory.rs` (`PINNED_AND_MOUNTED`) claims both spellings for the native row.
-All groups live behind one intercept, `bins/gateway/src/platform_terms.rs`, whose action table
+All groups live behind one intercept, `bins/setjoind/src/platform_terms.rs`, whose action table
 adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`.
 
 ### Group `terms`
@@ -129,7 +128,7 @@ adds a row per route and whose group handlers sit in `platform_terms/<group>.rs`
   shared across `/health` and `/admin/health` via one `setjoin_static::health::HealthGate`
   (#295). The ok-to-error `system.health_alert` goes through the optional `health::Alerts`
   observer that the gateway wires to the shared dispatcher (#457; one transition tracker shared
-  with the public `/health`, `bins/gateway/tests/health_alerts_recorded.rs`). Probes (`sfu`,
+  with the public `/health`, `bins/setjoind/tests/health_alerts_recorded.rs`). Probes (`sfu`,
   `egress`, `asr`) run when the LiveKit environment configures them; their error text is Rust's
   own. A `health_history` row with NULL `details` renders `""` instead of failing with 500
   (#236).
@@ -185,7 +184,7 @@ listed arrays and retains the raw Go response.
 
 ## Slice `updates-deploy` (#300)
 
-Own adapter `bins/gateway/src/platform_updates.rs` (a separate intercept, so this slice and
+Own adapter `bins/setjoind/src/platform_updates.rs` (a separate intercept, so this slice and
 `system-features` own disjoint arms), `platform_upgrades.rs` for the upgrade console, and
 oracle cases through `tests/platform_oracle/updates.rs` (a table of requests, personas, seeds
 and the effect table; `{{timeline}}` and `{{now+Nh}}` body tokens; run-time timestamps,
@@ -229,7 +228,7 @@ org-wide-only, so a domain-scoped admin passes the gate and the reducers refuse 
 
 ## Slice `jobs-storage` (#301)
 
-Gateway adapter `bins/gateway/src/platform_jobs.rs`; crate modules `jobs.rs` and
+Gateway adapter `bins/setjoind/src/platform_jobs.rs`; crate modules `jobs.rs` and
 `storage.rs`. Gates mirror Go: `requireMailPerm` (`MAIL_CONSOLE`, any of five) for the
 queue reads and the storage reads, `requireQueueWrite` for the journal retry,
 `requireRolesManage` for bulk-role detail and retry. A refusal writes Go's
@@ -256,10 +255,10 @@ Auxiliary listener the gateway never mounts publicly (`listener` `control` in th
 `local-rust`; its oracle is the Go-recorded goldens named in each entry's `oracle_goldens`, checked
 by `scripts/guards/check-gofree-oracle-adequacy.py` like the captions bot). Built-in ACME :80,
 `setjoin-acme.socket`, `crates/acme`, and the `acme-renewal` worker were retired in Release N+1
-(`#560`; `bins/gateway/src/acme.rs` now enforces a fail-closed startup error directing operators to
+(`#560`; `bins/setjoind/src/acme.rs` now enforces a fail-closed startup error directing operators to
 `docs/guides/EDGE_TLS_ACME_MIGRATION.md`).
 
-- **Setup control socket** (`bins/gateway/src/setup_control.rs`, restore engine in
+- **Setup control socket** (`bins/setjoind/src/setup_control.rs`, restore engine in
   `setjoin-backup::restore`): `RUST_WORKERS_ON=setup-control`. Socket 0600 (born 0700), directory
   0750, refuses a relative path, a non-socket path and an active socket; `X-Setup-Token` compared
   constant-time, empty token answers 503; preflight/restore refuse once any user exists.
@@ -318,7 +317,7 @@ for DNS, fake S3 capture for branding). Pinned routes (`scripts/api-pinned-prefi
 
 ## Recovery administration (#455)
 
-`bins/gateway/src/platform_recovery_admin.rs` extends the existing updates-deploy adapter.
+`bins/setjoind/src/platform_recovery_admin.rs` extends the existing updates-deploy adapter.
 The worker credential executes the existing recovery reducers; the verified token supplies
 its actor. Storage/continuity readiness comes from the same F16 startup configuration;
 `feature.client_recovery_ingest` also gates the handler. Permission middleware runs first.

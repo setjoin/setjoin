@@ -11,11 +11,22 @@ oracle-mutants = ["setjoin-contracts/oracle-mutants"]
 
 [dependencies]
 setjoin-authz = { path = "../../authz" }
+setjoin-backup = { path = "../../backup" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+setjoin-edge-contract = { path = "../../edge-contract" }
+setjoin-http-wire = { path = "../../http-wire" }
 setjoin-pg = { path = "../../pg" }
 setjoin-schema = { path = "../../schema" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+base64 = "=0.22.1"
+bytes = "=1.12.1"
+futures-util = "=0.3.34"
+http-body-util = "=0.1.5"
+httpdate = "=1.0.3"
+hyper = { version = "=1.12.0", features = ["http1", "http2", "server"] }
+multer = "=3.1.0"
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots", "gzip", "json"] }
 serde_json = { version = "=1.0.145", features = ["raw_value"] }
 sha2 = "=0.10.9"
 hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"] }
@@ -34,6 +45,10 @@ russh = { version = "=0.65.1", default-features = false, features = ["ring"] }
 ssh-key = { version = "=0.7.0-rc.11", default-features = false, features = ["rsa"] }
 ssh-encoding = "=0.3.0"
 openssl = { version = "=0.10.82", features = ["vendored"] }
-tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
-tokio-util = { version = "=0.7.20", features = ["rt"] }
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "fs", "io-util"] }
+tokio-util = { version = "=0.7.20", default-features = false, features = ["rt"] }
 regex = "=1.13.1"
+url = "=2.5.9"
+x509-parser = "=0.18.1"
+rand = "=0.10.3"
+ring = "=0.17.14"

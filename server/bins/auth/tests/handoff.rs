@@ -42,7 +42,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
         let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
@@ -201,7 +201,7 @@ async fn check_unmatched_handoff() -> Result<(), Error> {
 
         let mut internal_cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
         internal_cfg.internal_api_key = "handoff-internal-key".into();
-        let exec2 = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec2 = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
             .map_err(|e| e.0)?;
         let internal_server = AuthServer::load(exec2, internal_cfg)
             .await?
@@ -279,7 +279,7 @@ async fn spy() -> Result<
                                     .header("content-type", "application/json")
                                     .body(body(
                                         include_bytes!(
-                                            "../../gateway/tests/golden/go-threat-blocked.json"
+                                            "../../setjoind/tests/golden/go-threat-blocked.json"
                                         )
                                         .as_slice(),
                                     ))
@@ -360,7 +360,7 @@ async fn device_proof_login_resolves_natively_without_forwarding() {
     let (_listener_addr, mut seen, spy) = spy().await.unwrap();
     let result: Result<(), Error> = async {
         let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?
@@ -495,7 +495,7 @@ async fn duplicate_dpop_map_binds_natively_without_forwarding() {
             "../../../tests/conformance/identity-login/keys.json"
         ))?;
         let cfg = Config::for_secret(f["secret"].as_str().unwrap().into());
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 2)
             .map_err(|e| e.0)?;
         let server = AuthServer::load(exec, cfg)
             .await?

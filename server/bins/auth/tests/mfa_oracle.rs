@@ -6,7 +6,7 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable, TrustedProxies};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -17,13 +17,20 @@ type Err = Box<dyn std::error::Error + Send + Sync>;
 fn recorded_source(golden: &std::path::Path, recording: bool) -> Result<String, Err> {
     if golden.exists() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(golden)?)?;
-        return Ok(doc["go_source"].as_str().ok_or("golden without go_source")?.to_owned());
+        return Ok(doc["go_source"]
+            .as_str()
+            .ok_or("golden without go_source")?
+            .to_owned());
     }
     if !recording {
         return Err(format!("missing golden {}", golden.display()).into());
     }
     let source = std::env::var("GOFREE_GO_SOURCE")?;
-    if source.len() != 40 || !source.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if source.len() != 40
+        || !source
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("GOFREE_GO_SOURCE must be 40 lowercase hex".into());
     }
     Ok(source)
@@ -33,15 +40,23 @@ fn recorded_source(golden: &std::path::Path, recording: bool) -> Result<String, 
 /// replaced is_guest_account. Restore from the reducer source, or fail hard.
 async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> {
     async fn def(c: &tokio_postgres::Client) -> Result<String, tokio_postgres::Error> {
-        c.query_one("SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)", &[])
-            .await
-            .map(|r| r.get::<_, String>(0))
+        c.query_one(
+            "SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)",
+            &[],
+        )
+        .await
+        .map(|r| r.get::<_, String>(0))
     }
-    let ok = |d: &str| d.contains("SECURITY DEFINER") && d.contains("public.guest_accounts") && !d.contains("gofree_");
+    let ok = |d: &str| {
+        d.contains("SECURITY DEFINER")
+            && d.contains("public.guest_accounts")
+            && !d.contains("gofree_")
+    };
     if ok(&def(c).await?) {
         return Ok(());
     }
-    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql")).await?;
+    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql"))
+        .await?;
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls; DROP SEQUENCE IF EXISTS gofree_guest353_calls").await?;
     if ok(&def(c).await?) {
         Ok(())
@@ -103,37 +118,17 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == "/auth/totp/");
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|_| record.is_some())
-    {
-        r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-        r["upstream"] = json!(if record.is_some() {
-            "go-auth"
-        } else {
-            "rust-auth"
-        });
-    }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoind::jmap::limit::EdgeLimit::for_front_door(
+                setjoind::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
@@ -214,7 +209,7 @@ async fn run_remove(kind: &str, mutant: bool) -> Result<(), Err> {
     run("remove", kind, mutant).await
 }
 async fn run(route: &str, kind: &str, mutant: bool) -> Result<(), Err> {
-    run_security(route,kind,mutant,false).await
+    run_security(route, kind, mutant, false).await
 }
 async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Result<(), Err> {
     let _serial = SERIAL.lock().await;
@@ -225,13 +220,24 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         &[],
     )
     .await?;
-    let counter_security=matches!(kind,"elapsed-code-replay"|"rolling-replay");
-    let secure_sql=if counter_security{include_str!("../../../../sql/reducers/rust_identity_totp_cycle.sql")}else{include_str!("../../../../sql/reducers/rust_identity_mfa_mint.sql")};
+    let counter_security = matches!(kind, "elapsed-code-replay" | "rolling-replay");
+    let secure_sql = if counter_security {
+        include_str!("../../../../sql/reducers/rust_identity_totp_cycle.sql")
+    } else {
+        include_str!("../../../../sql/reducers/rust_identity_mfa_mint.sql")
+    };
     if bug {
         assert!(std::env::var("GOFREE_RECORD_UPSTREAM").is_err());
-        let (begin,end)=if counter_security{("-- SECURITY-COUNTER-BEGIN","-- SECURITY-COUNTER-END")}else{("-- SECURITY-REVOCATION-BEGIN","-- SECURITY-REVOCATION-END")};
-        let mut restored=secure_sql.to_owned();
-        while let Some(start)=restored.find(begin){let finish=start+restored[start..].find(end).unwrap()+end.len();restored.replace_range(start..finish,"");}
+        let (begin, end) = if counter_security {
+            ("-- SECURITY-COUNTER-BEGIN", "-- SECURITY-COUNTER-END")
+        } else {
+            ("-- SECURITY-REVOCATION-BEGIN", "-- SECURITY-REVOCATION-END")
+        };
+        let mut restored = secure_sql.to_owned();
+        while let Some(start) = restored.find(begin) {
+            let finish = start + restored[start..].find(end).unwrap() + end.len();
+            restored.replace_range(start..finish, "");
+        }
         c.batch_execute(&restored).await?;
     }
     guest_function_pristine(&c).await?;
@@ -285,8 +291,8 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     if route.starts_with("login-") || matches!(route, "verify" | "bootstrap-confirm") {
         cfg.signing_alg = "ES256".into();
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
         &exec,
         keys["secret"].as_str().unwrap().as_bytes(),
@@ -314,7 +320,13 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     };
     let guest_original: Option<String> = match guest_body {
         Some(branch) => {
-            let original: String = c.query_one("SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)", &[]).await?.get(0);
+            let original: String = c
+                .query_one(
+                    "SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)",
+                    &[],
+                )
+                .await?
+                .get(0);
             c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls;CREATE SEQUENCE gofree_idmfa1_guest_calls;GRANT USAGE ON SEQUENCE gofree_idmfa1_guest_calls TO setjoin_app").await?;
             c.batch_execute(&format!("CREATE OR REPLACE FUNCTION is_guest_account(p_user_id bigint) RETURNS boolean LANGUAGE plpgsql AS $$BEGIN {branch} END$$")).await?;
             Some(original)
@@ -450,7 +462,9 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
   if record.is_none() {let(_,_,metrics)=request(gw.addr,"GET","/_gateway/metrics",String::new(),&[]).await?;assert!(metrics.contains("setjoin_gateway_proxied_to_go_total 0"));}
   Ok::<(),Err>(())
  }.await;
-    if bug {c.batch_execute(secure_sql).await?;}
+    if bug {
+        c.batch_execute(secure_sql).await?;
+    }
     gw.close().await;
     auth.close().await;
     if let Some(fault) = &fault {
@@ -458,7 +472,8 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
     }
     if let Some(original) = &guest_original {
         c.batch_execute(original).await?;
-        c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls").await?;
+        c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls")
+            .await?;
     }
     guest_function_pristine(&c).await?;
     for uid in [a.user, b.user] {
@@ -477,7 +492,8 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
         .await?;
     }
     for uid in [a.user, b.user] {
-        c.execute("DELETE FROM guest_accounts WHERE user_id=$1", &[&uid]).await?;
+        c.execute("DELETE FROM guest_accounts WHERE user_id=$1", &[&uid])
+            .await?;
         c.execute("DELETE FROM auth_event_log WHERE user_id=$1", &[&uid])
             .await?;
         c.execute("DELETE FROM login_events WHERE user_id=$1", &[&uid])
@@ -1851,26 +1867,52 @@ async fn edge_bootstrap_setup_oversized() {
 
 #[tokio::test]
 async fn mutant_pending_revocation_gap_restores_go_bug() {
-    run_security("verify","revoked-challenge",false,true).await.unwrap();
+    run_security("verify", "revoked-challenge", false, true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
-async fn edge_verify_elapsed_code_replay(){run("verify","elapsed-code-replay",false).await.unwrap();}
+async fn edge_verify_elapsed_code_replay() {
+    run("verify", "elapsed-code-replay", false).await.unwrap();
+}
 
 #[tokio::test]
-async fn mutant_elapsed_totp_replay_restores_go_bug(){run_security("verify","elapsed-code-replay",false,true).await.unwrap();}
+async fn mutant_elapsed_totp_replay_restores_go_bug() {
+    run_security("verify", "elapsed-code-replay", false, true)
+        .await
+        .unwrap();
+}
 #[tokio::test]
-async fn mutant_legacy_totp_counter_gap_restores_go_bug(){run_security("verify","rolling-replay",false,true).await.unwrap();}
+async fn mutant_legacy_totp_counter_gap_restores_go_bug() {
+    run_security("verify", "rolling-replay", false, true)
+        .await
+        .unwrap();
+}
 #[tokio::test]
-async fn guest_verify_ok() { run("verify", "guest", false).await.unwrap(); }
+async fn guest_verify_ok() {
+    run("verify", "guest", false).await.unwrap();
+}
 #[tokio::test]
-async fn guest_verify_scope_503() { run("verify", "guest-scope-unavailable", false).await.unwrap(); }
+async fn guest_verify_scope_503() {
+    run("verify", "guest-scope-unavailable", false)
+        .await
+        .unwrap();
+}
 #[tokio::test]
-async fn guest_verify_acct_500() { run("verify", "guest-account-type-unavailable", false).await.unwrap(); }
+async fn guest_verify_acct_500() {
+    run("verify", "guest-account-type-unavailable", false)
+        .await
+        .unwrap();
+}
 #[tokio::test]
-async fn guest_bootstrap_confirm_ok() { run("bootstrap-confirm", "guest", false).await.unwrap(); }
+async fn guest_bootstrap_confirm_ok() {
+    run("bootstrap-confirm", "guest", false).await.unwrap();
+}
 #[tokio::test]
-async fn guest_login_totp_challenge() { run("login-totp", "guest", false).await.unwrap(); }
+async fn guest_login_totp_challenge() {
+    run("login-totp", "guest", false).await.unwrap();
+}
 
 #[tokio::test]
 async fn dpop_totp_bound_sessions_and_verify_issuance() {
@@ -1924,7 +1966,7 @@ async fn dpop_totp_bound_sessions_and_verify_issuance() {
         let mut cfg = Config::for_secret(secret.into());
         cfg.db_encryption_key = ENC.into();
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(
@@ -2277,7 +2319,7 @@ async fn dpop_totp_bootstrap_confirm_issuance() {
         let mut cfg = Config::for_secret(secret.into());
         cfg.db_encryption_key = ENC.into();
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(

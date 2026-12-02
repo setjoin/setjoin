@@ -1,0 +1,128 @@
+//! Process-local 5 s device denylist (#678).
+//!
+//! Global reads use only the explicitly supplied `AdminWorkerPool`
+//! (`setjoin_worker`, `BYPASSRLS`); `AppPool` is used only for the
+//! `feature.device_trust_enforcement` toggle.
+
+use crate::policy_gate::{BoxFuture, DeviceRevocationView};
+use setjoin_pg::{AdminWorkerPool, AppPool};
+use sha2::Digest;
+use std::{
+    collections::HashSet,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+pub struct DeviceCache(Mutex<Option<(Instant, HashSet<Vec<u8>>)>>);
+
+impl DeviceCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear cached device revocation hashes (e.g. on `device_policy` `ListenHub` notification).
+    pub async fn invalidate(&self) {
+        *self.0.lock().await = None;
+    }
+
+    /// Check whether `fingerprint` is wiped or offline-revoked when
+    /// `feature.device_trust_enforcement` is enabled.
+    pub async fn revoked(
+        &self,
+        exec: &AppPool,
+        worker: Option<&AdminWorkerPool>,
+        fingerprint: &str,
+    ) -> bool {
+        if fingerprint.is_empty() {
+            return false;
+        }
+        let enabled = exec
+            .run_public_read_pipelined(
+                "SELECT coalesce((SELECT enabled FROM feature_toggles WHERE key='feature.device_trust_enforcement'),false)",
+                &[],
+            )
+            .await
+            .is_ok_and(|r| r.first().is_some_and(|row| row.get::<_, bool>(0)));
+        if !enabled {
+            return false;
+        }
+        self.revoked_enabled(worker, fingerprint).await
+    }
+
+    /// Check device revocation when `feature.device_trust_enforcement` is
+    /// already verified to be enabled for this request.
+    pub async fn revoked_enabled(
+        &self,
+        worker: Option<&AdminWorkerPool>,
+        fingerprint: &str,
+    ) -> bool {
+        if fingerprint.is_empty() {
+            return false;
+        }
+        let mut cached = self.0.lock().await;
+        if cached
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5))
+        {
+            if let Some(worker) = worker {
+                let loaded = worker
+                    .run_pre_auth_read_pipelined(
+                        "SELECT fingerprint_hash FROM user_devices \
+                         WHERE fingerprint_hash IS NOT NULL \
+                           AND (wipe_requested = true OR offline_approval = 'revoked')",
+                        &[],
+                    )
+                    .await
+                    .map(|rows| {
+                        rows.into_iter()
+                            .map(|r| r.get::<_, Vec<u8>>(0))
+                            .collect::<HashSet<Vec<u8>>>()
+                    });
+                if let Ok(set) = loaded {
+                    *cached = Some((Instant::now(), set));
+                }
+            }
+        }
+        let hash = sha2::Sha256::digest(fingerprint.as_bytes()).to_vec();
+        cached.as_ref().is_none_or(|(_, set)| set.contains(&hash))
+    }
+
+    /// Wrap this [`DeviceCache`] as a [`DeviceRevocationView`] for [`crate::policy_gate::PolicyGate`].
+    pub fn into_revocation_view(
+        self: Arc<Self>,
+        pool: AppPool,
+        admin_pool: Option<AdminWorkerPool>,
+    ) -> Arc<dyn DeviceRevocationView> {
+        Arc::new(DeviceCacheRevocationView {
+            cache: self,
+            pool,
+            admin_pool,
+        })
+    }
+}
+
+struct DeviceCacheRevocationView {
+    cache: Arc<DeviceCache>,
+    pool: AppPool,
+    admin_pool: Option<AdminWorkerPool>,
+}
+
+impl DeviceRevocationView for DeviceCacheRevocationView {
+    fn is_device_revoked<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.cache
+                .revoked(&self.pool, self.admin_pool.as_ref(), device_id)
+                .await
+        })
+    }
+
+    fn is_device_revoked_when_enabled<'a>(&'a self, device_id: &'a str) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            self.cache
+                .revoked_enabled(self.admin_pool.as_ref(), device_id)
+                .await
+        })
+    }
+}

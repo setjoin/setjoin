@@ -26,7 +26,7 @@ use setjoin_authz::policy_gate::{GateCredential, GateRequest, PolicyGate, Protoc
 use setjoin_authz::principals::TxFactory;
 use setjoin_authz::token::KeySource;
 use setjoin_conformance::db_gate::{resolve as resolve_db_gate, DbGate};
-use setjoin_pg::{AdminWorkerPool, AppPool, ScopedExecutor};
+use setjoin_pg::{AdminWorkerPool, AppPool};
 use setjoin_search::{
     chat_revision_doc_id, current_search_leader, ensure_search_watermarks_initialized,
     heartbeat_search_leader, reauthorize_admin_chat_candidates, reauthorize_admin_drive_candidates,
@@ -255,12 +255,11 @@ async fn wave33_reauth_admin_ediscovery_purge_compaction_and_ha_leader_rpc() {
     let keys = Arc::new(TestKeys {
         legacy: LegacyKeys::new(jwt_secret, &["authserver-hmac-1"], None).expect("legacy"),
     });
-    let app_exec = ScopedExecutor::from_dsn(&app_dsn, 4).expect("app exec");
     let app_pool = AppPool::from_dsn(&app_dsn, 4).expect("app pool");
     let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 4).expect("admin pool");
     let groups = Arc::new(GroupResolver::new(app_pool.clone()));
     let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
-    let gate = PolicyGate::new(app_exec, keys, "mailserver").with_tx_factory(factory.clone());
+    let gate = PolicyGate::from_tx_factory(factory.clone(), keys, "mailserver");
 
     // Seed:
     // - Live Mail in mb_a

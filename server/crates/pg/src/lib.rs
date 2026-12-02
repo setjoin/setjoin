@@ -49,7 +49,6 @@ pub mod auth_db;
 mod capability;
 pub mod cert_monitor;
 pub mod command;
-pub mod executor;
 pub mod listen_hub;
 pub mod operator;
 pub mod outcome;
@@ -62,24 +61,18 @@ pub mod workers;
 pub use auth::MailboxAuthContext;
 pub use auth_db::{AuthDb, ProvenContract};
 #[cfg(feature = "mint")]
-pub use capability::{mint, AdminWorkerPool, PreAuthReadTx};
+pub use capability::mint;
 pub use capability::{
     AdminReadTx, AdminReducerOutcome, AdminRollbackOnlyTx, AdminSensitiveRead, AdminWriteTx,
     AppPool, AuditEvent, AuditEventError, Audited, MailboxTx, ReadOnly, ReadWrite, Standard,
     Unaudited, UserTx, VerifiedAdmin, VerifiedMailbox, VerifiedUser, DEFAULT_EFFECT_CONCURRENCY,
     EFFECT_BODY_TIMEOUT, EFFECT_IDLE_IN_TX_TIMEOUT_MS,
 };
+#[cfg(any(feature = "mint", feature = "worker-pool"))]
+pub use capability::{AdminWorkerPool, PreAuthReadTx};
 #[cfg(feature = "worker-pool")]
-pub use capability::{WorkerPool, WorkerTx};
-pub use command::{
-    lookup_command, lookup_operation, operation_hex, run_command, run_locked_tx,
-    run_receipted_command, run_receipted_command_capped, run_receipted_effect, OperationLookup,
-    ReceiptCommand,
-};
-pub use executor::{
-    ConfigError, Param, ProvenStatement, ScopedExecutor, ScopedReadTx, ScopedTx, Timeouts,
-    DEADLINE_ENV,
-};
+pub use capability::{WorkerPool, WorkerSessionLock, WorkerSkipGuc, WorkerTx};
+pub use command::{operation_hex, OperationLookup, ReceiptCommand};
 pub use listen_hub::{
     ListenEvent, ListenHub, ListenHubError, ListenNotification, ListenSubscription,
     DEFAULT_SUBSCRIBER_CAPACITY,
@@ -88,11 +81,13 @@ pub use outcome::{
     commit_failure_observation, CommandOutcome, FailureCode, Rejection, StatementFailure,
 };
 pub use pool::{
-    pg_version_allows_prepared_rls, PgBouncerAttestation, PlanCacheHint, PreparedStatementMode,
-    CANCEL_SEMAPHORE_PERMITS, DEFAULT_PREPARED_CACHE_CAP, MIN_PGBOUNCER_MAX_PREPARED,
-    PGBOUNCER_PREPARED_HEADROOM,
+    pg_version_allows_prepared_rls, ConfigError, PgBouncerAttestation, PlanCacheHint,
+    PreparedStatementMode, Timeouts, CANCEL_SEMAPHORE_PERMITS, DEADLINE_ENV,
+    DEFAULT_PREPARED_CACHE_CAP, MIN_PGBOUNCER_MAX_PREPARED, PGBOUNCER_PREPARED_HEADROOM,
 };
+pub use setjoin_db::lifecycle::accepted_contract;
 pub use setjoin_sql_catalog::{ColumnSpec, RlsCheck, SqlAuditPosture, SqlContract, SqlScope};
+pub use statement::{Param, ProvenStatement};
 pub use tokio_postgres::{
     types::{ToSql, Type},
     Row,

@@ -1,0 +1,225 @@
+//! #333 native Drive token issuance; proof and mint live in shared authz/identity.
+use crate::{Body, BoxFuture, Intercept, RequestContext};
+use http_body_util::BodyExt;
+use hyper::{Request, Response};
+fn full(raw: String) -> Body {
+    http_body_util::Full::new(bytes::Bytes::from(raw))
+        .map_err(|never| match never {})
+        .boxed()
+}
+use setjoin_authz::{
+    auth_authority::{AuthAuthority, AuthAuthorityError, DriveTokenRequest},
+    policy_gate::PolicyGate,
+    push,
+    token::KeySource,
+};
+use setjoin_pg::AppPool;
+use std::sync::Arc;
+
+/// Scoped Drive native-token HMAC secret (`DRIVE_NATIVE_TOKEN_SECRET`), falling
+/// back to `JWT_SECRET` in co-located / legacy deployments.
+pub fn drive_native_secret_from_env() -> Option<String> {
+    std::env::var("DRIVE_NATIVE_TOKEN_SECRET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("JWT_SECRET").ok().filter(|s| !s.is_empty()))
+}
+
+pub struct NativeTokenRoute<K: KeySource + 'static> {
+    exec: AppPool,
+    keys: Arc<K>,
+    issuer: String,
+    signer: Option<Arc<setjoin_identity::drive_token::Issuer>>,
+    authority: Option<Arc<dyn AuthAuthority>>,
+    basic: crate::dav_auth::DavBasicAuth,
+    tx_factory: setjoin_authz::principals::TxFactory,
+    policy_gate: Option<Arc<PolicyGate<K>>>,
+}
+impl<K: KeySource + 'static> NativeTokenRoute<K> {
+    pub fn new(exec: AppPool, keys: Arc<K>, issuer: String, secret: Option<&str>) -> Self {
+        let signer = secret.filter(|s| !s.is_empty()).map(|s| {
+            Arc::new(setjoin_identity::drive_token::Issuer::new(
+                s.as_bytes(),
+                issuer.clone(),
+            ))
+        });
+        let tx_factory = setjoin_authz::principals::TxFactory::new(exec.clone());
+        Self {
+            exec,
+            keys,
+            issuer,
+            signer,
+            authority: None,
+            basic: crate::dav_auth::DavBasicAuth::default(),
+            tx_factory,
+            policy_gate: None,
+        }
+    }
+    pub fn with_tx_factory(mut self, tx_factory: setjoin_authz::principals::TxFactory) -> Self {
+        self.tx_factory = tx_factory;
+        self
+    }
+    pub fn with_policy_gate(mut self, policy_gate: Arc<PolicyGate<K>>) -> Self {
+        self.policy_gate = Some(policy_gate);
+        self
+    }
+    /// Delegate Drive native-token minting to an [`AuthAuthority`] when no
+    /// local signing secret is configured on this HTTP node.
+    pub fn with_authority(mut self, authority: Arc<dyn AuthAuthority>) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+    pub fn with_chain(mut self, chain: Option<Arc<setjoin_authz::auth_chain::Chain>>) -> Self {
+        self.basic.chain = chain;
+        self
+    }
+    pub fn with_basic_auth(mut self, basic: crate::dav_auth::DavBasicAuth) -> Self {
+        self.basic = basic;
+        self
+    }
+}
+fn response(status: u16, raw: String, problem: bool) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header(
+            "content-type",
+            if problem {
+                "application/problem+json"
+            } else {
+                "application/json"
+            },
+        )
+        .header("cache-control", "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(full(raw))
+        .unwrap()
+}
+impl<K: KeySource + 'static> Intercept for NativeTokenRoute<K> {
+    fn owns_policy_gate(&self, _req: &Request<Body>) -> bool {
+        true
+    }
+    fn requires_session(&self, _req: &Request<Body>) -> bool {
+        true
+    }
+    fn matches(&self, r: &Request<Body>) -> bool {
+        r.method() == hyper::Method::POST && r.uri().path() == "/api/drive/native-token"
+    }
+    fn admits_member(&self, h: hyper::HeaderMap, _scheme: &'static str) -> BoxFuture<bool> {
+        let (exec, keys, issuer) = (self.exec.clone(), self.keys.clone(), self.issuer.clone());
+        Box::pin(async move {
+            let Some(t) = setjoin_authz::token::presented(&h) else {
+                return false;
+            };
+            matches!(push::authenticate_drive(&exec,&*keys,&issuer,&t).await,Ok(p) if !p.is_guest())
+        })
+    }
+    fn handle(&self, mut r: Request<Body>, context: RequestContext) -> BoxFuture<Response<Body>> {
+        let (_exec, keys, issuer, signer, authority, basic, tx_factory, policy_gate) = (
+            self.exec.clone(),
+            self.keys.clone(),
+            self.issuer.clone(),
+            self.signer.clone(),
+            self.authority.clone(),
+            self.basic.clone(),
+            self.tx_factory.clone(),
+            self.policy_gate.clone(),
+        );
+        Box::pin(async move {
+            // Preserve CSRF-before-auth ordering (#491) ahead of credential parsing & PolicyGate.
+            if !matches!(
+                *r.method(),
+                hyper::Method::GET | hyper::Method::HEAD | hyper::Method::OPTIONS
+            ) && !setjoin_authz::csrf::allows(r.headers(), context.identity.proto)
+            {
+                return response(
+                    403,
+                    crate::problem::middleware(403, "csrf_failed", "CSRF validation failed"),
+                    true,
+                );
+            }
+            let admission = match basic
+                .admit_drive_native(
+                    policy_gate.as_deref(),
+                    &tx_factory,
+                    &keys,
+                    &issuer,
+                    &mut r,
+                    &context,
+                )
+                .await
+            {
+                Ok(adm) => adm,
+                Err(resp) => return resp,
+            };
+            let source = admission.to_push_identity();
+            if let Some(signer) = signer {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64;
+                return match signer.issue(&source, now) {
+                    Ok(raw) => response(200, raw, false),
+                    Err(setjoin_identity::drive_token::Refused::DeviceBound) => response(
+                        403,
+                        crate::problem::Problem::new(
+                            403,
+                            "native tokens are unavailable to device-bound sessions",
+                        )
+                        .body(),
+                        true,
+                    ),
+                    Err(setjoin_identity::drive_token::Refused::Expired) => response(
+                        401,
+                        crate::problem::Problem::new(401, "session expired").body(),
+                        true,
+                    ),
+                };
+            }
+            if let Some(authority) = authority {
+                let req = DriveTokenRequest {
+                    user_id: source.user_id(),
+                    email: source.email().to_owned(),
+                    jti: source.token_id().to_owned(),
+                    family: source.token_family().to_owned(),
+                    account_type: source.account_type().to_owned(),
+                    actor_id: source.act(),
+                    expires_at: source.expires_at(),
+                    device_bound: source.has_device_binding(),
+                };
+                return match authority.mint_drive_token(req).await {
+                    Ok(minted) => response(200, minted.raw_json, false),
+                    Err(AuthAuthorityError::DeviceBound) => response(
+                        403,
+                        crate::problem::Problem::new(
+                            403,
+                            "native tokens are unavailable to device-bound sessions",
+                        )
+                        .body(),
+                        true,
+                    ),
+                    Err(AuthAuthorityError::Expired) => response(
+                        401,
+                        crate::problem::Problem::new(401, "session expired").body(),
+                        true,
+                    ),
+                    Err(AuthAuthorityError::Unavailable(_)) => response(
+                        503,
+                        crate::problem::Problem::new(503, "service unavailable").body(),
+                        true,
+                    ),
+                    Err(_) => response(
+                        500,
+                        crate::problem::Problem::new(500, "native-token minting is not configured")
+                            .body(),
+                        true,
+                    ),
+                };
+            }
+            response(
+                500,
+                crate::problem::Problem::new(500, "native-token minting is not configured").body(),
+                true,
+            )
+        })
+    }
+}

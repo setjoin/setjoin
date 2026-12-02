@@ -174,6 +174,30 @@ impl ProtocolSessionRegistry {
     }
 }
 
+impl setjoin_authz::session_denylist::ProtocolSessionSink for ProtocolSessionRegistry {
+    fn reconcile(&self, rows: &[setjoin_authz::session_denylist::ProtocolRevocationRow]) {
+        let converted: Vec<RevocationRow> = rows
+            .iter()
+            .map(|r| RevocationRow {
+                user_id: r.user_id,
+                not_before: r.not_before,
+                expires_at: r.expires_at,
+                scope_all: r.scope_all,
+            })
+            .collect();
+        self.reconcile(&converted);
+    }
+
+    fn apply(&self, row: &setjoin_authz::session_denylist::ProtocolRevocationRow) {
+        self.apply(&RevocationRow {
+            user_id: row.user_id,
+            not_before: row.not_before,
+            expires_at: row.expires_at,
+            scope_all: row.scope_all,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

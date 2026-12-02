@@ -103,7 +103,7 @@ exclusion precedence, Go condition order and `first_failed` diagnostics. Named l
 parsed IP networks; time windows use IANA zones (unknown zones fall back to UTC). Grant
 combination preserves `all`/`one`, unknown-grant denial, AAL/strength checks, device-bound
 approval and typed terms/risk remediation. Verification: `cargo test -p
-setjoin-conditional-access --test evaluation`. `evaluation_vectors` replays 63 independently recorded Go cases; `bins/gateway/tests/policy_store.rs` (`setjoin-gateway`) checks
+setjoin-conditional-access --test evaluation`. `evaluation_vectors` replays 63 independently recorded Go cases; `bins/setjoind/tests/policy_store.rs` (`setjoind`, replacing retired `setjoin-gateway`) checks
 real request-credential reads, invalidation and cold failure modes.
 
 `policy::eval::Engine` owns raw policy/location/strength metadata (30 s), independent

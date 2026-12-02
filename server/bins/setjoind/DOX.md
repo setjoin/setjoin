@@ -6,7 +6,8 @@
 
 ## Contract
 
-- **Subsystem selection:** `--subsystems=all|http,auth,protocols,workers` (also `--subsystems <val>`), fallback `SETJOIND_SUBSYSTEMS`, fallback `argv[0]` basename (`setjoin-server`/`setjoin-gateway` → `http,protocols,workers`; `setjoin-auth` → `auth`; `setjoind` → `all`). Duplicate/conflicting flags or unknown names fail closed with exit code `2`.
+- **Deepening B4 (#685):** The monolithic `setjoin-gateway` Cargo crate is retired; its thin front-door router (`routes.rs`, `gateway.rs`, `admission`, `runtime/`, `supervisor/`, `WorkerSupervisor`, and the 4 subsystems `http`, `auth`, `protocols`, `workers`) live directly in `bins/setjoind` with zero domain business logic (JMAP HTTP/WS/SSE handlers and ports moved into `crates/domains/jmap`).
+- **Subsystem selection:** `--subsystems=all|http,auth,protocols,workers` (also `--subsystems <val>`), fallback `SETJOIND_SUBSYSTEMS`, fallback `argv[0]` basename (`setjoin-server` / legacy `setjoin-gateway` removed crate name → `http,protocols,workers`; `setjoin-auth` → `auth`; `setjoind` → `all`). Duplicate/conflicting flags or unknown names fail closed with exit code `2`.
 - **`AuthAuthority` seam:**
   - When `auth` is enabled, `setjoind` constructs `InProcessAuthAuthority` (gated on the `in-process-authority` Cargo feature, allowlisted exclusively to `setjoin-auth` and `setjoind`) backed by `AuthServer` with shared `DB_DSN`/`DB_WORKER_DSN` pools and the shared `ThreatGate`. Public HTTP requests to `/auth/*` and `/.well-known/*` dispatch directly in-process with zero loopback hop, while internal-only auth routes (`/auth/scim/disable`, auth `/admin/reload`) are blocked on the public listener.
   - When `auth` is disabled (`--subsystems=http,protocols,workers`), `setjoind` never loads `JWT_SECRET` or `SM2_PRIVATE_KEY_FILE`, authenticating via `RemoteAuthAuthority` (`Jwks` + optional `SM2_PUBLIC_KEY_FILE` / `DRIVE_NATIVE_TOKEN_SECRET`).

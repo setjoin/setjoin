@@ -4,7 +4,7 @@
 depends on it. Slice 1 (`calendar-booking`, #296) holds the booking pages, the
 batch free/busy query and the webcal subscription list/delete/create; slice 2
 (`contacts`, #297) is the contacts CSV/vCard import and export; CalDAV/CardDAV
-(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices. The booking adapter is `bins/gateway/src/calendar.rs`.
+(`dav`, #426/#427) is the third slice of the inventory. CalDAV and CardDAV are ON (#426/#427), completing all F17 HTTP slices. Deepened in `#684`: HTTP handlers (`src/http/{mod,calendar,contacts,contacts_csv,contacts_vcard,caldav/*,carddav/*}.rs`), `src/booking_mail.rs`, and worker runners (`src/worker/{booking_expiry,subscription_sync}.rs`) live here behind narrow ports (`CalendarBookingPort`, `CardDavGalPort`, `BookingMailObjectStore`, `BookingMailQueue`, `BookingExpiryStore`, `SubscriptionSyncStore`), while `bins/setjoind/src/{calendar,caldav,carddav,contacts,booking_mail,booking_worker,subscription_sync}.rs` are thin adapters and `bins/setjoind/src/dav_auth.rs` remains shared with `drive_native.rs`.
 
 ## Contract
 
@@ -60,7 +60,7 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
 - Routes: `/api/contacts/import/*` and `/api/contacts/export/*` (two `*` inventory
   entries, five commands: `csv-preview`, `csv-import`, `vcf-import`, `csv-export`,
   `vcf-export`). Go dispatches on the path suffix; anything else under the subtree
-  is the bare 404 after auth. Adapter `bins/gateway/src/contacts.rs`; Go's
+  is the bare 404 after auth. Adapter `bins/setjoind/src/contacts.rs`; Go's
   `encoding/csv` reader/writer, column mapping and row-to-vCard projection are in
   `contacts_csv.rs`, vCard parse/split/serialize in `contacts_vcard.rs`; statements
   in `src/contacts.rs` of this crate.
@@ -78,7 +78,7 @@ batch free/busy query and the webcal subscription list/delete/create; slice 2
 
 ## Oracle
 
-`cargo test -p setjoin-gateway --test calendar` replays frozen-Go recordings
+`cargo test -p setjoind --test calendar` replays frozen-Go recordings
 (`tests/conformance/calendar/goldens`) with real HTTP, SQL, object-store and NOTIFY
 observations and no Go upstream; record with `GOFREE_RECORD_GO_BINARY` and
 `GOFREE_GO_SOURCE`. The workers have `--test booking_expiry` (seed plus one tick of
@@ -96,7 +96,7 @@ and mail. Replay and Go verification normalize the historical request-metadata a
 
 ## CalDAV HTTP slice (#426)
 
-The native adapter is `bins/gateway/src/caldav.rs`, using direct `hyper::Method`
+The native adapter is `bins/setjoind/src/caldav.rs`, using direct `hyper::Method`
 dispatch (`OPTIONS`, `PROPFIND`, `REPORT`, `MKCALENDAR`, etc., replacing
 `dav-server` in `#449`) and frozen-Go wire semantics. The whole `/caldav/` dav inventory entry is
 ON; all methods have native dispatch. Qualification lives in `--test caldav`;
@@ -112,7 +112,7 @@ assigned separately by the orchestrator; the immutable recording stays unchanged
 
 GET's first qualified resource case selects the owned master row (detached
 occurrences never own a URI). The iCalendar serializer lives in
-`bins/gateway/src/caldav/ical.rs`; generated DTSTAMP is normalized, while all
+`bins/setjoind/src/caldav/ical.rs`; generated DTSTAMP is normalized, while all
 other bytes and the wire Content-Length are checked. The GET corpus additionally records VEVENT/VTODO/VJOURNAL, all-day values,
 IANA timezone output, UTF-8 line folding, and detached-occurrence resources.
 Calendar-owned overrides are selected with the same verified user predicate.
@@ -209,4 +209,4 @@ contacts and GAL authority, serialization, journal effects and qualification.
 - Subscription cap (#423): `subscription_count(exec, actor)` counts in the caller's user scope, so it sees its rows under the RLS-bound credential (Go counted on the unscoped pool, saw 0). Mutant `subscription-cap-unscoped`.
 - CalDAV timezone cache (#426/#512): keyed by (calendar, TZID); `timezone_catalog` returns the calendar id. Mutant `caldav-tz-global-key` (golden `propfind-timezone-foreign` re-baselined).
 - GAL (#427/#512): `gal_users` shows a manager's name only when the manager is itself in `directory_visible_users` for the caller. Mutant `gal-manager-disclosed`.
-- Tests: `bins/gateway/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.
+- Tests: `bins/setjoind/tests/secfix6.rs`, `scripts/dev/test-secfix6-mutants.py`.

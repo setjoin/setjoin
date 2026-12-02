@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/platform_updates.rs::summary_scoped",
+    "secure_test": "bins/setjoind/tests/platform_updates.rs::summary_scoped",
     "mutant": "updates-devices-unscoped"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/platform_updates.rs::devices_scoped",
+    "secure_test": "bins/setjoind/tests/platform_updates.rs::devices_scoped",
     "mutant": "updates-devices-unscoped"
   },
   {
@@ -95,7 +95,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "050311db580c96d73e6499da5a617e59647635b9057ef29de64f88a1bca4f8d4",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_deploy.rs::start_scoped",
+    "secure_test": "bins/setjoind/tests/platform_deploy.rs::start_scoped",
     "mutant": "upgrade-scoped-grant-deploy-start"
   },
   {
@@ -106,7 +106,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "709aa50e4dcc08244e046e2a471bd50c9113cf641aa5f2e667ca6c68d382976c",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_deploy.rs::start_scoped",
+    "secure_test": "bins/setjoind/tests/platform_deploy.rs::start_scoped",
     "mutant": "upgrade-scoped-grant-deploy-start"
   },
   {
@@ -117,7 +117,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "435123f7bd81c5d7c9e7bbcad88cad4587d3c67b8baeff0fb261205122a8ff85",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_deploy.rs::cancel_scoped",
+    "secure_test": "bins/setjoind/tests/platform_deploy.rs::cancel_scoped",
     "mutant": "upgrade-scoped-grant-deploy-cancel"
   },
   {
@@ -128,7 +128,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "3fc01b4890592eb8de6fc936dbf07ee80b521c4b34f67a174f5133688d29ed4d",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_deploy.rs::cancel_scoped",
+    "secure_test": "bins/setjoind/tests/platform_deploy.rs::cancel_scoped",
     "mutant": "upgrade-scoped-grant-deploy-cancel"
   },
   {
@@ -139,7 +139,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "921c29444eb36476a56390af85d1878ef34c5e6571ec1873d3c22979554c7003",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_deploy.rs::status_scoped",
+    "secure_test": "bins/setjoind/tests/platform_deploy.rs::status_scoped",
     "mutant": "upgrade-scoped-grant-deploy-status"
   },
   {
@@ -150,7 +150,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "06c5523323c716bdac0049c89b34bb6246b5a29f11d7d65b0b6ca9a84ec66b7e",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_airgap.rs::upload_scoped",
+    "secure_test": "bins/setjoind/tests/platform_airgap.rs::upload_scoped",
     "mutant": "upgrade-scoped-grant-airgap-upload"
   },
   {
@@ -161,7 +161,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "fa951aa934e7294fb3987032289db1a8c7a88216b4e4bef43f64a4dff3da7293",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_airgap.rs::upload_scoped",
+    "secure_test": "bins/setjoind/tests/platform_airgap.rs::upload_scoped",
     "mutant": "upgrade-scoped-grant-airgap-upload"
   },
   {
@@ -172,7 +172,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "c36b247189e9f08263b794b84c1f43e5f2afff8b1780fec5b6916236cb564c77",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_storage_runtime.rs::status_scoped",
+    "secure_test": "bins/setjoind/tests/platform_storage_runtime.rs::status_scoped",
     "mutant": "storage-read-scoped-status"
   },
   {
@@ -183,7 +183,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "d6c0444b3301e371721051c37bec2397363471dc64c09c4aacac0e561eeaba84",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::dr_list_scoped",
+    "secure_test": "bins/setjoind/tests/platform_jobs_storage.rs::dr_list_scoped",
     "mutant": "storage-read-scoped-scan-list"
   },
   {
@@ -194,7 +194,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "4a7ffe7bc8899ac19129c2d4622e763d1ab998ecf1e6c31849b4ad242eb89967",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::dr_get_scoped",
+    "secure_test": "bins/setjoind/tests/platform_jobs_storage.rs::dr_get_scoped",
     "mutant": "storage-read-scoped-scan-get"
   },
   {
@@ -205,7 +205,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "0fb1dedf57b4f665fca633ed54f47a90cf1995619c861625759e4dbec4dac751",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::migrate_list_scoped",
+    "secure_test": "bins/setjoind/tests/platform_jobs_storage.rs::migrate_list_scoped",
     "mutant": "storage-read-scoped-migrate-list"
   },
   {
@@ -216,7 +216,7 @@
     "reviewer": "owner 2026-11-05",
     "sha256": "31f0aa20fe3d0a9f5571f4486ba1f65bc3edf62387608955b348bdcf53da4ada",
     "issue": "#542",
-    "secure_test": "bins/gateway/tests/platform_jobs_storage.rs::migrate_get_scoped",
+    "secure_test": "bins/setjoind/tests/platform_jobs_storage.rs::migrate_get_scoped",
     "mutant": "storage-read-scoped-migrate-get"
   },
   {

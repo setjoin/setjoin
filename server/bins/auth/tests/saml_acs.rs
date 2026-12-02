@@ -155,11 +155,8 @@ impl World {
         }
         // A panicking earlier run leaves fixture links behind: clear this registration's.
         c.execute("UPDATE users SET saml_name_id=NULL,saml_idp_entity_id=NULL WHERE saml_idp_entity_id IN ($1,'https://another-idp.example')", &[&IDP]).await?;
-        c.execute(
-            "DELETE FROM sessions WHERE id LIKE 'gofree-samlacs-%'",
-            &[],
-        )
-        .await?;
+        c.execute("DELETE FROM sessions WHERE id LIKE 'gofree-samlacs-%'", &[])
+            .await?;
         c.execute("DELETE FROM saml_sp_registrations WHERE id=$1", &[&REG])
             .await?;
         cleanup_sources(&c).await?;
@@ -170,8 +167,7 @@ impl World {
         .await?;
         let mut config = flows::config()?;
         config.issuer = "mailserver".into();
-        let exec =
-            setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).unwrap();
         let native = Arc::new(match http {
             Some(http) => AuthServer::load_with_rp_http(exec, config, http).await?,
             None => AuthServer::load(exec, config).await?,
@@ -380,17 +376,41 @@ fn completion_of(page: &str) -> String {
 async fn begin_link(w: &World, user: i64, jti: &str) -> Result<(String, String, Started), Err> {
     let token = flows::access(&w.c, user, "aal2", jti).await?;
     w.c.execute("INSERT INTO sessions(id,user_id,token_hash,expires_at,auth_method) VALUES($1,$2,$3,now()+interval '1 hour','totp')", &[&jti, &user, &Sha256::digest(token.as_bytes()).to_vec()]).await?;
-    let begun = request(w.srv.addr, "POST", &acs_path().replace("/acs", "/link"), String::new(), &[("cookie", &format!("access_token={token}"))]).await?;
+    let begun = request(
+        w.srv.addr,
+        "POST",
+        &acs_path().replace("/acs", "/link"),
+        String::new(),
+        &[("cookie", &format!("access_token={token}"))],
+    )
+    .await?;
     assert_eq!(begun.0, 302, "{}", begun.2);
     let cookies = set_cookies(&begun);
-    let flow = cookies.iter().find(|c| c.starts_with("identity_link_flow=")).unwrap().split(';').next().unwrap().to_owned();
+    let flow = cookies
+        .iter()
+        .find(|c| c.starts_with("identity_link_flow="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
     let tracked = cookies.iter().find(|c| c.starts_with("saml_")).unwrap();
     let (name, rest) = tracked.split_once('=').unwrap();
     let jwt = rest.split(';').next().unwrap().to_owned();
-    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1).unwrap())?)?;
+    let claims: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(jwt.split('.').nth(1).unwrap())?)?;
     assert_eq!(claims["purpose"], "link");
     assert_eq!(claims["reg"], REG);
-    Ok((token, flow, Started { relay: name.strip_prefix("saml_").unwrap().into(), jwt, id: claims["id"].as_str().unwrap().into(), cookie: name.into() }))
+    Ok((
+        token,
+        flow,
+        Started {
+            relay: name.strip_prefix("saml_").unwrap().into(),
+            jwt,
+            id: claims["id"].as_str().unwrap().into(),
+            cookie: name.into(),
+        },
+    ))
 }
 fn tracking(s: &Started) -> String {
     format!("{}={}", s.cookie, s.jwt)
@@ -1103,7 +1123,13 @@ async fn the_replay_cache_is_worker_only_and_expires_with_the_assertion() {
 async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in() {
     let _serial = SERIAL.lock().await;
     // JIT is ON: a login-shaped ACS would provision and sign in this unlinked NameID.
-    let mut w = World::start(Opts { normalized: true, jit: true, ..Opts::default() }).await.unwrap();
+    let mut w = World::start(Opts {
+        normalized: true,
+        jit: true,
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
     let result = async {
         let user = w.account("samlacs-browser-link").await?;
         let domain = w.email(user.user).await?.split_once('@').unwrap().1.to_owned();
@@ -1148,21 +1174,44 @@ async fn a_link_purpose_acs_without_the_strict_cookies_links_and_never_logs_in()
 #[tokio::test]
 async fn a_login_purpose_answer_never_completes_a_link() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts { normalized: true, ..Opts::default() }).await.unwrap();
+    let mut w = World::start(Opts {
+        normalized: true,
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
     let result = async {
         let user = w.account("samlacs-purpose").await?;
         // The browser holds a live link flow (Strict cookies) while an ordinary login answers.
         let (token, flow, _link) = begin_link(&w, user.user, "gofree-samlacs-purpose").await?;
         let s = start_login(&w).await?;
-        let r = acs(&w, &answer(&s, "purpose-subject", "_a-purpose"), &s.relay, &[tracking(&s), flow, format!("access_token={token}")]).await?;
+        let r = acs(
+            &w,
+            &answer(&s, "purpose-subject", "_a-purpose"),
+            &s.relay,
+            &[tracking(&s), flow, format!("access_token={token}")],
+        )
+        .await?;
         assert_eq!(r.0, 401, "an unlinked login answer is refused: {}", r.2);
-        let n: i64 = w.c.query_one("SELECT count(*) FROM user_identity_links WHERE external_subject='purpose-subject'", &[]).await?.get(0);
+        let n: i64 =
+            w.c.query_one(
+                "SELECT count(*) FROM user_identity_links WHERE external_subject='purpose-subject'",
+                &[],
+            )
+            .await?
+            .get(0);
         assert_eq!(n, 0, "a login-purpose answer links nothing");
         // And a tracking cookie is bound to its registration and purpose: the cookie text
         // names both, and carries SameSite=None for the IdP's cross-site POST.
         let started = request(w.srv.addr, "GET", &login_path(), String::new(), &[]).await?;
-        let cookie = set_cookies(&started).into_iter().find(|c| c.starts_with("saml_")).unwrap();
-        assert!(cookie.contains("SameSite=None") && cookie.contains("Secure"), "{cookie}");
+        let cookie = set_cookies(&started)
+            .into_iter()
+            .find(|c| c.starts_with("saml_"))
+            .unwrap();
+        assert!(
+            cookie.contains("SameSite=None") && cookie.contains("Secure"),
+            "{cookie}"
+        );
         Ok::<_, Err>(())
     }
     .await;
@@ -1173,7 +1222,13 @@ async fn a_login_purpose_answer_never_completes_a_link() {
 #[tokio::test]
 async fn saml_jit_refuses_an_address_another_user_already_holds() {
     let _serial = SERIAL.lock().await;
-    let mut w = World::start(Opts { normalized: true, jit: true, ..Opts::default() }).await.unwrap();
+    let mut w = World::start(Opts {
+        normalized: true,
+        jit: true,
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
     let result = async {
         let user = w.account("samlacs-collide").await?;
         let email = w.email(user.user).await?;
@@ -1226,10 +1281,21 @@ async fn metadata_hostnames_that_resolve_to_private_addresses_are_refused_by_the
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     });
-    let w = World::start(Opts { metadata: format!("https://localhost:{port}/md"), ..Opts::default() }).await.unwrap();
-    let r = request(w.srv.addr, "GET", &login_path(), String::new(), &[]).await.unwrap();
+    let w = World::start(Opts {
+        metadata: format!("https://localhost:{port}/md"),
+        ..Opts::default()
+    })
+    .await
+    .unwrap();
+    let r = request(w.srv.addr, "GET", &login_path(), String::new(), &[])
+        .await
+        .unwrap();
     w.close().await.unwrap();
     task.abort();
     assert_eq!(r.0, 404, "the registration must not load");
-    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 0, "no connection reached a private address");
+    assert_eq!(
+        accepted.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no connection reached a private address"
+    );
 }

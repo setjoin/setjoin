@@ -32,3 +32,7 @@ grants no authority and performs no I/O; recovery-admin HTTP goldens exercise it
 ## Strict RFC 3339 validation
 
 `rfc3339::parse_strict` validates strict ASCII RFC 3339 date-times without accepting Temporal annotations, short/sub-minute offsets, or space separators.
+
+## Go RFC 3339 timestamps (#682)
+
+`go_time` (`GoTime`, `SecondsFormat`, `parse_rfc3339`, `parse_rfc3339_jiff`, `format_rfc3339_nano`) preserves Go `time.Time` RFC 3339 parsing and formatting semantics across domains (`±24:00` offsets, truncated fractional digits, optional `jiff::Timestamp` bridge). Collapsed from `bins/gateway/src/go_time.rs` into `crates/contracts` in `#682`.

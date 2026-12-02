@@ -4,7 +4,7 @@ from pathlib import Path
 import spec
 
 ROOT = Path(__file__).resolve().parents[5]
-GW = "server/bins/gateway/src/"
+GW = "server/bins/setjoind/src/"
 ST = "server/crates/domains/static/src/"
 
 
@@ -72,20 +72,20 @@ for route, cases in groups.items():
             suite["command"] = command
         catalog["routes"].append(suite)
     suite["handler_sources"] = list(dict.fromkeys(suite.get("handler_sources", []) + sources(path, command)))
-    suite.setdefault("mutant", dict(name="changed-status", package="setjoin-gateway", target="static_recorded", test=stem + "_rejects_status"))
+    suite.setdefault("mutant", dict(name="changed-status", package="setjoind", target="static_recorded", test=stem + "_rejects_status"))
     for case in cases:
         golden = "server/tests/conformance/static1/goldens/" + case["name"].replace("_", "-")
         entry = next((row for row in suite["cases"] if row["golden"] == golden + ".json"), None)
         if entry is None:
             entry = {}
             suite["cases"].append(entry)
-        entry.update(kind=case["kind"], golden=golden + ".json", replay=dict(package="setjoin-gateway", target="static_recorded", test=case["name"]))
+        entry.update(kind=case["kind"], golden=golden + ".json", replay=dict(package="setjoind", target="static_recorded", test=case["name"]))
         if mutator:
             entry["row_golden"] = golden + "-row-effects.json"
     if command == "device-proof":
         prior = suite.get("family_mutants", [])
         assert all(m["test"] in ("telemetry_oracle_rejects_missing_device_proof","telemetry_oracle_rejects_double_report") for m in prior)
-        suite["family_mutants"] = [dict(name="double-bump",package="setjoin-gateway",target="static_recorded",test="telemetry_oracle_rejects_double_report")]
+        suite["family_mutants"] = [dict(name="double-bump",package="setjoind",target="static_recorded",test="telemetry_oracle_rejects_double_report")]
     if "autoconfig" in path:
         for mutant in suite.get("family_mutants", []):
             if mutant["name"] == "no-tenant-filter":

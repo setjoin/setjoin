@@ -21,8 +21,8 @@ if os.environ.get("REQUIRE_DB") != "1":
 DSN = os.environ["TEST_DB_DSN"]
 
 AUTH = ("setjoin-auth", "suite_misc", "secfix3::")
-GATE = ("setjoin-gateway", "suite_misc", "secfix3_rules::")
-CA = ("setjoin-gateway", "suite_misc", "secfix3_policy::")
+GATE = ("setjoind", "suite_misc", "secfix3_rules::")
+CA = ("setjoind", "suite_misc", "secfix3_policy::")
 AUTHZ_G = ("setjoin-authz", "suite_misc", "runtime_gates::")
 AUTHZ_D = ("setjoin-authz", "suite_misc", "device_credential::")
 IDENT = ("setjoin-identity", None, "")  # lib tests
@@ -60,7 +60,7 @@ MUTANTS = [
     ("safetynet-accepted", IDENT, "a_fresh_chained_response_is_refused", None),
     ("login-dummy-always-bcrypt", AUTH, "unknown_email_login_costs_a_password_hash_under_every_profile", None),
     ("dpop-replay-evicts-live", AUTHZ_G, "dpop_replay_cache_refuses_new_proofs_instead_of_evicting_live_ones", None),
-    ("csrf-after-over-budget", ("setjoin-gateway", "suite_misc", "secfix3_csrf::"), "over_budget_cross_site_mutation_is_denied_by_csrf", None),
+    ("csrf-after-over-budget", ("setjoind", "suite_misc", "secfix3_csrf::"), "over_budget_cross_site_mutation_is_denied_by_csrf", None),
 ]
 
 

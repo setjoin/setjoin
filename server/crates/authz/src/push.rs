@@ -2,7 +2,7 @@
 //! admission it does not impose CSRF, a feature toggle or mailbox lifecycle.
 use crate::token::{self, KeySource};
 use serde_json::{Map, Value};
-use setjoin_pg::{ScopedExecutor, Type};
+use setjoin_pg::{AppPool, Type};
 
 #[derive(Clone)]
 pub struct PushIdentity {
@@ -20,6 +20,44 @@ impl PushIdentity {
         Self {
             claims,
             guest: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_gate(
+        user_id: i64,
+        email: &str,
+        is_guest: bool,
+        issued_at: i64,
+        expires_at: Option<i64>,
+        jti: &str,
+        family: &str,
+        impersonator: Option<i64>,
+    ) -> Self {
+        let mut claims = Map::new();
+        claims.insert("uid".into(), Value::from(user_id));
+        claims.insert("email".into(), Value::from(email));
+        if is_guest {
+            claims.insert("acct".into(), Value::from("guest"));
+        }
+        if issued_at != crate::policy_gate::SENTINEL_NON_JWT_IAT {
+            claims.insert("iat".into(), Value::from(issued_at));
+        }
+        if let Some(exp) = expires_at {
+            claims.insert("exp".into(), Value::from(exp));
+        }
+        if !jti.is_empty() {
+            claims.insert("jti".into(), Value::from(jti));
+        }
+        if !family.is_empty() {
+            claims.insert("fam".into(), Value::from(family));
+        }
+        if let Some(act) = impersonator.filter(|&id| id > 0) {
+            claims.insert("act".into(), Value::from(act));
+        }
+        Self {
+            claims,
+            guest: is_guest,
         }
     }
     /// Signed metadata retained by the narrow Drive mirror issuer (#333).
@@ -79,7 +117,6 @@ impl PushIdentity {
 }
 
 async fn verified_claims(
-    _exec: &ScopedExecutor,
     keys: &impl KeySource,
     issuer: &str,
     token: &str,
@@ -131,13 +168,13 @@ pub enum PushAuthError {
 /// The guest-status half of `authenticate_for_scope` over claims `admit` already
 /// accepted with Go's rules (#354: scoped path, exact NumericDate).
 pub(crate) async fn identity_from_accepted(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     claims: Map<String, Value>,
 ) -> Result<PushIdentity, PushAuthError> {
     let user = claims.get("uid").and_then(Value::as_i64).unwrap_or(0);
     let claimed_guest = claims.get("acct").and_then(Value::as_str) == Some("guest");
-    let rows = exec
-        .read(
+    let rows = pool
+        .run_public_read_pipelined(
             "SELECT status, expires_at IS NOT NULL AND expires_at < now() FROM guest_account_status($1)",
             &[(&user, Type::INT8)],
         )
@@ -155,52 +192,52 @@ pub(crate) async fn identity_from_accepted(
 }
 
 pub async fn authenticate(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     token: &str,
 ) -> Option<PushIdentity> {
-    authenticate_detailed(exec, keys, issuer, token).await.ok()
+    authenticate_detailed(pool, keys, issuer, token).await.ok()
 }
 
 pub async fn authenticate_detailed(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     token: &str,
 ) -> Result<PushIdentity, PushAuthError> {
-    authenticate_for_scope(exec, keys, issuer, token, false).await
+    authenticate_for_scope(pool, keys, issuer, token, false).await
 }
 /// Gateway Drive issuer admission: empty or drive scope; no mailbox is invented.
 pub async fn authenticate_drive(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     token: &str,
 ) -> Result<PushIdentity, PushAuthError> {
-    authenticate_for_scope(exec, keys, issuer, token, true).await
+    authenticate_for_scope(pool, keys, issuer, token, true).await
 }
 async fn authenticate_for_scope(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     keys: &impl KeySource,
     issuer: &str,
     token: &str,
     drive_scope: bool,
 ) -> Result<PushIdentity, PushAuthError> {
-    let claims = verified_claims(exec, keys, issuer, token, drive_scope)
+    let claims = verified_claims(keys, issuer, token, drive_scope)
         .await
         .ok_or(PushAuthError::Invalid)?;
-    identity_from_accepted(exec, claims).await
+    identity_from_accepted(pool, claims).await
 }
 
 /// HTTP security shapes still owned by the shared interceptor (#420).
-pub async fn http_admission_allowed(exec: &ScopedExecutor) -> bool {
-    crate::gates::admission_allowed(exec, None).await
+pub async fn http_admission_allowed(pool: &AppPool) -> bool {
+    crate::gates::admission_allowed(pool, None).await
 }
 
 /// Durable twin of Go's process-local denylist; read failure kept distinct (#354).
 pub async fn revocation(
-    exec: &ScopedExecutor,
+    pool: &AppPool,
     identity: &PushIdentity,
 ) -> Result<bool, setjoin_pg::StatementFailure> {
     let (user, iat, jti, family) = (
@@ -212,9 +249,10 @@ pub async fn revocation(
     let Ok(actor) = setjoin_contracts::ids::ActorId::new(user) else {
         return Ok(false);
     };
-    let rows = exec
-        .read_user_scoped(
-            actor,
+    let verified = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
+    let rows = pool
+        .run_user_read_pipelined(
+            &verified,
             "SELECT EXISTS(SELECT 1 FROM session_revocations WHERE user_id=$1 AND expires_at>now() AND ((scope='all' AND not_before>=to_timestamp($2::float8)) OR (scope='jti' AND $3<>'' AND jti=$3) OR (scope='family' AND $4<>'' AND family_id=$4)))",
             &[
                 (&user, Type::INT8),
@@ -230,19 +268,20 @@ pub async fn revocation(
         .unwrap_or(true))
 }
 /// Durable twin of Go's process-local denylist; also closes the subscribe race.
-pub async fn revoked(exec: &ScopedExecutor, identity: &PushIdentity) -> bool {
-    revocation(exec, identity).await.unwrap_or(true)
+pub async fn revoked(pool: &AppPool, identity: &PushIdentity) -> bool {
+    revocation(pool, identity).await.unwrap_or(true)
 }
 
 impl PushIdentity {
     /// The push batch's own primary mailbox and pre-dispatch state. No client
     /// account ID or HTTP-only admission gate enters this authorization.
-    pub async fn command_authorization(&self, exec: &ScopedExecutor) -> Option<crate::Authorized> {
+    pub async fn command_authorization(&self, pool: &AppPool) -> Option<crate::Authorized> {
         let user = self.user_id();
         let actor = setjoin_contracts::ids::ActorId::new(user).ok()?;
-        let rows = exec
-            .read_user_scoped(
-                actor,
+        let verified_user = setjoin_pg::mint::user(actor, setjoin_contracts::ids::Generation(1));
+        let rows = pool
+            .run_user_read_pipelined(
+                &verified_user,
                 "SELECT m.id,m.jmap_email_state::int8,m.jmap_mailbox_state::int8,\
                  m.jmap_thread_state::int8,m.jmap_tag_state::int8,\
                  floor(extract(epoch FROM u.updated_at))::int8,\
@@ -257,14 +296,12 @@ impl PushIdentity {
         let mailbox: i64 = row.get(0);
         let mailbox_blocked = row.try_get::<_, Option<bool>>(6).ok().flatten() != Some(true);
         // Wave A FORCE RLS (#546b): calendars and addressbooks require app.current_mailbox_id.
-        let mb_scope = setjoin_pg::MailboxAuthContext::from_authenticated_session(
-            setjoin_contracts::ids::ActorId::new(user).ok()?,
-            setjoin_contracts::ids::MailboxId::new(mailbox).ok()?,
-            setjoin_contracts::ids::Generation(1),
-        );
-        let state_rows = exec
-            .read_scoped(
-                &mb_scope,
+        let mb_id = setjoin_contracts::ids::MailboxId::new(mailbox).ok()?;
+        let verified_mb =
+            setjoin_pg::mint::mailbox(actor, mb_id, setjoin_contracts::ids::Generation(1));
+        let state_rows = pool
+            .run_mailbox_read_pipelined(
+                &verified_mb,
                 "SELECT coalesce((SELECT max(jmap_state) FROM calendars WHERE mailbox_id=$1),0)::int8,\
                  coalesce((SELECT max(jmap_state) FROM addressbooks WHERE mailbox_id=$1),0)::int8,\
                  coalesce((SELECT max(jmap_state) FROM tasks WHERE mailbox_id=$1),0)::int8",
@@ -279,7 +316,7 @@ impl PushIdentity {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let roles = if admin {
-            crate::gates::roles(exec, user).await?
+            crate::gates::roles(pool, user).await?
         } else {
             Vec::new()
         };

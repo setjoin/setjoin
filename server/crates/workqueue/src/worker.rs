@@ -1,5 +1,7 @@
 //! Privileged worker execution API for `setjoin-workqueue` (`feature = "worker"`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use setjoin_pg::{ListenEvent, ListenHub, Row, StatementFailure, Type, WorkerPool, WorkerTx};
@@ -786,6 +788,94 @@ impl WorkScheduledActionConsumer {
                     let _ = self.drain_once_until(&shutdown).await;
                 }
             }
+        }
+    }
+}
+
+/// Drop-guarded per-item WorkQueue lease heartbeat with explicit lease-loss
+/// signaling so workers stop publishing state if their lease is reclaimed.
+pub struct WorkHeartbeatGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    lease_lost: Arc<AtomicBool>,
+    cancel: CancellationToken,
+}
+
+impl WorkHeartbeatGuard {
+    pub fn spawn(
+        queue: WorkQueue,
+        item_id: i64,
+        claim_generation: i32,
+        worker_id: String,
+        lease_secs: i32,
+    ) -> Self {
+        let interval_dur = Duration::from_secs(((lease_secs.max(3) as u64) / 3).max(1));
+        Self::spawn_with_interval(
+            queue,
+            item_id,
+            claim_generation,
+            worker_id,
+            lease_secs,
+            interval_dur,
+        )
+    }
+
+    pub fn spawn_with_interval(
+        queue: WorkQueue,
+        item_id: i64,
+        claim_generation: i32,
+        worker_id: String,
+        lease_secs: i32,
+        interval_dur: Duration,
+    ) -> Self {
+        let interval_dur = interval_dur.max(Duration::from_millis(1));
+        let lease_lost = Arc::new(AtomicBool::new(false));
+        let cancel = CancellationToken::new();
+        let lost_bg = Arc::clone(&lease_lost);
+        let cancel_bg = cancel.clone();
+        let handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(interval_dur);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                match queue
+                    .heartbeat(item_id, claim_generation, &worker_id, lease_secs)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        lost_bg.store(true, Ordering::Release);
+                        cancel_bg.cancel();
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        Self {
+            handle: Some(handle),
+            lease_lost,
+            cancel,
+        }
+    }
+
+    pub fn lease_lost_flag(&self) -> &Arc<AtomicBool> {
+        &self.lease_lost
+    }
+
+    pub fn is_lease_lost(&self) -> bool {
+        self.lease_lost.load(Ordering::Acquire)
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+}
+
+impl Drop for WorkHeartbeatGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
         }
     }
 }

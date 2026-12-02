@@ -6,7 +6,7 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable, TrustedProxies};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -67,30 +67,17 @@ async fn auth_server(server: Arc<AuthServer>, mutant: bool) -> Server {
     }
 }
 async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| r["listener"] == "auth" || r["path"] == "/auth/webauthn/");
-    if record.is_some() {
-        for r in inventory["routes"].as_array_mut().unwrap().iter_mut() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoind::jmap::limit::EdgeLimit::for_front_door(
+                setjoind::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
     )
-    .unwrap()
-    .with_inventory(&inventory.to_string())
     .unwrap();
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
@@ -282,8 +269,8 @@ async fn run_security(route: &str, kind: &str, mutant: bool, bug: bool) -> Resul
             cfg.vapid_private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".into();
         }
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let signature_keys = setjoin_authz::signing_keys::KeySet::load(
         &exec,
         keys["secret"].as_str().unwrap().as_bytes(),
@@ -1457,7 +1444,7 @@ async fn dpop_webauthn_bound_management_and_login_finish_issuance() {
 
         let mut cfg = Config::for_secret(secret.into());
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(
             Arc::new(

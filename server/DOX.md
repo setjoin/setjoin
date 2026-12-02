@@ -1,6 +1,6 @@
 # Rust source workspace — canonical server reference & qualification log
 
-> **Post-Go status (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** All server-side Go code, Go oracle recorders, `.github/workflows/gofree-record.yml`, and Go-rehearsal guards (`check-gofree-rehearsal.py`, `check-gofree-route-inventory.py`, `gomod-cache`) were deleted in `#142`. The primary server binary target in `bins/gateway/Cargo.toml` was renamed from `setjoin-gateway` to `setjoin-server` while keeping the Cargo package name `setjoin-gateway` and systemd unit name `setjoin-gateway.service` unchanged until Wave 1 `#544`. All recorded JSON goldens, transcripts, vectors, and `divergences.json` remain under `tests/conformance/` as permanent Rust regression tests.
+> **Post-Go status (`#142`, [ARCH-031](../docs/adr/ARCH-031-go-is-deleted.md)):** All server-side Go code, Go oracle recorders, `.github/workflows/gofree-record.yml`, and Go-rehearsal guards (`check-gofree-rehearsal.py`, `check-gofree-route-inventory.py`, `gomod-cache`) were deleted in `#142`. The primary server binary target in `bins/gateway/Cargo.toml` was renamed from `setjoin-gateway` to `setjoin-server` while Cargo package `setjoin-gateway` was later retired/migrated into `setjoind` in `#685` (systemd unit `setjoin-gateway.service` unchanged). All recorded JSON goldens, transcripts, vectors, and `divergences.json` remain under `tests/conformance/` as permanent Rust regression tests.
 
 Historical qualification log: the paragraphs below describe the workspace at
 each ticket's adoption point. Current layout, binary names, and verification
@@ -76,13 +76,13 @@ Ownership: coordinator owns root/workspace plus retained contracts/db source ado
 
 Real driver/schema/roles/current entitlement, trusted content/observer implementations, membership/ACL/holds/retention/GC, media stop/cancellation, C01-C03/SYS-05 and runtime adoption remain unqualified. Offline trusted-fixture tests establish this source contract only. No whole RP11-S02 or RP04/RP05 completion follows.
 
-Addendum (#213, 2026-10-29): the workspace gained a fourth member, `crates/pg` (`setjoin-pg`), the scoped PostgreSQL executor over tokio-postgres 0.7.18 + deadpool-postgres 0.14.2. It is the only real DB driver in the workspace and is not wired into any gateway, startup path or deployment; the recording statement above about "no real DB driver" covers the recording package only. Contract: `crates/pg/src/lib.rs`.
+Addendum (#213, 2026-10-29; updated `#677`): the workspace gained `crates/pg` (`setjoin-pg`), the PostgreSQL pool/executor layer over `tokio-postgres` + `deadpool` (`SetjoinManager`, replacing retired `deadpool-postgres` and `ScopedExecutor`). It is the only real DB driver in the workspace and is not wired into any gateway, startup path or deployment; the recording statement above about "no real DB driver" covers the recording package only. Contract: `crates/pg/src/lib.rs`.
 
 Ticket #212 (spec #209) adds a fifth member, tests/conformance (setjoin-conformance): the mark-read parity oracle against the current reducer, run against PostgreSQL 17 with the scripts/load-test-schema.sh schema. It links tokio-postgres for test fixtures and observation only (same versions as setjoin-pg); the oracle deliberately does not depend on setjoin-pg, so it stays independent of the Rust command it will judge.
 
 Ticket #214 (spec #209) adds a sixth member, crates/domains/jmap (setjoin-jmap): the Rust `SetMessageSeen` command (`set_message_seen`) on setjoin-pg — one scoped transaction with the reducer's `$seen` effects plus the Go call site's `email_set` actor audit row, committed atomically; a no-op read writes only the audit row (owner decision 2026-10-29, #219). Since #224 (owner direction 2026-10-29) the transaction body is one `jmap_email_set_update` call plus the audit row, replacing the hand-written per-statement SQL whose unnamed statements on the `received_at`-partitioned tables were re-planned every call. It adds no runtime dependency of its own (the driver comes through setjoin-pg); its DB tests dev-depend on setjoin-conformance for the gate and fixtures. The conformance crate links setjoin-jmap/setjoin-pg in `tests/` only. Not wired into any gateway or flag; the reducer stays the writer. Contract: `crates/domains/jmap/src/set_seen.rs`.
 
-Ticket #220 (spec #209) adds a seventh member, bins/gateway (setjoin-gateway): the Rust front door ([ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md)). A binary plus library with no business logic: it reverse-proxies every request to the Go mailserver (bodies streamed, WebSocket upgrades tunnelled, SSE unbuffered), replaces client identity headers by the shared/clientip trusted-proxy rules, and exposes an empty route table (`src/routes.rs`) where ARCH-026 transfers will intercept a request type (#215 first). Dependencies, pinned exactly: hyper 1.12.0, hyper-util 0.1.21, http-body-util 0.1.5, tokio 1.54.1, bytes 1.12.1; no database driver. Not part of any deployment until a rollout decision. Contract: `bins/gateway/src/lib.rs`.
+Ticket #220 (spec #209; retired/migrated into `bins/setjoind` in `#685`) originally added `bins/gateway` (formerly `setjoin-gateway`): the Rust front door ([ARCH-027](../docs/adr/ARCH-027-rust-front-door-gateway.md)). A binary plus library with no business logic: it reverse-proxies every request to the Go mailserver (bodies streamed, WebSocket upgrades tunnelled, SSE unbuffered), replaces client identity headers by the shared/clientip trusted-proxy rules, and exposes an empty route table (`src/routes.rs`) where ARCH-026 transfers will intercept a request type (#215 first). Dependencies, pinned exactly: hyper 1.12.0, hyper-util 0.1.21, http-body-util 0.1.5, tokio 1.54.1, bytes 1.12.1; no database driver. Not part of any deployment until a rollout decision. Contract: `bins/gateway/src/lib.rs`.
 
 Historical pilot provenance (#215/#216; superseded by JMAP1 #315): the
 following paragraphs describe the original flags. Current native command
@@ -90,9 +90,9 @@ admission ignores both flags; #405 also supersedes the historical security-toggl
 forwarding with [native runtime gates](bins/gateway/runtime-access.DOX.md).
 Configured HS256/SM2 verification is now shared authz authority (#331).
 
-Ticket #215 (spec #209) adds the gateway's first route, `bins/gateway/src/mark_read/` (`MarkReadRoute`; renamed `src/jmap/`, `JmapRoute`, in the RP07 review-fix pass): webmail mark-read served by `setjoin_jmap::set_message_seen` behind the default-OFF toggle `feature.rust_mark_read` (shared/toggle registry, projection V274; read only by the gateway, per request, with the unmirrored security toggles). It serves a `POST /jmap` only when the body is exactly one `Email/set` `{"keywords":{"$seen":b}}` update and every Go precondition it mirrors holds; otherwise the unmodified request is forwarded and Go authenticates and answers as today, so a request Go would reject is rejected by Go. Mirrored: the Go CSRF check, ES256 verification against `AUTHSERVER_JWKS_URL` with the Go JWKS cache rules (5 min TTL, 30 s refresh floor, serve-stale, fail closed) and claim rules (iss/aud/exp/nbf, `typ` access, no `scp`), the `CORE_RATE_LIMIT` budget (per process), the guest belt, the session denylist predicate, the primary-mailbox `accountId` rule and `mailbox_lifecycle_access_allowed`, the pre-dispatch `sessionState`, and the Go response bytes and headers. Not mirrored (route defers while ON): `feature.cae_runtime`, `feature.device_trust_enforcement`, `feature.conditional_access`/`feature.device_lockdown`. Configured HS256/SM2 verification now runs natively (#331/#333/#406); the terminal admission/profile corpora are in `bins/gateway/tests/authz_defer_recorded.rs`. `setjoin-pg` gains `ScopedExecutor::read` (one admitted autocommit `SELECT`, for those pre-command reads); `SeenEffect` variants now carry the mailbox email state so the reply can report `oldState`/`newState`. Contract: `bins/gateway/src/mark_read/mod.rs`.
+Ticket #215 (spec #209) adds the gateway's first route, `bins/gateway/src/mark_read/` (`MarkReadRoute`; renamed `src/jmap/`, `JmapRoute`, in the RP07 review-fix pass): webmail mark-read served by `setjoin_jmap::set_message_seen` behind the default-OFF toggle `feature.rust_mark_read` (shared/toggle registry, projection V274; read only by the gateway, per request, with the unmirrored security toggles). It serves a `POST /jmap` only when the body is exactly one `Email/set` `{"keywords":{"$seen":b}}` update and every Go precondition it mirrors holds; otherwise the unmodified request is forwarded and Go authenticates and answers as today, so a request Go would reject is rejected by Go. Mirrored: the Go CSRF check, ES256 verification against `AUTHSERVER_JWKS_URL` with the Go JWKS cache rules (5 min TTL, 30 s refresh floor, serve-stale, fail closed) and claim rules (iss/aud/exp/nbf, `typ` access, no `scp`), the `CORE_RATE_LIMIT` budget (per process), the guest belt, the session denylist predicate, the primary-mailbox `accountId` rule and `mailbox_lifecycle_access_allowed`, the pre-dispatch `sessionState`, and the Go response bytes and headers. Not mirrored (route defers while ON): `feature.cae_runtime`, `feature.device_trust_enforcement`, `feature.conditional_access`/`feature.device_lockdown`. Configured HS256/SM2 verification now runs natively (#331/#333/#406); the terminal admission/profile corpora are in `bins/gateway/tests/authz_defer_recorded.rs`. `setjoin-pg` added capability reads (`AppPool::run_mailbox_read_pipelined`, replacing retired `ScopedExecutor::read`); `SeenEffect` variants now carry the mailbox email state so the reply can report `oldState`/`newState`. Contract: `bins/gateway/src/mark_read/mod.rs`.
 
-Ticket #216 (spec #209) adds the second command on the same `POST /jmap` route: the webmail inbox list, `Email/query` served by `setjoin_jmap::query_email_list` behind its own default-OFF toggle `feature.rust_inbox_list` (shared/toggle registry, projection V275; read only by the gateway). Owned request shape (`bins/gateway/src/email_list.rs`): one `Email/query` with `accountId`, `filter` = `inMailbox` plus optional `focus` and `hasKeyword` `$seen`/`$unseen`, optional `receivedAt` sort, `position` (0..=i32::MAX) and `limit` (clamped as Go clamps it); anything else (search filters, other sorts, `anchor`, back-referenced `Email/get`, several calls) is forwarded. The two shapes never overlap; each checks its own flag, then the same mirrored precondition chain runs. The read is one static parameterised SELECT in a `READ ONLY` transaction scoped to the verified mailbox (`setjoin-pg` gains `ScopedExecutor::read_scoped`), so it cannot mark anything read, bump state, journal, audit or notify; any read failure forwards to Go. The reply is Go's bytes: the reducer JSONB compacted in PostgreSQL key order. `Email/get` (the rows' keywords) is not ported: in Go it writes an `email_get` audit row and decrypts S/MIME on read. Parity: `tests/conformance` `email_list` (13 cases, reducer and Rust; #223 added the total order `received_at` then `id`, same direction, on both sides) and gateway DB cases comparing the route's bytes with the reducer-through-Go-encoding bytes. Contract: `crates/domains/jmap/src/email_list.rs`.
+Ticket #216 (spec #209) adds the second command on the same `POST /jmap` route: the webmail inbox list, `Email/query` served by `setjoin_jmap::query_email_list` behind its own default-OFF toggle `feature.rust_inbox_list` (shared/toggle registry, projection V275; read only by the gateway). Owned request shape (`bins/gateway/src/email_list.rs`): one `Email/query` with `accountId`, `filter` = `inMailbox` plus optional `focus` and `hasKeyword` `$seen`/`$unseen`, optional `receivedAt` sort, `position` (0..=i32::MAX) and `limit` (clamped as Go clamps it); anything else (search filters, other sorts, `anchor`, back-referenced `Email/get`, several calls) is forwarded. The two shapes never overlap; each checks its own flag, then the same mirrored precondition chain runs. The read is one static parameterised SELECT in a `READ ONLY` transaction scoped to the verified mailbox (`setjoin-pg` capability-gated `AppPool` read transaction, replacing retired `ScopedExecutor::read_scoped`), so it cannot mark anything read, bump state, journal, audit or notify; any read failure forwards to Go. The reply is Go's bytes: the reducer JSONB compacted in PostgreSQL key order. `Email/get` (the rows' keywords) is not ported: in Go it writes an `email_get` audit row and decrypts S/MIME on read. Parity: `tests/conformance` `email_list` (13 cases, reducer and Rust; #223 added the total order `received_at` then `id`, same direction, on both sides) and gateway DB cases comparing the route's bytes with the reducer-through-Go-encoding bytes. Contract: `crates/domains/jmap/src/email_list.rs`.
 
 Ticket #217 (spec #209) adds `tools/bench-mark-read` (`bench-mark-read`), a separate std-only package with its own `Cargo.lock`, excluded from the workspace and run by `scripts/guards/check-server-rust.sh` as a fourth root. It is the Rust-vs-Go mark-read comparison harness: a keep-alive HTTP/1.1 load driver over a frozen request sequence (each message flipped on every visit, workers own disjoint messages), nearest-rank latency percentiles, `/proc` CPU and RSS sampling of the serving processes, an interruption timeline, and a Go/Rust reply normaliser for parity; `fixture.sql` delivers the 64-message frozen fixture through `deliver()`. Evidence tooling only, never runtime authority, never linked into the gateway. Method and results: `retired-docs:verification/2026-10-29-rp07-rust-vs-go-mark-read.md`.
 
@@ -200,7 +200,7 @@ process exit. `tests/startup.rs` checks an in-flight response through the
 executable and verifies connections queued on an activated listener across a
 restart.
 
-- `setjoin-gateway` proxy tests need no DB or network: 7 unit tests on the
+- `setjoind` (formerly `setjoin-gateway`, retired `#685`) proxy tests need no DB or network: 7 unit tests on the
   forwarded-header rules and black-box tests (`tests/proxy.rs`) through a
   local fake upstream (plain HTTP, identity-header spoofing, trusted peer,
   16 MiB streamed body, SSE, status codes, WebSocket tunnel, upstream down,
@@ -311,14 +311,14 @@ sockets.
 
 Cron's lifetime advisory lock is also held by the Go scheduler. Disabling a
 single Go cron task does not release that lock, so a Rust scheduler built with
-`CronScheduler::acquire` cannot run beside live Go cron; #365's per-task mode
+The single-flight lease mode (`ScheduleRunner`, replacing retired `CronScheduler::acquire`) cannot run beside live Go cron; #365's per-task mode
 below is how tasks leave Go one at a time. The scheduler catalog registers no
 callbacks on its own. Frozen Go's current scheduler does not write
 `cron_run_log`.
 
 ### Cron handover: per-task locks
 
-`CronScheduler::per_task` never takes Go's `cron:scheduler-single-flight`. Each
+Per-task `ScheduleRunner` (replacing retired `CronScheduler::per_task`) never takes Go's `cron:scheduler-single-flight`. Each
 task is added with `register_transferred(name, action, GO_WORKERS_OFF)`, which
 (1) refuses unless Go's copy is off (`cron:<name>` or the whole-scheduler
 `cron`, the same guard as the other workers), and (2) holds the session
@@ -332,7 +332,7 @@ jobs, then releases the locks. The executable maps
 `DB_WORKER_DSN`; audit keys `DB_ENCRYPTION_KEY`/`AUDIT_HMAC_KEY` when set, as
 Go's pool does), and refuses a task without a Rust callback
 (`cron_catalog::cron_action`; since #407 every Go task has one). To move a family's cron task: add its callback
-(one fixed reducer statement through `WorkerDatabase::run_cron_statement`),
+(one fixed reducer statement on `WorkerPool` / `ScheduleRunner`, replacing retired `WorkerDatabase::run_cron_statement`),
 record a Go seed-plus-one-tick oracle (the `cron_tick_test.go.txt` overlay runs
 Go's real `Worker.runDueTasks`), then deploy Go with `GO_WORKERS_OFF=cron:<task>`
 and Rust with `RUST_WORKERS_ON=cron:<task>`; roll back by removing both.
@@ -449,7 +449,7 @@ removed on exit; no installed Setjoin units are changed. The mandatory portable
 Rust lane continues to use the parent-owned socket executable tests.
 
 The installer runs the front door ON by default as the socket-activated
-`setjoin-gateway` unit behind the existing TLS terminator, with Go's
+`setjoin-gateway.service` unit (served by `setjoind`, replacing retired `setjoin-gateway`) behind the existing TLS terminator, with Go's
 `HTTP_MODE=proxy` listener as `GATEWAY_UPSTREAM`; the signed updater stages and
 adopts the gateway in the core cohort and `*.prev` rollback covers it (installer
 contract: `deploy/DOX.md`). Go retains public TLS/ACME and protocol listeners
@@ -751,7 +751,7 @@ checker). A new family builds problems through the helper and reads bodies with 
 shared-effect workers: `RUST_WORKERS_ON=<name>` starts one, and the gateway refuses to
 start unless `GO_WORKERS_OFF` lists that exact name (`tests/admin_job_workers_startup.rs`).
 They run on `DB_WORKER_DSN` with the deployment audit keys set per session
-(`WorkerDatabase::connect_session`, Go's `AfterConnect`), call Go's reducers and
+(`WorkerPool::with_audit_keys`, replacing retired `WorkerDatabase::connect_session`, Go's `AfterConnect`), call Go's reducers and
 statements unchanged (`bulk-role-jobs` leaves the job `'queued'` on PostgreSQL
 SQLSTATE `57014` instead of stamping `'error'`, matching Go's
 `applyFailureIsCancellation`, #194) and keep Go's cadence (3 s, 3 s, 2 s with

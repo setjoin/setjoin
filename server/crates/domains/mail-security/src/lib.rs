@@ -11,6 +11,7 @@
 pub mod certificate;
 pub mod dlp;
 pub mod dmarc;
+pub mod http;
 pub mod quarantine;
 pub mod queue;
 pub mod received;
@@ -21,6 +22,7 @@ pub mod sql;
 pub mod threat;
 pub mod tls;
 pub mod trace;
+pub mod worker;
 
 pub use sql::SQL_CONTRACTS;
 
@@ -147,13 +149,7 @@ pub async fn console_denied(
 }
 
 /// encoding/json HTML escaping of an already rendered document.
-pub fn go_escape(text: &str) -> String {
-    text.replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
+pub use setjoin_http_wire::go_escape;
 pub fn s(text: &str) -> String {
     serde_json::to_string(text).expect("string")
 }

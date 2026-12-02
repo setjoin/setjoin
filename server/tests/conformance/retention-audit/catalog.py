@@ -8,11 +8,11 @@ ROOT = Path(__file__).resolve().parents[4]
 BASE = Path(__file__).resolve().parent
 INVENTORY = ROOT / "server/bins/gateway/route-inventory.json"
 CATALOG = ROOT / "server/tests/conformance/route-catalog.json"
-TESTS = ROOT / "server/bins/gateway/tests/retention_audit_recorded.rs"
+TESTS = ROOT / "server/bins/setjoind/tests/retention_audit_recorded.rs"
 WRITES = {"create", "update", "delete", "log_set", "log_prune", "audit_set", "purge"}
 
 def selector(name):
-    return {"package": "setjoin-gateway", "target": "retention_audit_recorded", "test": name}
+    return {"package": "setjoind", "target": "retention_audit_recorded", "test": name}
 
 def main():
     tests = {(action, label): test for test, action, label in re.findall(
@@ -41,7 +41,7 @@ def main():
         suite = {k: route[k] for k in ("listener", "method", "path", "family")}
         source = "content" if action in ("search", "purge") else "audit" if action.startswith("audit_") else "retention"
         suite.update(compl2=True, mutator=action in WRITES, handler_sources=[
-            "server/bins/gateway/src/retention_audit.rs",
+            "server/bins/setjoind/src/retention_audit.rs",
             "server/crates/domains/compliance/src/lib.rs",
             f"server/crates/domains/compliance/src/{source}.rs",
         ], cases=[])

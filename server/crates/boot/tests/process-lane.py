@@ -62,7 +62,7 @@ def main():
     env.setdefault("GOFREE_RESOURCE_PREFIX", "gofree-boot")
     args.output.mkdir(parents=True, exist_ok=True)
     targets = args.only or json.loads((HERE / "process-targets.json").read_text())
-    command = ["cargo", "test", "--manifest-path", str(ROOT / "server/Cargo.toml"), "--locked", "-p", "setjoin-gateway"]
+    command = ["cargo", "test", "--manifest-path", str(ROOT / "server/Cargo.toml"), "--locked", "-p", "setjoind"]
     for target in targets:
         command += ["--test", target]
     command += ["--no-run", "--message-format=json"]

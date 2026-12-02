@@ -3,6 +3,7 @@ import { get } from 'svelte/store';
 const disconnectMock = vi.hoisted(() => vi.fn());
 const rotationObservers = vi.hoisted(() => new Set<() => void>());
 vi.mock('$lib/jmap/websocket', () => ({ disconnect: disconnectMock }));
+import { ProblemError } from '$lib/http';
 import {
 	authenticated,
 	user,
@@ -41,7 +42,7 @@ import {
 	registerAuthSessionTeardown,
 	reset,
 } from './auth';
-import { Base64UrlDecodeError } from '$lib/util/base64url';
+import { Base64UrlDecodeError } from '$lib/utils/base64url';
 import { jmapSession } from './session';
 import type { JmapSession } from '$lib/types/jmap';
 import { getOrCreateDpopKey, rememberAccessTokenForProofs } from '$lib/auth/dpop';
@@ -1329,9 +1330,27 @@ describe('auth store — first-factor re-auth contract', () => {
 	it('a 403 WITHOUT the reauth_required code keeps the plain problem-detail error path', async () => {
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValue(jsonResponse({ detail: 'invalid password' }, 403))
+			vi.fn().mockResolvedValue(jsonResponse({ detail: 'invalid password', code: 'bad_password' }, 403))
 		);
-		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('invalid password');
+		let caught: unknown;
+		try {
+			await beginMFAReauth('wrong', 'recovery.regenerate');
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(ProblemError);
+		expect((caught as ProblemError).message).toBe('invalid password');
+		expect((caught as ProblemError).status).toBe(403);
+		expect((caught as ProblemError).code).toBe('bad_password');
+	});
+
+	it('403 without detail/title falls back to the caller message and non-allowReauth endpoints mask reauth_required', async () => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 403)));
+		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('Re-authentication failed');
+
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ code: 'reauth_required' }, 403)));
+		await expect(beginMFAReauth('wrong', 'recovery.regenerate')).rejects.toThrow('Re-authentication failed');
+		await expect(setupTOTP()).rejects.toBeInstanceOf(ReauthRequiredError);
 	});
 });
 

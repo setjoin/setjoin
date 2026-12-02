@@ -6,7 +6,7 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::{fixture, golden, harness::Db};
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable, TrustedProxies};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -17,13 +17,20 @@ type Err = Box<dyn std::error::Error + Send + Sync>;
 fn recorded_source(golden: &std::path::Path, recording: bool) -> Result<String, Err> {
     if golden.exists() {
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(golden)?)?;
-        return Ok(doc["go_source"].as_str().ok_or("golden without go_source")?.to_owned());
+        return Ok(doc["go_source"]
+            .as_str()
+            .ok_or("golden without go_source")?
+            .to_owned());
     }
     if !recording {
         return Err(format!("missing golden {}", golden.display()).into());
     }
     let source = std::env::var("GOFREE_GO_SOURCE")?;
-    if source.len() != 40 || !source.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if source.len() != 40
+        || !source
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
         return Err("GOFREE_GO_SOURCE must be 40 lowercase hex".into());
     }
     Ok(source)
@@ -33,15 +40,23 @@ fn recorded_source(golden: &std::path::Path, recording: bool) -> Result<String, 
 /// replaced is_guest_account. Restore from the reducer source, or fail hard.
 async fn guest_function_pristine(c: &tokio_postgres::Client) -> Result<(), Err> {
     async fn def(c: &tokio_postgres::Client) -> Result<String, tokio_postgres::Error> {
-        c.query_one("SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)", &[])
-            .await
-            .map(|r| r.get::<_, String>(0))
+        c.query_one(
+            "SELECT pg_get_functiondef('is_guest_account(bigint)'::regprocedure)",
+            &[],
+        )
+        .await
+        .map(|r| r.get::<_, String>(0))
     }
-    let ok = |d: &str| d.contains("SECURITY DEFINER") && d.contains("public.guest_accounts") && !d.contains("gofree_");
+    let ok = |d: &str| {
+        d.contains("SECURITY DEFINER")
+            && d.contains("public.guest_accounts")
+            && !d.contains("gofree_")
+    };
     if ok(&def(c).await?) {
         return Ok(());
     }
-    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql")).await?;
+    c.batch_execute(include_str!("../../../../sql/reducers/guest_account.sql"))
+        .await?;
     c.batch_execute("DROP SEQUENCE IF EXISTS gofree_idmfa1_guest_calls; DROP SEQUENCE IF EXISTS gofree_guest353_calls").await?;
     if ok(&def(c).await?) {
         Ok(())
@@ -85,35 +100,19 @@ async fn gateway(
     record: Option<String>,
     default_inventory: bool,
 ) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    if record.is_some() || !default_inventory {
-        inventory["routes"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|r| r["listener"] == "auth");
-        for r in inventory["routes"].as_array_mut().unwrap() {
-            r["state"] = json!(if record.is_some() { "OFF" } else { "ON" });
-            r["upstream"] = json!(if record.is_some() {
-                "go-auth"
-            } else {
-                "rust-auth"
-            });
-        }
-    }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoind::jmap::limit::EdgeLimit::for_front_door(
+                setjoind::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
+    .with_auth_listener(!default_inventory);
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
     } else {
@@ -641,8 +640,8 @@ async fn run_case(
         cfg.profile = setjoin_config_secret::CryptoProfile::Hybrid;
         cfg.sm2_pem = Some(f["sm2_pem"].as_str().unwrap().into());
     }
-    let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
-        .map_err(|e| e.0)?;
+    let exec =
+        setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4).map_err(|e| e.0)?;
     let auth = auth_server(Arc::new(
         AuthServer::load(exec, cfg)
             .await?
@@ -914,15 +913,24 @@ async fn run_case(
             } else {
                 401
             }
-        } else if matches!(id, "password-success" | "password-legacy-email" | "password-connector-success") {
+        } else if matches!(
+            id,
+            "password-success" | "password-legacy-email" | "password-connector-success"
+        ) {
             204
-        } else if matches!(id, "password-cross-tenant" | "password-connector-cross-tenant" | "reset-cross-tenant") {
+        } else if matches!(
+            id,
+            "password-cross-tenant" | "password-connector-cross-tenant" | "reset-cross-tenant"
+        ) {
             if id.starts_with("password-") {
                 403
             } else {
                 401
             }
-        } else if matches!(id, "password-invalid-input" | "password-connector-invalid-input" | "reset-invalid-input") {
+        } else if matches!(
+            id,
+            "password-invalid-input" | "password-connector-invalid-input" | "reset-invalid-input"
+        ) {
             400
         } else if matches!(id, "refresh-cross-tenant" | "refresh-late-reuse") {
             401
@@ -988,7 +996,9 @@ async fn run_case(
             for field in ["access_token", "refresh_token", "force_token"] {
                 if let Some(token) = value[field].as_str() {
                     if id == "login-hybrid" {
-                        use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _};
+                        use base64::{
+                            engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine as _,
+                        };
                         let hdr: Value = serde_json::from_slice(
                             &B64.decode(token.split('.').next().ok_or("jwt header")?)?,
                         )?;
@@ -1033,7 +1043,11 @@ async fn run_case(
             .await?;
             credential_checks.push(status);
         }
-        if matches!(id, "password-success" | "password-connector-success" | "reset-success") && credential_checks != [401, 200] {
+        if matches!(
+            id,
+            "password-success" | "password-connector-success" | "reset-success"
+        ) && credential_checks != [401, 200]
+        {
             return Err(format!(
                 "credential change was not observable through login: {credential_checks:?}"
             )
@@ -1041,14 +1055,8 @@ async fn run_case(
         }
     }
     if record.is_none() {
-        let (status, _, metrics) = request(
-            gw.addr,
-            "GET",
-            setjoin_gateway::metrics::PATH,
-            String::new(),
-            &[],
-        )
-        .await?;
+        let (status, _, metrics) =
+            request(gw.addr, "GET", setjoind::metrics::PATH, String::new(), &[]).await?;
         if status != 200
             || !metrics
                 .lines()
@@ -1623,8 +1631,14 @@ case_test!(refresh_expired_grace, "refresh-expired-grace");
 
 case_test!(password_success, "password-success");
 case_test!(password_connector_success, "password-connector-success");
-case_test!(password_connector_invalid_input, "password-connector-invalid-input");
-case_test!(password_connector_cross_tenant, "password-connector-cross-tenant");
+case_test!(
+    password_connector_invalid_input,
+    "password-connector-invalid-input"
+);
+case_test!(
+    password_connector_cross_tenant,
+    "password-connector-cross-tenant"
+);
 case_test!(password_connector_repeat, "password-connector-repeat");
 
 case_test!(reset_success, "reset-success");
@@ -1772,7 +1786,7 @@ async fn dpop_session_routes_and_session_token_recovery() {
     let result: Result<(), Err> = async {
         let mut cfg = Config::for_secret(secret.into());
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(Arc::new(
             AuthServer::load(exec, cfg)
@@ -1949,7 +1963,8 @@ async fn dpop_session_routes_and_session_token_recovery() {
         // PUT /auth/password requires DPoP with ath (fresh token jti since logout revoked tok1).
         let tok2 = common::dpop::bound_access_jwt(secret, s.a.user, &s.email, "dpop-sess-2", &jkt);
         let auth2 = format!("Bearer {tok2}");
-        let pw_body = json!({"old_password": "Password1!", "new_password": "NewPassword2!"}).to_string();
+        let pw_body =
+            json!({"old_password": "Password1!", "new_password": "NewPassword2!"}).to_string();
         let (st, hs, raw) = request(
             srv.addr,
             "PUT",
@@ -1983,7 +1998,10 @@ async fn dpop_session_routes_and_session_token_recovery() {
     .await;
 
     let _ = c
-        .execute("DELETE FROM session_revocations WHERE user_id=$1", &[&s.a.user])
+        .execute(
+            "DELETE FROM session_revocations WHERE user_id=$1",
+            &[&s.a.user],
+        )
         .await;
     let _ = c
         .execute("DELETE FROM oauth_tokens WHERE user_id=$1", &[&s.a.user])
@@ -2024,7 +2042,7 @@ async fn dpop_login_binding_and_refresh_preservation() {
     let result: Result<(), Err> = async {
         let mut cfg = Config::for_secret(secret.into());
         cfg.signing_alg = "ES256".into();
-        let exec = setjoin_pg::ScopedExecutor::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
+        let exec = setjoin_pg::AppPool::from_dsn(db.app.as_deref().unwrap_or(&db.dsn), 4)
             .map_err(|e| e.0)?;
         let srv = auth_server(Arc::new(
             AuthServer::load(exec.clone(), cfg)

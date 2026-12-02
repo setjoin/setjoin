@@ -8,7 +8,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/meet_recorded.rs::get_foreign",
+    "secure_test": "bins/setjoind/tests/meet_recorded.rs::get_foreign",
     "mutant": "sql:meeting-read-org-wide"
   },
   {
@@ -20,7 +20,7 @@
     "reviewer": "owner 2026-11-05",
     "reviewed": true,
     "review": "owner-approved security fix 2026-11-05",
-    "secure_test": "bins/gateway/tests/meet_recorded.rs::get_foreign",
+    "secure_test": "bins/setjoind/tests/meet_recorded.rs::get_foreign",
     "mutant": "sql:meeting-read-org-wide"
   },
   {
@@ -32,7 +32,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_recorded.rs::role_ended"
+    "secure_test": "bins/setjoind/tests/meet_recorded.rs::role_ended"
   },
   {
     "baseline": "goldens/role-ended-row-effects.json",
@@ -43,7 +43,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_recorded.rs::role_ended"
+    "secure_test": "bins/setjoind/tests/meet_recorded.rs::role_ended"
   },
   {
     "baseline": "goldens/end-success.json",
@@ -54,7 +54,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_success"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::end_success"
   },
   {
     "baseline": "goldens/end-repeat.json",
@@ -65,7 +65,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_repeat"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::end_repeat"
   },
   {
     "baseline": "goldens/end-breakouts.json",
@@ -76,7 +76,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_breakouts"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::end_breakouts"
   },
   {
     "baseline": "goldens/end-recording.json",
@@ -87,7 +87,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_recording"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::end_recording"
   },
   {
     "baseline": "goldens/end-livekit_fail.json",
@@ -98,7 +98,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::end_livekit_fail"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::end_livekit_fail"
   },
   {
     "baseline": "goldens/bo_close-success.json",
@@ -109,7 +109,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_success"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::bo_close_success"
   },
   {
     "baseline": "goldens/bo_close-repeat.json",
@@ -120,7 +120,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_repeat"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::bo_close_repeat"
   },
   {
     "baseline": "goldens/bo_close-livekit_fail.json",
@@ -131,7 +131,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::bo_close_livekit_fail"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::bo_close_livekit_fail"
   },
   {
     "baseline": "goldens/webhook-invalid.json",
@@ -142,7 +142,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_a_recorded.rs::webhook_invalid"
+    "secure_test": "bins/setjoind/tests/meet_a_recorded.rs::webhook_invalid"
   },
   {
     "baseline": "goldens/worker-ended-room-delete.json",
@@ -153,7 +153,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::ended_room_delete"
+    "secure_test": "bins/setjoind/tests/meet_worker_recorded.rs::ended_room_delete"
   },
   {
     "baseline": "goldens/worker-breakout-room-gc.json",
@@ -164,7 +164,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::breakout_room_gc"
+    "secure_test": "bins/setjoind/tests/meet_worker_recorded.rs::breakout_room_gc"
   },
   {
     "baseline": "goldens/worker-captions-orphan.json",
@@ -175,7 +175,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::captions_orphan"
+    "secure_test": "bins/setjoind/tests/meet_worker_recorded.rs::captions_orphan"
   },
   {
     "baseline": "goldens/worker-recording-ended-residue.json",
@@ -186,7 +186,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_worker_recorded.rs::recording_ended_residue"
+    "secure_test": "bins/setjoind/tests/meet_worker_recorded.rs::recording_ended_residue"
   },
   {
     "baseline": "goldens/rec_start-success.json",
@@ -197,7 +197,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_success"
+    "secure_test": "bins/setjoind/tests/meet_b_recorded.rs::rec_start_success"
   },
   {
     "baseline": "goldens/rec_start-busy.json",
@@ -208,7 +208,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_busy"
+    "secure_test": "bins/setjoind/tests/meet_b_recorded.rs::rec_start_busy"
   },
   {
     "baseline": "goldens/rec_start-egress_fail.json",
@@ -219,7 +219,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_egress_fail"
+    "secure_test": "bins/setjoind/tests/meet_b_recorded.rs::rec_start_egress_fail"
   },
   {
     "baseline": "goldens/rec_start-repeat.json",
@@ -230,7 +230,7 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::rec_start_repeat"
+    "secure_test": "bins/setjoind/tests/meet_b_recorded.rs::rec_start_repeat"
   },
   {
     "baseline": "goldens/page-huge.json",
@@ -241,6 +241,6 @@
     "reviewer": "owner 2026-11-28",
     "reviewed": true,
     "review": "owner-approved post-parity fix 2026-11-28",
-    "secure_test": "bins/gateway/tests/meet_b_recorded.rs::page_huge"
+    "secure_test": "bins/setjoind/tests/meet_b_recorded.rs::page_huge"
   }
 ]

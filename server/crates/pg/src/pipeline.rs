@@ -3,10 +3,9 @@
 
 use crate::{
     auth::AuditKeys,
-    executor::Param,
     outcome::{commit_failure_observation, CommandOutcome, Rejection, StatementFailure},
     pool::{ManagedClient, ManagedLease, PlanCacheHint, PreparedStatementMode, SetjoinPool},
-    statement::{admit, admit_select},
+    statement::{admit, admit_select, Param},
 };
 use setjoin_contracts::{
     authority::AuthorityKey,
@@ -387,6 +386,19 @@ pub(crate) fn build_begin_sql_with_idle_timeout(
     idle_in_tx_ms: Option<u32>,
     hint: PlanCacheHint,
 ) -> String {
+    build_begin_sql_with_timeouts(begin_clause, timeout, idle_in_tx_ms, None, hint)
+}
+
+/// Build the step-1 simple-protocol batch (`BEGIN ...; SET LOCAL ...`) with
+/// optional transaction-local `idle_in_transaction_session_timeout` and
+/// `lock_timeout` bounds (in ms).
+pub(crate) fn build_begin_sql_with_timeouts(
+    begin_clause: &str,
+    timeout: Duration,
+    idle_in_tx_ms: Option<u32>,
+    lock_timeout_ms: Option<u32>,
+    hint: PlanCacheHint,
+) -> String {
     let ms = timeout.as_millis().clamp(1, i32::MAX as u128);
     let mut sql = format!("{begin_clause}; SET LOCAL statement_timeout = {ms}");
     if let Some(idle_ms) = idle_in_tx_ms {
@@ -394,6 +406,10 @@ pub(crate) fn build_begin_sql_with_idle_timeout(
         sql.push_str(&format!(
             "; SET LOCAL idle_in_transaction_session_timeout = {clamped}"
         ));
+    }
+    if let Some(lock_ms) = lock_timeout_ms {
+        let clamped = lock_ms.max(1);
+        sql.push_str(&format!("; SET LOCAL lock_timeout = {clamped}"));
     }
     if matches!(hint, PlanCacheHint::ForceCustomPlan) {
         sql.push_str("; SET LOCAL plan_cache_mode = force_custom_plan");

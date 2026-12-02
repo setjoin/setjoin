@@ -16,4 +16,5 @@ path = "src/lib.rs"
 oracle-mutants = []
 
 [dependencies]
+jiff = "=0.2.39"
 uuid = { version = "=1.29.0", default-features = false, features = ["std"] }

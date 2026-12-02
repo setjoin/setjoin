@@ -157,12 +157,7 @@ pub fn go_json(s: &str) -> String {
             compact.push(ch);
         }
     }
-    compact
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+    setjoin_http_wire::go_escape(&compact)
 }
 
 /// Requester-bound cancellation. The existing reducer commits its pending

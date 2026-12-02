@@ -13,8 +13,8 @@ if [[ "$actual_reducers" != "$expected_reducers" ]]; then
   exit 1
 fi
 
-grep -q 'direct user deletion is disabled' server/bins/gateway/src/admin_users_lifecycle.rs
-grep -q 'direct mailbox deletion is disabled' server/bins/gateway/src/mailboxes.rs
+grep -q 'direct user deletion is disabled' server/bins/setjoind/src/admin_users_lifecycle.rs
+grep -q 'direct mailbox deletion is disabled' server/bins/setjoind/src/mailboxes.rs
 grep -q 'retained mailbox requires approved purge' sql/dbschema/V199__mailbox_lifecycle_retention.sql
 grep -q "'feature.mailbox_lifecycle_retention',false" sql/dbschema/V199__mailbox_lifecycle_retention.sql
 

@@ -346,3 +346,9 @@ All database statements live as typed `SqlContract` entries in `src/sql.rs` (enf
 - `Email/get`, `Mailbox/get`, `EmailSubmission/get`, and JMAP family `parse_id_list` distinguish omitted/`null` `ids` (`None` = all) from `ids: []` (`Some([])` = empty).
 - WebSocket `/jmap/ws` checks primary mailbox lifecycle pre-upgrade (403 for mailbox-less guests or suspended mailboxes), uses an atomic `try_update` connection-cap reservation, honors configured `allowed_host` without a conflicting second Host check, and preserves exact 64-bit integers in result-reference resolution.
 - Reviewed divergences from immutable frozen-Go goldens are recorded in `server/tests/conformance/jmap/divergences.json`.
+
+## Deepening B4 (#685)
+
+- Moved the JMAP HTTP/WS/SSE/upload/download/recovery/presence/family/submission/iMIP handler modules from `bins/gateway/src/jmap/` into `crates/domains/jmap/src/http/` (`src/ports.rs`, `src/sql.rs`, `TxFactory`, `setjoin-http-wire`).
+- Cross-domain calls (blob object storage, upload sessions, account recovery, presence directory lookups, outbound iMIP mail egress) cross narrow injected port traits in `src/ports.rs` wired by `bins/setjoind/src/jmap/mod.rs`; `setjoin-jmap` maintains zero Cargo dependencies on sibling `crates/domains/*` crates.
+- All DB queries live as typed `SqlContract` entries in `src/sql.rs` with zero `format!` SQL; DB seam tests (`imip_db`, `call_db`, `account_db`) reside in `bins/setjoind/tests/jmap_seam_db.rs`, while `crates/domains/jmap/tests/domain_seams.rs` exercises JMAP HTTP port seams with mock stores.

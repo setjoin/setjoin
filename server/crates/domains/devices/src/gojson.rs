@@ -312,15 +312,7 @@ pub fn one(body: &[u8]) -> Result<J, String> {
 
 /// Go's `foldName` for the ASCII field names used here (the Kelvin sign and the
 /// long s fold into `k` and `s`).
-pub(crate) fn fold(key: &str) -> String {
-    key.chars()
-        .map(|c| match c {
-            '\u{212a}' => 'k',
-            '\u{17f}' => 's',
-            c => c.to_ascii_lowercase(),
-        })
-        .collect()
-}
+pub(crate) use setjoin_http_wire::fold;
 
 /// A decoded scalar of a struct field.
 #[derive(Debug, Clone, PartialEq)]
@@ -612,8 +604,8 @@ mod tests {
     #[test]
     fn duplicate_null_preserves_scalar_but_clears_pointer_field() {
         let schema = [("level", Kind::Str), ("scope_id", Kind::Int)];
-        let parsed = first(br#"{"level":"account","level":null,"scope_id":5,"scope_id":null}"#)
-            .unwrap();
+        let parsed =
+            first(br#"{"level":"account","level":null,"scope_id":5,"scope_id":null}"#).unwrap();
         assert_eq!(
             fields(&parsed, &schema, "req", "admin.").unwrap(),
             vec![Some(V::Str("account".into())), Some(V::Int(5))]

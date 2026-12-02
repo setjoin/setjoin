@@ -4,8 +4,8 @@
 //! reducers' own, bound over the unnamed protocol.
 
 use bytes::BytesMut;
-use setjoin_pg::{workers::WorkerConnection, workers::WorkerDatabase, Param, Row};
-use std::{future::Future, pin::Pin, sync::Arc};
+use setjoin_pg::{Param, Row, StatementFailure};
+use std::{future::Future, pin::Pin};
 use tokio_postgres::types::{to_sql_checked, FromSql, IsNull, ToSql, Type};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -19,33 +19,21 @@ pub trait FedDb: Send + Sync {
     ) -> BoxFut<'a, Result<Vec<Row>, String>>;
 }
 
-/// A lazily (re)connected worker-credential connection.
+fn format_pg_error(err: StatementFailure) -> String {
+    match err.sqlstate.as_deref() {
+        Some(code) => format!("ERROR: {} (SQLSTATE {code})", err.message),
+        None => err.message,
+    }
+}
+
+/// Pooled worker-credential database seam backed by [`setjoin_pg::WorkerPool`].
 pub struct WorkerPool {
-    db: WorkerDatabase,
-    conn: tokio::sync::Mutex<Option<Arc<WorkerConnection>>>,
+    pool: setjoin_pg::WorkerPool,
 }
 
 impl WorkerPool {
-    pub fn new(db: WorkerDatabase) -> Self {
-        Self {
-            db,
-            conn: tokio::sync::Mutex::new(None),
-        }
-    }
-    async fn connection(&self) -> Result<Arc<WorkerConnection>, String> {
-        let mut g = self.conn.lock().await;
-        if let Some(c) = g.as_ref() {
-            return Ok(c.clone());
-        }
-        let c = Arc::new(self.db.connect().await.map_err(|e| e.to_string())?);
-        *g = Some(c.clone());
-        Ok(c)
-    }
-    async fn discard(&self, c: &Arc<WorkerConnection>) {
-        let mut g = self.conn.lock().await;
-        if g.as_ref().is_some_and(|x| Arc::ptr_eq(x, c)) {
-            *g = None;
-        }
+    pub fn new(pool: setjoin_pg::WorkerPool) -> Self {
+        Self { pool }
     }
 }
 
@@ -56,18 +44,20 @@ impl FedDb for WorkerPool {
         params: &'a [Param<'a>],
     ) -> BoxFut<'a, Result<Vec<Row>, String>> {
         Box::pin(async move {
-            let c = self.connection().await?;
-            match c.query(sql, params).await {
-                Ok(rows) => Ok(rows),
+            let mut tx = self
+                .pool
+                .begin_read_write_bounded(std::time::Duration::from_secs(30))
+                .await
+                .map_err(format_pg_error)?;
+            let rows = match tx.query(sql, params).await {
+                Ok(rows) => rows,
                 Err(e) => {
-                    // A server-reported error leaves the session usable; a
-                    // transport error does not.
-                    if sqlstate(&e).is_none() {
-                        self.discard(&c).await;
-                    }
-                    Err(e)
+                    let _ = tx.rollback().await;
+                    return Err(format_pg_error(e));
                 }
-            }
+            };
+            tx.commit().await.map_err(format_pg_error)?;
+            Ok(rows)
         })
     }
 }

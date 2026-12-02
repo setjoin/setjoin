@@ -30,23 +30,36 @@ impl OperatorConnection {
         &mut self.client
     }
 
-    /// Unnamed, backpressured rows on this dedicated connection.
-    pub(crate) async fn rows(
-        &self,
-        statement: &str,
-        params: &[Param<'_>],
-    ) -> Result<crate::workers::WorkerRows, String> {
-        let rows = self
-            .client
-            .query_typed_raw(statement, params.iter().map(|(v, t)| (*v, t.clone())))
-            .await
-            .map_err(error)?;
-        Ok(crate::workers::WorkerRows {
-            inner: Box::pin(rows),
-        })
-    }
     pub async fn connect(dsn: &str) -> Result<Self, String> {
         Self::connect_password(dsn, "").await
+    }
+
+    /// Connect and configure optional session `app.encryption_key` and
+    /// `app.audit_hmac_key` GUCs for startup/upgrade routines.
+    pub async fn connect_with_audit_keys(
+        dsn: &str,
+        encryption_key: &str,
+        audit_hmac_key: &str,
+    ) -> Result<Self, String> {
+        let conn = Self::connect(dsn).await?;
+        for (name, val) in [
+            ("app.encryption_key", encryption_key),
+            ("app.audit_hmac_key", audit_hmac_key),
+        ] {
+            if !val.is_empty() {
+                conn.client
+                    .query_typed(
+                        "SELECT set_config($1, $2, false)",
+                        &[
+                            (&name, tokio_postgres::types::Type::TEXT),
+                            (&val, tokio_postgres::types::Type::TEXT),
+                        ],
+                    )
+                    .await
+                    .map_err(error)?;
+            }
+        }
+        Ok(conn)
     }
 
     /// Restore credentials arrive separately from the credential-free child DSN.
@@ -80,17 +93,6 @@ impl OperatorConnection {
             .query_typed(statement, params)
             .await
             .map_err(error)
-    }
-
-    pub(crate) async fn query_detailed(
-        &self,
-        statement: &str,
-        params: &[Param<'_>],
-    ) -> Result<Vec<Row>, crate::StatementFailure> {
-        self.client
-            .query_typed(statement, params)
-            .await
-            .map_err(|e| crate::StatementFailure::from_db(&e))
     }
 
     /// Run one statement and return the command tag's affected-row count

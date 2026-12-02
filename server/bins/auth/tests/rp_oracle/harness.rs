@@ -4,7 +4,7 @@ use hyper::Request;
 use serde_json::{json, Value};
 use setjoin_auth::{body, AuthServer, Config};
 use setjoin_conformance::harness::Db;
-use setjoin_gateway::{Gateway, RouteTable, TrustedProxies};
+use setjoind::{Gateway, RouteTable, TrustedProxies};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -73,36 +73,19 @@ async fn gateway(auth: std::net::SocketAddr, record: Option<String>) -> Server {
     gateway_mode(auth, record, false).await
 }
 async fn gateway_mode(auth: std::net::SocketAddr, record: Option<String>, public: bool) -> Server {
-    let mut inventory: Value = serde_json::from_str(setjoin_gateway::inventory::BUNDLED).unwrap();
-    inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .retain(|r| public || r["listener"] == "auth");
-    for r in inventory["routes"]
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .filter(|r| r["slice"].as_str().is_some_and(|s| s == "federation-rp"))
-    {
-        if record.is_some() {
-            r["state"] = json!("OFF");
-            r["upstream"] = json!("go-auth");
-        }
-    }
     let gw = Gateway::new(
-        setjoin_gateway::Config {
+        setjoind::Config {
             upstream: record.as_ref().map(|u| u.parse().unwrap()),
             upstream_header_timeout: std::time::Duration::from_secs(30),
             trusted_proxies: TrustedProxies::parse("").unwrap(),
-            edge_limit: Some(setjoin_gateway::jmap::limit::EdgeLimit::for_front_door(
-                setjoin_gateway::jmap::limit::Limiter::new(60000, 60),
+            edge_limit: Some(setjoind::jmap::limit::EdgeLimit::for_front_door(
+                setjoind::jmap::limit::Limiter::new(60000, 60),
             )),
         },
         RouteTable::proxy_all(),
     )
     .unwrap()
-    .with_inventory(&inventory.to_string())
-    .unwrap();
+    .with_auth_listener(!public);
     let gw = if let Some(url) = record {
         gw.with_auth_upstream(url.parse().unwrap()).unwrap()
     } else {

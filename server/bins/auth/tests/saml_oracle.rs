@@ -13,7 +13,10 @@ mod unlink;
 #[tokio::test]
 async fn disabled_saml_routes_are_native_not_found() {
     let db = Db::for_case("IDFED3-saml").expect("assigned disposable DB required");
-    let auth = AuthServer::new(setjoin_pg::ScopedExecutor::from_dsn(&db.dsn, 2).unwrap());
+    let auth = AuthServer::new_with_worker(
+        setjoin_pg::AppPool::from_dsn(&db.dsn, 2).unwrap(),
+        setjoin_pg::AdminWorkerPool::from_dsn(&db.dsn, 2).unwrap(),
+    );
     for (method, path) in [
         ("GET", "/auth/saml/missing/login"),
         ("GET", "/auth/saml/missing/metadata"),

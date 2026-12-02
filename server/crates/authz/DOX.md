@@ -474,3 +474,43 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
   `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+
+## Deepening A2.1: Hoisted `PolicyRuntime`, `SessionDenylist`, `DeviceCache`, & `PolicyGate` parity (#678)
+
+- **`session_denylist::SessionDenylist` (`crates/authz/src/session_denylist.rs`)** and
+  **`device_cache::DeviceCache` (`crates/authz/src/device_cache.rs`)** are hoisted into
+  `setjoin-authz`, backed strictly by `AppPool` and `AdminWorkerPool` (zero `WorkerPool`,
+  zero `setjoin-pg/worker-pool`), and wire directly into `PolicyGate` via `DenylistView`,
+  `DeviceRevocationView`, and zero-cycle `ProtocolSessionSink` (`ProtocolSessionRegistry`).
+- **`policy_runtime::PolicyRuntime` (`crates/authz/src/policy_runtime.rs`)** composes
+  `AppPool`, `AdminWorkerPool`, `ListenHub` (`DirectListener` fallback), `GroupResolver`,
+  `Engine`, `SessionDenylist`, `DeviceCache`, `[attachment_secret, attachment_previous_secret]`,
+  `DeviceResolver`, `TxFactory`, and `PolicyGate`.
+- **`policy_gate::PolicyGate` parity**: resolves 5-header `DEVICE_PROOF_HEADERS` HMAC binding
+  over full external `path_and_query` (without stripping `/api`, `#281` item 7) whenever
+  presented (not only under `device_lockdown`), propagates `device_bound` + `enroll_state`,
+  evaluates `terms_of_use_acceptance` under `AppPool` RLS when CA returns `remediation = "terms"`,
+  projects `GateAdmission::limited_web()`, supports `AttachmentTransfer` JWT-first +
+  attachment-token fallback on `GET|HEAD /mail-attachment/*` with DPoP/`sif` enforcement,
+  passes exact `ProtocolSurface::protocol_name()` on DAV `Negotiate` with caller-side tarpit
+  delays, and enforces full `revalidate_push_session` (`expires_at`, `SessionDenylist`, durable
+  revocations, `DeviceCache`, guest status/toggle, `check_mailbox_lifecycle`, and
+  `check_app_entitlement` for all users).
+
+## Deepening A2.2: Live `PolicyGate` Cutover (#679)
+
+- **`policy_runtime::PolicyRuntime` (`crates/authz/src/policy_runtime.rs`)** adds `build_with_pools`
+  (sharing `AppPool`, `AdminWorkerPool`, and `ListenHub` in `setjoind`, replacing retired `setjoin-gateway`), `subscribe_group_resolver_to_hub`
+  (attaching `setjoin-auth`'s `GroupResolver` to `setjoind`'s single shared `ListenHub`), and shared
+  `pre_auth_read`.
+- **`policy_gate::PolicyGate` (`crates/authz/src/policy_gate.rs`)** supports:
+  - `check_optional_guest_belt` (member-zero-extra-flag-read guest belt for Step 5 outer HTTP/WS/SSE),
+  - `admit_with_denied_user` (exposing `UserPrincipal` on `EntitlementDenied` for DAV `blocked_audit`),
+  - `ProtocolSurface::WebSocket` allowing active guests only with a primary mailbox (`NoPrimaryMailbox`
+    for mailbox-less guests; `Sse` keeps bypassing primary mailbox for active guests) and deferring
+    `DeviceRevoked` enforcement from WS `101` handshake to `revalidate_push_frame` (`CloseCode::Policy`),
+  - `ProtocolSurface::DriveNativeToken` accepting drive-scoped source JWTs without `iat`,
+  - `revalidate_push_frame` (per-frame/`ScopeAttach` check omitting expiry so `[240s, 360s]` periodic
+    expiry teardown matches `lifetime-expiry`), and `check_push_app_entitlement` (using
+    `check_user_app_entitlement` for guests and user-RLS `user_app_entitlements` with default allow
+    for members).

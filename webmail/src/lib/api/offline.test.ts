@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { getOfflineSizeEstimate, getOfflineWindow, saveOfflineWindow } from './offline';
+import { getMailboxQuota, getOfflineSizeEstimate, getOfflineWindow, saveOfflineWindow } from './offline';
 
 function mockFetchOnce(body: unknown, ok = true) {
 	(globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
@@ -48,5 +48,25 @@ describe('offline api', () => {
 		expect(sent.offlineWindow).toBe('180d');
 		expect(sent.defaultView).toBe('flat'); // existing prefs preserved
 		expect(sent.smartMute).toBe(true);
+	});
+
+	it('loads mailbox quota and surfaces contextual errors on 403/500 without redirecting', async () => {
+		mockFetchOnce({ usedBytes: 512, quotaBytes: 4096 });
+		await expect(getMailboxQuota()).resolves.toEqual({ usedBytes: 512, quotaBytes: 4096 });
+
+		(globalThis.fetch as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
+			ok: false,
+			status: 403,
+			json: async () => ({}),
+			text: async () => '{}',
+			headers: new Headers({ 'content-type': 'application/json' })
+		});
+		await expect(getOfflineSizeEstimate()).rejects.toThrow('Failed to load offline size estimate');
+
+		mockFetchOnce({}, false);
+		await expect(getMailboxQuota()).rejects.toThrow('Failed to load mailbox quota');
+
+		mockFetchOnce({}, false);
+		await expect(getOfflineWindow()).rejects.toThrow('Failed to load view preferences');
 	});
 });

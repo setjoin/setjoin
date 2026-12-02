@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 // Capture the document handed to the shared print-window harness so the
 // containment contract of the POPUP document itself can be asserted.
 const openPrintWindow = vi.fn();
-vi.mock('$lib/util/printWindow', () => ({
+vi.mock('$lib/utils/printWindow', () => ({
 	escapeHtml: (s: string) =>
 		s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'),
 	openPrintWindow: (...a: unknown[]) => openPrintWindow(...a),

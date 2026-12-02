@@ -18,11 +18,13 @@ base64 = "=0.22.1"
 cookie = { version = "=0.18.3", default-features = false }
 sha2 = "=0.10.9"
 setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-http-wire = { path = "../../crates/http-wire" }
 setjoin-schema = { path = "../../crates/schema" }
 setjoin-identity = { path = "../../crates/domains/identity", features = ["in-process-authority"] }
 setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
 setjoin-authz = { path = "../../crates/authz" }
-setjoin-pg = { path = "../../crates/pg", features = ["mint", "worker-pool"] }
+setjoin-boot = { path = "../../crates/boot" }
+setjoin-pg = { path = "../../crates/pg", features = ["worker-pool"] }
 setjoin-config-secret = { path = "../../crates/config-secret" }
 uuid = { version = "=1.29.0", features = ["v4"] }
 bytes = "=1.12.1"
@@ -32,8 +34,6 @@ http-body-util = "=0.1.5"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.145"
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync"] }
-
-serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 
 ipnet = "=2.12.2"
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -52,7 +52,7 @@ aes = "=0.8.4"
 cfb-mode = "=0.8.2"
 p256 = { version = "=0.14.0", default-features = false, features = ["arithmetic", "std", "ecdh", "pkcs8", "ecdsa"] }
 jiff = "=0.2.39"
-setjoin-gateway = { path = "../gateway" }
+setjoind = { path = "../setjoind" }
 setjoin-conformance = { path = "../../tests/conformance" }
 bcrypt = "=0.17.1"
 tokio-postgres = "=0.7.18"

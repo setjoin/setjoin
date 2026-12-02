@@ -45,11 +45,11 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	 */
 	forbiddenMessage?: string;
 	/**
-	 * Build the Error message for a non-ok (and non-401/403-handled) response.
-	 * Receives the Response so the caller can read status or body. Defaults to
-	 * reading the response text. Return value is thrown as a new Error.
+	 * Build the Error message (or typed {@link ProblemError}) for a non-ok
+	 * (and non-401/403-handled) response. Receives the Response so the caller
+	 * can read status or body.
 	 */
-	onError?: (res: Response) => string | Promise<string>;
+	onError?: (res: Response) => string | ProblemError | Promise<string | ProblemError>;
 	/**
 	 * HTTP status codes that should be returned as-is rather than thrown.
 	 * Use for expected non-2xx responses (e.g. 404 meaning "not found" is valid).
@@ -57,10 +57,10 @@ export interface HttpOptions extends Omit<RequestInit, 'signal'> {
 	allowStatuses?: number[];
 }
 
-function responseProblemDetail(body: Record<string, unknown>, status: number): string {
-	if (typeof body.detail === 'string') return body.detail;
-	if (typeof body.title === 'string') return body.title;
-	return `Request failed (${status})`;
+function responseProblemDetail(body: Record<string, unknown>, status: number, fallback?: string): string {
+	if (typeof body.detail === 'string' && body.detail.trim()) return body.detail;
+	if (typeof body.title === 'string' && body.title.trim()) return body.title;
+	return fallback ?? `Request failed (${status})`;
 }
 
 /**
@@ -385,10 +385,11 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 			// (a 500 stack/SQL fragment or a proxy HTML error page) into the UI,
 			// which would break errors.ts's "authored messages are display-safe"
 			// assumption. Callers opt into reading the body via onError.
-			const message = onError
+			const resolved = onError
 				? await onError(res)
 				: `Request failed (${res.status})`;
-			throw new Error(message);
+			if (resolved instanceof ProblemError) throw resolved;
+			throw new Error(resolved);
 		}
 		return res;
 	} catch (err) {
@@ -417,6 +418,9 @@ export async function httpRequest(input: string, opts: HttpOptions = {}): Promis
 		// keeps its identity — a body that never completed is never
 		// session-expired, and the redirect must not fire on it.
 		if (err instanceof HttpBodyTransportError) throw err;
+		// RFC 7807/9457 ProblemError keeps its typed class + status/code/extensions
+		// identity without JSON-string tunneling through Error.message.
+		if (err instanceof ProblemError) throw err;
 		// Callers consume the normalized transport message, not the raw body/error.
 		// eslint-disable-next-line preserve-caught-error
 		throw new Error(parseError(err).message);
@@ -439,18 +443,11 @@ export async function typedFetch<T>(input: string, opts: HttpOptions = {}): Prom
 	}
 }
 
-// ── RFC 7807 problem transport (arch review #A1) ────────────────────────────
+// ── RFC 7807/9457 problem transport ─────────────────────────────────────────
 //
-// chat/meet/drive each reimplemented this ~80-line seam verbatim (ChatError/
-// MeetError/DriveError + problemOnError + decodeProblem + xFetch/xFetchVoid,
-// differing only in DriveError's holderId field): httpRequest's outer catch
-// above always rewraps a thrown error as `new Error(parseError(err).message)`
-// (parseError passes an Error's own .message through unchanged — see
-// $lib/errors.ts), which erases a thrown ProblemError's subclass identity.
-// So `onError` instead returns the RFC 7807 body JSON-encoded as the message
-// string, and problemFetch's returned fetch/fetchVoid decode it back into a
-// ProblemError on the way out. ponytail: string-encode-and-decode beats
-// forking httpRequest.
+// `httpRequest`'s outer catch preserves `ProblemError` natively, so callers
+// (`problemFetch`, `drive/api.ts`, `stores/auth.ts`) construct or throw
+// `ProblemError` directly without JSON-string tunneling through `Error.message`.
 
 const PROBLEM_STANDARD_FIELDS = new Set(['type', 'title', 'status', 'detail', 'instance', 'code']);
 
@@ -472,6 +469,7 @@ export class ProblemError extends Error {
 	extensions: Record<string, unknown>;
 	constructor(shape: ProblemShape) {
 		super(shape.detail);
+		this.name = 'ProblemError';
 		this.status = shape.status;
 		this.code = shape.code;
 		this.detail = shape.detail;
@@ -479,79 +477,47 @@ export class ProblemError extends Error {
 	}
 }
 
-async function problemOnError(res: Response): Promise<string> {
-	const body = (await res.json().catch(() => ({}))) as Record<string, unknown> & {
-		detail?: string;
-		code?: string;
-		title?: string;
-	};
+export function toProblemShape(payload: unknown, status: number, fallback?: string): ProblemShape {
+	const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
 	const extensions: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(body)) {
 		if (!PROBLEM_STANDARD_FIELDS.has(k)) extensions[k] = v;
 	}
-	const shape: ProblemShape = {
-		status: res.status,
+	return {
+		status,
 		code: typeof body.code === 'string' ? body.code : '',
-		detail: responseProblemDetail(body, res.status),
+		detail: responseProblemDetail(body, status, fallback),
 		extensions,
 	};
-	return JSON.stringify(shape);
 }
 
-function decodeProblem(message: string): ProblemShape | null {
-	try {
-		const p = JSON.parse(message) as Partial<ProblemShape>;
-		if (typeof p.status === 'number' && typeof p.detail === 'string') return { extensions: {}, ...p } as ProblemShape;
-	} catch {
-		/* not our encoded problem — a network/timeout/auth error, pass through as-is */
-	}
-	return null;
+export async function problemFromResponse(res: Response, fallback?: string): Promise<ProblemError> {
+	const body = await (typeof res.clone === 'function' ? res.clone() : res)
+		.json()
+		.catch(() => ({}));
+	return new ProblemError(toProblemShape(body, res.status, fallback));
 }
 
 /**
  * Binds a `/api/<area>` base path to a `{fetch, fetchVoid, fetchResponse}` set that decode
- * a non-ok response into a {@link ProblemError} instead of a generic Error —
- * the one seam chat/meet/drive's api.ts modules now share (previously three
- * verbatim copies). Callers branch on `.code`/`.status`/`.extensions`.
+ * a non-ok response into a native {@link ProblemError} instead of a generic Error —
+ * the thin shared seam for Chat and Meet until their EdgeContract migration.
  */
 export function problemFetch(base: string): {
 	fetch: <T>(path: string, opts?: HttpOptions) => Promise<T>;
 	fetchVoid: (path: string, opts?: HttpOptions) => Promise<void>;
 	fetchResponse: (path: string, opts?: HttpOptions) => Promise<Response>;
 } {
+	const onError = (res: Response): Promise<ProblemError> => problemFromResponse(res);
 	return {
-		async fetch<T>(path: string, opts: HttpOptions = {}): Promise<T> {
-			try {
-				return await typedFetch<T>(base + path, { ...opts, onError: problemOnError });
-			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
-			}
+		fetch<T>(path: string, opts: HttpOptions = {}): Promise<T> {
+			return typedFetch<T>(base + path, { ...opts, onError });
 		},
 		async fetchVoid(path: string, opts: HttpOptions = {}): Promise<void> {
-			try {
-				await httpRequest(base + path, { ...opts, onError: problemOnError });
-			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
-			}
+			await httpRequest(base + path, { ...opts, onError });
 		},
-		async fetchResponse(path: string, opts: HttpOptions = {}): Promise<Response> {
-			try {
-				return await httpRequest(base + path, { ...opts, onError: problemOnError });
-			} catch (err) {
-				if (err instanceof Error) {
-					const shape = decodeProblem(err.message);
-					if (shape) throw new ProblemError(shape);
-				}
-				throw err;
-			}
+		fetchResponse(path: string, opts: HttpOptions = {}): Promise<Response> {
+			return httpRequest(base + path, { ...opts, onError });
 		},
 	};
 }

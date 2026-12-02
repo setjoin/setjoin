@@ -88,7 +88,12 @@ Go authserver's signature/access/revocation guard and native DPoP admission (#35
 guest gates.
 On the gateway listener (#363), `PINNED_AND_MOUNTED` serves both `/terms/*` and `/api/terms/*`
 (stripping `/api` before forwarding to `rust-auth`), so gateway outer CSRF, `authLimit`,
-and `SessionAdmission` execute before `setjoin-auth`.
+and `PolicyGate` (`PolicyGateHttpAdapter`, replacing legacy `SessionAdmission` in `#679`)
+execute before `setjoin-auth`. Internally, `AuthServer::load_shared` (`src/lib.rs`) composes
+`setjoin_authz::policy_runtime::PolicyRuntime` + `PolicyGate` (sharing `AdminWorkerPool` and
+subscribing `GroupResolver` to `setjoind`'s shared `ListenHub`), while `ca.rs` and `saml.rs`
+use `setjoin_authz::policy_runtime::pre_auth_read`. (Legacy `src/policy_composition.rs`
+was deleted in `#680`.)
 Mutations retain CSRF and authenticated source IP. Pending JSON preserves struct
 order and no added cache policy; HEAD preserves representation length. Terms
 acceptance ignores request identity, maps stale/missing/disabled documents to

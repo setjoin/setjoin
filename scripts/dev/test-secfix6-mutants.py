@@ -27,7 +27,7 @@ reducers = repo / "sql/reducers"
 if os.environ.get("REQUIRE_DB") != "1":
     sys.exit("REQUIRE_DB=1 and the assigned disposable DSNs are required")
 
-GW, IMAP = "setjoin-gateway", "setjoin-imap"
+GW, IMAP = "setjoind", "setjoin-imap"
 # (package, test target, test filter) triples; every one must fail under the mutant.
 UNDO = [(GW, "suite_misc", "secfix6::undo_send_never_deletes_another_tenants_queue_row"), (GW, "suite_serial_mailsec_jmap", "jmap_submission::submission_undo_shared_id")]
 PURGE = [(GW, "suite_misc", "secfix6::purge_blob_check_ignores_another_tenants_message")]

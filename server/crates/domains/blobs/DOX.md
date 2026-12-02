@@ -1,9 +1,6 @@
 # Blobs, attachments and recovery uploads (F16, #265)
 
-`setjoin-blobs` depends only on foundation crates. Reducers remain the business
-authority. The gateway translates HTTP and storage/scanner protocols; the sealed
-shared-authz context supplies every actor. Mailboxes and users deliberately have
-different IDs. Database rules R1–R4 apply to reads and writes.
+`setjoin-blobs` depends only on foundation crates (`#683` deepened HTTP, S3 storage, WORM retention, byte-range serving, and Mark-and-Sweep GC orchestration inside `setjoin-blobs`). Reducers remain the business authority. `bins/setjoind/src/{blobs,attachment,recovery,recovery_begin,recovery_finalize,blob_gc,blob_cleanup,recovery_worker}.rs` (plus `blob_content`/`blob_retention` re-exports) are thin gateway adapters wiring `deny::admit`, `TxFactory`, `WorkerPool`, and `WorkerSupervisor` behind narrow store traits (`BlobHttpStore`, `AttachmentAuthStore`, `RecoveryDbStore`, `BlobGcStore`, `RecoveryCleanupStore`); the sealed shared-authz context supplies every actor. Mailboxes and users deliberately have different IDs. Database rules R1–R4 apply to reads and writes.
 
 ## Selection and admission
 
@@ -22,8 +19,8 @@ OFF entry returns the whole request to Go; no mutator forwards after starting.
 
 Normal blob and recovery routes use `deny::admit` (`Scope::Member`) +
 `deny::answer`; `/mail-attachment/{sha256}` uses `admit_attachment` +
-`deny::answer` (with `requires_session() == false` so `RuntimeAccess` handles
-`Proof::attachment`). Recovery admits members via `admit` decoupled from
+`deny::answer` (with `requires_session() == false` so `PolicyGateHttpAdapter` handles
+`ProtocolSurface::AttachmentTransfer`). Recovery admits members via `admit` decoupled from
 `control_plane_ready` and `feature.client_recovery_ingest` before its tighter
 recovery budget, then enforces auth -> denylist (`401 session_revoked`, or cold
 `401` only when `feature.cae_runtime` is ON) -> enabled (`404`; `store` required
@@ -139,7 +136,7 @@ sealed user on the worker credential. Go ignores an invalid limit query.
 
 ## Recovery cleanup worker
 
-`recovery_worker.rs` runs immediately and hourly, independent of the intake flag.
+`crates/domains/blobs/src/store.rs` owns `S3Store`, `ObjectStore`, and `run_supervised_tick`, while `bins/setjoind/src/recovery_worker.rs` (`WorkerPoolRecoveryCleanupStore`) runs immediately and hourly under `WorkerSupervisor`, independent of the intake flag.
 It calls `mail_recovery_uploads_expire`, selects Go's oldest 256 terminal chunks
 on the worker credential, deletes their exact S3 keys and acknowledges through
 `mail_recovery_chunk_cleanup_complete`. Delete failure leaves the row for retry;
@@ -204,4 +201,4 @@ Foundation receipts / protected audits and the WORM retry handoff qualification 
 
 ## Mark-and-Sweep S3 Blob GC (#550 V292, #551 V293)
 
-`bins/gateway/src/blob_gc.rs` implements the `off|shadow|live` Mark-and-Sweep S3 Blob GC worker (`BLOB_GC_MODE` env override > `blob_gc_config.mode`, live post-V293), supervised via `WorkerSupervisor` under external worker name `blob-cleanup` (alias `blob-gc`). It enforces fail-closed `BYPASSRLS` and `WORM_MODE` validation, Phase 1 Mark (`>= 24h` grace floor), Phase 2 Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated `WorkerDatabase::connect()` session with `8s` idle-in-tx timeout, per-`sha256` advisory lock + `FOR UPDATE OF s, b` followed by fresh second-statement `READ COMMITTED` live/hold re-check, version-aware `S3Store::delete_blob_checked`, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion), lock-safe `orphaned_message_blobs` cleanup, and >24h `tmp/blob-upload/*` staging sweep. All canonical S3 uploaders serialize via `blob_gc_reactivate_v2`/`blob_gc_register_and_reactivate`. Proof: `bins/gateway/tests/blob_mark_and_sweep_gc.rs`.
+`crates/domains/blobs/src/gc.rs` (`BlobGcRunner`, `BlobGcStore`) owns the `off|shadow|live` Mark-and-Sweep S3 Blob GC logic (`BLOB_GC_MODE` env override > `blob_gc_config.mode`, live post-V293), wired in `bins/setjoind/src/blob_gc.rs` (`GatewayBlobGcStore`) and supervised via `WorkerSupervisor` under external worker name `blob-cleanup` (alias `blob-gc`). It enforces fail-closed `BYPASSRLS` and `WORM_MODE` validation, Phase 1 Mark (`>= 24h` grace floor), Phase 2 Two-Transaction Sweep (Tx 2A `blob_gc_claim_purging` + Tx 2B dedicated `WorkerPool` (replacing retired `WorkerDatabase::connect()` session with `8s` idle-in-tx timeout, per-`sha256` advisory lock + `FOR UPDATE OF s, b` followed by fresh second-statement `READ COMMITTED` live/hold re-check, version-aware `S3Store::delete_blob_checked`, concurrency 1, circuit breaker, and graceful S3 403 Object Lock reversion), lock-safe `orphaned_message_blobs` cleanup, and >24h `tmp/blob-upload/*` staging sweep. All canonical S3 uploaders serialize via `blob_gc_reactivate_v2`/`blob_gc_register_and_reactivate`. Proof: `bins/setjoind/tests/blob_mark_and_sweep_gc.rs`.

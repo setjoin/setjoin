@@ -1,9 +1,9 @@
 //! Organization-config startup upgrade, preserving Go's two transaction cuts.
 use setjoin_config_secret::{is_config_secret_envelope, keyring_from_lookup, ConfigSecretCodec};
-use setjoin_pg::{workers::WorkerConnection, Type};
+use setjoin_pg::{operator::OperatorConnection, Type};
 
 pub(crate) async fn run(
-    db: &WorkerConnection,
+    db: &OperatorConnection,
     generated_db_key: Option<&str>,
 ) -> Result<usize, String> {
     let deployment = db
@@ -35,7 +35,7 @@ pub(crate) async fn run(
     Ok(connectors + named)
 }
 async fn batch(
-    db: &WorkerConnection,
+    db: &OperatorConnection,
     codec: &ConfigSecretCodec,
     named: bool,
 ) -> Result<usize, String> {
