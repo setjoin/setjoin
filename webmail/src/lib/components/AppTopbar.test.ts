@@ -1,17 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import { render, fireEvent } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setLocale } from '$lib/i18n';
 import AppTopbar from './AppTopbar.svelte';
 
 describe('AppTopbar', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		vi.useFakeTimers();
+		setLocale('en');
 	});
 
 	afterEach(() => {
 		vi.clearAllMocks();
 		vi.useRealTimers();
+		setLocale('en');
 	});
 
 	it('renders header.sj-topbar', () => {
@@ -122,5 +128,51 @@ describe('AppTopbar data-tour anchor', () => {
 	it('marks the burger with data-tour="apps" when showBurger', () => {
 		const { container } = render(AppTopbar, { title: 'Mail', showBurger: true, onBurger: () => {} });
 		expect(container.querySelector('button[data-tour="apps"]')).toBeTruthy();
+	});
+});
+
+describe('AppTopbar unmount cleanup, focus ring, and localized placeholder (#693)', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		setLocale('en');
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+		setLocale('en');
+	});
+
+	it('cancels pending search debounce timer when unmounted', async () => {
+		const onSearch = vi.fn();
+		const { container, unmount } = render(AppTopbar, { title: 'Mail', onSearch });
+		const input = container.querySelector('input') as HTMLInputElement;
+		await fireEvent.input(input, { target: { value: 'pending query' } });
+		unmount();
+		vi.advanceTimersByTime(300);
+		expect(onSearch).not.toHaveBeenCalled();
+	});
+
+	it('localizes default search placeholder across en, zh, and de', async () => {
+		const onSearch = vi.fn();
+		const { container } = render(AppTopbar, { title: 'Mail', onSearch });
+		const input = container.querySelector('input') as HTMLInputElement;
+		expect(input.placeholder).toBe('Search');
+		expect(input.getAttribute('aria-label')).toBe('Search');
+
+		setLocale('zh');
+		await tick();
+		expect(input.placeholder).toBe('搜索');
+		expect(input.getAttribute('aria-label')).toBe('搜索');
+
+		setLocale('de');
+		await tick();
+		expect(input.placeholder).toBe('Suchen');
+		expect(input.getAttribute('aria-label')).toBe('Suchen');
+	});
+
+	it('applies --focus-ring focus styling to the search input', () => {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const src = readFileSync(join(here, 'AppTopbar.svelte'), 'utf-8');
+		expect(src).toMatch(/\.sj-topbar-search-input[^{]*\{[^}]*box-shadow:\s*var\(--focus-ring\)/s);
 	});
 });
