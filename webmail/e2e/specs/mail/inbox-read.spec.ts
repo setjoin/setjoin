@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from '../../fixtures/test';
 import { loginAsUser, psql, reloadAfterServiceWorkerControl } from '../../helpers';
 
 // Real inbox reading journey over the seeded messages (seed.sql delivers alice 3

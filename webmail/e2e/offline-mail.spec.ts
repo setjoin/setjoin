@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 test('plain browser shows NO offline controls (online-only)', async ({ page }) => {
 	await page.goto('/mail/inbox');

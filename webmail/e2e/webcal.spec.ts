@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext } from './fixtures/test';
 import { loginAsUser, apiToken, psql, reloadAfterServiceWorkerControl } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 

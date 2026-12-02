@@ -16,7 +16,7 @@
  * ponytail: no custom test fixtures; auth helpers mirror conditional-access-quickstart.
  */
 
-import { test, expect, request as apiRequest, type Page } from '@playwright/test';
+import { test, expect, request as apiRequest, type Page } from './fixtures/test';
 import { apiLogin, apiToken, setFeature } from './helpers';
 
 // ── Gate ──────────────────────────────────────────────────────────────────────

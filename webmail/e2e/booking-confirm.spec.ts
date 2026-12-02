@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test } from './fixtures/test';
 import { reloadAfterServiceWorkerControl } from './helpers';
 import { bookingRequestStatus, arrangePendingBooking, bookingPage, createBookingPage, deleteBookingPage, firstBookingSlot, setBookingFeature } from './booking-fixtures';
 
@@ -23,7 +23,11 @@ test.describe('Booking confirmation and cancellation @user', () => {
     ownerToken = '';
   });
 
-  test('confirms a reducer-arranged pending request, cancels it, and reloads to single-use invalid', async ({ page, request }) => {
+  test('confirms a reducer-arranged pending request, cancels it, and reloads to single-use invalid', async ({ page, request, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'Reloading a single-use booking verify URL intentionally returns HTTP 409',
+      http: { status: 409, method: 'POST', url: /\/api\/public\/booking\/confirm$/ },
+    });
     const suffix = `${Date.now()}`;
     const created = await createBookingPage(
       request,
@@ -73,7 +77,17 @@ test.describe('Booking confirmation and cancellation @user', () => {
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
   });
 
-  test('renders invalid state for missing, bad-confirm, and bad-cancel tokens', async ({ page }) => {
+  test('renders invalid state for missing, bad-confirm, and bad-cancel tokens', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors(
+      {
+        reason: 'Invalid booking confirm token intentionally returns HTTP 409',
+        http: { status: 409, method: 'POST', url: /\/api\/public\/booking\/confirm$/ },
+      },
+      {
+        reason: 'Invalid booking cancel token intentionally returns HTTP 409',
+        http: { status: 409, method: 'POST', url: /\/api\/public\/booking\/cancel$/ },
+      },
+    );
     await page.goto('/book/confirm');
     await expect(page.getByText('This link is invalid or has expired.')).toBeVisible();
 

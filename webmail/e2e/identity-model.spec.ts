@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { loginAsAdmin, psql } from './helpers';
 
 const EVIDENCE_DIR = resolve(

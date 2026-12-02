@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 /**
  * e2e: custom (non-AD) LDAP directory sync console (WAVE-5 #15).
@@ -13,7 +13,11 @@ import { test, expect } from '@playwright/test';
  * @admin — admin-chromium project supplies the admin storageState.
  */
 test.describe('Custom LDAP sync console @admin', () => {
-  test('test connection against an unreachable host shows the network error class', async ({ page }) => {
+  test('test connection against an unreachable host shows the network error class', async ({ page, allowExpectedErrors }) => {
+    allowExpectedErrors({
+      reason: 'LDAP test-connection against unreachable port 1 deterministically returns HTTP 500',
+      http: { status: 500, method: 'POST', url: /\/api\/admin\/ldap\/test-connection/ },
+    });
     await page.goto('/admin/identity');
     await page.getByRole('tab', { name: 'Custom LDAP' }).click();
 

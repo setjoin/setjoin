@@ -448,6 +448,23 @@ export default tseslint.config(
 		}
 	},
 	{
+		files: ['e2e/**/*.spec.ts'],
+		rules: {
+			'no-restricted-imports': [
+				'error',
+				{
+					paths: [
+						{
+							name: '@playwright/test',
+							allowTypeImports: true,
+							message: "Import test, expect, and Playwright helpers from './fixtures/test' (or '../../fixtures/test' in subdirectories) instead of '@playwright/test' so the fail-closed browser error guard wraps every spec.",
+						},
+					],
+				},
+			],
+		},
+	},
+	{
 		files: ['**/*.test.ts'],
 		rules: {
 			'@typescript-eslint/no-this-alias': 'off',

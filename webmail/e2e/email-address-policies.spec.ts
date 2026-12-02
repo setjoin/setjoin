@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { loginAsAdmin, psql } from './helpers';
 
 // Email Address Policies admin console (Task 12).

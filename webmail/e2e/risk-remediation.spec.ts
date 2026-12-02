@@ -14,7 +14,7 @@
  *
  * Gate: E2E_CA_LIVE=1 (self-skips otherwise so the default suite stays green).
  */
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { apiLogin, psql } from './helpers';
 
 const LIVE = !!process.env.E2E_CA_LIVE;
@@ -30,7 +30,11 @@ test.describe('Risk remediation (require_risk_remediation) @user', () => {
 		      ON CONFLICT (user_id) DO UPDATE SET score = 80, level = 'high', signals = '["impossible_travel"]'::jsonb`);
 	});
 
-	test('403 remediation=risk → RiskRemediation interstitial mounts', async ({ page }, testInfo) => {
+	test('403 remediation=risk → RiskRemediation interstitial mounts', async ({ page, allowExpectedErrors }, testInfo) => {
+		allowExpectedErrors({
+			reason: 'High-risk user gated traffic intentionally receives HTTP 403 remediation=risk',
+			http: { status: 403, url: /\/(jmap|api\/)/ },
+		});
 
 		const token = await apiLogin(page, 'risky@test.local', 'TestPass123!');
 

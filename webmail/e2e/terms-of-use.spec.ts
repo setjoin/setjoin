@@ -15,7 +15,7 @@
  *
  * Gate: E2E_CA_LIVE=1 (self-skips otherwise so the default suite stays green).
  */
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { apiLogin, psql } from './helpers';
 
 const LIVE = !!process.env.E2E_CA_LIVE;
@@ -29,7 +29,11 @@ test.describe('Terms-of-Use remediation (require_terms) @user', () => {
 		psql(`DELETE FROM terms_of_use_acceptance a USING users u WHERE a.user_id = u.id AND u.email = 'terms@test.local'`);
 	});
 
-	test('403 remediation=terms → TermsAcceptance mounts → scroll→accept→access flows', async ({ page }, testInfo) => {
+	test('403 remediation=terms → TermsAcceptance mounts → scroll→accept→access flows', async ({ page, allowExpectedErrors }, testInfo) => {
+		allowExpectedErrors({
+			reason: 'Terms-gated user traffic intentionally receives HTTP 403 remediation=terms',
+			http: { status: 403, url: /\/(jmap|api\/)/ },
+		});
 		// Mutates persistent acceptance state — run once (under the user project).
 
 		const token = await apiLogin(page, 'terms@test.local', 'TestPass123!');
