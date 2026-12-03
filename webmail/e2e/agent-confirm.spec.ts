@@ -66,7 +66,7 @@ async function installAuthenticatedShellMocks(page: Page) {
 }
 
 test.describe('Agent Access confirmation flow @user', () => {
-  test.use({ storageState: { cookies: [], origins: [] } });
+  test.use({ storageState: { cookies: [], origins: [] }, serviceWorkers: 'block' });
 
   test.beforeEach(async ({ page }) => {
     await installAuthenticatedShellMocks(page);
