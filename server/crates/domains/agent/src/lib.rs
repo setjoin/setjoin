@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod admin;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;

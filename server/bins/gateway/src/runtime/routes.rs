@@ -946,6 +946,12 @@ async fn build_with_keys<K: KeySource + 'static>(
         auth_authority: auth_authority.clone(),
         drive_store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
     };
+    let admin_agent = crate::admin_agent::AdminAgentRoute {
+        exec: exec.clone(),
+        worker: compliance.worker.clone(),
+        keys: keys.clone(),
+        issuer: issuer.clone(),
+    };
     let mut table = table
         .with_admission(
             compliance.worker.clone(),
@@ -976,6 +982,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         .with(admin_identity)
         .with(admin_scope_sets)
         .with(admin_org_policies)
+        .with(admin_agent)
         .with(admin_access_reviews)
         .with(admin_sod)
         .with(platform)

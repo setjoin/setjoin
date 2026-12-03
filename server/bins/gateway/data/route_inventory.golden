@@ -105,6 +105,10 @@ GET /admin/ad/conflicts	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/field-policy	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/health	adminLimit > requireAuth > requireAuthPerm
 GET /admin/ad/sync-log	adminLimit > requireAuth > requireAuthPerm
+GET /admin/agent/audit	adminLimit > requireAuth > requireLogsPerm
+GET /admin/agent/audit/export	adminLimit > requireAuth > requireAuditExport
+GET /admin/agent/grants	adminLimit > requireAuth > requireRolesManage
+GET /admin/agent/overview	adminLimit > requireAuth > requireRolesManage
 GET /admin/alerts	adminLimit > requireAuth > requireLogsPerm
 GET /admin/alerts/config	adminLimit > requireAuth > requireLogsPerm
 GET /admin/anti-phish	adminLimit > requireAuth > requireMailPerm
@@ -411,6 +415,9 @@ POST /admin/ad/conflicts/{id}/resolve	adminLimit > requireAuth > requireIdentity
 POST /admin/ad/principal	adminLimit > requireAuth > requireIdentityWrite
 POST /admin/ad/sync	adminLimit > requireAuth > requireIdentityWrite
 POST /admin/ad/test-connection	adminLimit > requireAuth > requireIdentityWrite
+POST /admin/agent/clients	adminLimit > requireAuth > requireRolesManage
+POST /admin/agent/clients/revoke	adminLimit > requireAuth > requireRolesManage
+POST /admin/agent/grants/{grantId}/revoke	adminLimit > requireAuth > requireRolesManage
 POST /admin/alerts/ack	adminLimit > requireAuth > requireSecurityWrite
 POST /admin/alerts/unsuppress	adminLimit > requireAuth > requireSecurityWrite
 POST /admin/approval-policies	adminLimit > requireAuth > requireApprovalsManage
@@ -668,6 +675,8 @@ PUT /admin/access-reviews/{id}/items	adminLimit > requireAuth > requireRolesMana
 PUT /admin/access-reviews/{id}/items/{itemId}	adminLimit > requireAuth > requireRolesManage
 PUT /admin/ad/config	adminLimit > requireAuth > requireIdentityWrite
 PUT /admin/ad/field-policy	adminLimit > requireAuth > requireIdentityWrite
+PUT /admin/agent/feature	adminLimit > requireAuth > requireSystemConfig
+PUT /admin/agent/policy	adminLimit > requireAuth > requireRolesManage
 PUT /admin/alerts/config	adminLimit > requireAuth > requireSecurityWrite
 PUT /admin/anti-phish	adminLimit > requireAuth > requireSecurityWrite
 PUT /admin/approval-policies/{id}	adminLimit > requireAuth > requireApprovalsManage

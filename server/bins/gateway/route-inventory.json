@@ -17762,6 +17762,132 @@
       ],
       "oracle_commands": [""],
       "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/overview",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/agent/feature",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "PUT",
+      "path": "/admin/agent/policy",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/clients",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/clients/revoke",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/grants",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/admin/agent/grants/{grantId}/revoke",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/audit",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/admin/agent/audit/export",
+      "family": "F22",
+      "slice": "agent-admin",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/admin_agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
     }
   ]
 }

@@ -7371,6 +7371,78 @@
       "owner": "gateway",
       "middleware": "(none)",
       "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/agent/overview",
+      "pattern": "GET /admin/agent/overview",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "PUT",
+      "path": "/admin/agent/feature",
+      "pattern": "PUT /admin/agent/feature",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireSystemConfig",
+      "visibility": "admin"
+    },
+    {
+      "method": "PUT",
+      "path": "/admin/agent/policy",
+      "pattern": "PUT /admin/agent/policy",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/agent/clients",
+      "pattern": "POST /admin/agent/clients",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/agent/clients/revoke",
+      "pattern": "POST /admin/agent/clients/revoke",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/agent/grants",
+      "pattern": "GET /admin/agent/grants",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "POST",
+      "path": "/admin/agent/grants/{grantId}/revoke",
+      "pattern": "POST /admin/agent/grants/{grantId}/revoke",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireRolesManage",
+      "visibility": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/agent/audit",
+      "pattern": "GET /admin/agent/audit",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireLogsPerm",
+      "visibility": "admin"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/agent/audit/export",
+      "pattern": "GET /admin/agent/audit/export",
+      "owner": "gateway",
+      "middleware": "adminLimit > requireAuth > requireAuditExport",
+      "visibility": "admin"
     }
   ]
 }

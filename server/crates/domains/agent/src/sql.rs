@@ -824,6 +824,143 @@ pub const LIST_PENDING_ACTIONS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const ADMIN_OVERVIEW_GET: SqlContract = SqlContract {
+    id: "agent.admin_overview_get",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_overview_get()::text",
+    params: &[],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const ADMIN_FEATURE_SET: SqlContract = SqlContract {
+    id: "agent.admin_feature_set",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_feature_set($1, $2, $3, $4::text::inet)::text",
+    params: &[Type::INT8, Type::BOOL, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const ADMIN_POLICY_SET: SqlContract = SqlContract {
+    id: "agent.admin_policy_set",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_policy_set($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT_ARRAY,
+        Type::TEXT_ARRAY,
+        Type::BOOL,
+        Type::TEXT_ARRAY,
+        Type::INT4,
+        Type::INT4,
+        Type::INT4,
+        Type::INT4,
+        Type::INT4,
+        Type::INT4,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const ADMIN_OAUTH_CLIENT_UPSERT: SqlContract = SqlContract {
+    id: "agent.admin_oauth_client_upsert",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_oauth_client_upsert($1, $2, $3, $4, $5, $6, $7::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT_ARRAY,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const ADMIN_OAUTH_CLIENT_REVOKE: SqlContract = SqlContract {
+    id: "agent.admin_oauth_client_revoke",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_oauth_client_revoke($1, $2, $3, $4, $5::text::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::BOOL, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const ADMIN_GRANTS_LIST: SqlContract = SqlContract {
+    id: "agent.admin_grants_list",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_grants_list($1, $2, $3, $4, $5, $6, $7)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+        Type::INT4,
+        Type::INT4,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const ADMIN_GRANT_REVOKE: SqlContract = SqlContract {
+    id: "agent.admin_grant_revoke",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_grant_revoke($1, $2, $3::text::uuid, $4, $5::text::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT_ARRAY,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+};
+
+pub const ADMIN_AUDIT_QUERY: SqlContract = SqlContract {
+    id: "agent.admin_audit_query",
+    domain: "agent",
+    sql: "SELECT public.agent_admin_audit_query($1, $2, $3, $4::text::uuid, $5, $6, $7, $8::text::timestamptz, $9::text::timestamptz, $10, $11, $12)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT_ARRAY,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT4,
+        Type::INT4,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::AdminRead,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -875,4 +1012,12 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CHAT_POST_PRECHECK,
     COUNT_OPEN_PENDING_ACTIONS,
     LIST_PENDING_ACTIONS,
+    ADMIN_OVERVIEW_GET,
+    ADMIN_FEATURE_SET,
+    ADMIN_POLICY_SET,
+    ADMIN_OAUTH_CLIENT_UPSERT,
+    ADMIN_OAUTH_CLIENT_REVOKE,
+    ADMIN_GRANTS_LIST,
+    ADMIN_GRANT_REVOKE,
+    ADMIN_AUDIT_QUERY,
 ];

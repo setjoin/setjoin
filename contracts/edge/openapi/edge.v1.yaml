@@ -15,6 +15,7 @@ tags:
   - name: Drive
   - name: Sharing
   - name: Agent
+  - name: AdminAgent
 paths:
   /_gateway/healthz:
     get:
@@ -385,6 +386,671 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.AccessReviewItemDecideRequest'
+  /api/admin/agent/audit:
+    get:
+      operationId: AdminAgentOperations_queryAdminAgentAudit
+      summary: Query org-wide agent_audit_log entries within admin reach and audit_policy retention posture
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: grantId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: clientId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: tool
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentAuditResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/audit/export:
+    get:
+      operationId: AdminAgentOperations_exportAdminAgentAudit
+      summary: Export org-wide agent_audit_log records as JSON or CSV within admin reach and audit_policy posture
+      parameters:
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: grantId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: clientId
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: tool
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: outcome
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: from
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: to
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: reason
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentAuditResponse'
+            text/csv:
+              schema:
+                type: string
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/clients:
+    post:
+      operationId: AdminAgentOperations_upsertAdminAgentOAuthClient
+      summary: Add or update an admin-allowlisted OAuth 2.1 client for Agent Access
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOAuthClientResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentOAuthClientUpsertRequest'
+  /api/admin/agent/clients/revoke:
+    post:
+      operationId: AdminAgentOperations_revokeAdminAgentOAuthClient
+      summary: Revoke an OAuth 2.1 client and optionally revoke all active grants bound to it
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOAuthClientRevokeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentOAuthClientRevokeRequest'
+  /api/admin/agent/feature:
+    put:
+      operationId: AdminAgentOperations_setAdminAgentFeature
+      summary: Toggle feature.agent_access organization-wide; turning OFF immediately cancels open PendingAgentActions
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentFeatureSetResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentFeatureSetRequest'
+  /api/admin/agent/grants:
+    get:
+      operationId: AdminAgentOperations_listAdminAgentGrants
+      summary: List user AgentGrants within the caller's admin reach
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: userId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentGrantsResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/grants/{grantId}/revoke:
+    post:
+      operationId: AdminAgentOperations_revokeAdminAgentGrant
+      summary: Emergency-revoke any user's AgentGrant within admin reach (fails closed immediately and cancels open PendingAgentActions)
+      parameters:
+        - name: grantId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentGrantRevokeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentGrantRevokeRequest'
+  /api/admin/agent/overview:
+    get:
+      operationId: AdminAgentOperations_getAdminAgentOverview
+      summary: Inspect org-wide Agent Access configuration, OAuth client allowlist, and audit retention posture (Http Admin only)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentOverviewResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+  /api/admin/agent/policy:
+    put:
+      operationId: AdminAgentOperations_setAdminAgentPolicy
+      summary: Update org-wide Agent Access max scopes, CIMD policy, TTL caps, and audit retention; tightening cancels disallowed PendingAgentActions
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AdminAgentPolicySetResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminAgent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AdminAgentPolicySetRequest'
   /api/admin/dengbao/sod-mode:
     get:
       operationId: AdminRolesApi_getSodMode
@@ -11178,6 +11844,457 @@ components:
           type: string
         detail:
           type: string
+    Agent.AdminAgentAuditEntry:
+      type: object
+      required:
+        - id
+        - occurredAt
+        - userId
+        - userEmail
+        - agentGrantId
+        - clientId
+        - surface
+        - toolOrAction
+        - targetType
+        - targetIds
+        - outcome
+        - confirmationId
+        - metadata
+      properties:
+        id:
+          type: integer
+          format: int64
+        occurredAt:
+          type: string
+        userId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        userEmail:
+          type: string
+        agentGrantId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        clientId:
+          type: string
+        surface:
+          type: string
+        toolOrAction:
+          type: string
+        targetType:
+          anyOf:
+            - type: string
+            - type: 'null'
+        targetIds:
+          type: array
+          items:
+            type: string
+        outcome:
+          type: string
+        confirmationId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        metadata:
+          type: object
+          additionalProperties: {}
+      description: Metadata-only org-wide agent audit entry within admin reach.
+    Agent.AdminAgentAuditPolicy:
+      type: object
+      required:
+        - level
+        - reasonRequiredAreas
+        - agentAuditRetentionDays
+      properties:
+        level:
+          type: string
+        reasonRequiredAreas:
+          type: array
+          items:
+            type: string
+        agentAuditRetentionDays:
+          type: integer
+          format: int32
+      description: Audit policy posture governing agent audit export reason prompts and retention.
+    Agent.AdminAgentAuditResponse:
+      type: object
+      required:
+        - entries
+        - total
+        - hasMore
+        - auditPolicy
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentAuditEntry'
+        total:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+        auditPolicy:
+          $ref: '#/components/schemas/Agent.AdminAgentAuditPolicy'
+      description: Paginated org-wide agent audit query response.
+    Agent.AdminAgentFeatureSetRequest:
+      type: object
+      required:
+        - enabled
+      properties:
+        enabled:
+          type: boolean
+        reason:
+          type: string
+      description: Request to enable or disable feature.agent_access organization-wide.
+    Agent.AdminAgentFeatureSetResponse:
+      type: object
+      required:
+        - featureEnabled
+        - cancelledPendingActions
+      properties:
+        featureEnabled:
+          type: boolean
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of toggling feature.agent_access organization-wide.
+    Agent.AdminAgentGrantItem:
+      type: object
+      required:
+        - id
+        - userId
+        - userEmail
+        - userDisplayName
+        - name
+        - clientId
+        - tokenKind
+        - tokenPrefix
+        - scopes
+        - allowDelegatedMailboxes
+        - pendingActionCount
+        - createdAt
+        - lastUsedAt
+        - expiresAt
+        - revokedAt
+        - revokedReason
+      properties:
+        id:
+          type: string
+        userId:
+          type: integer
+          format: int64
+        userEmail:
+          type: string
+        userDisplayName:
+          type: string
+        name:
+          type: string
+        clientId:
+          type: string
+        tokenKind:
+          type: string
+        tokenPrefix:
+          anyOf:
+            - type: string
+            - type: 'null'
+        scopes:
+          type: array
+          items:
+            type: string
+        allowDelegatedMailboxes:
+          type: boolean
+        pendingActionCount:
+          type: integer
+          format: int32
+        createdAt:
+          type: string
+        lastUsedAt:
+          type: string
+        expiresAt:
+          type: string
+        revokedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revokedReason:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Admin inspection projection of a user AgentGrant within admin reach.
+    Agent.AdminAgentGrantRevokeRequest:
+      type: object
+      properties:
+        reason:
+          type: string
+      description: Optional justification for admin emergency revocation of a user AgentGrant.
+    Agent.AdminAgentGrantRevokeResponse:
+      type: object
+      required:
+        - revoked
+        - grantId
+        - userId
+        - cancelledPendingActions
+      properties:
+        revoked:
+          type: boolean
+        grantId:
+          type: string
+        userId:
+          type: integer
+          format: int64
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of admin emergency revocation of a user AgentGrant.
+    Agent.AdminAgentGrantsResponse:
+      type: object
+      required:
+        - grants
+        - total
+        - hasMore
+      properties:
+        grants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentGrantItem'
+        total:
+          type: integer
+          format: int64
+        hasMore:
+          type: boolean
+      description: Paginated list of user AgentGrants within admin reach.
+    Agent.AdminAgentOAuthClient:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - sourceKind
+        - redirectUris
+        - allowedScopes
+        - fetchedAt
+        - expiresAt
+        - revokedAt
+        - createdAt
+        - updatedAt
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        sourceKind:
+          type: string
+        redirectUris:
+          type: array
+          items:
+            type: string
+        allowedScopes:
+          type: array
+          items:
+            type: string
+        fetchedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        expiresAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        revokedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        createdAt:
+          type: string
+        updatedAt:
+          type: string
+      description: OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).
+    Agent.AdminAgentOAuthClientResponse:
+      type: object
+      required:
+        - client
+      properties:
+        client:
+          $ref: '#/components/schemas/Agent.AdminAgentOAuthClient'
+      description: Response containing the updated admin-allowlisted OAuth client.
+    Agent.AdminAgentOAuthClientRevokeRequest:
+      type: object
+      required:
+        - clientId
+      properties:
+        clientId:
+          type: string
+        revokeActiveGrants:
+          type: boolean
+        reason:
+          type: string
+      description: Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+    Agent.AdminAgentOAuthClientRevokeResponse:
+      type: object
+      required:
+        - clientId
+        - revokedGrants
+        - cancelledPendingActions
+      properties:
+        clientId:
+          type: string
+        revokedGrants:
+          type: integer
+          format: int32
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Response summarizing revoked grants and cancelled pending actions for an OAuth client.
+    Agent.AdminAgentOAuthClientUpsertRequest:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - redirectUris
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        redirectUris:
+          type: array
+          items:
+            type: string
+        allowedScopes:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+      description: Request to add or update an admin-allowlisted OAuth 2.1 client.
+    Agent.AdminAgentOrgPolicy:
+      type: object
+      required:
+        - maxScopes
+        - allowedClientIds
+        - cimdEnabled
+        - cimdAllowedDomains
+        - grantDefaultTtlSeconds
+        - grantMaxTtlSeconds
+        - grantIdleTtlSeconds
+        - pendingActionDefaultTtlSeconds
+        - pendingActionMaxTtlSeconds
+        - auditRetentionDays
+        - updatedAt
+        - updatedBy
+      properties:
+        maxScopes:
+          type: array
+          items:
+            type: string
+        allowedClientIds:
+          type: array
+          items:
+            type: string
+        cimdEnabled:
+          type: boolean
+        cimdAllowedDomains:
+          type: array
+          items:
+            type: string
+        grantDefaultTtlSeconds:
+          type: integer
+          format: int32
+        grantMaxTtlSeconds:
+          type: integer
+          format: int32
+        grantIdleTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionDefaultTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionMaxTtlSeconds:
+          type: integer
+          format: int32
+        auditRetentionDays:
+          type: integer
+          format: int32
+        updatedAt:
+          type: string
+        updatedBy:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+      description: Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).
+    Agent.AdminAgentOverviewResponse:
+      type: object
+      required:
+        - featureEnabled
+        - policy
+        - clients
+        - auditPolicy
+      properties:
+        featureEnabled:
+          type: boolean
+        policy:
+          $ref: '#/components/schemas/Agent.AdminAgentOrgPolicy'
+        clients:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AdminAgentOAuthClient'
+        auditPolicy:
+          $ref: '#/components/schemas/Agent.AdminAgentAuditPolicy'
+      description: Overview of organization Agent Access configuration, OAuth clients, and audit posture.
+    Agent.AdminAgentPolicySetRequest:
+      type: object
+      required:
+        - maxScopes
+      properties:
+        maxScopes:
+          type: array
+          items:
+            type: string
+        allowedClientIds:
+          type: array
+          items:
+            type: string
+        cimdEnabled:
+          type: boolean
+        cimdAllowedDomains:
+          type: array
+          items:
+            type: string
+        grantDefaultTtlSeconds:
+          type: integer
+          format: int32
+        grantMaxTtlSeconds:
+          type: integer
+          format: int32
+        grantIdleTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionDefaultTtlSeconds:
+          type: integer
+          format: int32
+        pendingActionMaxTtlSeconds:
+          type: integer
+          format: int32
+        auditRetentionDays:
+          type: integer
+          format: int32
+        reason:
+          type: string
+      description: Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+    Agent.AdminAgentPolicySetResponse:
+      type: object
+      required:
+        - policy
+        - cancelledPendingActions
+      properties:
+        policy:
+          $ref: '#/components/schemas/Agent.AdminAgentOrgPolicy'
+        cancelledPendingActions:
+          type: integer
+          format: int32
+      description: Result of updating org-wide Agent Access policy.
     Agent.AgentAuditEntry:
       type: object
       required:
