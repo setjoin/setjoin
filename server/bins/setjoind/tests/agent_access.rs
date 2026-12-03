@@ -3904,3 +3904,836 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_drive_and_chat_act_confirmation_flow_725() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let alice_email = format!("agent725-alice-{nonce}@example.test");
+    let bob_email = format!("agent725-bob-{nonce}@example.test");
+    let password = "AgentPassword123!";
+    let alice_uid = common::seed_test_user(&owner_dsn, &alice_email, password).await;
+    let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
+
+    let owner = db_connect(&owner_dsn).await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Seed Drive spaces: regular, drift, approval, secure, gxp, chat_bound, meet_bound.
+    let reg_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, $2, 'regular', FALSE)",
+            &[&alice_uid, &format!("Regular 725 {nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let drift_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, $2, 'regular', FALSE)",
+            &[&alice_uid, &format!("Drift 725 {nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let approval_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, $2, 'regular', FALSE, NULL, NULL, '{\"share\":\"approval\"}'::jsonb)",
+            &[&alice_uid, &format!("Approval 725 {nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let sec_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, $2, 'secure', FALSE)",
+            &[&alice_uid, &format!("Secure 725 {nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let gxp_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, $2, 'gxp', FALSE, 365, 'governance')",
+            &[&alice_uid, &format!("GxP 725 {nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let reg_node: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', 'trash-me-725.txt', 'text/plain')",
+            &[&alice_uid, &reg_space],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let drift_node: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', 'drift-725.txt', 'text/plain')",
+            &[&alice_uid, &drift_space],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let sec_node: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', 'sec-725.txt', 'text/plain')",
+            &[&alice_uid, &sec_space],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let gxp_node: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', 'gxp-725.txt', 'text/plain')",
+            &[&alice_uid, &gxp_space],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // Seed Chat channels: local, Federated DM, Federated room, archived.
+    let ch_local: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, name, visibility, created_by)
+             VALUES ('channel', $1, 'private', $2) RETURNING id",
+            &[&format!("local-725-{nonce}"), &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&ch_local, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    let ch_fed_dm: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, visibility, created_by, federated_peer_domain, federated_remote_id, federated_local_key)
+             VALUES ('dm', 'private', $1, 'bravo.test', 'peer@bravo.test', $2) RETURNING id",
+            &[&alice_uid, &format!("dm-725-{nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&ch_fed_dm, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    let ch_fed_room: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, name, visibility, created_by, federated_room_id, federated_peer_domain)
+             VALUES ('channel', $1, 'private', $2, $3, 'hub.test') RETURNING id",
+            &[
+                &format!("fed-room-725-{nonce}"),
+                &alice_uid,
+                &format!("room-725-{nonce}"),
+            ],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&ch_fed_room, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    let ch_archived: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, name, visibility, created_by, is_archived)
+             VALUES ('channel', $1, 'private', $2, TRUE) RETURNING id",
+            &[&format!("arch-725-{nonce}"), &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&ch_archived, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    // Chat-bound & meeting-bound spaces + chat_message_attachments immutable node.
+    let chat_bound_space: i64 = owner
+        .query_one(
+            "INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, chat_channel_id)
+             VALUES ($1, FALSE, 'regular', $2, $3) RETURNING id",
+            &[&format!("ChatBound 725 {nonce}"), &alice_uid, &ch_local],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let chat_bound_node: i64 = owner
+        .query_one(
+            "INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+             VALUES ($1, NULL, 'file', 'chat-bound-725.txt', $2) RETURNING id",
+            &[&chat_bound_space, &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO drive_files (node_id, space_id, content_type) VALUES ($1, $2, 'text/plain')",
+            &[&chat_bound_node, &chat_bound_space],
+        )
+        .await
+        .unwrap();
+
+    let meet_id: i64 = owner
+        .query_one(
+            "INSERT INTO meetings (title, owner_user_id) VALUES ($1, $2) RETURNING id",
+            &[&format!("Meet 725 {nonce}"), &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO meeting_participants (meeting_id, user_id, identity, role, joined_at)
+             VALUES ($1, $2, $3, 'host', now())",
+            &[&meet_id, &alice_uid, &format!("u-{alice_uid}")],
+        )
+        .await
+        .unwrap();
+    let meet_bound_space: i64 = owner
+        .query_one(
+            "INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, meeting_id)
+             VALUES ($1, FALSE, 'regular', $2, $3) RETURNING id",
+            &[&format!("MeetBound 725 {nonce}"), &alice_uid, &meet_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let meet_bound_node: i64 = owner
+        .query_one(
+            "INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+             VALUES ($1, NULL, 'file', 'meet-bound-725.txt', $2) RETURNING id",
+            &[&meet_bound_space, &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO drive_files (node_id, space_id, content_type) VALUES ($1, $2, 'text/plain')",
+            &[&meet_bound_node, &meet_bound_space],
+        )
+        .await
+        .unwrap();
+
+    let chat_att_node: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', 'att-immutable-725.txt', 'text/plain')",
+            &[&alice_uid, &reg_space],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let ver_json: Value = serde_json::from_str(
+        &owner
+            .query_one(
+                "SELECT public.drive_file_put_version($1, $2, repeat('c', 64), 0, 'text/plain', NULL, '[]'::jsonb, NULL, 'chat', NULL)::text",
+                &[&alice_uid, &chat_att_node],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+    )
+    .unwrap();
+    let chat_att_ver_id: i64 = ver_json["versionId"].as_i64().unwrap();
+    let att_msg_json: Value = serde_json::from_str(
+        &owner
+            .query_one(
+                "SELECT public.chat_message_send($1, $2, 'Attachment ref seed')::text",
+                &[&alice_uid, &ch_local],
+            )
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+    )
+    .unwrap();
+    let att_msg_id: i64 = att_msg_json["messageId"].as_i64().unwrap();
+    owner
+        .execute(
+            "INSERT INTO chat_message_attachments (channel_id, message_id, file_node_id, version_id, filename, content_type, size_bytes, ordinal)
+             VALUES ($1, $2, $3, $4, 'att-immutable-725.txt', 'text/plain', 0, 0)",
+            &[&ch_local, &att_msg_id, &chat_att_node, &chat_att_ver_id],
+        )
+        .await
+        .unwrap();
+
+    let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
+        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
+        .env("S3_BUCKET", "mailblobs")
+        .env("S3_ACCESS_KEY", "test-access")
+        .env("S3_SECRET_KEY", "test-secret");
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    owner
+        .execute("DELETE FROM auth_attempts", &[])
+        .await
+        .unwrap();
+    owner
+        .execute("DELETE FROM rate_limit_counters", &[])
+        .await
+        .unwrap();
+
+    let (alice_jwt, alice_act_sja, alice_act_grant_id) = login_and_mint_grant(
+        &client,
+        &base,
+        &alice_email,
+        password,
+        "Alice Act 725",
+        &[
+            "drive:read",
+            "drive:write_local",
+            "drive:act",
+            "chat:read",
+            "chat:act",
+        ],
+        false,
+    )
+    .await;
+    let (_, alice_ro_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &alice_email,
+        password,
+        "Alice RO 725",
+        &["drive:read", "chat:read"],
+        false,
+    )
+    .await;
+    let (_bob_jwt, _, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &bob_email,
+        password,
+        "Bob RO 725",
+        &["drive:read"],
+        false,
+    )
+    .await;
+
+    // 1. Read-only token denied 403 on all *:act endpoints.
+    for (path, body) in [
+        (
+            "/api/v1/agent/drive/share",
+            json!({"spaceId": reg_space, "granteeEmail": bob_email, "role": "viewer"}),
+        ),
+        (
+            "/api/v1/agent/drive/delete",
+            json!({"nodeId": reg_node.to_string(), "permanent": false}),
+        ),
+        (
+            "/api/v1/agent/chat/messages",
+            json!({"action": "post", "channelId": ch_local.to_string(), "body": "denied"}),
+        ),
+    ] {
+        let r = client
+            .post(format!("{base}{path}"))
+            .header("authorization", format!("Bearer {alice_ro_sja}"))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "expected 403 on {path}");
+    }
+
+    // 2. Hard exclusions at staging time: secure, gxp, chat_bound, meet_bound + chat attachment ref.
+    for excl_sp in [sec_space, gxp_space, chat_bound_space, meet_bound_space] {
+        let r = client
+            .post(format!("{base}/api/v1/agent/drive/share"))
+            .header("authorization", format!("Bearer {alice_act_sja}"))
+            .header("content-type", "application/json")
+            .body(
+                json!({"spaceId": excl_sp, "granteeEmail": bob_email, "role": "viewer"})
+                    .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "excluded space {excl_sp} share");
+    }
+    for excl_nd in [
+        sec_node,
+        gxp_node,
+        chat_bound_node,
+        meet_bound_node,
+        chat_att_node,
+    ] {
+        let r = client
+            .post(format!("{base}/api/v1/agent/drive/delete"))
+            .header("authorization", format!("Bearer {alice_act_sja}"))
+            .header("content-type", "application/json")
+            .body(json!({"nodeId": excl_nd.to_string(), "permanent": false}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "excluded/protected node {excl_nd} delete");
+    }
+
+    // 3. drive_share direct grant via REST -> 202 confirmation_required -> human Approve -> executed + drive_audit_log.
+    let share_resp = client
+        .post(format!("{base}/api/v1/agent/drive/share"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "spaceId": reg_space,
+                "granteeEmail": bob_email,
+                "role": "editor"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_resp.status(), 202);
+    let share_ticket: Value = share_resp.json().await.unwrap();
+    let share_action_id = share_ticket["actionId"].as_str().unwrap().to_owned();
+    assert_eq!(share_ticket["toolName"], "drive_share");
+
+    let share_approve = client
+        .post(format!("{base}/api/v1/agent/confirm/{share_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(share_approve.status(), 200);
+    let share_dec: Value = share_approve.json().await.unwrap();
+    assert_eq!(share_dec["status"], "executed", "{share_dec}");
+    let bob_role: String = owner
+        .query_one(
+            "SELECT role FROM drive_space_members WHERE space_id = $1 AND user_id = $2",
+            &[&reg_space, &bob_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(bob_role, "editor");
+
+    // 4. drive_share with org approval hold -> awaiting_org_approval.
+    let app_stage: Value = client
+        .post(format!("{base}/api/v1/agent/drive/share"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "spaceId": approval_space,
+                "granteeEmail": bob_email,
+                "role": "viewer"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let app_action_id = app_stage["actionId"].as_str().unwrap();
+    let app_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{app_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(app_dec["status"], "awaiting_org_approval", "{app_dec}");
+
+    // 5. Reclassification drift fail-closed: stage share + delete on regular drift_space, reclassify to secure, approve both -> failed.
+    let drift_share_stage: Value = client
+        .post(format!("{base}/api/v1/agent/drive/share"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({"spaceId": drift_space, "granteeUserId": bob_uid, "role": "viewer"}).to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let drift_del_stage: Value = client
+        .post(format!("{base}/api/v1/agent/drive/delete"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"nodeId": drift_node.to_string(), "permanent": false}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    owner
+        .execute(
+            "SELECT public.drive_space_set_classification($1, $2, 'secure')",
+            &[&alice_uid, &drift_space],
+        )
+        .await
+        .unwrap();
+
+    for aid in [
+        drift_share_stage["actionId"].as_str().unwrap(),
+        drift_del_stage["actionId"].as_str().unwrap(),
+    ] {
+        let dec: Value = client
+            .post(format!("{base}/api/v1/agent/confirm/{aid}"))
+            .header("authorization", format!("Bearer {alice_jwt}"))
+            .header("content-type", "application/json")
+            .header("sec-fetch-site", "same-origin")
+            .body(json!({"decision": "approve"}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dec["status"], "failed", "{dec}");
+    }
+    let drift_member_ct: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM drive_space_members WHERE space_id = $1 AND user_id = $2",
+            &[&drift_space, &bob_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(drift_member_ct, 0);
+
+    // 6. MCP drive_delete -> -32042 elicitation -> approve -> trashed + drive_audit_log + verify_drive_audit_chain.
+    let mcp_del: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7251,
+                "method": "tools/call",
+                "params": {
+                    "name": "drive_delete",
+                    "arguments": {
+                        "node_id": reg_node.to_string(),
+                        "permanent": false
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_del["error"]["code"], -32042, "{mcp_del}");
+    let del_action_id = mcp_del["error"]["data"]["action_id"].as_str().unwrap();
+    let del_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{del_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_dec["status"], "executed", "{del_dec}");
+
+    let drive_audit_ok: bool = owner
+        .query_one(
+            "SELECT (
+                EXISTS (SELECT 1 FROM drive_audit_log WHERE space_id = $1 AND action = 'member.grant' AND after_state->>'agent_grant_id' = $2)
+                AND EXISTS (SELECT 1 FROM drive_audit_log WHERE space_id = $1 AND action = 'node.trash' AND after_state->>'agent_grant_id' = $2)
+                AND (SELECT bool_and(valid) FROM public.verify_drive_audit_chain($1))
+            )",
+            &[&reg_space, &alice_act_grant_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(drive_audit_ok);
+
+    // 7. Chat *:act: Federated DM post (REST 202), Federated room post (MCP -32042), edit, delete -> verify_chat_audit_chain.
+    let dm_stage_resp = client
+        .post(format!("{base}/api/v1/agent/chat/messages"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "action": "post",
+                "channelId": ch_fed_dm.to_string(),
+                "body": "Hello federated DM 725"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dm_stage_resp.status(), 202);
+    let dm_ticket: Value = dm_stage_resp.json().await.unwrap();
+    let dm_action_id = dm_ticket["actionId"].as_str().unwrap();
+    assert!(
+        dm_ticket["summary"]
+            .as_str()
+            .unwrap()
+            .contains("[EXTERNAL FEDERATED"),
+        "expected external federated marker in summary: {dm_ticket}"
+    );
+
+    let dm_preview: Value = client
+        .get(format!("{base}/api/v1/agent/confirm/{dm_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dm_preview["payload"]["federated"], true);
+    assert_eq!(dm_preview["payload"]["federatedPeerDomain"], "bravo.test");
+
+    let dm_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{dm_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dm_dec["status"], "executed", "{dm_dec}");
+
+    // Archived channel rejected 403 at staging.
+    let arch_resp = client
+        .post(format!("{base}/api/v1/agent/chat/messages"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({"action": "post", "channelId": ch_archived.to_string(), "body": "no"})
+                .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(arch_resp.status(), 403);
+
+    // MCP Federated room post -> edit -> delete.
+    let mcp_room_post: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7252,
+                "method": "tools/call",
+                "params": {
+                    "name": "chat_post_message",
+                    "arguments": {
+                        "action": "post",
+                        "channel_id": ch_fed_room.to_string(),
+                        "body": "Initial room msg 725"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_room_post["error"]["code"], -32042, "{mcp_room_post}");
+    assert!(mcp_room_post["error"]["data"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("[EXTERNAL FEDERATED"));
+    let room_post_aid = mcp_room_post["error"]["data"]["action_id"]
+        .as_str()
+        .unwrap();
+    let room_post_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{room_post_aid}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(room_post_dec["status"], "executed", "{room_post_dec}");
+    let room_msg_id = room_post_dec["resultSummary"]["messageId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Edit
+    let edit_stage: Value = client
+        .post(format!("{base}/api/v1/agent/chat/messages"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "action": "edit",
+                "messageId": room_msg_id,
+                "body": "Edited room msg 725"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let edit_aid = edit_stage["actionId"].as_str().unwrap();
+    let edit_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{edit_aid}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(edit_dec["status"], "executed", "{edit_dec}");
+
+    // Delete
+    let del_msg_stage: Value = client
+        .post(format!("{base}/api/v1/agent/chat/messages"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "action": "delete",
+                "messageId": room_msg_id
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let del_msg_aid = del_msg_stage["actionId"].as_str().unwrap();
+    let del_msg_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{del_msg_aid}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_msg_dec["status"], "executed", "{del_msg_dec}");
+
+    let chat_audit_ok: bool = owner
+        .query_one(
+            "SELECT (
+                EXISTS (SELECT 1 FROM chat_audit_log WHERE channel_id = $1 AND action = 'message.send' AND after_state->>'agent_grant_id' = $3)
+                AND EXISTS (SELECT 1 FROM chat_audit_log WHERE channel_id = $2 AND action = 'message.send' AND after_state->>'agent_grant_id' = $3)
+                AND EXISTS (SELECT 1 FROM chat_audit_log WHERE channel_id = $2 AND action = 'message.edit' AND after_state->>'agent_grant_id' = $3)
+                AND EXISTS (SELECT 1 FROM chat_audit_log WHERE channel_id = $2 AND action = 'message.delete' AND after_state->>'agent_grant_id' = $3)
+                AND (SELECT bool_and(valid) FROM public.verify_chat_audit_chain($1))
+                AND (SELECT bool_and(valid) FROM public.verify_chat_audit_chain($2))
+            )",
+            &[&ch_fed_dm, &ch_fed_room, &alice_act_grant_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(chat_audit_ok);
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation')",
+            &[],
+        )
+        .await
+        .unwrap();
+}

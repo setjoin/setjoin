@@ -34,8 +34,9 @@ use setjoin_agent::{
     calendar::{AgentCalendarMutateOutcome, CalendarListQuery},
     chat::{ChatChannelListQuery, ChatReadMessagesQuery},
     drive::{DriveBlobReader, DriveBlobWriter},
-    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentConfirmDecisionRequest,
-    AgentDriveSearchRequest, AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
+    AgentConfirmDecisionRequest, AgentDriveDeleteRequest, AgentDriveSearchRequest,
+    AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest,
     AgentMailSearchRequest, AgentMailSendRequest, AgentMailTrashRequest,
     AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
@@ -212,8 +213,11 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("POST", "/api/v1/agent/calendar/freebusy"),
             ("POST", "/api/v1/agent/drive/search"),
             ("POST", "/api/v1/agent/drive/drafts"),
+            ("POST", "/api/v1/agent/drive/share"),
+            ("POST", "/api/v1/agent/drive/delete"),
             ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
             ("GET", "/api/v1/agent/chat/channels"),
+            ("POST", "/api/v1/agent/chat/messages"),
             ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
             ("GET", "/api/v1/agent/grants"),
             ("POST", "/api/v1/agent/grants"),
@@ -1544,6 +1548,38 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         };
     }
 
+    if path == "/api/v1/agent/drive/share" && *method == Method::POST {
+        let payload: AgentDriveShareRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_share(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/drive/delete" && *method == Method::POST {
+        let payload: AgentDriveDeleteRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_delete(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
     if path == "/api/v1/agent/drive/search" && *method == Method::POST {
         let Some(body_bytes) = read_body_bounded(&mut req).await else {
             return json_error(
@@ -1613,6 +1649,22 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             .await
         {
             Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/chat/messages" && *method == Method::POST {
+        let payload: AgentChatPostMessageRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::chat::chat_post_message(
+            &tx, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
             Err(e) => map_agent_error(e, ctx.identity.proto),
         };
     }

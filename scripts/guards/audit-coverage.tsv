@@ -1312,3 +1312,6 @@ agent_pending_actions.sql	agent_pending_action_draft_snapshot	READ_ONLY	-	pure r
 agent_pending_actions.sql	agent_pending_action_trash_precheck	READ_ONLY	-	pure read precheck rejecting Spam/Quarantined/missing messages before staging mail_trash confirmation (#724)
 agent_drive_write.sql	agent_drive_write_preflight	READ_ONLY	-	pure read path checking regular unbound Drive write capability and exclusions (#723)
 agent_drive_write.sql	agent_drive_write_draft	EXEMPT	-	agent write_local Drive draft writer attributed via drive_access_audit and agent_audit_log (#723)
+agent_drive_act.sql	agent_drive_share_precheck	READ_ONLY	-	pure read precheck validating regular unbound Drive space share targets and excluding secure/gxp/chat-bound/meeting-bound spaces (#725)
+agent_drive_act.sql	agent_drive_delete_precheck	READ_ONLY	-	pure read precheck validating regular unbound Drive node deletion targets and excluding secure/gxp/chat-bound/meeting-bound spaces (#725)
+agent_chat_act.sql	agent_chat_post_precheck	READ_ONLY	-	pure read precheck validating Chat post/edit/delete targets and projecting channel/federated provenance (#725)

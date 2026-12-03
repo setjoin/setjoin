@@ -660,6 +660,31 @@ pub struct AgentChatMessagesResponse {
     pub truncated: bool,
 }
 
+/// Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatPostMessageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(rename = "channelId", default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(rename = "messageId", default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    #[serde(
+        rename = "parentMessageId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub parent_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
 /// Human confirmation decision on a PendingAgentAction (approve or reject).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfirmDecisionRequest {
@@ -705,6 +730,23 @@ pub struct AgentConfirmationRequiredPayload {
     pub expires_at: String,
     #[serde(rename = "confirmUrl")]
     pub confirm_url: String,
+}
+
+/// Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveDeleteRequest {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permanent: Option<bool>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +819,38 @@ pub struct AgentDriveSearchResponse {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
+}
+
+/// Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveShareRequest {
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(
+        rename = "folderNodeId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub folder_node_id: Option<String>,
+    #[serde(
+        rename = "granteeEmail",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grantee_email: Option<String>,
+    #[serde(
+        rename = "granteeUserId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grantee_user_id: Option<i64>,
+    pub role: String,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
 }
 
 /// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
@@ -4588,11 +4662,14 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/v1/agent/calendar/list"),
     ("GET", "/api/v1/agent/chat/channels"),
     ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+    ("POST", "/api/v1/agent/chat/messages"),
     ("GET", "/api/v1/agent/confirm/{actionId}"),
     ("POST", "/api/v1/agent/confirm/{actionId}"),
+    ("POST", "/api/v1/agent/drive/delete"),
     ("POST", "/api/v1/agent/drive/drafts"),
     ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
     ("POST", "/api/v1/agent/drive/search"),
+    ("POST", "/api/v1/agent/drive/share"),
     ("GET", "/api/v1/agent/grants"),
     ("POST", "/api/v1/agent/grants"),
     ("DELETE", "/api/v1/agent/grants/{grantId}"),

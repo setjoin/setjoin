@@ -1,13 +1,13 @@
 {
   "version": 1,
   "policy": "Monotonic EdgeContract coverage ratchet (#561): every new non-JMAP/non-DAV HTTP route must land with a TypeSpec/OpenAPI 3.1 contract (and openapi-fetch binding when called by webmail). covered_routes_floor may only rise and legacy_uncovered_routes may only shrink.",
-  "total_contractable_routes": 920,
-  "covered_routes_floor": 166,
+  "total_contractable_routes": 923,
+  "covered_routes_floor": 169,
   "gateway_liveness_routes": [
     "GET /_gateway/healthz",
     "GET /healthz"
   ],
-  "total_contracted_openapi_operations": 168,
+  "total_contracted_openapi_operations": 171,
   "webmail_bound_routes_floor": 142,
   "covered_routes": [
     "DELETE /admin/guest-profiles/{}",
@@ -154,9 +154,12 @@
     "POST /settings/rules/{}/apply",
     "POST /v1/agent/calendar/events",
     "POST /v1/agent/calendar/freebusy",
+    "POST /v1/agent/chat/messages",
     "POST /v1/agent/confirm/{}",
+    "POST /v1/agent/drive/delete",
     "POST /v1/agent/drive/drafts",
     "POST /v1/agent/drive/search",
+    "POST /v1/agent/drive/share",
     "POST /v1/agent/grants",
     "POST /v1/agent/mail/drafts",
     "POST /v1/agent/mail/organize",

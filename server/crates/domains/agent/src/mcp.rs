@@ -13,7 +13,8 @@ use setjoin_authz::{
 };
 use setjoin_edge_contract::generated::{
     AgentCalendarAttendeeInput, AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest,
-    AgentConfirmationRequiredPayload, AgentDriveSearchRequest, AgentDriveWriteDraftRequest,
+    AgentChatPostMessageRequest, AgentConfirmationRequiredPayload, AgentDriveDeleteRequest,
+    AgentDriveSearchRequest, AgentDriveShareRequest, AgentDriveWriteDraftRequest,
     AgentMailAddressInput, AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailSendRequest,
     AgentMailTrashRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
 };
@@ -563,6 +564,65 @@ async fn dispatch_tool_call(
             };
             match drive::drive_write_draft(tx, drive_writer, agent, client_ip, "mcp", req).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "drive_share" => {
+            let Some(space_id) = arg_i64(&args, &["spaceId", "space_id"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("space_id is required".into()),
+                );
+            };
+            let Some(role) = arg_str(&args, &["role"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("role is required".into()),
+                );
+            };
+            let req = AgentDriveShareRequest {
+                space_id,
+                folder_node_id: arg_str_or_int(&args, &["folderNodeId", "folder_node_id"]),
+                grantee_email: arg_str(&args, &["granteeEmail", "grantee_email"]),
+                grantee_user_id: arg_i64(&args, &["granteeUserId", "grantee_user_id"]),
+                role,
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
+            };
+            match drive::drive_share(tx, agent, client_ip, "mcp", origin, req).await {
+                Ok(ticket) => tool_elicitation(rpc_id, &ticket),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "drive_delete" => {
+            let Some(node_id) = arg_str_or_int(&args, &["nodeId", "node_id", "fileId", "file_id"])
+            else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("node_id is required".into()),
+                );
+            };
+            let req = AgentDriveDeleteRequest {
+                node_id,
+                space_id: arg_i64(&args, &["spaceId", "space_id"]),
+                permanent: arg_bool(&args, &["permanent"]),
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
+            };
+            match drive::drive_delete(tx, agent, client_ip, "mcp", origin, req).await {
+                Ok(ticket) => tool_elicitation(rpc_id, &ticket),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "chat_post_message" => {
+            let req = AgentChatPostMessageRequest {
+                action: arg_str(&args, &["action"]),
+                channel_id: arg_str_or_int(&args, &["channelId", "channel_id"]),
+                message_id: arg_str_or_int(&args, &["messageId", "message_id"]),
+                parent_message_id: arg_str_or_int(&args, &["parentMessageId", "parent_message_id"]),
+                body: arg_str(&args, &["body"]),
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
+            };
+            match chat::chat_post_message(tx, agent, client_ip, "mcp", origin, req).await {
+                Ok(ticket) => tool_elicitation(rpc_id, &ticket),
                 Err(err) => tool_err(rpc_id, err),
             }
         }
@@ -1167,6 +1227,81 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                 "requiredScope": "drive:write_local"
             }
         }),
+        json!({
+            "name": "drive_share",
+            "description": "Stage granting or updating Drive space or folder membership for human out-of-band confirmation (-32042 URL elicitation). Requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["space_id", "role"],
+                "properties": {
+                    "space_id": { "type": "integer" },
+                    "folder_node_id": { "type": ["string", "integer"] },
+                    "grantee_email": { "type": "string" },
+                    "grantee_user_id": { "type": "integer" },
+                    "role": { "type": "string", "enum": ["manager", "editor", "viewer"] },
+                    "ttl_seconds": { "type": "integer" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
+            "_meta": {
+                "requiredScope": "drive:act"
+            }
+        }),
+        json!({
+            "name": "drive_delete",
+            "description": "Stage moving a Drive node to Trash (or permanently destroying an already-trashed node) for human out-of-band confirmation (-32042 URL elicitation). Requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": { "type": ["string", "integer"] },
+                    "space_id": { "type": "integer" },
+                    "permanent": { "type": "boolean" },
+                    "ttl_seconds": { "type": "integer" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "_meta": {
+                "requiredScope": "drive:act"
+            }
+        }),
+        json!({
+            "name": "chat_post_message",
+            "description": "Stage posting, editing, or deleting a Chat message (including Federated DM and Federated room) for human out-of-band confirmation (-32042 URL elicitation). Requires chat:act.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["post", "edit", "delete"] },
+                    "channel_id": { "type": ["string", "integer"] },
+                    "message_id": { "type": ["string", "integer"] },
+                    "parent_message_id": { "type": ["string", "integer"] },
+                    "body": { "type": "string" },
+                    "ttl_seconds": { "type": "integer" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "_meta": {
+                "requiredScope": "chat:act"
+            }
+        }),
     ]
 }
 
@@ -1264,7 +1399,7 @@ mod tests {
 
     #[test]
     fn act_tools_and_elicitation_error_match_mcp_spec() {
-        let tools = tool_definitions(&["mail:act", "calendar:act"]);
+        let tools = tool_definitions(&["mail:act", "calendar:act", "drive:act", "chat:act"]);
         let mail_send = tools.iter().find(|t| t["name"] == "mail_send").unwrap();
         assert_eq!(mail_send["_meta"]["requiredScope"], "mail:act");
         assert_eq!(mail_send["annotations"]["openWorldHint"], true);
@@ -1272,6 +1407,27 @@ mod tests {
         let mail_trash = tools.iter().find(|t| t["name"] == "mail_trash").unwrap();
         assert_eq!(mail_trash["_meta"]["requiredScope"], "mail:act");
         assert_eq!(mail_trash["annotations"]["destructiveHint"], true);
+
+        let drive_share = tools.iter().find(|t| t["name"] == "drive_share").unwrap();
+        assert_eq!(drive_share["_meta"]["requiredScope"], "drive:act");
+        assert_eq!(drive_share["annotations"]["readOnlyHint"], false);
+        assert_eq!(drive_share["annotations"]["destructiveHint"], false);
+        assert_eq!(drive_share["annotations"]["openWorldHint"], false);
+
+        let drive_delete = tools.iter().find(|t| t["name"] == "drive_delete").unwrap();
+        assert_eq!(drive_delete["_meta"]["requiredScope"], "drive:act");
+        assert_eq!(drive_delete["annotations"]["readOnlyHint"], false);
+        assert_eq!(drive_delete["annotations"]["destructiveHint"], true);
+        assert_eq!(drive_delete["annotations"]["openWorldHint"], false);
+
+        let chat_post = tools
+            .iter()
+            .find(|t| t["name"] == "chat_post_message")
+            .unwrap();
+        assert_eq!(chat_post["_meta"]["requiredScope"], "chat:act");
+        assert_eq!(chat_post["annotations"]["readOnlyHint"], false);
+        assert_eq!(chat_post["annotations"]["destructiveHint"], true);
+        assert_eq!(chat_post["annotations"]["openWorldHint"], true);
 
         let cal = tools
             .iter()

@@ -7473,6 +7473,74 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/chat/messages:
+    post:
+      operationId: AgentOperations_stageAgentChatMessage
+      summary: Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (requires chat:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentChatPostMessageRequest'
   /api/v1/agent/confirm/{actionId}:
     get:
       operationId: AgentOperations_previewAgentConfirmAction
@@ -7606,6 +7674,74 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Agent.AgentConfirmDecisionRequest'
+  /api/v1/agent/drive/delete:
+    post:
+      operationId: AgentOperations_stageAgentDriveDelete
+      summary: Stage moving a node to Trash or permanently destroying an already-trashed node in a regular unbound Drive space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveDeleteRequest'
   /api/v1/agent/drive/drafts:
     post:
       operationId: AgentOperations_writeAgentDriveDraft
@@ -7798,6 +7934,74 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Agent.AgentDriveSearchRequest'
+  /api/v1/agent/drive/share:
+    post:
+      operationId: AgentOperations_stageAgentDriveShare
+      summary: Stage granting or updating Drive space or folder membership in a regular unbound space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveShareRequest'
   /api/v1/agent/grants:
     get:
       operationId: AgentOperations_listAgentGrants
@@ -11544,6 +11748,23 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentChatPostMessageRequest:
+      type: object
+      properties:
+        action:
+          type: string
+        channelId:
+          type: string
+        messageId:
+          type: string
+        parentMessageId:
+          type: string
+        body:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).
     Agent.AgentConfirmDecisionRequest:
       type: object
       required:
@@ -11613,6 +11834,22 @@ components:
         confirmUrl:
           type: string
       description: Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
+    Agent.AgentDriveDeleteRequest:
+      type: object
+      required:
+        - nodeId
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        permanent:
+          type: boolean
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
     Agent.AgentDriveReadTextResponse:
       type: object
       required:
@@ -11717,6 +11954,28 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentDriveShareRequest:
+      type: object
+      required:
+        - spaceId
+        - role
+      properties:
+        spaceId:
+          type: integer
+          format: int64
+        folderNodeId:
+          type: string
+        granteeEmail:
+          type: string
+        granteeUserId:
+          type: integer
+          format: int64
+        role:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).
     Agent.AgentDriveWriteDraftRequest:
       type: object
       required:

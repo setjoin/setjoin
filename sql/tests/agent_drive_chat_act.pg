@@ -1,0 +1,506 @@
+-- pgTAP: agent_drive_chat_act.pg
+-- Issue #725: Agent Access 7 — Drive & Chat *:act Tools via PendingAgentAction
+-- Covers:
+--   - agent_drive_share_precheck, agent_drive_delete_precheck, agent_chat_post_precheck
+--   - Hard exclusions (secure, gxp, chat_bound, meeting_bound) at staging AND approval drift
+--   - drive_share (direct grant + drive.share approval hold -> awaiting_org_approval)
+--   - drive_delete (drive_node_trash + immutable attachment guard)
+--   - chat_post_message (post, edit, delete across local, Federated DM, Federated room)
+--   - Dual-layer audit (agent_audit_log + drive_audit_log / chat_audit_log with agent_grant_id
+--     and intact verify_drive_audit_chain / verify_chat_audit_chain checksums)
+BEGIN;
+SELECT plan(29);
+
+CREATE TEMP TABLE _act725_fx (
+  uid_a BIGINT,
+  uid_b BIGINT,
+  uid_guest BIGINT,
+  mb_a BIGINT,
+  email_a TEXT,
+  email_b TEXT,
+  grant_a UUID,
+  reg_space BIGINT,
+  drift_space BIGINT,
+  approval_space BIGINT,
+  sec_space BIGINT,
+  gxp_space BIGINT,
+  chat_space BIGINT,
+  meet_space BIGINT,
+  bob_space BIGINT,
+  reg_node BIGINT,
+  drift_node BIGINT,
+  chat_att_node BIGINT,
+  sec_node BIGINT,
+  gxp_node BIGINT,
+  chat_node BIGINT,
+  meet_node BIGINT,
+  ch_local BIGINT,
+  ch_fed_dm BIGINT,
+  ch_fed_room BIGINT,
+  ch_archived BIGINT
+);
+GRANT SELECT ON TABLE _act725_fx TO setjoin_app;
+
+DO $$
+DECLARE
+  v_mb_a BIGINT := mk_account('act725-a');
+  v_mb_b BIGINT := mk_account('act725-b');
+  v_uid_a BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_a);
+  v_uid_b BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_b);
+  v_email_a TEXT := (SELECT email FROM users WHERE id = v_uid_a);
+  v_email_b TEXT := (SELECT email FROM users WHERE id = v_uid_b);
+  v_dom_id BIGINT := (SELECT domain_id FROM users WHERE id = v_uid_a);
+  v_uid_g BIGINT := nextval('mk_account_user_seq');
+  v_grant_a UUID;
+  v_reg_sp BIGINT;
+  v_drift_sp BIGINT;
+  v_app_sp BIGINT;
+  v_sec_sp BIGINT;
+  v_gxp_sp BIGINT;
+  v_chat_sp BIGINT;
+  v_meet_sp BIGINT;
+  v_bob_sp BIGINT;
+  v_reg_nd BIGINT;
+  v_drift_nd BIGINT;
+  v_sec_nd BIGINT;
+  v_gxp_nd BIGINT;
+  v_chat_nd BIGINT;
+  v_meet_nd BIGINT;
+  v_ch_local BIGINT;
+  v_ch_dm BIGINT;
+  v_ch_room BIGINT;
+  v_ch_arch BIGINT;
+  v_meet_id BIGINT;
+  v_att_send JSONB;
+  v_att_ver JSONB;
+  v_chat_att_nd BIGINT;
+BEGIN
+  INSERT INTO users (id, username, domain_id, email, display_name, password_hash)
+    VALUES (v_uid_g, 'act725-guest-' || v_uid_g, v_dom_id, 'act725-guest-' || v_uid_g || '@mk.test', 'Guest 725', 'x');
+  INSERT INTO guest_accounts (user_id, invited_email, invited_by_email, status, expires_at, host_domain_id)
+    VALUES (v_uid_g, 'act725-guest-' || v_uid_g || '@mk.test', 'admin@mk.test', 'active', now() + interval '7 days', v_dom_id);
+
+  UPDATE feature_toggles SET enabled = TRUE
+   WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.drive_compliance', 'feature.chat', 'feature.federation');
+
+  INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at)
+    VALUES (
+      v_uid_a, 'Alice 725 Act', repeat('7', 64), 'sja_7250',
+      ARRAY['drive:read', 'drive:write_local', 'drive:act', 'chat:read', 'chat:act']::TEXT[],
+      now() + interval '30 days'
+    )
+    RETURNING id INTO v_grant_a;
+
+  v_reg_sp := drive_space_create(v_uid_a, 'Regular 725', 'regular', FALSE);
+  v_drift_sp := drive_space_create(v_uid_a, 'Drift 725', 'regular', FALSE);
+  v_app_sp := drive_space_create(v_uid_a, 'Approval 725', 'regular', FALSE, NULL, NULL, '{"share":"approval"}'::jsonb);
+  v_sec_sp := drive_space_create(v_uid_a, 'Secure 725', 'secure', FALSE);
+  v_gxp_sp := drive_space_create(v_uid_a, 'GxP 725', 'gxp', FALSE, 365, 'governance');
+  v_bob_sp := drive_space_create(v_uid_b, 'Bob 725', 'regular', FALSE);
+
+  v_reg_nd := drive_node_create(v_uid_a, v_reg_sp, NULL, 'file', 'delete-me.txt', 'text/plain');
+  v_drift_nd := drive_node_create(v_uid_a, v_drift_sp, NULL, 'file', 'drift-me.txt', 'text/plain');
+  v_sec_nd := drive_node_create(v_uid_a, v_sec_sp, NULL, 'file', 'sec.txt', 'text/plain');
+  v_gxp_nd := drive_node_create(v_uid_a, v_gxp_sp, NULL, 'file', 'gxp.txt', 'text/plain');
+
+  INSERT INTO chat_channels (kind, name, visibility, created_by)
+    VALUES ('channel', 'Local 725', 'private', v_uid_a)
+    RETURNING id INTO v_ch_local;
+  INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES (v_ch_local, v_uid_a, 'owner');
+
+  INSERT INTO chat_channels (kind, visibility, created_by, federated_peer_domain, federated_remote_id, federated_local_key)
+    VALUES ('dm', 'private', v_uid_a, 'bravo.test', 'peer@bravo.test', 'key-725-dm-' || v_uid_a)
+    RETURNING id INTO v_ch_dm;
+  INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES (v_ch_dm, v_uid_a, 'owner');
+
+  INSERT INTO chat_channels (kind, name, visibility, created_by, federated_room_id, federated_peer_domain)
+    VALUES ('channel', 'Fed Room 725', 'private', v_uid_a, 'room-725-' || v_uid_a, 'hub.test')
+    RETURNING id INTO v_ch_room;
+  INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES (v_ch_room, v_uid_a, 'owner');
+
+  INSERT INTO chat_channels (kind, name, visibility, created_by, is_archived)
+    VALUES ('channel', 'Archived 725', 'private', v_uid_a, TRUE)
+    RETURNING id INTO v_ch_arch;
+  INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES (v_ch_arch, v_uid_a, 'owner');
+
+  INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, chat_channel_id)
+    VALUES ('Chat Bound 725', FALSE, 'regular', v_uid_a, v_ch_local)
+    RETURNING id INTO v_chat_sp;
+  INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+    VALUES (v_chat_sp, NULL, 'file', 'chat-file.txt', v_uid_a)
+    RETURNING id INTO v_chat_nd;
+  INSERT INTO drive_files (node_id, space_id, content_type) VALUES (v_chat_nd, v_chat_sp, 'text/plain');
+
+  INSERT INTO meetings (title, owner_user_id) VALUES ('Meet 725', v_uid_a) RETURNING id INTO v_meet_id;
+  INSERT INTO meeting_participants (meeting_id, user_id, identity, role, joined_at)
+    VALUES (v_meet_id, v_uid_a, 'u-' || v_uid_a, 'host', now());
+  INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, meeting_id)
+    VALUES ('Meet Bound 725', FALSE, 'regular', v_uid_a, v_meet_id)
+    RETURNING id INTO v_meet_sp;
+  INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+    VALUES (v_meet_sp, NULL, 'file', 'meet-file.txt', v_uid_a)
+    RETURNING id INTO v_meet_nd;
+  INSERT INTO drive_files (node_id, space_id, content_type) VALUES (v_meet_nd, v_meet_sp, 'text/plain');
+
+  -- Regular node referenced by chat_message_attachments (immutable BZ175 guard)
+  v_chat_att_nd := drive_node_create(v_uid_a, v_reg_sp, NULL, 'file', 'att-immutable.txt', 'text/plain');
+  v_att_ver := drive_file_put_version(v_uid_a, v_chat_att_nd, repeat('b', 64), 0, 'text/plain', NULL, '[]'::jsonb, NULL, 'chat', NULL);
+  v_att_send := chat_message_send(v_uid_a, v_ch_local, 'Seed msg with ref');
+  INSERT INTO chat_message_attachments (channel_id, message_id, file_node_id, version_id, filename, content_type, size_bytes, ordinal)
+    VALUES (v_ch_local, (v_att_send->>'messageId')::bigint, v_chat_att_nd, (v_att_ver->>'versionId')::bigint, 'att-immutable.txt', 'text/plain', 0, 0);
+
+  INSERT INTO _act725_fx VALUES (
+    v_uid_a, v_uid_b, v_uid_g, v_mb_a, v_email_a, v_email_b, v_grant_a,
+    v_reg_sp, v_drift_sp, v_app_sp, v_sec_sp, v_gxp_sp, v_chat_sp, v_meet_sp, v_bob_sp,
+    v_reg_nd, v_drift_nd, v_chat_att_nd, v_sec_nd, v_gxp_nd, v_chat_nd, v_meet_nd,
+    v_ch_local, v_ch_dm, v_ch_room, v_ch_arch
+  );
+END $$;
+
+-- 1. chat_audit_actions() includes message.send
+SELECT ok(
+  public.chat_audit_actions() @> '["message.send"]'::jsonb,
+  'chat_audit_actions() includes message.send'
+);
+
+-- 2-4. Switch to setjoin_app and verify GUC binding (42501 on mismatch)
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _act725_fx), true);
+SELECT set_config('app.current_agent_grant_id', (SELECT grant_a::text FROM _act725_fx), true);
+
+SELECT throws_ok(
+  format($$SELECT public.agent_drive_share_precheck(%s, %s, NULL, %L, NULL, 'viewer')$$,
+    (SELECT uid_b FROM _act725_fx), (SELECT reg_space FROM _act725_fx), (SELECT email_b FROM _act725_fx)),
+  '42501', NULL, 'agent_drive_share_precheck rejects mismatched p_user_id'
+);
+SELECT throws_ok(
+  format($$SELECT public.agent_drive_delete_precheck(%s, %s, FALSE)$$,
+    (SELECT uid_b FROM _act725_fx), (SELECT reg_node FROM _act725_fx)),
+  '42501', NULL, 'agent_drive_delete_precheck rejects mismatched p_user_id'
+);
+SELECT throws_ok(
+  format($$SELECT public.agent_chat_post_precheck(%s, 'post', %s, NULL, NULL, 'hi')$$,
+    (SELECT uid_b FROM _act725_fx), (SELECT ch_local FROM _act725_fx)),
+  '42501', NULL, 'agent_chat_post_precheck rejects mismatched p_user_id'
+);
+
+-- 5-10. Precheck exclusions & validations
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT sec_space FROM _act725_fx), NULL, (SELECT email_b FROM _act725_fx), NULL, 'viewer')->>'status',
+  'excluded', 'agent_drive_share_precheck excludes secure space'
+);
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT gxp_space FROM _act725_fx), NULL, (SELECT email_b FROM _act725_fx), NULL, 'viewer')->>'status',
+  'excluded', 'agent_drive_share_precheck excludes gxp space'
+);
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT chat_space FROM _act725_fx), NULL, (SELECT email_b FROM _act725_fx), NULL, 'viewer')->>'status',
+  'excluded', 'agent_drive_share_precheck excludes chat-bound space'
+);
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT meet_space FROM _act725_fx), NULL, (SELECT email_b FROM _act725_fx), NULL, 'viewer')->>'status',
+  'excluded', 'agent_drive_share_precheck excludes meeting-bound space'
+);
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT reg_space FROM _act725_fx), NULL, NULL, (SELECT uid_guest FROM _act725_fx), 'viewer')->>'status',
+  'forbidden', 'agent_drive_share_precheck rejects guest grantee'
+);
+SELECT is(
+  public.agent_drive_share_precheck((SELECT uid_a FROM _act725_fx), (SELECT bob_space FROM _act725_fx), NULL, (SELECT email_b FROM _act725_fx), NULL, 'viewer')->>'status',
+  'not_found', 'agent_drive_share_precheck returns not_found for foreign space'
+);
+
+-- 11-15. drive_delete precheck exclusions
+SELECT is(
+  public.agent_drive_delete_precheck((SELECT uid_a FROM _act725_fx), (SELECT sec_node FROM _act725_fx), FALSE)->>'status',
+  'excluded', 'agent_drive_delete_precheck excludes secure space node'
+);
+SELECT is(
+  public.agent_drive_delete_precheck((SELECT uid_a FROM _act725_fx), (SELECT gxp_node FROM _act725_fx), FALSE)->>'status',
+  'excluded', 'agent_drive_delete_precheck excludes gxp space node'
+);
+SELECT is(
+  public.agent_drive_delete_precheck((SELECT uid_a FROM _act725_fx), (SELECT chat_node FROM _act725_fx), FALSE)->>'status',
+  'excluded', 'agent_drive_delete_precheck excludes chat-bound space node'
+);
+SELECT is(
+  public.agent_drive_delete_precheck((SELECT uid_a FROM _act725_fx), (SELECT meet_node FROM _act725_fx), FALSE)->>'status',
+  'excluded', 'agent_drive_delete_precheck excludes meeting-bound space node'
+);
+SELECT is(
+  public.agent_drive_delete_precheck((SELECT uid_a FROM _act725_fx), (SELECT chat_att_node FROM _act725_fx), FALSE)->>'status',
+  'forbidden', 'agent_drive_delete_precheck rejects node referenced by chat_message_attachments'
+);
+
+-- 16-18. chat_post_message precheck
+SELECT is(
+  public.agent_chat_post_precheck((SELECT uid_a FROM _act725_fx), 'post', (SELECT ch_archived FROM _act725_fx), NULL, NULL, 'nope')->>'status',
+  'forbidden', 'agent_chat_post_precheck rejects archived channel'
+);
+SELECT is(
+  public.agent_chat_post_precheck((SELECT uid_a FROM _act725_fx), 'post', (SELECT ch_fed_dm FROM _act725_fx), NULL, NULL, 'Hello DM')->>'federatedPeerDomain',
+  'bravo.test', 'agent_chat_post_precheck projects federatedPeerDomain for Federated DM'
+);
+SELECT is(
+  public.agent_chat_post_precheck((SELECT uid_a FROM _act725_fx), 'post', (SELECT ch_fed_room FROM _act725_fx), NULL, NULL, 'Hello Room')->>'isFederatedRoomHub',
+  'false', 'agent_chat_post_precheck projects federated room metadata'
+);
+
+-- 19-24. Execute drive_share (direct + approval hold + reclassification drift) & drive_delete under setjoin_app
+SELECT set_config('app.audit_hmac_key', 'test-hmac-key-725', true);
+
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _act725_fx);
+  v_uid_b BIGINT := (SELECT uid_b FROM _act725_fx);
+  v_gid UUID := (SELECT grant_a FROM _act725_fx);
+  v_reg_sp BIGINT := (SELECT reg_space FROM _act725_fx);
+  v_app_sp BIGINT := (SELECT approval_space FROM _act725_fx);
+  v_drift_sp BIGINT := (SELECT drift_space FROM _act725_fx);
+  v_reg_nd BIGINT := (SELECT reg_node FROM _act725_fx);
+  v_drift_nd BIGINT := (SELECT drift_node FROM _act725_fx);
+  v_st JSONB;
+  v_ex JSONB;
+BEGIN
+  -- Direct drive_share -> executed
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'drive_share', 'drive:act', NULL,
+    jsonb_build_object('spaceId', v_reg_sp, 'granteeUserId', v_uid_b, 'role', 'editor'),
+    repeat('1', 64), 'Share Regular 725 with Bob', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected drive_share executed, got %', v_ex;
+  END IF;
+
+  -- Org approval drive_share -> awaiting_org_approval
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'drive_share', 'drive:act', NULL,
+    jsonb_build_object('spaceId', v_app_sp, 'granteeUserId', v_uid_b, 'role', 'viewer'),
+    repeat('2', 64), 'Share Approval 725 with Bob', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'awaiting_org_approval' THEN
+    RAISE EXCEPTION 'expected drive_share awaiting_org_approval, got %', v_ex;
+  END IF;
+
+  -- drive_delete -> executed
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'drive_delete', 'drive:act', NULL,
+    jsonb_build_object('spaceId', v_reg_sp, 'nodeId', v_reg_nd::text, 'permanent', FALSE),
+    repeat('3', 64), 'Delete delete-me.txt', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected drive_delete executed, got %', v_ex;
+  END IF;
+
+  -- Reclassification drift: stage on regular drift_space, reclassify to secure, approve -> failed
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'drive_share', 'drive:act', NULL,
+    jsonb_build_object('spaceId', v_drift_sp, 'granteeUserId', v_uid_b, 'role', 'viewer'),
+    repeat('4', 64), 'Drift share', NULL, '127.0.0.1'::inet
+  );
+  PERFORM public.drive_space_set_classification(v_uid_a, v_drift_sp, 'secure');
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'failed' THEN
+    RAISE EXCEPTION 'expected drift drive_share failed, got %', v_ex;
+  END IF;
+
+  -- Also test drive_delete drift after reclassification to secure -> failed
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'drive_delete', 'drive:act', NULL,
+    jsonb_build_object('spaceId', v_drift_sp, 'nodeId', v_drift_nd::text, 'permanent', FALSE),
+    repeat('5', 64), 'Drift delete', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'failed' THEN
+    RAISE EXCEPTION 'expected drift drive_delete failed, got %', v_ex;
+  END IF;
+END $$;
+
+SELECT is(
+  (SELECT role FROM public.drive_space_members WHERE space_id = (SELECT reg_space FROM _act725_fx) AND user_id = (SELECT uid_b FROM _act725_fx)),
+  'editor', 'confirmed drive_share granted Bob editor role'
+);
+SELECT is(
+  (SELECT status FROM public.agent_pending_actions WHERE user_id = (SELECT uid_a FROM _act725_fx) AND summary = 'Share Approval 725 with Bob'),
+  'awaiting_org_approval', 'drive.share approval policy puts PendingAgentAction in awaiting_org_approval'
+);
+SELECT is(
+  (SELECT count(*)::int FROM public.drive_space_members WHERE space_id = (SELECT drift_space FROM _act725_fx) AND user_id = (SELECT uid_b FROM _act725_fx)),
+  0, 'reclassified drift_space was NOT shared'
+);
+SELECT ok(
+  (SELECT deleted_at IS NOT NULL FROM public.drive_nodes WHERE id = (SELECT reg_node FROM _act725_fx)),
+  'confirmed drive_delete trashed regular file'
+);
+SELECT ok(
+  (SELECT deleted_at IS NULL FROM public.drive_nodes WHERE id = (SELECT drift_node FROM _act725_fx)),
+  'reclassified drift_space node was NOT deleted'
+);
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.drive_audit_log
+     WHERE space_id = (SELECT reg_space FROM _act725_fx)
+       AND action = 'member.grant'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.drive_audit_log
+     WHERE space_id = (SELECT reg_space FROM _act725_fx)
+       AND action = 'node.trash'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  )
+  AND (SELECT bool_and(valid) FROM public.verify_drive_audit_chain((SELECT reg_space FROM _act725_fx))),
+  'drive_audit_log records agent_grant_id for share and delete with intact verify_drive_audit_chain'
+);
+
+-- 25-29. Execute chat_post_message (post, edit, delete + Federated DM & room) & verify chat_audit_log
+DO $$
+DECLARE
+  v_uid_a BIGINT := (SELECT uid_a FROM _act725_fx);
+  v_gid UUID := (SELECT grant_a FROM _act725_fx);
+  v_ch_local BIGINT := (SELECT ch_local FROM _act725_fx);
+  v_ch_dm BIGINT := (SELECT ch_fed_dm FROM _act725_fx);
+  v_ch_room BIGINT := (SELECT ch_fed_room FROM _act725_fx);
+  v_st JSONB;
+  v_ex JSONB;
+  v_msg_id BIGINT;
+BEGIN
+  -- Post in local channel
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'chat_post_message', 'chat:act', NULL,
+    jsonb_build_object('action', 'post', 'channelId', v_ch_local::text, 'body', 'Hello Local 725'),
+    repeat('6', 64), 'Post in Local 725', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected chat post executed, got %', v_ex;
+  END IF;
+  v_msg_id := (v_ex->'resultSummary'->>'messageId')::bigint;
+
+  -- Edit that message
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'chat_post_message', 'chat:act', NULL,
+    jsonb_build_object('action', 'edit', 'channelId', v_ch_local::text, 'messageId', v_msg_id::text, 'body', 'Edited Local 725'),
+    repeat('7', 64), 'Edit message in Local 725', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected chat edit executed, got %', v_ex;
+  END IF;
+
+  -- Delete that message
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'chat_post_message', 'chat:act', NULL,
+    jsonb_build_object('action', 'delete', 'channelId', v_ch_local::text, 'messageId', v_msg_id::text),
+    repeat('8', 64), 'Delete message in Local 725', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected chat delete executed, got %', v_ex;
+  END IF;
+
+  -- Post in Federated DM
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'chat_post_message', 'chat:act', NULL,
+    jsonb_build_object('action', 'post', 'channelId', v_ch_dm::text, 'body', 'Hello Fed DM 725'),
+    repeat('9', 64), '[EXTERNAL FEDERATED] Post in Federated DM', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected federated DM post executed, got %', v_ex;
+  END IF;
+
+  -- Post in Federated room
+  v_st := public.agent_pending_action_stage(
+    v_uid_a, v_gid, 'personal_token', 'chat_post_message', 'chat:act', NULL,
+    jsonb_build_object('action', 'post', 'channelId', v_ch_room::text, 'body', 'Hello Fed Room 725'),
+    repeat('a', 64), '[EXTERNAL FEDERATED] Post in Federated room', NULL, '127.0.0.1'::inet
+  );
+  v_ex := public.agent_pending_action_claim_and_execute(v_uid_a, (v_st->>'actionId')::uuid, '127.0.0.1'::inet);
+  IF v_ex->>'status' <> 'executed' THEN
+    RAISE EXCEPTION 'expected federated room post executed, got %', v_ex;
+  END IF;
+END $$;
+
+-- Verify local edit + delete state and revisions
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.chat_messages
+     WHERE channel_id = (SELECT ch_local FROM _act725_fx)
+       AND body = 'Edited Local 725'
+       AND deleted_at IS NOT NULL
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.chat_message_revisions
+     WHERE channel_id = (SELECT ch_local FROM _act725_fx)
+       AND prior_body = 'Hello Local 725'
+  ),
+  'chat_post_message edit & delete updated body, saved revision, and soft-deleted'
+);
+
+-- Verify federation outbox enqueued for Federated DM and Federated room (switch to owner to inspect outbox + chat_audit_log)
+RESET ROLE;
+SELECT set_config('app.audit_hmac_key', 'test-hmac-key-725', true);
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.federation_outbox
+     WHERE peer_domain = 'bravo.test' AND content_type = 'application/x-setjoin-chat'
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.federation_outbox
+     WHERE peer_domain = 'hub.test' AND content_type = 'application/x-setjoin-room'
+  ),
+  'confirmed federated DM and federated room posts enqueued outbound federation stanzas'
+);
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.chat_audit_log
+     WHERE channel_id = (SELECT ch_local FROM _act725_fx)
+       AND action = 'message.send'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.chat_audit_log
+     WHERE channel_id = (SELECT ch_local FROM _act725_fx)
+       AND action = 'message.edit'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.chat_audit_log
+     WHERE channel_id = (SELECT ch_local FROM _act725_fx)
+       AND action = 'message.delete'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  ),
+  'chat_audit_log records agent_grant_id for message.send, message.edit, and message.delete'
+);
+
+SELECT ok(
+  (SELECT bool_and(valid) FROM public.verify_chat_audit_chain((SELECT ch_local FROM _act725_fx)))
+  AND (SELECT bool_and(valid) FROM public.verify_chat_audit_chain((SELECT ch_fed_dm FROM _act725_fx)))
+  AND (SELECT bool_and(valid) FROM public.verify_chat_audit_chain((SELECT ch_fed_room FROM _act725_fx))),
+  'verify_chat_audit_chain returns valid=TRUE for local, Federated DM, and Federated room'
+);
+
+SELECT ok(
+  EXISTS (
+    SELECT 1 FROM public.chat_audit_log
+     WHERE channel_id = (SELECT ch_fed_dm FROM _act725_fx)
+       AND action = 'message.send'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  )
+  AND EXISTS (
+    SELECT 1 FROM public.chat_audit_log
+     WHERE channel_id = (SELECT ch_fed_room FROM _act725_fx)
+       AND action = 'message.send'
+       AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
+  ),
+  'Federated DM and Federated room posts record agent_grant_id in chat_audit_log'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

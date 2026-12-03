@@ -733,6 +733,34 @@ model AgentMailTrashRequest {
   ttlSeconds?: int32;
 }
 
+@doc("Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+model AgentDriveShareRequest {
+  spaceId: int64;
+  folderNodeId?: string;
+  granteeEmail?: string;
+  granteeUserId?: int64;
+  role: string;
+  ttlSeconds?: int32;
+}
+
+@doc("Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+model AgentDriveDeleteRequest {
+  nodeId: string;
+  spaceId?: int64;
+  permanent?: boolean;
+  ttlSeconds?: int32;
+}
+
+@doc("Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act).")
+model AgentChatPostMessageRequest {
+  action?: string;
+  channelId?: string;
+  messageId?: string;
+  parentMessageId?: string;
+  body?: string;
+  ttlSeconds?: int32;
+}
+
 @doc("PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.")
 model AgentPendingActionResponse {
   actionId: string;
@@ -1202,6 +1230,54 @@ interface AgentOperations {
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/drive/share")
+  @summary("Stage granting or updating Drive space or folder membership in a regular unbound space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)")
+  stageAgentDriveShare(
+    @body body: AgentDriveShareRequest,
+  ):
+    | AgentConfirmationRequiredAcceptedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/drive/delete")
+  @summary("Stage moving a node to Trash or permanently destroying an already-trashed node in a regular unbound Drive space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)")
+  stageAgentDriveDelete(
+    @body body: AgentDriveDeleteRequest,
+  ):
+    | AgentConfirmationRequiredAcceptedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/chat/messages")
+  @summary("Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (requires chat:act, ProtocolSurface::Agent)")
+  stageAgentChatMessage(
+    @body body: AgentChatPostMessageRequest,
+  ):
+    | AgentConfirmationRequiredAcceptedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;

@@ -14,8 +14,9 @@ pub mod oauth;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentConfirmDecisionRequest,
-    AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload, AgentDriveSearchRequest,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentChatPostMessageRequest,
+    AgentConfirmDecisionRequest, AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload,
+    AgentDriveDeleteRequest, AgentDriveSearchRequest, AgentDriveShareRequest,
     AgentDriveWriteDraftRequest, AgentMailOrganizeRequest, AgentMailSearchRequest,
     AgentMailSendRequest, AgentMailTrashRequest, AgentMailUpsertDraftRequest,
     AgentPendingActionResponse, CreateAgentGrantRequest, UpdateAgentGrantRequest,

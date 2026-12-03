@@ -738,6 +738,53 @@ pub const MAIL_TRASH_PRECHECK: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const DRIVE_SHARE_PRECHECK: SqlContract = SqlContract {
+    id: "agent.drive_share_precheck",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_share_precheck($1, $2, $3, $4, $5, $6)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_DELETE_PRECHECK: SqlContract = SqlContract {
+    id: "agent.drive_delete_precheck",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_delete_precheck($1, $2, $3)::text",
+    params: &[Type::INT8, Type::INT8, Type::BOOL],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CHAT_POST_PRECHECK: SqlContract = SqlContract {
+    id: "agent.chat_post_precheck",
+    domain: "agent",
+    sql: "SELECT public.agent_chat_post_precheck($1, $2, $3, $4, $5, $6)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -784,4 +831,7 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
     MAIL_DRAFT_SNAPSHOT,
     MAIL_TRASH_PRECHECK,
+    DRIVE_SHARE_PRECHECK,
+    DRIVE_DELETE_PRECHECK,
+    CHAT_POST_PRECHECK,
 ];

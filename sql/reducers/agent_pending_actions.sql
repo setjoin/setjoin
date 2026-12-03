@@ -1149,6 +1149,256 @@ BEGIN
         END IF;
       END;
 
+    ELSIF v_act.tool_name = 'drive_share' THEN
+      DECLARE
+        v_space_id       BIGINT := NULLIF(btrim(COALESCE(v_payload->>'spaceId', '')), '')::BIGINT;
+        v_folder_node_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'folderNodeId', '')), '')::BIGINT;
+        v_grantee_id     BIGINT := NULLIF(btrim(COALESCE(v_payload->>'granteeUserId', '')), '')::BIGINT;
+        v_role           TEXT := lower(btrim(COALESCE(v_payload->>'role', '')));
+        v_space          public.drive_spaces%ROWTYPE;
+        v_folder_space   BIGINT;
+        v_folder_kind    TEXT;
+        v_precheck       JSONB;
+        v_res            JSONB;
+      BEGIN
+        IF v_space_id IS NULL OR v_grantee_id IS NULL OR v_role = '' THEN
+          RAISE EXCEPTION 'invalid drive_share payload' USING ERRCODE = 'BZ331';
+        END IF;
+
+        SELECT * INTO v_space FROM public.drive_spaces WHERE id = v_space_id FOR SHARE;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive space not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_space.classification <> 'regular'
+           OR v_space.chat_channel_id IS NOT NULL
+           OR v_space.meeting_id IS NOT NULL THEN
+          RAISE EXCEPTION 'drive space is excluded from agent access'
+            USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+        END IF;
+
+        v_precheck := public.agent_drive_share_precheck(
+          p_user_id, v_space_id, v_folder_node_id, NULL, v_grantee_id, v_role
+        );
+        IF COALESCE(v_precheck->>'status', '') <> 'ok' THEN
+          IF v_precheck->>'status' = 'not_found' THEN
+            RAISE EXCEPTION 'drive share target not found'
+              USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+          ELSIF v_precheck->>'status' = 'excluded' THEN
+            RAISE EXCEPTION 'drive space is excluded from agent access'
+              USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+          ELSIF v_precheck->>'status' = 'forbidden' THEN
+            RAISE EXCEPTION 'drive share forbidden: %', COALESCE(v_precheck->>'reason', 'forbidden')
+              USING ERRCODE = 'BZ215', HINT = '{"type":"forbidden"}';
+          ELSE
+            RAISE EXCEPTION 'invalid drive_share arguments: %', COALESCE(v_precheck->>'detail', 'invalid')
+              USING ERRCODE = 'BZ331', HINT = '{"type":"invalid"}';
+          END IF;
+        END IF;
+
+        IF v_folder_node_id IS NOT NULL THEN
+          SELECT space_id, kind INTO v_folder_space, v_folder_kind
+            FROM public.drive_nodes
+           WHERE id = v_folder_node_id AND deleted_at IS NULL AND purged_at IS NULL
+           FOR SHARE;
+          IF NOT FOUND OR v_folder_space <> v_space_id OR v_folder_kind <> 'folder' THEN
+            RAISE EXCEPTION 'target folder not found' USING ERRCODE = 'BZ332';
+          END IF;
+          IF NOT public.drive_subtree_admin(p_user_id, v_folder_node_id) THEN
+            RAISE EXCEPTION 'folder-admin rights required' USING ERRCODE = 'BZ140';
+          END IF;
+          v_res := public.drive_folder_member_grant(
+            p_user_id, v_space_id, v_folder_node_id, v_grantee_id, v_role
+          );
+        ELSE
+          IF NOT public.drive_runtime_has_space_root_capability(p_user_id, v_space_id, 'manage_acl') THEN
+            RAISE EXCEPTION 'manager role required' USING ERRCODE = 'BZ140';
+          END IF;
+          v_res := public.drive_member_grant(
+            p_user_id, v_space_id, v_grantee_id, v_role
+          );
+        END IF;
+
+        IF v_res->>'status' = 'pending' THEN
+          v_final_status := 'awaiting_org_approval';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'heldForApproval', TRUE,
+            'approvalRequestId', v_res->'requestId',
+            'spaceId', v_space_id,
+            'folderNodeId', CASE WHEN v_folder_node_id IS NULL THEN NULL ELSE v_folder_node_id::TEXT END,
+            'granteeUserId', v_grantee_id,
+            'role', v_role
+          ));
+        ELSE
+          v_final_status := 'executed';
+          v_result_summary := jsonb_strip_nulls(jsonb_build_object(
+            'status', COALESCE(v_res->>'status', 'granted'),
+            'spaceId', v_space_id,
+            'folderNodeId', CASE WHEN v_folder_node_id IS NULL THEN NULL ELSE v_folder_node_id::TEXT END,
+            'granteeUserId', v_grantee_id,
+            'role', v_role
+          ));
+        END IF;
+      END;
+
+    ELSIF v_act.tool_name = 'drive_delete' THEN
+      DECLARE
+        v_node_id           BIGINT := NULLIF(btrim(COALESCE(v_payload->>'nodeId', '')), '')::BIGINT;
+        v_expected_space_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'spaceId', '')), '')::BIGINT;
+        v_permanent         BOOLEAN := COALESCE((v_payload->>'permanent')::BOOLEAN, FALSE);
+        v_node              public.drive_nodes%ROWTYPE;
+        v_space             public.drive_spaces%ROWTYPE;
+      BEGIN
+        IF v_node_id IS NULL THEN
+          RAISE EXCEPTION 'nodeId is required' USING ERRCODE = 'BZ331';
+        END IF;
+
+        SELECT * INTO v_node
+          FROM public.drive_nodes
+         WHERE id = v_node_id
+         FOR UPDATE;
+        IF NOT FOUND OR v_node.purged_at IS NOT NULL THEN
+          RAISE EXCEPTION 'drive node not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_expected_space_id IS NOT NULL AND v_node.space_id <> v_expected_space_id THEN
+          RAISE EXCEPTION 'drive node moved after staging'
+            USING ERRCODE = 'BZ331', HINT = '{"type":"node_moved_after_staging"}';
+        END IF;
+
+        SELECT * INTO v_space FROM public.drive_spaces WHERE id = v_node.space_id FOR SHARE;
+        IF NOT FOUND THEN
+          RAISE EXCEPTION 'drive space not found'
+            USING ERRCODE = 'BZ332', HINT = '{"type":"not_found"}';
+        END IF;
+        IF v_space.classification <> 'regular'
+           OR v_space.chat_channel_id IS NOT NULL
+           OR v_space.meeting_id IS NOT NULL THEN
+          RAISE EXCEPTION 'drive space is excluded from agent access'
+            USING ERRCODE = 'BZ330', HINT = '{"type":"excluded_space"}';
+        END IF;
+
+        IF NOT public.drive_runtime_has_node_capability(p_user_id, v_node_id, 'delete') THEN
+          RAISE EXCEPTION 'delete capability required' USING ERRCODE = 'BZ140';
+        END IF;
+
+        IF v_permanent THEN
+          IF v_node.deleted_at IS NULL THEN
+            RAISE EXCEPTION 'node must be trashed first' USING ERRCODE = 'BZ141';
+          END IF;
+          IF NOT public.drive_runtime_has_node_capability(p_user_id, v_node_id, 'manage_acl') THEN
+            RAISE EXCEPTION 'manage_acl capability required' USING ERRCODE = 'BZ140';
+          END IF;
+          PERFORM public.drive_node_destroy(p_user_id, v_node_id);
+        ELSE
+          IF v_node.deleted_at IS NOT NULL THEN
+            RAISE EXCEPTION 'node already deleted' USING ERRCODE = 'BZ332';
+          END IF;
+          PERFORM public.drive_node_trash(p_user_id, v_node_id);
+        END IF;
+
+        v_final_status := 'executed';
+        v_result_summary := jsonb_build_object(
+          'nodeId', v_node_id::TEXT,
+          'spaceId', v_node.space_id,
+          'permanent', v_permanent,
+          'action', CASE WHEN v_permanent THEN 'destroyed' ELSE 'trashed' END
+        );
+      END;
+
+    ELSIF v_act.tool_name = 'chat_post_message' THEN
+      DECLARE
+        v_chat_action   TEXT := lower(btrim(COALESCE(v_payload->>'action', 'post')));
+        v_channel_id    BIGINT := NULLIF(btrim(COALESCE(v_payload->>'channelId', '')), '')::BIGINT;
+        v_message_id    BIGINT := NULLIF(btrim(COALESCE(v_payload->>'messageId', '')), '')::BIGINT;
+        v_parent_id     BIGINT := NULLIF(btrim(COALESCE(v_payload->>'parentMessageId', '')), '')::BIGINT;
+        v_body          TEXT := v_payload->>'body';
+        v_compliance_on BOOLEAN := COALESCE(
+          (SELECT enabled FROM public.feature_toggles WHERE key = 'feature.chat_compliance'),
+          FALSE
+        );
+        v_send_res      JSONB;
+        v_new_msg_id    BIGINT;
+        v_new_seq       BIGINT;
+        v_msg_channel   BIGINT;
+      BEGIN
+        IF v_chat_action = 'post' THEN
+          IF v_channel_id IS NULL THEN
+            RAISE EXCEPTION 'channelId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          v_send_res := public.chat_message_send(
+            p_user_id, v_channel_id, v_body, v_parent_id
+          );
+          v_new_msg_id := (v_send_res->>'messageId')::BIGINT;
+          v_new_seq := (v_send_res->>'seq')::BIGINT;
+          PERFORM public.chat_access_audit(
+            p_user_id, v_channel_id, 'message.send', 'message', v_new_msg_id,
+            NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+            p_ip, NULL
+          );
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'post',
+            'channelId', v_channel_id::TEXT,
+            'messageId', v_new_msg_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSIF v_chat_action = 'edit' THEN
+          IF v_message_id IS NULL THEN
+            RAISE EXCEPTION 'messageId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          SELECT channel_id INTO v_msg_channel
+            FROM public.chat_messages
+           WHERE id = v_message_id;
+          IF v_msg_channel IS NULL OR (v_channel_id IS NOT NULL AND v_msg_channel <> v_channel_id) THEN
+            RAISE EXCEPTION 'chat message not found or channel mismatch' USING ERRCODE = 'BZ167';
+          END IF;
+          v_new_seq := public.chat_message_edit(p_user_id, v_message_id, v_body);
+          IF NOT v_compliance_on THEN
+            PERFORM public.chat_access_audit(
+              p_user_id, v_msg_channel, 'message.edit', 'message', v_message_id,
+              NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+              p_ip, NULL
+            );
+          END IF;
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'edit',
+            'channelId', v_msg_channel::TEXT,
+            'messageId', v_message_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSIF v_chat_action = 'delete' THEN
+          IF v_message_id IS NULL THEN
+            RAISE EXCEPTION 'messageId is required' USING ERRCODE = 'BZ331';
+          END IF;
+          SELECT channel_id INTO v_msg_channel
+            FROM public.chat_messages
+           WHERE id = v_message_id;
+          IF v_msg_channel IS NULL OR (v_channel_id IS NOT NULL AND v_msg_channel <> v_channel_id) THEN
+            RAISE EXCEPTION 'chat message not found or channel mismatch' USING ERRCODE = 'BZ167';
+          END IF;
+          v_new_seq := public.chat_message_delete(p_user_id, v_message_id);
+          IF NOT v_compliance_on THEN
+            PERFORM public.chat_access_audit(
+              p_user_id, v_msg_channel, 'message.delete', 'message', v_message_id,
+              NULL, jsonb_build_object('seq', v_new_seq, 'confirmation_id', v_act.id::TEXT),
+              p_ip, NULL
+            );
+          END IF;
+          v_final_status := 'executed';
+          v_result_summary := jsonb_build_object(
+            'action', 'delete',
+            'channelId', v_msg_channel::TEXT,
+            'messageId', v_message_id::TEXT,
+            'seq', v_new_seq
+          );
+        ELSE
+          RAISE EXCEPTION 'invalid chat_post_message action: %', v_chat_action
+            USING ERRCODE = 'BZ331';
+        END IF;
+      END;
+
     ELSE
       RAISE EXCEPTION 'unsupported pending action tool: %', v_act.tool_name
         USING ERRCODE = 'BZ331';
