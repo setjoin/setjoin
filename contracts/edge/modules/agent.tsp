@@ -1206,3 +1206,333 @@ interface AgentOperations {
     | InternalServerProblem
     | ServiceUnavailableProblem;
 }
+
+@doc("Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).")
+model AdminAgentOrgPolicy {
+  maxScopes: string[];
+  allowedClientIds: string[];
+  cimdEnabled: boolean;
+  cimdAllowedDomains: string[];
+  grantDefaultTtlSeconds: int32;
+  grantMaxTtlSeconds: int32;
+  grantIdleTtlSeconds: int32;
+  pendingActionDefaultTtlSeconds: int32;
+  pendingActionMaxTtlSeconds: int32;
+  auditRetentionDays: int32;
+  updatedAt: string;
+  updatedBy: int64 | null;
+}
+
+@doc("OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).")
+model AdminAgentOAuthClient {
+  clientId: string;
+  clientName: string;
+  sourceKind: string;
+  redirectUris: string[];
+  allowedScopes: string[];
+  fetchedAt: string | null;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+@doc("Audit policy posture governing agent audit export reason prompts and retention.")
+model AdminAgentAuditPolicy {
+  level: string;
+  reasonRequiredAreas: string[];
+  agentAuditRetentionDays: int32;
+}
+
+@doc("Overview of organization Agent Access configuration, OAuth clients, and audit posture.")
+model AdminAgentOverviewResponse {
+  featureEnabled: boolean;
+  policy: AdminAgentOrgPolicy;
+  clients: AdminAgentOAuthClient[];
+  auditPolicy: AdminAgentAuditPolicy;
+}
+
+@doc("Request to enable or disable feature.agent_access organization-wide.")
+model AdminAgentFeatureSetRequest {
+  enabled: boolean;
+  reason?: string;
+}
+
+@doc("Result of toggling feature.agent_access organization-wide.")
+model AdminAgentFeatureSetResponse {
+  featureEnabled: boolean;
+  cancelledPendingActions: int32;
+}
+
+@doc("Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.")
+model AdminAgentPolicySetRequest {
+  maxScopes: string[];
+  allowedClientIds?: string[];
+  cimdEnabled?: boolean;
+  cimdAllowedDomains?: string[];
+  grantDefaultTtlSeconds?: int32;
+  grantMaxTtlSeconds?: int32;
+  grantIdleTtlSeconds?: int32;
+  pendingActionDefaultTtlSeconds?: int32;
+  pendingActionMaxTtlSeconds?: int32;
+  auditRetentionDays?: int32;
+  reason?: string;
+}
+
+@doc("Result of updating org-wide Agent Access policy.")
+model AdminAgentPolicySetResponse {
+  policy: AdminAgentOrgPolicy;
+  cancelledPendingActions: int32;
+}
+
+@doc("Request to add or update an admin-allowlisted OAuth 2.1 client.")
+model AdminAgentOAuthClientUpsertRequest {
+  clientId: string;
+  clientName: string;
+  redirectUris: string[];
+  allowedScopes?: string[];
+  reason?: string;
+}
+
+@doc("Response containing the updated admin-allowlisted OAuth client.")
+model AdminAgentOAuthClientResponse {
+  client: AdminAgentOAuthClient;
+}
+
+@doc("Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.")
+model AdminAgentOAuthClientRevokeRequest {
+  clientId: string;
+  revokeActiveGrants?: boolean;
+  reason?: string;
+}
+
+@doc("Response summarizing revoked grants and cancelled pending actions for an OAuth client.")
+model AdminAgentOAuthClientRevokeResponse {
+  clientId: string;
+  revokedGrants: int32;
+  cancelledPendingActions: int32;
+}
+
+@doc("Admin inspection projection of a user AgentGrant within admin reach.")
+model AdminAgentGrantItem {
+  id: string;
+  userId: int64;
+  userEmail: string;
+  userDisplayName: string;
+  name: string;
+  clientId: string;
+  tokenKind: string;
+  tokenPrefix: string | null;
+  scopes: string[];
+  allowDelegatedMailboxes: boolean;
+  pendingActionCount: int32;
+  createdAt: string;
+  lastUsedAt: string;
+  expiresAt: string;
+  revokedAt: string | null;
+  revokedReason: string | null;
+}
+
+@doc("Paginated list of user AgentGrants within admin reach.")
+model AdminAgentGrantsResponse {
+  grants: AdminAgentGrantItem[];
+  total: int64;
+  hasMore: boolean;
+}
+
+@doc("Optional justification for admin emergency revocation of a user AgentGrant.")
+model AdminAgentGrantRevokeRequest {
+  reason?: string;
+}
+
+@doc("Result of admin emergency revocation of a user AgentGrant.")
+model AdminAgentGrantRevokeResponse {
+  revoked: boolean;
+  grantId: string;
+  userId: int64;
+  cancelledPendingActions: int32;
+}
+
+@doc("Metadata-only org-wide agent audit entry within admin reach.")
+model AdminAgentAuditEntry {
+  id: int64;
+  occurredAt: string;
+  userId: int64 | null;
+  userEmail: string;
+  agentGrantId: string | null;
+  clientId: string;
+  surface: string;
+  toolOrAction: string;
+  targetType: string | null;
+  targetIds: string[];
+  outcome: string;
+  confirmationId: string | null;
+  metadata: Record<unknown>;
+}
+
+@doc("Paginated org-wide agent audit query response.")
+model AdminAgentAuditResponse {
+  entries: AdminAgentAuditEntry[];
+  total: int64;
+  hasMore: boolean;
+  auditPolicy: AdminAgentAuditPolicy;
+}
+
+@tag("AdminAgent")
+@route("/api/admin/agent")
+interface AdminAgentOperations {
+  @get
+  @route("/overview")
+  @summary("Inspect org-wide Agent Access configuration, OAuth client allowlist, and audit retention posture (Http Admin only)")
+  getAdminAgentOverview():
+    | AdminAgentOverviewResponse
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @put
+  @route("/feature")
+  @summary("Toggle feature.agent_access organization-wide; turning OFF immediately cancels open PendingAgentActions")
+  setAdminAgentFeature(
+    @body body: AdminAgentFeatureSetRequest,
+  ):
+    | AdminAgentFeatureSetResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @put
+  @route("/policy")
+  @summary("Update org-wide Agent Access max scopes, CIMD policy, TTL caps, and audit retention; tightening cancels disallowed PendingAgentActions")
+  setAdminAgentPolicy(
+    @body body: AdminAgentPolicySetRequest,
+  ):
+    | AdminAgentPolicySetResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/clients")
+  @summary("Add or update an admin-allowlisted OAuth 2.1 client for Agent Access")
+  upsertAdminAgentOAuthClient(
+    @body body: AdminAgentOAuthClientUpsertRequest,
+  ):
+    | AdminAgentOAuthClientResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/clients/revoke")
+  @summary("Revoke an OAuth 2.1 client and optionally revoke all active grants bound to it")
+  revokeAdminAgentOAuthClient(
+    @body body: AdminAgentOAuthClientRevokeRequest,
+  ):
+    | AdminAgentOAuthClientRevokeResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/grants")
+  @summary("List user AgentGrants within the caller's admin reach")
+  listAdminAgentGrants(
+    @query q?: string,
+    @query status?: string,
+    @query userId?: int64,
+    @query limit?: int32,
+    @query offset?: int32,
+  ):
+    | AdminAgentGrantsResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/grants/{grantId}/revoke")
+  @summary("Emergency-revoke any user's AgentGrant within admin reach (fails closed immediately and cancels open PendingAgentActions)")
+  revokeAdminAgentGrant(
+    @path grantId: string,
+    @body body?: AdminAgentGrantRevokeRequest,
+  ):
+    | AdminAgentGrantRevokeResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/audit")
+  @summary("Query org-wide agent_audit_log entries within admin reach and audit_policy retention posture")
+  queryAdminAgentAudit(
+    @query userId?: int64,
+    @query grantId?: string,
+    @query clientId?: string,
+    @query tool?: string,
+    @query outcome?: string,
+    @query from?: string,
+    @query to?: string,
+    @query q?: string,
+    @query limit?: int32,
+    @query offset?: int32,
+  ):
+    | AdminAgentAuditResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/audit/export")
+  @summary("Export org-wide agent_audit_log records as JSON or CSV within admin reach and audit_policy posture")
+  exportAdminAgentAudit(
+    @query userId?: int64,
+    @query grantId?: string,
+    @query clientId?: string,
+    @query tool?: string,
+    @query outcome?: string,
+    @query from?: string,
+    @query to?: string,
+    @query q?: string,
+    @query format?: string,
+    @query reason?: string,
+    @query limit?: int32,
+    @query offset?: int32,
+  ):
+    | AdminAgentAuditResponse
+    | {
+        @statusCode statusCode: 200;
+        @header("content-type") contentType: "text/csv";
+        @body body: string;
+      }
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+}

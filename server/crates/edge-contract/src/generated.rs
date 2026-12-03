@@ -139,6 +139,350 @@ pub enum AccessReviewWriteDecision {
     Revoke,
 }
 
+/// Metadata-only org-wide agent audit entry within admin reach.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminAgentAuditEntry {
+    pub id: i64,
+    #[serde(rename = "occurredAt")]
+    pub occurred_at: String,
+    #[serde(rename = "userId", deserialize_with = "deserialize_required_nullable")]
+    pub user_id: Option<i64>,
+    #[serde(rename = "userEmail")]
+    pub user_email: String,
+    #[serde(
+        rename = "agentGrantId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub agent_grant_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    pub surface: String,
+    #[serde(rename = "toolOrAction")]
+    pub tool_or_action: String,
+    #[serde(
+        rename = "targetType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_type: Option<String>,
+    #[serde(rename = "targetIds")]
+    pub target_ids: Vec<String>,
+    pub outcome: String,
+    #[serde(
+        rename = "confirmationId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub confirmation_id: Option<String>,
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Audit policy posture governing agent audit export reason prompts and retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentAuditPolicy {
+    pub level: String,
+    #[serde(rename = "reasonRequiredAreas")]
+    pub reason_required_areas: Vec<String>,
+    #[serde(rename = "agentAuditRetentionDays")]
+    pub agent_audit_retention_days: i32,
+}
+
+/// Paginated org-wide agent audit query response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdminAgentAuditResponse {
+    pub entries: Vec<AdminAgentAuditEntry>,
+    pub total: i64,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    #[serde(rename = "auditPolicy")]
+    pub audit_policy: AdminAgentAuditPolicy,
+}
+
+/// Request to enable or disable feature.agent_access organization-wide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentFeatureSetRequest {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of toggling feature.agent_access organization-wide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentFeatureSetResponse {
+    #[serde(rename = "featureEnabled")]
+    pub feature_enabled: bool,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Admin inspection projection of a user AgentGrant within admin reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantItem {
+    pub id: String,
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "userEmail")]
+    pub user_email: String,
+    #[serde(rename = "userDisplayName")]
+    pub user_display_name: String,
+    pub name: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    #[serde(
+        rename = "tokenPrefix",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub token_prefix: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+    #[serde(rename = "pendingActionCount")]
+    pub pending_action_count: i32,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(
+        rename = "revokedReason",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_reason: Option<String>,
+}
+
+/// Optional justification for admin emergency revocation of a user AgentGrant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantRevokeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of admin emergency revocation of a user AgentGrant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantRevokeResponse {
+    pub revoked: bool,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Paginated list of user AgentGrants within admin reach.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentGrantsResponse {
+    pub grants: Vec<AdminAgentGrantItem>,
+    pub total: i64,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+}
+
+/// OAuth 2.1 client entry (admin allowlist or cached CIMD metadata).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClient {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "sourceKind")]
+    pub source_kind: String,
+    #[serde(rename = "redirectUris")]
+    pub redirect_uris: Vec<String>,
+    #[serde(rename = "allowedScopes")]
+    pub allowed_scopes: Vec<String>,
+    #[serde(
+        rename = "fetchedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub fetched_at: Option<String>,
+    #[serde(
+        rename = "expiresAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub expires_at: Option<String>,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+}
+
+/// Response containing the updated admin-allowlisted OAuth client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientResponse {
+    pub client: AdminAgentOAuthClient,
+}
+
+/// Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientRevokeRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(
+        rename = "revokeActiveGrants",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revoke_active_grants: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response summarizing revoked grants and cancelled pending actions for an OAuth client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientRevokeResponse {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "revokedGrants")]
+    pub revoked_grants: i32,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
+/// Request to add or update an admin-allowlisted OAuth 2.1 client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOAuthClientUpsertRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "redirectUris")]
+    pub redirect_uris: Vec<String>,
+    #[serde(
+        rename = "allowedScopes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_scopes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOrgPolicy {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(rename = "allowedClientIds")]
+    pub allowed_client_ids: Vec<String>,
+    #[serde(rename = "cimdEnabled")]
+    pub cimd_enabled: bool,
+    #[serde(rename = "cimdAllowedDomains")]
+    pub cimd_allowed_domains: Vec<String>,
+    #[serde(rename = "grantDefaultTtlSeconds")]
+    pub grant_default_ttl_seconds: i32,
+    #[serde(rename = "grantMaxTtlSeconds")]
+    pub grant_max_ttl_seconds: i32,
+    #[serde(rename = "grantIdleTtlSeconds")]
+    pub grant_idle_ttl_seconds: i32,
+    #[serde(rename = "pendingActionDefaultTtlSeconds")]
+    pub pending_action_default_ttl_seconds: i32,
+    #[serde(rename = "pendingActionMaxTtlSeconds")]
+    pub pending_action_max_ttl_seconds: i32,
+    #[serde(rename = "auditRetentionDays")]
+    pub audit_retention_days: i32,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(
+        rename = "updatedBy",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub updated_by: Option<i64>,
+}
+
+/// Overview of organization Agent Access configuration, OAuth clients, and audit posture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentOverviewResponse {
+    #[serde(rename = "featureEnabled")]
+    pub feature_enabled: bool,
+    pub policy: AdminAgentOrgPolicy,
+    pub clients: Vec<AdminAgentOAuthClient>,
+    #[serde(rename = "auditPolicy")]
+    pub audit_policy: AdminAgentAuditPolicy,
+}
+
+/// Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentPolicySetRequest {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(
+        rename = "allowedClientIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allowed_client_ids: Option<Vec<String>>,
+    #[serde(
+        rename = "cimdEnabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cimd_enabled: Option<bool>,
+    #[serde(
+        rename = "cimdAllowedDomains",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cimd_allowed_domains: Option<Vec<String>>,
+    #[serde(
+        rename = "grantDefaultTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_default_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "grantMaxTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_max_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "grantIdleTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub grant_idle_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "pendingActionDefaultTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_action_default_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "pendingActionMaxTtlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub pending_action_max_ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "auditRetentionDays",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub audit_retention_days: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result of updating org-wide Agent Access policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminAgentPolicySetResponse {
+    pub policy: AdminAgentOrgPolicy,
+    #[serde(rename = "cancelledPendingActions")]
+    pub cancelled_pending_actions: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminCreatedIdResponse {
     pub id: i64,
@@ -4473,6 +4817,15 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/admin/access-reviews/{id}/close"),
     ("PUT", "/api/admin/access-reviews/{id}/items"),
     ("PUT", "/api/admin/access-reviews/{id}/items/{itemId}"),
+    ("GET", "/api/admin/agent/audit"),
+    ("GET", "/api/admin/agent/audit/export"),
+    ("POST", "/api/admin/agent/clients"),
+    ("POST", "/api/admin/agent/clients/revoke"),
+    ("PUT", "/api/admin/agent/feature"),
+    ("GET", "/api/admin/agent/grants"),
+    ("POST", "/api/admin/agent/grants/{grantId}/revoke"),
+    ("GET", "/api/admin/agent/overview"),
+    ("PUT", "/api/admin/agent/policy"),
     ("GET", "/api/admin/dengbao/sod-mode"),
     ("PUT", "/api/admin/dengbao/sod-mode"),
     ("GET", "/api/admin/guest-profile-domains"),

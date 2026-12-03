@@ -49,22 +49,22 @@ Engines: polardb = PolarDB for PostgreSQL · opengauss = openGauss · gaussdb = 
 
 Counting unit: the function NAME. Live universe extracted from `sql/reducers/*.sql`:
 
-- Reducer files: 837 · declarations: 1317 · unique names: 1314
+- Reducer files: 845 · declarations: 1325 · unique names: 1322
 - Represented in `compatibility_matrix.csv`: 106 names (106 rows) — representation is not attestation
 - Names with any evidence-bearing cell (attested anywhere): 0
-- Canonical complement (no CSV row): 1208 → `unattested_functions.csv`
+- Canonical complement (no CSV row): 1216 → `unattested_functions.csv`
 
-Per-engine attestation against the full 1314-name universe (a name is attested-for-engine iff its cell is non-`untested`):
+Per-engine attestation against the full 1322-name universe (a name is attested-for-engine iff its cell is non-`untested`):
 
 | Engine | Attested | Not attested |
 |---|---|---|
-| polardb | 0 | 1314 |
-| opengauss | 0 | 1314 |
-| gaussdb | 0 | 1314 |
-| kingbase | 0 | 1314 |
-| dameng | 0 | 1314 |
-| oceanbase_pg | 0 | 1314 |
-| oceanbase_oracle | 0 | 1314 |
+| polardb | 0 | 1322 |
+| opengauss | 0 | 1322 |
+| gaussdb | 0 | 1322 |
+| kingbase | 0 | 1322 |
+| dameng | 0 | 1322 |
+| oceanbase_pg | 0 | 1322 |
+| oceanbase_oracle | 0 | 1322 |
 
 `uses_digest` is SOURCE-DERIVED USAGE — a non-comment `digest(` call exists in the defining file (73 files / 142 call sites repo-wide). It is never a parity attestation; pgcrypto parity is attested (or not) per engine via `pgcrypto_digest_parity` above. Covered rows with `uses_digest`: 17 of 106.
 
@@ -103,7 +103,7 @@ The reducers below are the certification critical path for the primary combinati
 | account | 1 |
 | ad | 1 |
 | admin | 22 |
-| agent | 26 |
+| agent | 34 |
 | app | 2 |
 | append | 2 |
 | approval | 7 |
@@ -204,7 +204,7 @@ The reducers below are the certification critical path for the primary combinati
 | webhook | 10 |
 | work | 21 |
 | worker | 5 |
-| Total | 1208 across 105 families |
+| Total | 1216 across 105 families |
 
 <!-- END GENERATED -->
 

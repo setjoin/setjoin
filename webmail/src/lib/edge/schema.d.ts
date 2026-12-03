@@ -107,6 +107,159 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/agent/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Query org-wide agent_audit_log entries within admin reach and audit_policy retention posture */
+        get: operations["AdminAgentOperations_queryAdminAgentAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Export org-wide agent_audit_log records as JSON or CSV within admin reach and audit_policy posture */
+        get: operations["AdminAgentOperations_exportAdminAgentAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add or update an admin-allowlisted OAuth 2.1 client for Agent Access */
+        post: operations["AdminAgentOperations_upsertAdminAgentOAuthClient"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/clients/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke an OAuth 2.1 client and optionally revoke all active grants bound to it */
+        post: operations["AdminAgentOperations_revokeAdminAgentOAuthClient"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/feature": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Toggle feature.agent_access organization-wide; turning OFF immediately cancels open PendingAgentActions */
+        put: operations["AdminAgentOperations_setAdminAgentFeature"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List user AgentGrants within the caller's admin reach */
+        get: operations["AdminAgentOperations_listAdminAgentGrants"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/grants/{grantId}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Emergency-revoke any user's AgentGrant within admin reach (fails closed immediately and cancels open PendingAgentActions) */
+        post: operations["AdminAgentOperations_revokeAdminAgentGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect org-wide Agent Access configuration, OAuth client allowlist, and audit retention posture (Http Admin only) */
+        get: operations["AdminAgentOperations_getAdminAgentOverview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/agent/policy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update org-wide Agent Access max scopes, CIMD policy, TTL caps, and audit retention; tightening cancels disallowed PendingAgentActions */
+        put: operations["AdminAgentOperations_setAdminAgentPolicy"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/dengbao/sod-mode": {
         parameters: {
             query?: never;
@@ -2803,6 +2956,185 @@ export interface components {
             subject: string;
             detail: string;
         };
+        /** @description Metadata-only org-wide agent audit entry within admin reach. */
+        "Agent.AdminAgentAuditEntry": {
+            /** Format: int64 */
+            id: number;
+            occurredAt: string;
+            userId: number | null;
+            userEmail: string;
+            agentGrantId: string | null;
+            clientId: string;
+            surface: string;
+            toolOrAction: string;
+            targetType: string | null;
+            targetIds: string[];
+            outcome: string;
+            confirmationId: string | null;
+            metadata: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description Audit policy posture governing agent audit export reason prompts and retention. */
+        "Agent.AdminAgentAuditPolicy": {
+            level: string;
+            reasonRequiredAreas: string[];
+            /** Format: int32 */
+            agentAuditRetentionDays: number;
+        };
+        /** @description Paginated org-wide agent audit query response. */
+        "Agent.AdminAgentAuditResponse": {
+            entries: components["schemas"]["Agent.AdminAgentAuditEntry"][];
+            /** Format: int64 */
+            total: number;
+            hasMore: boolean;
+            auditPolicy: components["schemas"]["Agent.AdminAgentAuditPolicy"];
+        };
+        /** @description Request to enable or disable feature.agent_access organization-wide. */
+        "Agent.AdminAgentFeatureSetRequest": {
+            enabled: boolean;
+            reason?: string;
+        };
+        /** @description Result of toggling feature.agent_access organization-wide. */
+        "Agent.AdminAgentFeatureSetResponse": {
+            featureEnabled: boolean;
+            /** Format: int32 */
+            cancelledPendingActions: number;
+        };
+        /** @description Admin inspection projection of a user AgentGrant within admin reach. */
+        "Agent.AdminAgentGrantItem": {
+            id: string;
+            /** Format: int64 */
+            userId: number;
+            userEmail: string;
+            userDisplayName: string;
+            name: string;
+            clientId: string;
+            tokenKind: string;
+            tokenPrefix: string | null;
+            scopes: string[];
+            allowDelegatedMailboxes: boolean;
+            /** Format: int32 */
+            pendingActionCount: number;
+            createdAt: string;
+            lastUsedAt: string;
+            expiresAt: string;
+            revokedAt: string | null;
+            revokedReason: string | null;
+        };
+        /** @description Optional justification for admin emergency revocation of a user AgentGrant. */
+        "Agent.AdminAgentGrantRevokeRequest": {
+            reason?: string;
+        };
+        /** @description Result of admin emergency revocation of a user AgentGrant. */
+        "Agent.AdminAgentGrantRevokeResponse": {
+            revoked: boolean;
+            grantId: string;
+            /** Format: int64 */
+            userId: number;
+            /** Format: int32 */
+            cancelledPendingActions: number;
+        };
+        /** @description Paginated list of user AgentGrants within admin reach. */
+        "Agent.AdminAgentGrantsResponse": {
+            grants: components["schemas"]["Agent.AdminAgentGrantItem"][];
+            /** Format: int64 */
+            total: number;
+            hasMore: boolean;
+        };
+        /** @description OAuth 2.1 client entry (admin allowlist or cached CIMD metadata). */
+        "Agent.AdminAgentOAuthClient": {
+            clientId: string;
+            clientName: string;
+            sourceKind: string;
+            redirectUris: string[];
+            allowedScopes: string[];
+            fetchedAt: string | null;
+            expiresAt: string | null;
+            revokedAt: string | null;
+            createdAt: string;
+            updatedAt: string;
+        };
+        /** @description Response containing the updated admin-allowlisted OAuth client. */
+        "Agent.AdminAgentOAuthClientResponse": {
+            client: components["schemas"]["Agent.AdminAgentOAuthClient"];
+        };
+        /** @description Request to revoke an OAuth 2.1 client and optionally cascade-revoke its active grants. */
+        "Agent.AdminAgentOAuthClientRevokeRequest": {
+            clientId: string;
+            revokeActiveGrants?: boolean;
+            reason?: string;
+        };
+        /** @description Response summarizing revoked grants and cancelled pending actions for an OAuth client. */
+        "Agent.AdminAgentOAuthClientRevokeResponse": {
+            clientId: string;
+            /** Format: int32 */
+            revokedGrants: number;
+            /** Format: int32 */
+            cancelledPendingActions: number;
+        };
+        /** @description Request to add or update an admin-allowlisted OAuth 2.1 client. */
+        "Agent.AdminAgentOAuthClientUpsertRequest": {
+            clientId: string;
+            clientName: string;
+            redirectUris: string[];
+            allowedScopes?: string[];
+            reason?: string;
+        };
+        /** @description Org-wide Agent Access governance policy including CIMD, TTL caps, and audit retention (#727). */
+        "Agent.AdminAgentOrgPolicy": {
+            maxScopes: string[];
+            allowedClientIds: string[];
+            cimdEnabled: boolean;
+            cimdAllowedDomains: string[];
+            /** Format: int32 */
+            grantDefaultTtlSeconds: number;
+            /** Format: int32 */
+            grantMaxTtlSeconds: number;
+            /** Format: int32 */
+            grantIdleTtlSeconds: number;
+            /** Format: int32 */
+            pendingActionDefaultTtlSeconds: number;
+            /** Format: int32 */
+            pendingActionMaxTtlSeconds: number;
+            /** Format: int32 */
+            auditRetentionDays: number;
+            updatedAt: string;
+            updatedBy: number | null;
+        };
+        /** @description Overview of organization Agent Access configuration, OAuth clients, and audit posture. */
+        "Agent.AdminAgentOverviewResponse": {
+            featureEnabled: boolean;
+            policy: components["schemas"]["Agent.AdminAgentOrgPolicy"];
+            clients: components["schemas"]["Agent.AdminAgentOAuthClient"][];
+            auditPolicy: components["schemas"]["Agent.AdminAgentAuditPolicy"];
+        };
+        /** @description Request to update org-wide Agent Access scopes, CIMD policy, TTL caps, and retention. */
+        "Agent.AdminAgentPolicySetRequest": {
+            maxScopes: string[];
+            allowedClientIds?: string[];
+            cimdEnabled?: boolean;
+            cimdAllowedDomains?: string[];
+            /** Format: int32 */
+            grantDefaultTtlSeconds?: number;
+            /** Format: int32 */
+            grantMaxTtlSeconds?: number;
+            /** Format: int32 */
+            grantIdleTtlSeconds?: number;
+            /** Format: int32 */
+            pendingActionDefaultTtlSeconds?: number;
+            /** Format: int32 */
+            pendingActionMaxTtlSeconds?: number;
+            /** Format: int32 */
+            auditRetentionDays?: number;
+            reason?: string;
+        };
+        /** @description Result of updating org-wide Agent Access policy. */
+        "Agent.AdminAgentPolicySetResponse": {
+            policy: components["schemas"]["Agent.AdminAgentOrgPolicy"];
+            /** Format: int32 */
+            cancelledPendingActions: number;
+        };
         /** @description Metadata-only Agent Access audit entry (zero message/file body content). */
         "Agent.AgentAuditEntry": {
             /** Format: int64 */
@@ -5165,6 +5497,734 @@ export interface operations {
             503: {
                 headers: {
                     "X-Operation-ID"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_queryAdminAgentAudit: {
+        parameters: {
+            query?: {
+                userId?: number;
+                grantId?: string;
+                clientId?: string;
+                tool?: string;
+                outcome?: string;
+                from?: string;
+                to?: string;
+                q?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentAuditResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_exportAdminAgentAudit: {
+        parameters: {
+            query?: {
+                userId?: number;
+                grantId?: string;
+                clientId?: string;
+                tool?: string;
+                outcome?: string;
+                from?: string;
+                to?: string;
+                q?: string;
+                format?: string;
+                reason?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentAuditResponse"];
+                    "text/csv": string;
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_upsertAdminAgentOAuthClient: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AdminAgentOAuthClientUpsertRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentOAuthClientResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_revokeAdminAgentOAuthClient: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AdminAgentOAuthClientRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentOAuthClientRevokeResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_setAdminAgentFeature: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AdminAgentFeatureSetRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentFeatureSetResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_listAdminAgentGrants: {
+        parameters: {
+            query?: {
+                q?: string;
+                status?: string;
+                userId?: number;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentGrantsResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_revokeAdminAgentGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Agent.AdminAgentGrantRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentGrantRevokeResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_getAdminAgentOverview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentOverviewResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AdminAgentOperations_setAdminAgentPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AdminAgentPolicySetRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AdminAgentPolicySetResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
                     [name: string]: unknown;
                 };
                 content: {

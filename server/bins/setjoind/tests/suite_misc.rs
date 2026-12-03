@@ -7,6 +7,8 @@ pub mod common;
 mod acme_deprecation;
 #[path = "agent_access.rs"]
 mod agent_access;
+#[path = "agent_admin_governance.rs"]
+mod agent_admin_governance;
 #[path = "agent_oauth21.rs"]
 mod agent_oauth21;
 #[path = "cli_and_guards.rs"]

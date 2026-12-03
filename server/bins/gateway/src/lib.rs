@@ -13,6 +13,7 @@
 
 pub mod acme;
 pub mod activation;
+pub mod admin_agent;
 mod admission;
 pub mod agent;
 pub mod attachment;

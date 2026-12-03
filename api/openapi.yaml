@@ -2151,6 +2151,108 @@ paths:
         "401": { description: Not authenticated }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /api/admin/agent/overview:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Get org-wide Agent Access governance overview"
+      responses:
+        "200": { description: OK }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/feature:
+    x-visibility: admin
+    put:
+      tags: [admin-agent]
+      summary: "Toggle feature.agent_access organization-wide"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/policy:
+    x-visibility: admin
+    put:
+      tags: [admin-agent]
+      summary: "Update org-wide Agent Access scopes, CIMD policy, TTL caps, and audit retention"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/clients:
+    x-visibility: admin
+    post:
+      tags: [admin-agent]
+      summary: "Upsert admin-allowlisted Agent Access OAuth 2.1 client"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/clients/revoke:
+    x-visibility: admin
+    post:
+      tags: [admin-agent]
+      summary: "Revoke an Agent Access OAuth 2.1 client"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/agent/grants:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "List user AgentGrants within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/grants/{grantId}/revoke:
+    x-visibility: admin
+    parameters:
+      - { name: grantId, in: path, required: true, schema: { type: string } }
+    post:
+      tags: [admin-agent]
+      summary: "Emergency-revoke a user AgentGrant within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/admin/agent/audit:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Query org-wide agent_audit_log within admin reach and audit_policy retention"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/admin/agent/audit/export:
+    x-visibility: admin
+    get:
+      tags: [admin-agent]
+      summary: "Export org-wide agent_audit_log as JSON or CSV within admin reach"
+      responses:
+        "200": { description: OK }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { description: Not authenticated }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   /api/admin/ad/config:
     x-visibility: admin
     get:
