@@ -126,10 +126,7 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Rust OIDC Provider transactions (#120)](DOX.md#rust-oidc-provider-transactions-120) — scoped one-time code consumption and atomic refresh rotation.
 - [OIDC RP settlement (#340)](DOX.md#oidc-rp-settlement-340)
 - [Rust Microsoft migration projection (#446)](DOX.md#rust-microsoft-migration-projection-446) — worker-owned auxiliary transaction and parity rollback.
-- [Rust SAML link begin (#341)](DOX.md#rust-saml-link-begin-341) — elevation, receipt.
-- [SAML ACS (#546)](DOX.md#saml-acs-546)
-- [Rust shared unlink (#341)](DOX.md#rust-shared-identity-unlink-341) — owned detach/revocation and opaque receipt.
-- [Identity S/MIME](DOX.md#rust-identity-self-service-smime-494) (#494), [SMTP](DOX.md#rust-smtp-inbound-security-transaction-526) (#526).
+- [Rust SAML link begin (#341)](DOX.md#rust-saml-link-begin-341); [SAML ACS (#546)](DOX.md#saml-acs-546); [Rust shared unlink (#341)](DOX.md#rust-shared-identity-unlink-341).
+- [Identity S/MIME](DOX.md#rust-identity-self-service-smime-494) (#494), [SMTP](DOX.md#rust-smtp-inbound-security-transaction-526) (#526), [Agent Access](DOX.md#agent-access-door-foundation-v307-719) (V307, #719).
 - WorkQueue/schedules (V290–V291, #548–#549); [Blob GC](DOX.md#blob-gc-v292-v293-550-551) (V292–V293, #550–#551); SyncWakeup (V294, #552); `chat_changes` (V295, #553); IMAP MODSEQ/journal (V296, #554).
-- Agent Access Door (`V307`, #719): [DOX](DOX.md#agent-access-door-foundation-v307-719).
 - Table manifest: `config/table-ownership-manifest.json` (#539).
