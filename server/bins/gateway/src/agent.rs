@@ -30,7 +30,10 @@ use setjoin_agent::oauth::{
     canonical_mcp_resource, check_no_token_passthrough, exchange_code, rotate_refresh_token,
     validate_resource_indicator, AuthorizeParams, OAuthError, ALL_SUPPORTED_SCOPES,
 };
-use setjoin_agent::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
+use setjoin_agent::{
+    calendar::CalendarListQuery, AgentCalendarFreeBusyRequest, AgentMailSearchRequest,
+    CreateAgentGrantRequest, UpdateAgentGrantRequest,
+};
 use setjoin_authz::{
     auth_authority::AuthAuthority,
     policy_gate::{
@@ -81,7 +84,10 @@ impl DenylistView for AgentDenylistBridge {
 }
 
 fn is_agent_surface_path(path: &str) -> bool {
-    path == "/mcp" || path == "/api/v1/agent/me"
+    path == "/mcp"
+        || path == "/api/v1/agent/me"
+        || path.starts_with("/api/v1/agent/mail/")
+        || path.starts_with("/api/v1/agent/calendar/")
 }
 
 fn is_public_oauth_or_discovery_path(path: &str) -> bool {
@@ -117,6 +123,11 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("GET", "/mcp"),
             ("POST", "/mcp"),
             ("GET", "/api/v1/agent/me"),
+            ("POST", "/api/v1/agent/mail/search"),
+            ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+            ("GET", "/api/v1/agent/calendar/list"),
+            ("GET", "/api/v1/agent/calendar/events/{eventId}"),
+            ("POST", "/api/v1/agent/calendar/freebusy"),
             ("GET", "/api/v1/agent/grants"),
             ("POST", "/api/v1/agent/grants"),
             ("PATCH", "/api/v1/agent/grants/{grantId}"),
@@ -1017,6 +1028,127 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         return json_ok(200, &me, ctx.identity.proto);
     }
 
+    if path == "/api/v1/agent/mail/search" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentMailSearchRequest>(&body_bytes) else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::mail::mail_search(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if let Some(thread_id) = path.strip_prefix("/api/v1/agent/mail/threads/") {
+        if !thread_id.is_empty()
+            && !thread_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            let mailbox_id = query_param_i64(req.uri().query(), "mailboxId");
+            let decoded = percent_decode(thread_id);
+            return match setjoin_agent::mail::mail_get_thread(
+                &tx, &admission, &agent, client_ip, "rest", &decoded, mailbox_id,
+            )
+            .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, ctx.identity.proto),
+            };
+        }
+    }
+
+    if path == "/api/v1/agent/calendar/list" && matches!(*method, Method::GET | Method::HEAD) {
+        let q = req.uri().query();
+        let params = CalendarListQuery {
+            calendar_id: query_param_i64(q, "calendarId"),
+            owner_email: query_param_str(q, "ownerEmail"),
+            mailbox_id: query_param_i64(q, "mailboxId"),
+            after: query_param_str(q, "after"),
+            before: query_param_str(q, "before"),
+            query: query_param_str(q, "query"),
+            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+        };
+        return match setjoin_agent::calendar::calendar_list(
+            &tx, &admission, &agent, client_ip, "rest", params,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if let Some(event_id) = path.strip_prefix("/api/v1/agent/calendar/events/") {
+        if !event_id.is_empty()
+            && !event_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            let q = req.uri().query();
+            let owner_email = query_param_str(q, "ownerEmail");
+            let mailbox_id = query_param_i64(q, "mailboxId");
+            return match setjoin_agent::calendar::calendar_get(
+                &tx,
+                &admission,
+                &agent,
+                client_ip,
+                "rest",
+                event_id,
+                owner_email.as_deref(),
+                mailbox_id,
+            )
+            .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, ctx.identity.proto),
+            };
+        }
+    }
+
+    if path == "/api/v1/agent/calendar/freebusy" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentCalendarFreeBusyRequest>(&body_bytes)
+        else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::calendar::calendar_freebusy(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
     if path == "/mcp" && matches!(*method, Method::GET | Method::HEAD) {
         if wants_sse {
             return sse_response(": connected\n\n".into(), ctx.identity.proto);
@@ -1041,7 +1173,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 ctx.identity.proto,
             );
         };
-        match setjoin_agent::mcp::handle_jsonrpc(&tx, &agent, client_ip, &body_bytes).await {
+        match setjoin_agent::mcp::handle_jsonrpc(&tx, &admission, &agent, client_ip, &body_bytes)
+            .await
+        {
             setjoin_agent::mcp::McpDispatch::Accepted => {
                 let mut res = Response::new(full_body(Vec::new()));
                 *res.status_mut() = StatusCode::ACCEPTED;
@@ -1083,6 +1217,53 @@ fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
         })
         .unwrap_or("localhost");
     format!("{proto}://{raw_host}")
+}
+
+fn query_param_str(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for kv in q.split('&') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k == key {
+                return Some(percent_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn query_param_i64(query: Option<&str>, key: &str) -> Option<i64> {
+    query_param_str(query, key).and_then(|v| v.trim().parse::<i64>().ok())
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {

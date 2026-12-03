@@ -6948,6 +6948,244 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/calendar/events/{eventId}:
+    get:
+      operationId: AgentOperations_getAgentCalendarEvent
+      summary: Get a calendar event with ACL redaction and untrusted-content framing (ProtocolSurface::Agent)
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: ownerEmail
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarEventResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/calendar/freebusy:
+    post:
+      operationId: AgentOperations_queryAgentCalendarFreeBusy
+      summary: Query free/busy intervals honoring calendar_effective_acl (ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyRequest'
+  /api/v1/agent/calendar/list:
+    get:
+      operationId: AgentOperations_listAgentCalendar
+      summary: List calendars and metadata-first events (max 25 items, ProtocolSurface::Agent)
+      parameters:
+        - name: calendarId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: ownerEmail
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: before
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
   /api/v1/agent/grants:
     get:
       operationId: AgentOperations_listAgentGrants
@@ -7140,6 +7378,130 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Agent.RevokeAgentGrantResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/mail/search:
+    post:
+      operationId: AgentOperations_searchAgentMail
+      summary: Search mail metadata (Spam/Quarantined excluded, max 25 items, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailSearchResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailSearchRequest'
+  /api/v1/agent/mail/threads/{threadId}:
+    get:
+      operationId: AgentOperations_getAgentMailThread
+      summary: Read a mail thread with untrusted-content framing (ProtocolSurface::Agent)
+      parameters:
+        - name: threadId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: mailboxId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailThreadResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
         '401':
           description: Access is unauthorized.
           content:
@@ -9731,6 +10093,286 @@ components:
           items:
             $ref: '#/components/schemas/Agent.AgentAuditEntry'
       description: List of recent metadata-only agent audit entries for the authenticated user.
+    Agent.AgentCalendarAttendee:
+      type: object
+      required:
+        - name
+        - email
+        - role
+        - participationStatus
+      properties:
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        email:
+          type: string
+        role:
+          anyOf:
+            - type: string
+            - type: 'null'
+        participationStatus:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Agent.AgentCalendarBusyInterval:
+      type: object
+      required:
+        - start
+        - end
+        - status
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        status:
+          type: string
+    Agent.AgentCalendarEventResponse:
+      type: object
+      required:
+        - id
+        - calendarId
+        - uid
+        - title
+        - location
+        - start
+        - end
+        - allDay
+        - timezone
+        - status
+        - freeBusyStatus
+        - privacy
+        - recurrenceRule
+        - isMeeting
+        - meetingUrl
+        - isReadOnly
+        - redacted
+        - organizer
+        - attendees
+        - body
+      properties:
+        id:
+          type: string
+        calendarId:
+          type: string
+        uid:
+          anyOf:
+            - type: string
+            - type: 'null'
+        title:
+          type: string
+        location:
+          anyOf:
+            - type: string
+            - type: 'null'
+        start:
+          anyOf:
+            - type: string
+            - type: 'null'
+        end:
+          anyOf:
+            - type: string
+            - type: 'null'
+        allDay:
+          type: boolean
+        timezone:
+          anyOf:
+            - type: string
+            - type: 'null'
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        recurrenceRule:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isMeeting:
+          type: boolean
+        meetingUrl:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isReadOnly:
+          type: boolean
+        redacted:
+          type: boolean
+        organizer:
+          anyOf:
+            - $ref: '#/components/schemas/Agent.AgentMailAddress'
+            - type: 'null'
+        attendees:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarAttendee'
+        body:
+          anyOf:
+            - $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+            - type: 'null'
+    Agent.AgentCalendarEventSummary:
+      type: object
+      required:
+        - id
+        - calendarId
+        - uid
+        - title
+        - start
+        - end
+        - allDay
+        - timezone
+        - status
+        - freeBusyStatus
+        - privacy
+        - isMeeting
+        - isReadOnly
+        - redacted
+      properties:
+        id:
+          type: string
+        calendarId:
+          type: string
+        uid:
+          anyOf:
+            - type: string
+            - type: 'null'
+        title:
+          type: string
+        start:
+          anyOf:
+            - type: string
+            - type: 'null'
+        end:
+          anyOf:
+            - type: string
+            - type: 'null'
+        allDay:
+          type: boolean
+        timezone:
+          anyOf:
+            - type: string
+            - type: 'null'
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        isMeeting:
+          type: boolean
+        isReadOnly:
+          type: boolean
+        redacted:
+          type: boolean
+    Agent.AgentCalendarFreeBusyEntry:
+      type: object
+      required:
+        - targetType
+        - targetId
+        - email
+        - intervals
+      properties:
+        targetType:
+          type: string
+        targetId:
+          type: string
+        email:
+          anyOf:
+            - type: string
+            - type: 'null'
+        intervals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarBusyInterval'
+    Agent.AgentCalendarFreeBusyRequest:
+      type: object
+      required:
+        - start
+        - end
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        emails:
+          type: array
+          items:
+            type: string
+        calendarIds:
+          type: array
+          items:
+            type: integer
+            format: int64
+        mailboxId:
+          type: integer
+          format: int64
+    Agent.AgentCalendarFreeBusyResponse:
+      type: object
+      required:
+        - start
+        - end
+        - entries
+        - truncated
+      properties:
+        start:
+          type: string
+        end:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarFreeBusyEntry'
+        truncated:
+          type: boolean
+    Agent.AgentCalendarListResponse:
+      type: object
+      required:
+        - calendars
+        - events
+        - hasMore
+        - truncated
+      properties:
+        calendars:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarSummary'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarEventSummary'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentCalendarSummary:
+      type: object
+      required:
+        - id
+        - name
+        - description
+        - timezone
+        - isDefault
+        - isShared
+        - isReadOnly
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        description:
+          anyOf:
+            - type: string
+            - type: 'null'
+        timezone:
+          type: string
+        isDefault:
+          type: boolean
+        isShared:
+          type: boolean
+        isReadOnly:
+          type: boolean
     Agent.AgentGrantSummary:
       type: object
       required:
@@ -9793,6 +10435,212 @@ components:
         policy:
           $ref: '#/components/schemas/Agent.AgentPolicySummary'
       description: List of owned AgentGrants plus active org policy bounds.
+    Agent.AgentMailAddress:
+      type: object
+      required:
+        - name
+        - email
+      properties:
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        email:
+          type: string
+    Agent.AgentMailAttachmentMeta:
+      type: object
+      required:
+        - filename
+        - contentType
+        - disposition
+        - sizeBytes
+      properties:
+        filename:
+          anyOf:
+            - type: string
+            - type: 'null'
+        contentType:
+          type: string
+        disposition:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+    Agent.AgentMailSearchItem:
+      type: object
+      required:
+        - id
+        - threadId
+        - mailboxId
+        - subject
+        - from
+        - to
+        - receivedAt
+        - isRead
+        - isFlagged
+        - isDraft
+        - hasAttachment
+        - smimeEncrypted
+        - sizeBytes
+        - tags
+      properties:
+        id:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        from:
+          $ref: '#/components/schemas/Agent.AgentMailAddress'
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        receivedAt:
+          type: string
+        isRead:
+          type: boolean
+        isFlagged:
+          type: boolean
+        isDraft:
+          type: boolean
+        hasAttachment:
+          type: boolean
+        smimeEncrypted:
+          type: boolean
+        sizeBytes:
+          type: integer
+          format: int64
+        tags:
+          type: array
+          items:
+            type: string
+    Agent.AgentMailSearchRequest:
+      type: object
+      properties:
+        query:
+          type: string
+        from:
+          type: string
+        subject:
+          type: string
+        folder:
+          type: string
+        unreadOnly:
+          type: boolean
+        hasAttachment:
+          type: boolean
+        after:
+          type: string
+        before:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+      description: Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+    Agent.AgentMailSearchResponse:
+      type: object
+      required:
+        - mailboxId
+        - items
+        - hasMore
+        - truncated
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailSearchItem'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentMailThreadMessage:
+      type: object
+      required:
+        - id
+        - threadId
+        - mailboxId
+        - subject
+        - from
+        - to
+        - cc
+        - receivedAt
+        - isRead
+        - isFlagged
+        - isDraft
+        - smimeEncrypted
+        - attachments
+        - body
+      properties:
+        id:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        from:
+          $ref: '#/components/schemas/Agent.AgentMailAddress'
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddress'
+        receivedAt:
+          type: string
+        isRead:
+          type: boolean
+        isFlagged:
+          type: boolean
+        isDraft:
+          type: boolean
+        smimeEncrypted:
+          type: boolean
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAttachmentMeta'
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentMailThreadResponse:
+      type: object
+      required:
+        - threadId
+        - mailboxId
+        - messages
+        - hasMore
+        - truncated
+      properties:
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailThreadMessage'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
     Agent.AgentMeResponse:
       type: object
       required:
@@ -9986,6 +10834,23 @@ components:
           type: integer
           format: int32
       description: Org-wide Agent Access policy bounds exposed to grant management.
+    Agent.AgentUntrustedContent:
+      type: object
+      required:
+        - untrusted_content
+        - source
+        - truncated
+        - content
+      properties:
+        untrusted_content:
+          type: boolean
+        source:
+          type: string
+        truncated:
+          type: boolean
+        content:
+          type: string
+      description: Untrusted-content framing envelope wrapping sanitized plain-text body/description content.
     Agent.CreateAgentGrantRequest:
       type: object
       required:

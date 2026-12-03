@@ -286,6 +286,157 @@ pub struct AgentAuditListResponse {
     pub entries: Vec<AgentAuditEntry>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarAttendee {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub email: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub role: Option<String>,
+    #[serde(
+        rename = "participationStatus",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub participation_status: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarBusyInterval {
+    pub start: String,
+    pub end: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarEventResponse {
+    pub id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub uid: Option<String>,
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub location: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub start: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay")]
+    pub all_day: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub timezone: Option<String>,
+    pub status: String,
+    #[serde(rename = "freeBusyStatus")]
+    pub free_busy_status: String,
+    pub privacy: String,
+    #[serde(
+        rename = "recurrenceRule",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub recurrence_rule: Option<String>,
+    #[serde(rename = "isMeeting")]
+    pub is_meeting: bool,
+    #[serde(
+        rename = "meetingUrl",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub meeting_url: Option<String>,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+    pub redacted: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub organizer: Option<AgentMailAddress>,
+    pub attendees: Vec<AgentCalendarAttendee>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub body: Option<AgentUntrustedContent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarEventSummary {
+    pub id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub uid: Option<String>,
+    pub title: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub start: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay")]
+    pub all_day: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub timezone: Option<String>,
+    pub status: String,
+    #[serde(rename = "freeBusyStatus")]
+    pub free_busy_status: String,
+    pub privacy: String,
+    #[serde(rename = "isMeeting")]
+    pub is_meeting: bool,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+    pub redacted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyEntry {
+    #[serde(rename = "targetType")]
+    pub target_type: String,
+    #[serde(rename = "targetId")]
+    pub target_id: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub email: Option<String>,
+    pub intervals: Vec<AgentCalendarBusyInterval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyRequest {
+    pub start: String,
+    pub end: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emails: Option<Vec<String>>,
+    #[serde(
+        rename = "calendarIds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub calendar_ids: Option<Vec<i64>>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarFreeBusyResponse {
+    pub start: String,
+    pub end: String,
+    pub entries: Vec<AgentCalendarFreeBusyEntry>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarListResponse {
+    pub calendars: Vec<AgentCalendarSummary>,
+    pub events: Vec<AgentCalendarEventSummary>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub description: Option<String>,
+    pub timezone: String,
+    #[serde(rename = "isDefault")]
+    pub is_default: bool,
+    #[serde(rename = "isShared")]
+    pub is_shared: bool,
+    #[serde(rename = "isReadOnly")]
+    pub is_read_only: bool,
+}
+
 /// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGrantSummary {
@@ -326,6 +477,133 @@ pub struct AgentGrantSummary {
 pub struct AgentGrantsListResponse {
     pub grants: Vec<AgentGrantSummary>,
     pub policy: AgentPolicySummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAddress {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAttachmentMeta {
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub filename: Option<String>,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    pub disposition: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchItem {
+    pub id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub from: AgentMailAddress,
+    pub to: Vec<AgentMailAddress>,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "isRead")]
+    pub is_read: bool,
+    #[serde(rename = "isFlagged")]
+    pub is_flagged: bool,
+    #[serde(rename = "isDraft")]
+    pub is_draft: bool,
+    #[serde(rename = "hasAttachment")]
+    pub has_attachment: bool,
+    #[serde(rename = "smimeEncrypted")]
+    pub smime_encrypted: bool,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    pub tags: Vec<String>,
+}
+
+/// Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(
+        rename = "unreadOnly",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub unread_only: Option<bool>,
+    #[serde(
+        rename = "hasAttachment",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub has_attachment: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSearchResponse {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub items: Vec<AgentMailSearchItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailThreadMessage {
+    pub id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub from: AgentMailAddress,
+    pub to: Vec<AgentMailAddress>,
+    pub cc: Vec<AgentMailAddress>,
+    #[serde(rename = "receivedAt")]
+    pub received_at: String,
+    #[serde(rename = "isRead")]
+    pub is_read: bool,
+    #[serde(rename = "isFlagged")]
+    pub is_flagged: bool,
+    #[serde(rename = "isDraft")]
+    pub is_draft: bool,
+    #[serde(rename = "smimeEncrypted")]
+    pub smime_encrypted: bool,
+    pub attachments: Vec<AgentMailAttachmentMeta>,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailThreadResponse {
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub messages: Vec<AgentMailThreadMessage>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
 }
 
 /// Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
@@ -452,6 +730,15 @@ pub struct AgentPolicySummary {
     pub pending_action_default_ttl_seconds: i32,
     #[serde(rename = "pendingActionMaxTtlSeconds")]
     pub pending_action_max_ttl_seconds: i32,
+}
+
+/// Untrusted-content framing envelope wrapping sanitized plain-text body/description content.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentUntrustedContent {
+    pub untrusted_content: bool,
+    pub source: String,
+    pub truncated: bool,
+    pub content: String,
 }
 
 /// Execution status of a retroactive rule sweep job.
@@ -3722,10 +4009,15 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
     ("GET", "/api/v1/agent/audit"),
+    ("GET", "/api/v1/agent/calendar/events/{eventId}"),
+    ("POST", "/api/v1/agent/calendar/freebusy"),
+    ("GET", "/api/v1/agent/calendar/list"),
     ("GET", "/api/v1/agent/grants"),
     ("POST", "/api/v1/agent/grants"),
     ("DELETE", "/api/v1/agent/grants/{grantId}"),
     ("PATCH", "/api/v1/agent/grants/{grantId}"),
+    ("POST", "/api/v1/agent/mail/search"),
+    ("GET", "/api/v1/agent/mail/threads/{threadId}"),
     ("GET", "/api/v1/agent/me"),
     ("GET", "/api/v1/agent/oauth/authorize"),
     ("POST", "/api/v1/agent/oauth/authorize"),

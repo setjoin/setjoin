@@ -49,22 +49,22 @@ Engines: polardb = PolarDB for PostgreSQL · opengauss = openGauss · gaussdb = 
 
 Counting unit: the function NAME. Live universe extracted from `sql/reducers/*.sql`:
 
-- Reducer files: 829 · declarations: 1299 · unique names: 1296
+- Reducer files: 830 · declarations: 1301 · unique names: 1298
 - Represented in `compatibility_matrix.csv`: 106 names (106 rows) — representation is not attestation
 - Names with any evidence-bearing cell (attested anywhere): 0
-- Canonical complement (no CSV row): 1190 → `unattested_functions.csv`
+- Canonical complement (no CSV row): 1192 → `unattested_functions.csv`
 
-Per-engine attestation against the full 1296-name universe (a name is attested-for-engine iff its cell is non-`untested`):
+Per-engine attestation against the full 1298-name universe (a name is attested-for-engine iff its cell is non-`untested`):
 
 | Engine | Attested | Not attested |
 |---|---|---|
-| polardb | 0 | 1296 |
-| opengauss | 0 | 1296 |
-| gaussdb | 0 | 1296 |
-| kingbase | 0 | 1296 |
-| dameng | 0 | 1296 |
-| oceanbase_pg | 0 | 1296 |
-| oceanbase_oracle | 0 | 1296 |
+| polardb | 0 | 1298 |
+| opengauss | 0 | 1298 |
+| gaussdb | 0 | 1298 |
+| kingbase | 0 | 1298 |
+| dameng | 0 | 1298 |
+| oceanbase_pg | 0 | 1298 |
+| oceanbase_oracle | 0 | 1298 |
 
 `uses_digest` is SOURCE-DERIVED USAGE — a non-comment `digest(` call exists in the defining file (73 files / 142 call sites repo-wide). It is never a parity attestation; pgcrypto parity is attested (or not) per engine via `pgcrypto_digest_parity` above. Covered rows with `uses_digest`: 17 of 106.
 
@@ -103,7 +103,7 @@ The reducers below are the certification critical path for the primary combinati
 | account | 1 |
 | ad | 1 |
 | admin | 22 |
-| agent | 8 |
+| agent | 10 |
 | app | 2 |
 | append | 2 |
 | approval | 7 |
@@ -204,7 +204,7 @@ The reducers below are the certification critical path for the primary combinati
 | webhook | 10 |
 | work | 21 |
 | worker | 5 |
-| Total | 1190 across 105 families |
+| Total | 1192 across 105 families |
 
 <!-- END GENERATED -->
 
