@@ -2947,8 +2947,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        193,
-        "all 193 scoped tables must exist in pg_class"
+        194,
+        "all 194 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
