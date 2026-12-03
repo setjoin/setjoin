@@ -27,7 +27,7 @@ describe('admin dashboard', () => {
 		expect(await screen.findByText('database primary')).toBeInTheDocument();
 		expect(screen.getByText('queue depth')).toBeInTheDocument();
 		expect(screen.getByText('disk unavailable')).toBeInTheDocument();
-		expect(screen.getByText('10')).toBeInTheDocument();
+		expect(await screen.findByText('10')).toBeInTheDocument();
 		expect(screen.getByText('44')).toBeInTheDocument();
 		expect(screen.getAllByText('-').length).toBeGreaterThan(0);
 	});

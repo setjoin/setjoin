@@ -19,6 +19,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { t } from '$lib/i18n';
+	import { httpRequest } from '$lib/http';
 	import { Button, Spinner } from '$lib/components/ui';
 	import { isNative } from '$lib/native';
 	import { attachDeviceProofHeaders } from '$lib/native/deviceProof';
@@ -105,19 +106,13 @@
 		try {
 			const headers = new Headers({ 'Content-Type': 'application/json' });
 			await attachDeviceProofHeaders(headers);
-			const res = await fetch('/api/device/self-enroll', {
+			await httpRequest('/api/device/self-enroll', {
 				method: 'POST',
 				headers,
-				credentials: 'include',
+				loginRedirect: null,
 			});
-			if (res.ok) {
-				phase = 'requested';
-				liveMsg = t('device_lockdown.blocked.requested');
-			} else {
-				errorMsg = t('device_lockdown.blocked.request_error');
-				phase = 'error';
-				liveMsg = errorMsg;
-			}
+			phase = 'requested';
+			liveMsg = t('device_lockdown.blocked.requested');
 		} catch {
 			errorMsg = t('device_lockdown.blocked.request_error');
 			phase = 'error';
@@ -132,7 +127,10 @@
 		isLoading = true;
 		liveMsg = '';
 		try {
-			const res = await fetch('/.well-known/jmap', { credentials: 'include' });
+			const res = await httpRequest('/.well-known/jmap', {
+				loginRedirect: null,
+				allowStatuses: [401, 403],
+			});
 			if (res.ok) {
 				// Device approved — return to inbox.
 				goto('/inbox', { replaceState: true });

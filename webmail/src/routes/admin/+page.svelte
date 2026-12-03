@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { parseError } from '$lib/errors';
 	import { adminHealth, type HealthResponse } from '$lib/admin/health';
+	import { adminFetch } from '$lib/admin/transport';
 	import { t } from '$lib/i18n';
 	import { Switch, Card, Badge, Table, Button, Spinner, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
@@ -26,9 +27,10 @@
 		liveLoading = true;
 		liveError = '';
 		try {
-			const res = await fetch('/api/admin/monitor/live?sections=volume,threats,system');
-			if (res.ok) liveStats = await res.json();
-			else liveError = t('common.error');
+			const res = await adminFetch('/admin/monitor/live?sections=volume,threats,system', {
+				onError: () => t('common.error')
+			});
+			liveStats = await res.json();
 		} catch (e) {
 			liveError = parseError(e).message;
 		} finally {

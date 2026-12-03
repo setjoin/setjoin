@@ -120,9 +120,9 @@ describe('admin migration workflows', () => {
 		await fireEvent.click(failedRow!);
 		expect(screen.getAllByText('authentication failed').length).toBeGreaterThan(0);
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Retry' })[0]);
-		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/2/retry', { method: 'POST', credentials: 'include' }));
+		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/2/retry', expect.objectContaining({ method: 'POST', credentials: 'include', signal: expect.any(AbortSignal) })));
 		await fireEvent.click(screen.getAllByRole('button', { name: 'Cancel' })[0]);
-		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/1/cancel', { method: 'POST', credentials: 'include' }));
+		await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/admin/migration/jobs/1/cancel', expect.objectContaining({ method: 'POST', credentials: 'include', signal: expect.any(AbortSignal) })));
 	});
 
 	it('renders Feature-OFF on 404 and Service-Unavailable on 503 for migration jobs (EN & ZH)', async () => {

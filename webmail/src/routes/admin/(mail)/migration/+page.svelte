@@ -7,6 +7,7 @@
     import { logger } from '$lib/logger';
     import { parseError } from '$lib/errors';
     import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
+    import { adminFetch } from '$lib/admin/transport';
     import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
     import { downloadBlob } from '$lib/utils/downloadBlob';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -237,7 +238,7 @@
 
     async function loadJobs() {
         try {
-            const res = await fetch('/api/admin/migration/jobs', { credentials: 'include' });
+            const res = await adminFetch('/admin/migration/jobs', { allowStatuses: [404, 503] });
             if (!res.ok) {
                 if (res.status === 404 || res.status === 503) {
                     unavailableError = createResponseStatusError(res);
@@ -279,20 +280,13 @@
                 payload.username = `${ewsDomain}\\${ewsUser}`;
                 payload.password = ewsPassword;
             }
-            const res = await fetch('/api/admin/migration/test-connection', {
+            await adminFetch('/admin/migration/test-connection', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify(payload),
+                onError: async (r) => (await r.text()) || 'Connection failed',
             });
-            if (res.ok) {
-                connectionResult = 'success';
-                connectionMessage = 'Connection successful';
-            } else {
-                connectionResult = 'fail';
-                const text = await res.text();
-                connectionMessage = text || 'Connection failed';
-            }
+            connectionResult = 'success';
+            connectionMessage = 'Connection successful';
         } catch (err) {
             connectionResult = 'fail';
             connectionMessage = (err as Error).message;
@@ -322,17 +316,13 @@
                 payload.ews_username = `${ewsDomain}\\${ewsUser}`;
                 payload.ews_password = ewsPassword;
             }
-            const res = await fetch('/api/admin/migration/start', {
+            await adminFetch('/admin/migration/start', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify(payload),
             });
-            if (res.ok) {
-                targets = [];
-                csvPreview = [];
-                await loadJobs();
-            }
+            targets = [];
+            csvPreview = [];
+            await loadJobs();
         } catch (err) {
             logger.error('start migration', err);
         }
@@ -392,7 +382,7 @@
 
     async function cancelJob(id: number) {
         try {
-            await fetch(`/api/admin/migration/jobs/${id}/cancel`, { method: 'POST', credentials: 'include' });
+            await adminFetch(`/admin/migration/jobs/${id}/cancel`, { method: 'POST' });
             await loadJobs();
         } catch (err) {
             logger.error('cancel migration job', err);
@@ -401,7 +391,7 @@
 
     async function retryJob(id: number) {
         try {
-            await fetch(`/api/admin/migration/jobs/${id}/retry`, { method: 'POST', credentials: 'include' });
+            await adminFetch(`/admin/migration/jobs/${id}/retry`, { method: 'POST' });
             await loadJobs();
         } catch (err) {
             logger.error('retry migration job', err);
@@ -411,7 +401,7 @@
     async function cancelSelected() {
         for (const id of selectedJobs) {
             try {
-                await fetch(`/api/admin/migration/jobs/${id}/cancel`, { method: 'POST', credentials: 'include' });
+                await adminFetch(`/admin/migration/jobs/${id}/cancel`, { method: 'POST' });
             } catch (err) {
                 logger.error('cancel migration job', err);
             }

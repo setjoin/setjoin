@@ -9,6 +9,7 @@
 	import MfaReauthHandoff, { type ReauthProofMethod } from '$lib/components/MfaReauthHandoff.svelte';
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { switchLocale, type Locale } from '$lib/i18n';
 	import { t } from '$lib/i18n';
 	import { Card, Switch, Select, Input, Button, Badge, Avatar, showToast, Toast } from '$lib/components/ui';
@@ -299,11 +300,8 @@
 		// Load offline caps (best-effort; card stays hidden on failure)
 		if (__offlineCaps === undefined && bridgePresent) {
 			try {
-				const res = await fetch('/api/user/offline/caps', { credentials: 'include' });
-				if (res.ok) {
-					_liveCaps = await res.json() as OfflineCaps;
-					offlineWindowDays = _liveCaps.maxOfflineDays;
-				}
+				_liveCaps = await typedFetch<OfflineCaps>('/api/user/offline/caps', { loginRedirect: null });
+				offlineWindowDays = _liveCaps.maxOfflineDays;
 			} catch {
 				// ponytail: silently skip — card stays absent on plain-browser with no endpoint
 			}
@@ -378,16 +376,15 @@
 		profileSaving = true;
 		profileError = '';
 		try {
-			const res = await fetch('/api/user/profile', {
+			await httpRequest('/api/user/profile', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify({ display_name: displayName })
+				body: JSON.stringify({ display_name: displayName }),
+				onError: async (res) => {
+					const d = (await res.json().catch(() => ({}))) as { error?: string };
+					return d.error || 'Failed to save profile';
+				}
 			});
-			if (!res.ok) {
-				const d = await res.json().catch(() => ({})) as { error?: string };
-				throw new Error(d.error || 'Failed to save profile');
-			}
 			await checkAuth(); // refresh $user so the new display name shows immediately
 			showToast(t('settings.profile_saved'));
 		} catch (err) {

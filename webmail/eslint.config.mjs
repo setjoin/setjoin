@@ -4,149 +4,19 @@ import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
 
-// ── Route raw-fetch ratchet (WP5, decision 5A; fingerprint binding 2026-09-30
-// round 2) ──────────────────────────────────────────────────────────────────
+// ── Route raw-fetch ratchet (WP5, decision 5A; retired to zero in #709) ─────
 //
-// Routes must load/save through the typed seams ($lib/http.ts, admin/client.ts,
-// jmap/client.ts, $lib/composables/settings-resource.svelte.ts) instead of
-// hand-rolling fetch + res.ok + login-redirect chains. The 2026-09-30 census
-// froze 20 route files / 71 raw fetch calls. The WP5 slice + its completion
-// round migrated all four named routes to zero raw fetches
-// (settings/signatures, settings/privacy, quarantine, settings/security).
+// Routes must load/save through the typed seams ($lib/http.ts, admin/transport.ts,
+// admin/client.ts, jmap/client.ts, $lib/composables/settings-resource.svelte.ts,
+// $lib/edge/client.ts) instead of hand-rolling fetch + res.ok + login-redirect
+// chains. The 2026-09-30 census froze 20 route files / 71 raw fetch calls; WP5
+// + #561 burned down 5 routes, and #709 retired all remaining 15 routes (40
+// calls), bringing ROUTE_RAW_FETCH_BASELINE to zero (0 files / 0 calls).
 //
-// The baseline below binds every REMAINING grandfathered exception to the
-// EXACT CALL FINGERPRINTS observed in the source — not per-file counts. A
-// fingerprint is `callee + METHOD + first-argument source text` (whitespace
-// collapsed), so:
-//
-//   - a NEW raw fetch anywhere in src/routes/** fails (unknown fingerprint);
-//   - REPLACING an old grandfathered call with a new one fails even though the
-//     per-file count stays equal — the new call's fingerprint is unknown and
-//     the removed call's fingerprint is reported stale;
-//   - removing a call without shrinking this baseline fails the entry as STALE
-//     (the reduction path stays: delete the entry when a file goes clean, and
-//     drop its fingerprints as calls migrate);
-//   - every entry carries a reason; a missing/empty reason throws at config
-//     load (unreasoned exceptions are rejected);
-//   - test files (*.test.ts / *.spec.ts) are exempt — fetch mocks stay allowed;
-//   - never silence this rule with in-file disables: shrink the baseline.
-const ROUTE_RAW_FETCH_BASELINE = {
-	'settings/migration/+page.svelte': {
-		calls: [
-			"fetch POST '/auth/me/migration/test-imap'",
-			"fetch POST '/auth/me/migration'",
-			"fetch POST `/auth/me/migration/upload?job_id=${jobId}`",
-			"fetch GET '/auth/me/migration'",
-			"fetch POST '/auth/me/migration/cancel'",
-			"fetch POST '/auth/me/migration/pause'",
-			"fetch POST '/auth/me/migration/resume'",
-		],
-		reason: 'IMAP migration wizard actions (test/connect/start/cancel/pause/resume/upload) — multipart and status-polling flows; follow-up migration.',
-	},
-	'admin/(mail)/migration/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/migration/jobs'",
-			"fetch POST '/api/admin/migration/test-connection'",
-			"fetch POST '/api/admin/migration/start'",
-			"fetch POST `/api/admin/migration/jobs/${id}/cancel`",
-			"fetch POST `/api/admin/migration/jobs/${id}/retry`",
-			"fetch POST `/api/admin/migration/jobs/${id}/cancel`",
-		],
-		reason: 'Admin migration job actions (list/test/start/cancel/retry) — admin client consolidation lands with the admin Fetch seam follow-up.',
-	},
-	'inbox/+page.svelte': {
-		calls: [
-			"fetch GET '/api/quarantine/count'",
-			"fetch GET '/api/user/notification-preferences'",
-			"fetch POST '/auth/me/read-receipt'",
-			"fetch POST `/api/messages/${bundle.latestEmailId}/unsubscribe`",
-			"fetch POST '/jmap'",
-		],
-		reason: 'Quarantine badge, read-receipt send, unsubscribe action, bundle action and /jmap probe — message-flow actions; follow-up migration.',
-	},
-	'settings/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/offline/caps'",
-			"fetch POST '/api/user/profile'",
-		],
-		reason: 'Offline caps probe + profile save — settings storage pattern, first in the follow-up order (PUT /api/settings/view migrated to $lib/edge/client in #561).',
-	},
-	'admin/(identity)/terms-of-use/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/terms-of-use'",
-			"fetch GET url",
-			"fetch DELETE `/api/admin/terms-of-use/${deleteTarget.id}`",
-		],
-		reason: 'ToU draft save/publish/delete admin actions — admin client consolidation follow-up.',
-	},
-	'+page.svelte': {
-		calls: [
-			"fetch GET `/api/discover?domain=${encodeURIComponent(domain)}`",
-			"fetch GET '/jmap/session'",
-			"fetch GET '/api/cert-hint'",
-		],
-		reason: 'Pre-login discover/cert-hint/jmap-session probes on the root (login) page — pre-auth flows keep their hand-rolled shape like stores/auth.ts; follow-up decision owed.',
-	},
-	'settings/notifications/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/notification-preferences'",
-			"fetch PUT '/api/user/notification-preferences'",
-		],
-		reason: 'Notification-preferences load/save — same settings pattern as privacy; follow-up migration.',
-	},
-	'settings/automatic-replies/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/automatic-replies'",
-			"fetch PUT '/api/user/automatic-replies'",
-		],
-		reason: 'Automatic-replies load/save — settings-resource pattern; follow-up migration.',
-	},
-	'settings/approval-delegation/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/approval-delegation'",
-			"fetch PUT '/api/user/approval-delegation'",
-		],
-		reason: 'Approval-delegation load/save — settings-resource pattern; follow-up migration.',
-	},
-	'blocked/+page.svelte': {
-		calls: [
-			"fetch POST '/api/device/self-enroll'",
-			"fetch GET '/.well-known/jmap'",
-		],
-		reason: 'Pre-auth device self-enroll POST and /.well-known/jmap read on the blocked-device page — pre-auth flows; follow-up decision owed.',
-	},
-	'admin/(access)/user-risk/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/user-risk'",
-			"fetch POST `/api/admin/user-risk/${id}/reset`",
-		],
-		reason: 'User-risk list + reset admin actions — admin client consolidation follow-up.',
-	},
-	'setup/+page.svelte': {
-		calls: [
-			"fetch GET '/setup/status'",
-		],
-		reason: 'Pre-auth /setup/status probe during first-run setup — pre-auth flow; follow-up decision owed.',
-	},
-	'settings/storage/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/offline/caps'",
-		],
-		reason: 'Offline caps read — settings storage pattern, first in the follow-up order.',
-	},
-	'recover/+page.svelte': {
-		calls: [
-			"fetch GET '/jmap/session'",
-		],
-		reason: 'Pre-auth /jmap/session read on the recovery page — pre-auth flow; follow-up decision owed.',
-	},
-	'admin/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/monitor/live?sections=volume,threats,system'",
-		],
-		reason: 'Admin monitor live stream (readable stream response) — streaming body is outside typedFetch; follow-up decision owed.',
-	},
-};
+// Any raw fetch(), window.fetch(), or globalThis.fetch() under src/routes/**
+// (outside *.test.* / *.spec.* mocks) now fails lint immediately with noBaseline.
+// Never silence this rule with in-file disables or re-add baseline entries.
+const ROUTE_RAW_FETCH_BASELINE = {};
 
 // Baseline validation: stale or unreasoned entries are rejected outright.
 // Exported so the ratchet selftests pin the same rejection.

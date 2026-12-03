@@ -6,6 +6,7 @@
 	import { user } from '$lib/stores/auth';
 	import { loadSession, emailDeletedQuery, emailRecover, emailPurge } from '$lib/jmap/client';
 	import { parseError } from '$lib/errors';
+	import { typedFetch } from '$lib/http';
 	import Icon from '$lib/components/Icon.svelte';
 	import {
 		Card,
@@ -47,11 +48,10 @@
 			return;
 		}
 		try {
-			const sessionResp = await fetch('/jmap/session');
-			if (sessionResp.ok) {
-				const session = await sessionResp.json();
-				purgeDays = session.purgeConfig?.deletedPurgeDays ?? 30;
-			}
+			const session = await typedFetch<{ purgeConfig?: { deletedPurgeDays?: number } }>('/jmap/session', {
+				loginRedirect: null
+			});
+			purgeDays = session.purgeConfig?.deletedPurgeDays ?? 30;
 		} catch {
 			// keep default purgeDays on failure
 		}

@@ -29,6 +29,7 @@
 	import { listQuickSteps } from '$lib/jmap/quicksteps';
 	import { effectiveCaps } from '$lib/stores/session';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { registerShortcut, EMAIL_SHORTCUTS } from '$lib/hooks/useKeyboard.svelte';
 	import { consumePendingPushAction } from '$lib/native/pushAction.svelte';
 	import { markProductInteractive, markProductReady } from '$lib/performance/marks';
@@ -283,23 +284,22 @@
 
 	async function loadQuarantineCount() {
 		try {
-			const res = await fetch('/api/quarantine/count');
-			if (res.ok) { const data = await res.json(); store.quarantineCount = data.count || 0; }
+			const data = await typedFetch<{ count?: number }>('/api/quarantine/count', { loginRedirect: null });
+			store.quarantineCount = data.count || 0;
 		} catch { /* quarantine endpoint may not be available */ }
 	}
 
 	// Load the effective read-receipt policy (the global notification-prefs row).
 	async function loadReadReceiptPolicy() {
 		try {
-			const res = await fetch('/api/user/notification-preferences', { credentials: 'include' });
-			if (res.ok) {
-				const data = await res.json();
-				const global = (data.preferences ?? []).find(
-					(p: { device_fingerprint?: string }) => !p.device_fingerprint,
-				);
-				const p = global?.read_receipt_policy;
-				if (p === 'ask' || p === 'always' || p === 'never') store.readReceiptPolicy = p;
-			}
+			const data = await typedFetch<{
+				preferences?: Array<{ device_fingerprint?: string; read_receipt_policy?: string }>;
+			}>('/api/user/notification-preferences', { loginRedirect: null });
+			const global = (data.preferences ?? []).find(
+				(p) => !p.device_fingerprint,
+			);
+			const p = global?.read_receipt_policy;
+			if (p === 'ask' || p === 'always' || p === 'never') store.readReceiptPolicy = p;
 		} catch { /* prefs endpoint may not be available — default 'ask' (privacy-safe) */ }
 	}
 
@@ -311,10 +311,9 @@
 
 		if (!store.selectedEmail) return;
 		try {
-			await fetch('/auth/me/read-receipt', {
+			await httpRequest('/auth/me/read-receipt', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
 				body: JSON.stringify({ messageId: store.selectedEmail.id, consent }),
 			});
 		} catch (e) {
@@ -372,14 +371,11 @@
 		const bundle = store.bundles.find((b) => b.listId === detail.senderAddr);
 		if (!bundle) return;
 		try {
-			const res = await fetch(`/api/messages/${bundle.latestEmailId}/unsubscribe`, {
+			await httpRequest(`/api/messages/${bundle.latestEmailId}/unsubscribe`, {
 				method: 'POST',
-				credentials: 'include',
 			});
-			if (res.ok) {
-				showToast(`Unsubscribed from ${detail.senderAddr}`);
-				await loadBundles();
-			}
+			showToast(`Unsubscribed from ${detail.senderAddr}`);
+			await loadBundles();
 		} catch {
 			showToast('Failed to unsubscribe. Try again from the email detail.');
 		}
@@ -599,18 +595,15 @@
 	async function mailboxSet(args: Record<string, unknown>) {
 		try {
 			await loadSession();
-			const res = await fetch('/jmap', {
+			await httpRequest('/jmap', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
 				body: JSON.stringify({
 					using: ['urn:ietf:params:jmap:mail'],
 					methodCalls: [['Mailbox/set', { accountId: await getAccountId(), ...args }, 't1']],
 				}),
 			});
-			if (res.ok) {
-				await store.refreshMailboxes();
-			}
+			await store.refreshMailboxes();
 		} catch (e) {
 			store.error = parseError(e).message;
 		}
