@@ -3,7 +3,7 @@
 -- Audit Attribution (drive_access_audit, chat_access_audit, mailbox_audit_log)
 -- under SET LOCAL ROLE setjoin_app with divergent user_id != mailbox_id.
 BEGIN;
-SELECT plan(37);
+SELECT plan(38);
 
 CREATE TEMP TABLE _ag723_fx (
   mb_a          BIGINT,
@@ -379,6 +379,15 @@ SELECT is(
   )->>'status',
   'shared_calendar_forbidden',
   'agent_calendar_propose_mutate rejects shared/foreign calendarId'
+);
+SELECT is(
+  (SELECT count(*)::int FROM mailbox_audit_log
+    WHERE mailbox_id = (SELECT mb_a FROM _ag723_fx)
+      AND action = 'calendar_event_write_local'
+      AND details->>'operation' IN ('agent_calendar_create', 'agent_calendar_update')
+      AND details->>'agent_grant_id' = (SELECT grant_a::text FROM _ag723_fx)),
+  2,
+  'mailbox_audit_log attributes calendar_propose_mutate create and update with agent_grant_id'
 );
 
 -- 29-37: drive_write_preflight & drive_write_draft: regular space ok + audit chain attribution, hard-excludes secure/gxp/chat_bound/meeting_bound

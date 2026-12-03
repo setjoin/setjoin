@@ -27,6 +27,17 @@ async fn db_connect(dsn: &str) -> tokio_postgres::Client {
     client
 }
 
+async fn clear_rate_limits(owner: &tokio_postgres::Client) {
+    owner
+        .execute("DELETE FROM auth_attempts", &[])
+        .await
+        .expect("clear auth_attempts");
+    owner
+        .execute("DELETE FROM rate_limit_counters", &[])
+        .await
+        .expect("clear rate_limit_counters");
+}
+
 #[tokio::test]
 async fn agent_access_foundation_end_to_end() {
     let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
@@ -38,6 +49,7 @@ async fn agent_access_foundation_end_to_end() {
     let user_id = common::seed_test_user(&owner_dsn, email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    clear_rate_limits(&owner).await;
     // Ensure dark-by-default baseline before starting server.
     owner
         .execute(
@@ -135,8 +147,23 @@ async fn agent_access_foundation_end_to_end() {
         .await
         .expect("no step-up create");
     assert_eq!(no_stepup.status(), 403);
+    assert_eq!(
+        no_stepup
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
     let no_stepup_json: Value = no_stepup.json().await.expect("reauth json");
     assert_eq!(no_stepup_json["type"], "reauth_required");
+    assert_eq!(no_stepup_json["status"], 403);
+    assert_eq!(no_stepup_json["instance"], "/api/v1/agent/grants");
+    assert!(no_stepup_json["title"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
+    assert!(no_stepup_json["detail"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty()));
 
     // Step-up via /auth/mfa/reauth for operation agent.grant.create.
     let reauth_create = client
@@ -584,6 +611,7 @@ async fn agent_read_mail_and_calendar_end_to_end() {
     let _carol_uid = common::seed_test_user(&owner_dsn, carol_email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    clear_rate_limits(&owner).await;
     let alice_mb: i64 = owner
         .query_one(
             "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE",
@@ -1592,6 +1620,7 @@ async fn agent_access_drive_and_chat_read_tools_end_to_end() {
     let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    clear_rate_limits(&owner).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.drive_compliance'",
@@ -2690,14 +2719,7 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .expect("http client");
     let base = format!("http://{http_addr}");
 
-    owner
-        .execute("DELETE FROM auth_attempts", &[])
-        .await
-        .unwrap();
-    owner
-        .execute("DELETE FROM rate_limit_counters", &[])
-        .await
-        .unwrap();
+    clear_rate_limits(&owner).await;
 
     let (alice_jwt, alice_read_sja, _) = login_and_mint_grant(
         &client,
@@ -2988,6 +3010,23 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .await
         .unwrap();
     assert_eq!(cal_update.status(), 200);
+
+    let cal_audit_rows: i64 = owner
+        .query_one(
+            "SELECT count(*)::bigint FROM mailbox_audit_log
+              WHERE mailbox_id = $1
+                AND action = 'calendar_event_write_local'
+                AND details->>'operation' IN ('agent_calendar_create', 'agent_calendar_update')
+                AND details->>'agent_grant_id' = $2",
+            &[&alice_mb, &alice_write_grant_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        cal_audit_rows, 2,
+        "calendar write_local create + update must write mailbox_audit_log with agent_grant_id"
+    );
 
     for bad_cal in [
         json!({
@@ -3406,14 +3445,7 @@ async fn agent_pending_action_confirmation_flow_724() {
         .expect("http client");
     let base = format!("http://{http_addr}");
 
-    owner
-        .execute("DELETE FROM auth_attempts", &[])
-        .await
-        .unwrap();
-    owner
-        .execute("DELETE FROM rate_limit_counters", &[])
-        .await
-        .unwrap();
+    clear_rate_limits(&owner).await;
 
     let (alice_jwt, alice_act_sja, alice_act_grant_id) = login_and_mint_grant(
         &client,
@@ -3832,6 +3864,86 @@ async fn agent_pending_action_confirmation_flow_724() {
     .unwrap();
     assert!(sweep_res["expired"].as_i64().unwrap() >= 1);
 
+    // Expired pending action MUST fail with 409 application/problem+json on confirm_decide.
+    let exp_decide_id = &staged_ids[2];
+    owner
+        .execute(
+            "UPDATE agent_pending_actions SET expires_at = now() - interval '1 minute' WHERE id = $1::text::uuid",
+            &[exp_decide_id],
+        )
+        .await
+        .unwrap();
+    let exp_decide_resp = client
+        .post(format!("{base}/api/v1/agent/confirm/{exp_decide_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp_decide_resp.status(), 409);
+    assert_eq!(
+        exp_decide_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
+    let exp_prob: Value = exp_decide_resp.json().await.unwrap();
+    assert_eq!(exp_prob["status"], 409);
+    assert_eq!(
+        exp_prob["instance"],
+        format!("/api/v1/agent/confirm/{exp_decide_id}")
+    );
+
+    // Live app-entitlement revocation after staging MUST fail closed (403) on confirm_decide.
+    let ent_stage_id = &staged_ids[3];
+    owner
+        .execute(
+            "SELECT public.set_app_entitlement($1, 'mail', FALSE, $1)",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap();
+    let ent_denied = client
+        .post(format!("{base}/api/v1/agent/confirm/{ent_stage_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        ent_denied.status(),
+        403,
+        "revoking user mail entitlement after staging must fail closed on confirm_decide"
+    );
+    assert_eq!(
+        ent_denied
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("application/problem+json")
+    );
+    let ent_status: String = owner
+        .query_one(
+            "SELECT status FROM agent_pending_actions WHERE id = $1::text::uuid",
+            &[ent_stage_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(ent_status, "pending");
+    owner
+        .execute(
+            "SELECT public.set_app_entitlement($1, 'mail', TRUE, $1)",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap();
+
     // Revoking AgentGrant immediately cancels remaining open pending actions.
     let rev_resp = client
         .delete(format!("{base}/api/v1/agent/grants/{alice_act_grant_id}"))
@@ -4225,14 +4337,7 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .expect("http client");
     let base = format!("http://{http_addr}");
 
-    owner
-        .execute("DELETE FROM auth_attempts", &[])
-        .await
-        .unwrap();
-    owner
-        .execute("DELETE FROM rate_limit_counters", &[])
-        .await
-        .unwrap();
+    clear_rate_limits(&owner).await;
 
     let (alice_jwt, alice_act_sja, alice_act_grant_id) = login_and_mint_grant(
         &client,
@@ -4645,6 +4750,59 @@ async fn agent_drive_and_chat_act_confirmation_flow_725() {
         .unwrap()
         .to_owned();
 
+    // Thread reply preserving parentMessageId across precheck -> stage -> approve -> chat_messages.parent_id
+    let reply_stage: Value = client
+        .post(format!("{base}/api/v1/agent/chat/messages"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "action": "post",
+                "channelId": ch_fed_room.to_string(),
+                "parentMessageId": room_msg_id,
+                "body": "Threaded reply msg 725"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reply_aid = reply_stage["actionId"].as_str().unwrap();
+    let reply_dec: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{reply_aid}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reply_dec["status"], "executed", "{reply_dec}");
+    let reply_msg_id: i64 = reply_dec["resultSummary"]["messageId"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let saved_parent_id: Option<i64> = owner
+        .query_one(
+            "SELECT parent_message_id FROM chat_messages WHERE id = $1",
+            &[&reply_msg_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        saved_parent_id,
+        Some(room_msg_id.parse::<i64>().unwrap()),
+        "staged chat reply must preserve parentMessageId -> chat_messages.parent_message_id"
+    );
+
     // Edit
     let edit_stage: Value = client
         .post(format!("{base}/api/v1/agent/chat/messages"))
@@ -4756,6 +4914,7 @@ async fn agent_pending_actions_list_and_session_capability_726() {
     let _bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
 
     let owner = db_connect(&owner_dsn).await;
+    clear_rate_limits(&owner).await;
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",

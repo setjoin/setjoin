@@ -191,12 +191,13 @@ pub fn parse_reducer_json_owned(rows: Vec<setjoin_pg::Row>) -> Result<Value, Sta
     parse_reducer_json(&rows)
 }
 
-pub fn step_up_problem_json(reason: &str, required_factors: &Value) -> String {
+pub fn step_up_problem_json(reason: &str, required_factors: &Value, instance: &str) -> String {
     json!({
         "type": "reauth_required",
         "title": "Fresh interactive step-up verification required",
         "status": 403,
         "detail": reason,
+        "instance": instance,
         "required_factors": required_factors,
     })
     .to_string()
@@ -271,6 +272,20 @@ pub(crate) fn map_principal_error(err: PrincipalError) -> AgentError {
         | PrincipalError::SodViolation(_) => AgentError::Forbidden("mailbox access denied".into()),
         PrincipalError::Unavailable(msg) => AgentError::Unavailable(msg),
     }
+}
+
+pub(crate) fn parse_positive_id_str(raw: &str, field: &str) -> Result<i64, AgentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} must be a positive integer"
+        )));
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
 }
 
 pub(crate) fn validate_rfc3339_arg(
@@ -349,5 +364,14 @@ mod tests {
             }),
             AgentError::NotFound(_)
         ));
+    }
+
+    #[test]
+    fn parse_positive_id_str_accepts_positive_digits_and_rejects_invalid() {
+        assert_eq!(parse_positive_id_str(" 42 ", "id").unwrap(), 42);
+        assert!(parse_positive_id_str("0", "id").is_err());
+        assert!(parse_positive_id_str("-5", "id").is_err());
+        assert!(parse_positive_id_str("", "id").is_err());
+        assert!(parse_positive_id_str("12a", "id").is_err());
     }
 }

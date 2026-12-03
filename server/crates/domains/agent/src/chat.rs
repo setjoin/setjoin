@@ -565,12 +565,7 @@ fn parse_optional_positive_chat_id(
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    trimmed
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v > 0)
-        .map(Some)
-        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
+    crate::parse_positive_id_str(trimmed, field).map(Some)
 }
 
 fn validate_chat_post_input(

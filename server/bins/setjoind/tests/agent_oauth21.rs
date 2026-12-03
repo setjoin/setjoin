@@ -42,6 +42,14 @@ async fn agent_oauth21_end_to_end() {
 
     let owner = db_connect(&owner_dsn).await;
     owner
+        .execute("DELETE FROM auth_attempts", &[])
+        .await
+        .expect("clear auth_attempts");
+    owner
+        .execute("DELETE FROM rate_limit_counters", &[])
+        .await
+        .expect("clear rate_limit_counters");
+    owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
             &[],

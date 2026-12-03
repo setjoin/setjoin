@@ -24,6 +24,7 @@
 	import { isUnavailableError } from '$lib/admin/unavailable';
 	import { parseError } from '$lib/errors';
 	import { t, formatDateTime } from '$lib/i18n';
+	import { validate, required, maxLength, isNumber, isURL, normalize } from '$lib/validation';
 	import {
 		adminExportAgentAuditText,
 		adminGetAgentOverview,
@@ -105,6 +106,7 @@
 	// Feature toggle state
 	let featureEnabled = $state(false);
 	let featureReason = $state('');
+	let featureReasonError = $state('');
 	let featureBusy = $state(false);
 
 	// Policy editor state
@@ -117,6 +119,7 @@
 	let paDefaultTtl = $state('900');
 	let paMaxTtl = $state('3600');
 	let auditRetentionDays = $state('365');
+	let policyErrors = $state<Record<string, string>>({});
 	let policyBusy = $state(false);
 
 	// OAuth clients state
@@ -128,6 +131,7 @@
 	let clientFormReason = $state('');
 	let clientFormBusy = $state(false);
 	let clientFormError = $state('');
+	let clientFormFieldErrors = $state<Record<string, string>>({});
 	let revokeClientTarget = $state<AdminAgentOAuthClient | null>(null);
 	let revokeClientBusy = $state(false);
 	let revokeClientError = $state('');
@@ -188,13 +192,23 @@
 
 	async function handleToggleFeature() {
 		if (!canToggleFeature || featureBusy) return;
+		featureReasonError = '';
+		const cleanReason = normalize(featureReason);
+		const reasonCheck = validate(
+			{ featureReason: [maxLength(512)] },
+			{ featureReason: cleanReason }
+		);
+		if (!reasonCheck.valid) {
+			featureReasonError = reasonCheck.errors.featureReason ?? '';
+			return;
+		}
 		featureBusy = true;
 		error = '';
 		try {
 			const next = !featureEnabled;
 			const res = await adminSetAgentFeature({
 				enabled: next,
-				reason: featureReason.trim() || undefined,
+				reason: cleanReason || undefined,
 			});
 			featureEnabled = res.featureEnabled;
 			if (overview) {
@@ -228,10 +242,42 @@
 	async function handleSavePolicy(ev: SubmitEvent) {
 		ev.preventDefault();
 		if (!canEditPolicy || policyBusy) return;
+		policyErrors = {};
+		const cleanDomains = normalize(cimdDomainsText);
+		const cleanReason = normalize(featureReason);
+		const check = validate(
+			{
+				grantDefaultTtl: [required(), isNumber(), maxLength(10)],
+				grantMaxTtl: [required(), isNumber(), maxLength(10)],
+				grantIdleTtl: [required(), isNumber(), maxLength(10)],
+				paDefaultTtl: [required(), isNumber(), maxLength(10)],
+				paMaxTtl: [required(), isNumber(), maxLength(10)],
+				auditRetentionDays: [required(), isNumber(), maxLength(10)],
+				cimdDomainsText: [maxLength(4096)],
+				featureReason: [maxLength(512)],
+			},
+			{
+				grantDefaultTtl: normalize(grantDefaultTtl),
+				grantMaxTtl: normalize(grantMaxTtl),
+				grantIdleTtl: normalize(grantIdleTtl),
+				paDefaultTtl: normalize(paDefaultTtl),
+				paMaxTtl: normalize(paMaxTtl),
+				auditRetentionDays: normalize(auditRetentionDays),
+				cimdDomainsText: cleanDomains,
+				featureReason: cleanReason,
+			}
+		);
+		if (!check.valid) {
+			policyErrors = check.errors;
+			if (check.errors.featureReason) {
+				featureReasonError = check.errors.featureReason;
+			}
+			return;
+		}
 		policyBusy = true;
 		error = '';
 		try {
-			const cimdAllowedDomains = cimdDomainsText
+			const cimdAllowedDomains = cleanDomains
 				.split(/[\n,]+/)
 				.map((s) => s.trim())
 				.filter(Boolean);
@@ -239,13 +285,13 @@
 				maxScopes: selectedScopes,
 				cimdEnabled,
 				cimdAllowedDomains,
-				grantDefaultTtlSeconds: Number(grantDefaultTtl),
-				grantMaxTtlSeconds: Number(grantMaxTtl),
-				grantIdleTtlSeconds: Number(grantIdleTtl),
-				pendingActionDefaultTtlSeconds: Number(paDefaultTtl),
-				pendingActionMaxTtlSeconds: Number(paMaxTtl),
-				auditRetentionDays: Number(auditRetentionDays),
-				reason: featureReason.trim() || undefined,
+				grantDefaultTtlSeconds: Number(normalize(grantDefaultTtl)),
+				grantMaxTtlSeconds: Number(normalize(grantMaxTtl)),
+				grantIdleTtlSeconds: Number(normalize(grantIdleTtl)),
+				pendingActionDefaultTtlSeconds: Number(normalize(paDefaultTtl)),
+				pendingActionMaxTtlSeconds: Number(normalize(paMaxTtl)),
+				auditRetentionDays: Number(normalize(auditRetentionDays)),
+				reason: cleanReason || undefined,
 			});
 			if (overview) {
 				hydrateOverview({ ...overview, policy: res.policy });
@@ -274,6 +320,7 @@
 		clientFormScopes = ['mail:read'];
 		clientFormReason = '';
 		clientFormError = '';
+		clientFormFieldErrors = {};
 		clientDialogOpen = true;
 	}
 
@@ -288,19 +335,54 @@
 	async function handleSaveClient(ev?: Event) {
 		ev?.preventDefault();
 		if (clientFormBusy) return;
-		clientFormBusy = true;
 		clientFormError = '';
+		clientFormFieldErrors = {};
+		const cleanId = normalize(clientFormId);
+		const cleanName = normalize(clientFormName);
+		const cleanRedirects = normalize(clientFormRedirects);
+		const cleanReason = normalize(clientFormReason);
+		const check = validate(
+			{
+				clientId: [
+					required(),
+					maxLength(255),
+					...(cleanId.includes('://') ? [isURL()] : []),
+				],
+				clientName: [required(), maxLength(255)],
+				redirectUris: [required(), maxLength(4096)],
+				reason: [maxLength(512)],
+			},
+			{
+				clientId: cleanId,
+				clientName: cleanName,
+				redirectUris: cleanRedirects,
+				reason: cleanReason,
+			}
+		);
+		if (!check.valid) {
+			clientFormFieldErrors = check.errors;
+			return;
+		}
+		const redirectUris = cleanRedirects
+			.split(/\r?\n/)
+			.map((s) => normalize(s))
+			.filter(Boolean);
+		const urlCheck = isURL();
+		for (const uri of redirectUris) {
+			const urlErr = urlCheck(uri);
+			if (urlErr) {
+				clientFormFieldErrors = { redirectUris: urlErr };
+				return;
+			}
+		}
+		clientFormBusy = true;
 		try {
-			const redirectUris = clientFormRedirects
-				.split(/\r?\n/)
-				.map((s) => s.trim())
-				.filter(Boolean);
 			await adminUpsertAgentOAuthClient({
-				clientId: clientFormId.trim(),
-				clientName: clientFormName.trim(),
+				clientId: cleanId,
+				clientName: cleanName,
 				redirectUris,
 				allowedScopes: clientFormScopes,
-				reason: clientFormReason.trim() || undefined,
+				reason: cleanReason || undefined,
 			});
 			clientDialogOpen = false;
 			showToast(t('admin.agent_access.clients.saved_toast'), { variant: 'success' });
@@ -405,17 +487,27 @@
 		const needsReason = areas.some((a: string) =>
 			['agent', 'audit', 'audit.export', 'audit_export'].includes(a.trim().toLowerCase())
 		);
-		if (needsReason && !auditExportReason.trim()) {
-			auditExportError = t('admin.agent_access.audit.reason_required_error');
+		const cleanExportReason = normalize(auditExportReason);
+		const check = validate(
+			{
+				reason: [
+					...(needsReason ? [required(t('admin.agent_access.audit.reason_required_error'))] : []),
+					maxLength(512),
+				],
+			},
+			{ reason: cleanExportReason }
+		);
+		if (!check.valid) {
+			auditExportError = check.errors.reason ?? '';
 			return;
 		}
 		auditExportBusy = true;
 		try {
 			const text = await adminExportAgentAuditText({
-				q: auditQueryText.trim() || undefined,
+				q: normalize(auditQueryText) || undefined,
 				outcome: auditOutcome || undefined,
 				format,
-				reason: auditExportReason.trim() || undefined,
+				reason: cleanExportReason || undefined,
 			});
 			const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
 			const blob = new Blob([text], { type: mime });
@@ -514,6 +606,8 @@
 							label={t('admin.agent_access.feature.reason_label')}
 							placeholder={t('admin.agent_access.feature.reason_placeholder')}
 							bind:value={featureReason}
+							error={featureReasonError}
+							maxlength={512}
 						/>
 					</div>
 				</Card>
@@ -544,43 +638,61 @@
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.grant_default_ttl')}
 								bind:value={grantDefaultTtl}
+								error={policyErrors.grantDefaultTtl}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.grant_max_ttl')}
 								bind:value={grantMaxTtl}
+								error={policyErrors.grantMaxTtl}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.grant_idle_ttl')}
 								bind:value={grantIdleTtl}
+								error={policyErrors.grantIdleTtl}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.pa_default_ttl')}
 								bind:value={paDefaultTtl}
+								error={policyErrors.paDefaultTtl}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.pa_max_ttl')}
 								bind:value={paMaxTtl}
+								error={policyErrors.paMaxTtl}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 							<Input
 								type="number"
 								mono
+								required
+								maxlength={10}
 								label={t('admin.agent_access.policy.audit_retention_days')}
 								bind:value={auditRetentionDays}
+								error={policyErrors.auditRetentionDays}
 								disabled={!canEditPolicy || policyBusy}
 							/>
 						</div>
@@ -595,6 +707,8 @@
 								label={t('admin.agent_access.policy.cimd_domains_label')}
 								placeholder={t('admin.agent_access.policy.cimd_domains_hint')}
 								bind:value={cimdDomainsText}
+								error={policyErrors.cimdDomainsText}
+								maxlength={4096}
 								disabled={!canEditPolicy || policyBusy}
 								rows={3}
 							/>
@@ -689,6 +803,7 @@
 					<Input
 						placeholder={t('admin.agent_access.grants.search_placeholder')}
 						bind:value={grantsQuery}
+						maxlength={254}
 					/>
 					<Select
 						bind:value={grantsStatus}
@@ -782,6 +897,7 @@
 					<Input
 						placeholder={t('admin.agent_access.audit.search_placeholder')}
 						bind:value={auditQueryText}
+						maxlength={254}
 					/>
 					<Select
 						bind:value={auditOutcome}
@@ -808,6 +924,7 @@
 							placeholder={t('admin.agent_access.audit.reason_placeholder')}
 							bind:value={auditExportReason}
 							error={auditExportError}
+							maxlength={512}
 							data-agent-export-reason
 						/>
 						<div class="aa-export-btns">
@@ -895,18 +1012,25 @@
 		<Input
 			required
 			mono
+			maxlength={255}
 			label={t('admin.agent_access.clients.client_id')}
 			bind:value={clientFormId}
+			error={clientFormFieldErrors.clientId}
 		/>
 		<Input
 			required
+			maxlength={255}
 			label={t('admin.agent_access.clients.client_name')}
 			bind:value={clientFormName}
+			error={clientFormFieldErrors.clientName}
 		/>
 		<Textarea
+			required
+			maxlength={4096}
 			label={t('admin.agent_access.clients.redirect_uris')}
 			hint={t('admin.agent_access.clients.redirect_uris_hint')}
 			bind:value={clientFormRedirects}
+			error={clientFormFieldErrors.redirectUris}
 			rows={3}
 		/>
 		<div class="aa-field-group">
@@ -923,7 +1047,12 @@
 				{/each}
 			</div>
 		</div>
-		<Input label={t('admin.agent_access.clients.reason')} bind:value={clientFormReason} />
+		<Input
+			label={t('admin.agent_access.clients.reason')}
+			bind:value={clientFormReason}
+			error={clientFormFieldErrors.reason}
+			maxlength={512}
+		/>
 	</form>
 	{#snippet footer()}
 		<Button variant="secondary" onclick={() => (clientDialogOpen = false)}>
@@ -968,40 +1097,40 @@
 	.aa-page {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-4, 1rem);
+		gap: var(--space-4);
 	}
 	.aa-header {
 		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: var(--space-4, 1rem);
+		gap: var(--space-4);
 	}
 	.aa-title {
 		margin: 0;
-		font-size: var(--text-xl, 1.25rem);
+		font-size: var(--text-xl);
 		font-weight: 600;
 	}
 	.aa-subtitle,
 	.aa-muted {
-		margin: var(--space-1, 0.25rem) 0 0;
-		color: var(--ink-muted, var(--text-secondary, #5f6672));
-		font-size: var(--text-sm, 0.875rem);
+		margin: var(--space-1) 0 0;
+		color: var(--text-secondary);
+		font-size: var(--text-sm);
 	}
 	.aa-stack {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-4, 1rem);
+		gap: var(--space-4);
 	}
 	.aa-card-head {
 		display: flex;
 		align-items: flex-start;
 		justify-content: space-between;
-		gap: var(--space-3, 0.75rem);
-		margin-bottom: var(--space-3, 0.75rem);
+		gap: var(--space-3);
+		margin-bottom: var(--space-3);
 	}
 	.aa-card-title {
 		margin: 0;
-		font-size: var(--text-base, 1rem);
+		font-size: var(--text-lg);
 		font-weight: 600;
 	}
 	.aa-feature-controls,
@@ -1009,32 +1138,32 @@
 	.aa-field-group {
 		display: flex;
 		flex-direction: column;
-		gap: var(--space-3, 0.75rem);
+		gap: var(--space-3);
 	}
 	.aa-label {
-		font-size: var(--text-sm, 0.875rem);
+		font-size: var(--text-sm);
 		font-weight: 500;
 	}
 	.aa-hint {
 		margin: 0;
-		font-size: var(--text-xs, 0.75rem);
-		color: var(--ink-muted, var(--text-secondary, #5f6672));
+		font-size: var(--text-xs);
+		color: var(--text-secondary);
 	}
 	.aa-scopes-grid {
 		display: grid;
 		grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr));
-		gap: var(--space-2, 0.5rem);
+		gap: var(--space-2);
 	}
 	.aa-scope-item {
 		display: flex;
 		align-items: center;
-		gap: var(--space-2, 0.5rem);
-		font-size: var(--text-xs, 0.75rem);
+		gap: var(--space-2);
+		font-size: var(--text-xs);
 	}
 	.aa-grid-3 {
 		display: grid;
 		grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
-		gap: var(--space-3, 0.75rem);
+		gap: var(--space-3);
 	}
 	.aa-actions {
 		display: flex;
@@ -1043,20 +1172,20 @@
 	.aa-filters {
 		display: flex;
 		flex-wrap: wrap;
-		gap: var(--space-2, 0.5rem);
+		gap: var(--space-2);
 		align-items: flex-end;
-		margin-bottom: var(--space-3, 0.75rem);
+		margin-bottom: var(--space-3);
 	}
 	.aa-export-bar {
 		display: flex;
 		flex-wrap: wrap;
-		gap: var(--space-3, 0.75rem);
+		gap: var(--space-3);
 		align-items: flex-end;
-		margin-bottom: var(--space-3, 0.75rem);
+		margin-bottom: var(--space-3);
 	}
 	.aa-export-btns {
 		display: flex;
-		gap: var(--space-2, 0.5rem);
+		gap: var(--space-2);
 	}
 	.aa-table-wrap {
 		overflow-x: auto;
@@ -1064,28 +1193,28 @@
 	.aa-table {
 		width: 100%;
 		border-collapse: collapse;
-		font-size: var(--text-sm, 0.875rem);
+		font-size: var(--text-sm);
 	}
 	.aa-table th,
 	.aa-table td {
 		text-align: left;
-		padding: var(--space-2, 0.5rem) var(--space-3, 0.75rem);
-		border-bottom: 1px solid var(--border-subtle, #e4e7ec);
+		padding: var(--space-2) var(--space-3);
+		border-bottom: 1px solid var(--border-subtle);
 		vertical-align: middle;
 	}
 	.aa-mono {
-		font-family: var(--font-mono, ui-monospace, monospace);
-		font-size: var(--text-xs, 0.75rem);
+		font-family: var(--font-mono);
+		font-size: var(--text-xs);
 	}
 	.aa-error {
-		color: var(--danger-fg, #b42318);
-		font-size: var(--text-sm, 0.875rem);
+		color: var(--danger-fg);
+		font-size: var(--text-sm);
 		margin: 0;
 	}
 	.aa-loading {
 		display: flex;
 		align-items: center;
-		gap: var(--space-2, 0.5rem);
-		padding: var(--space-4, 1rem) 0;
+		gap: var(--space-2);
+		padding: var(--space-4) 0;
 	}
 </style>

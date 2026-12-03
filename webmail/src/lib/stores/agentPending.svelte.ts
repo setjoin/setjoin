@@ -10,7 +10,16 @@ export type AgentPendingAction = components['schemas']['Agent.AgentPendingAction
 
 export interface AgentPendingRefreshOptions {
 	signal?: AbortSignal;
-	status?: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled' | 'all';
+	status?:
+		| 'pending'
+		| 'executing'
+		| 'executed'
+		| 'rejected'
+		| 'expired'
+		| 'cancelled'
+		| 'failed'
+		| 'awaiting_org_approval'
+		| '';
 	limit?: number;
 }
 

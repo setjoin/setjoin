@@ -2008,13 +2008,15 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         Ok(self.read_runtime_flags().await?.agent_access)
     }
 
-    /// Re-evaluate live `PolicyGate` + `AgentGrant` + `AgentOrgPolicy` posture at
-    /// human confirmation approval time (`POST /api/v1/agent/confirm/{actionId}`).
+    /// Re-evaluate live `PolicyGate` + `AgentGrant` + `AgentOrgPolicy` posture
+    /// (plus live user app entitlement when `required_app` or scope prefix is known)
+    /// at human confirmation approval time (`POST /api/v1/agent/confirm/{actionId}`).
     pub async fn revalidate_agent_grant(
         &self,
         actor_user_id: i64,
         grant_id: &str,
         required_scope: &str,
+        required_app: Option<&str>,
     ) -> Result<AgentAdmissionMeta, GateDenial> {
         let flags = self.read_runtime_flags().await?;
         if !flags.agent_access {
@@ -2067,6 +2069,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         };
         if !agent.scopes.contains(required_scope) {
             return Err(GateDenial::EntitlementDenied(required_scope.to_owned()));
+        }
+        if let Some(app) = required_app.or_else(|| required_scope.split_once(':').map(|(a, _)| a))
+        {
+            if !check_app_entitlement(&self.exec, actor_user_id, app).await? {
+                return Err(GateDenial::EntitlementDenied(app.to_owned()));
+            }
         }
         Ok(agent)
     }

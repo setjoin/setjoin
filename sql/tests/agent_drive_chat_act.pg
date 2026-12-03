@@ -9,7 +9,7 @@
 --   - Dual-layer audit (agent_audit_log + drive_audit_log / chat_audit_log with agent_grant_id
 --     and intact verify_drive_audit_chain / verify_chat_audit_chain checksums)
 BEGIN;
-SELECT plan(29);
+SELECT plan(30);
 
 CREATE TEMP TABLE _act725_fx (
   uid_a BIGINT,
@@ -500,6 +500,20 @@ SELECT ok(
        AND after_state->>'agent_grant_id' = (SELECT grant_a::text FROM _act725_fx)
   ),
   'Federated DM and Federated room posts record agent_grant_id in chat_audit_log'
+);
+
+-- 30. agent_chat_post_precheck preserves parentMessageId for thread replies
+SELECT is(
+  public.agent_chat_post_precheck(
+    (SELECT uid_a FROM _act725_fx),
+    'post',
+    (SELECT ch_local FROM _act725_fx),
+    NULL,
+    (SELECT id FROM public.chat_messages WHERE channel_id = (SELECT ch_local FROM _act725_fx) AND deleted_at IS NULL ORDER BY id LIMIT 1),
+    'Threaded reply body'
+  )->>'parentMessageId',
+  (SELECT id::text FROM public.chat_messages WHERE channel_id = (SELECT ch_local FROM _act725_fx) AND deleted_at IS NULL ORDER BY id LIMIT 1),
+  'agent_chat_post_precheck emits parentMessageId for staged replies'
 );
 
 SELECT * FROM finish();

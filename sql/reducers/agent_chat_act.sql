@@ -152,6 +152,7 @@ BEGIN
     'federatedRoomId', v_chan.federated_room_id,
     'isFederatedRoomHub', (v_chan.federated_room_id IS NOT NULL AND v_chan.federated_peer_domain IS NULL),
     'messageId', CASE WHEN v_msg_id IS NULL THEN NULL ELSE v_msg_id::text END,
+    'parentMessageId', CASE WHEN v_action = 'post' AND p_parent_id IS NOT NULL THEN p_parent_id::text ELSE NULL END,
     'priorBody', v_prior_body
   );
 END;

@@ -888,13 +888,13 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 
 - **BZ329** = admission-mint-fenced — `meeting_lobby_mint_fence` refuses any mint past the durable window recorded in `meeting_lobby_mint_fences` (one immutable first-mint anchor per join request, the `identity_media_mint_fence` genre). `meeting_join_request_poll` CATCHES this code and synthesizes its own `{"state":"expired"}` wire shape, so it never projects onto the wire from the public surface; it surfaces only on direct fence misuse. Registered in `reducererr.codeClass` (ClassStateMismatch → 409) and the meet `bzSlug` map for that coherent fallback.
 
-### BZ330–BZ332 (Agent Access — personal agent grants & audit log) {#BZ330}
+### BZ330–BZ332 (Agent Access — grants, OAuth 2.1, pending actions, admin governance, audit log) {#BZ330}
 
 | Code | Type Slug | Human Message | Used In | Context Fields |
 |------|-----------|---------------|---------|---------------|
-| **BZ330** | `forbidden` | Agent access disabled, guest account prohibited, or agent audit row immutable | `agent_grant_create.sql`, `agent_grant_widen.sql`, `agent_audit_record.sql`, `V307__agent_access_foundation.sql` | `user_id` |
-| **BZ331** | `invalidArguments` | Invalid agent grant scope, TTL cap exceeded, or malformed token hash | `agent_grant_create.sql`, `agent_grant_widen.sql` | `user_id` |
-| **BZ332** | `notFound` | Agent grant not found or already revoked for the authenticated user | `agent_grant_widen.sql`, `agent_grant_revoke.sql` | `grant_id`, `user_id` |
+| **BZ330** | `forbidden` | Agent access disabled, guest account prohibited, out-of-scope admin/grant/space/mailbox access, or agent audit row immutable | `agent_grant_create.sql`, `agent_grant_widen.sql`, `agent_grant_revoke.sql`, `agent_audit_record.sql`, `agent_oauth_authorize_issue.sql`, `agent_oauth_cimd_cache_upsert.sql`, `agent_pending_actions.sql`, `agent_admin_audit_query.sql`, `agent_admin_feature_set.sql`, `agent_admin_grant_revoke.sql`, `agent_admin_grants_list.sql`, `agent_admin_oauth_client_revoke.sql`, `agent_admin_oauth_client_upsert.sql`, `agent_admin_policy_set.sql`, `V307__agent_access_foundation.sql` | `user_id`, `type` |
+| **BZ331** | `invalidArguments` | Invalid agent grant scope/TTL/name, malformed OAuth/CIMD/admin policy argument, pending action limit/payload validation failure | `agent_grant_create.sql`, `agent_grant_widen.sql`, `agent_oauth_authorize_issue.sql`, `agent_oauth_cimd_cache_upsert.sql`, `agent_oauth_code_exchange.sql`, `agent_oauth_refresh_rotate.sql`, `agent_pending_actions.sql`, `agent_admin_audit_query.sql`, `agent_admin_grants_list.sql`, `agent_admin_oauth_client_revoke.sql`, `agent_admin_oauth_client_upsert.sql`, `agent_admin_policy_set.sql` | `user_id`, `field`, `type` |
+| **BZ332** | `notFound` | Agent grant, OAuth client, pending action, or execution target not found or already revoked/deleted | `agent_grant_widen.sql`, `agent_grant_revoke.sql`, `agent_pending_actions.sql`, `agent_admin_grant_revoke.sql`, `agent_admin_oauth_client_revoke.sql` | `grant_id`, `user_id`, `type` |
 
 ## Conventions
 
