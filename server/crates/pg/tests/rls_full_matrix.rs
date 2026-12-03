@@ -1914,6 +1914,24 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO mfa_reauth_step_ups (token_hash, user_id, session_jti, expires_at, operation, proof_method, bound_factor_generation) VALUES ('mfa-reauth-ins', 910001, 'jti-a', now() + interval '5 minutes', 'totp', 'password', 1)",
     },
     TableProbe {
+        table: "agent_grants",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_grants (id, user_id, name, token_hash, token_prefix, expires_at) VALUES ('91000100-0000-4000-8000-00000000a001'::uuid, 910001, 'probe-grant-a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'sja_aaaa', now() + interval '1 day')",
+        where_a: "id = '91000100-0000-4000-8000-00000000a001'::uuid",
+        update_set: "name = name",
+        insert_a_sql: "INSERT INTO agent_grants (id, user_id, name, token_hash, token_prefix, expires_at) VALUES ('91000100-0000-4000-8000-00000000a002'::uuid, 910001, 'probe-grant-ins', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'sja_bbbb', now() + interval '1 day')",
+    },
+    TableProbe {
+        table: "agent_audit_log",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_audit_log (id, occurred_at, user_id, tool_or_action, outcome) VALUES (930417, now(), 910001, 'initialize', 'ok')",
+        where_a: "id = 930417",
+        update_set: "outcome = outcome",
+        insert_a_sql: "INSERT INTO agent_audit_log (id, occurred_at, user_id, tool_or_action, outcome) VALUES (939417, now(), 910001, 'tools/list', 'ok')",
+    },
+    TableProbe {
         table: "totp_counter_claims",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -2626,6 +2644,7 @@ async fn cleanup_fixtures(owner: &Client) {
                  SET LOCAL session_replication_role = replica; \
                  DELETE FROM public.mailbox_audit_log WHERE mailbox_id IN (920001, 920002); \
                  DELETE FROM public.drive_audit_log WHERE space_id = 930100; \
+                 DELETE FROM public.agent_audit_log WHERE user_id IN (910001, 910002); \
                  COMMIT;",
             )
             .await
@@ -2635,7 +2654,7 @@ async fn cleanup_fixtures(owner: &Client) {
     for probe in PROBES.iter().rev() {
         if matches!(
             probe.table,
-            "mailbox_audit_log" | "drive_audit_log" | "mailboxes" | "users"
+            "mailbox_audit_log" | "drive_audit_log" | "agent_audit_log" | "mailboxes" | "users"
         ) {
             continue;
         }
@@ -2762,8 +2781,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 66, "expected 66 mailbox_scoped tables");
-    assert_eq!(user_count, 123, "expected 123 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 189, "expected 189 scoped tables");
+    assert_eq!(user_count, 125, "expected 125 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 191, "expected 191 scoped tables");
 
     // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
@@ -2788,7 +2807,7 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 189);
+    assert_eq!(PROBES.len(), 191);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
@@ -2901,8 +2920,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        189,
-        "all 189 scoped tables must exist in pg_class"
+        191,
+        "all 191 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -3225,7 +3244,7 @@ async fn run_live_187_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 189, "must verify all 189 scoped tables");
+    assert_eq!(verified_count, 191, "must verify all 191 scoped tables");
 
     // Verify `app_unset` still has truly NULL GUCs after all 187 table probes.
     let still_unset: bool = app_unset

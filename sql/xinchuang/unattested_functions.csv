@@ -45,6 +45,10 @@ admin_scope_member_users,admin_scope_member_users.sql
 admin_scope_within,admin_scope_within.sql
 admin_set_reaches,admin_set_reaches.sql
 admin_sod_precheck,admin_sod_precheck.sql
+agent_audit_record,agent_audit_record.sql
+agent_grant_create,agent_grant_create.sql
+agent_grant_revoke,agent_grant_revoke.sql
+agent_grant_widen,agent_grant_widen.sql
 app_notify,app_notify.sql
 app_notify_enqueue_intent,app_notify.sql
 append_change,append_change.sql

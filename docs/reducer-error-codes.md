@@ -888,6 +888,14 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 
 - **BZ329** = admission-mint-fenced — `meeting_lobby_mint_fence` refuses any mint past the durable window recorded in `meeting_lobby_mint_fences` (one immutable first-mint anchor per join request, the `identity_media_mint_fence` genre). `meeting_join_request_poll` CATCHES this code and synthesizes its own `{"state":"expired"}` wire shape, so it never projects onto the wire from the public surface; it surfaces only on direct fence misuse. Registered in `reducererr.codeClass` (ClassStateMismatch → 409) and the meet `bzSlug` map for that coherent fallback.
 
+### BZ330–BZ332 (Agent Access — personal agent grants & audit log) {#BZ330}
+
+| Code | Type Slug | Human Message | Used In | Context Fields |
+|------|-----------|---------------|---------|---------------|
+| **BZ330** | `forbidden` | Agent access disabled, guest account prohibited, or agent audit row immutable | `agent_grant_create.sql`, `agent_grant_widen.sql`, `agent_audit_record.sql`, `V307__agent_access_foundation.sql` | `user_id` |
+| **BZ331** | `invalidArguments` | Invalid agent grant scope, TTL cap exceeded, or malformed token hash | `agent_grant_create.sql`, `agent_grant_widen.sql` | `user_id` |
+| **BZ332** | `notFound` | Agent grant not found or already revoked for the authenticated user | `agent_grant_widen.sql`, `agent_grant_revoke.sql` | `grant_id`, `user_id` |
+
 ## Conventions
 
 1. **All new reducers** MUST use `RAISE EXCEPTION ... USING ERRCODE = 'BZ0XX', HINT = '...'`
@@ -897,7 +905,7 @@ Allocated to the Meet guest lobby (ER5 s02 named follow-up, occ_bcdf321b15332f10
 
 ## Future Error Codes
 
-Allocations currently extend through **BZ329**; never trust a prose “next free” value.
+Allocations currently extend through **BZ332**; never trust a prose “next free” value.
 Verify both reducer usage and `reducererr.codeClass` before allocating (BZ261–BZ263 are Feature Registry Authority; BZ252–BZ260 are Drive node ACL and normalized directory-group authority; BZ242–BZ251 are the Transactional Updater control plane; BZ228–BZ241 are Identity Model Modernization and its registry hardening; BZ227 is Identity Model Modernization I0 federation-pair completeness; BZ224–BZ226 are Guest Accounts G2; BZ209–BZ213 are now registered — Pillar C2 Task 2's
 room lifecycle reducers (BZ209/BZ210/BZ211, see the BZ209 section above) and Task 3's outbound room arm
 (BZ212/BZ213, see the BZ212 section above); BZ207/BZ208
