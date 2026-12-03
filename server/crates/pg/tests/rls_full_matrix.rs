@@ -2808,8 +2808,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 66, "expected 66 mailbox_scoped tables");
-    assert_eq!(user_count, 127, "expected 127 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 193, "expected 193 scoped tables");
+    assert_eq!(user_count, 128, "expected 128 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 194, "expected 194 scoped tables");
 
     // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
@@ -2834,7 +2834,7 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 193);
+    assert_eq!(PROBES.len(), 194);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
