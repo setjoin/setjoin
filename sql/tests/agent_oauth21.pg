@@ -1,0 +1,392 @@
+-- pgTAP: agent_oauth21.pg
+-- Issue #720: agent_oauth_clients, agent_oauth_auth_requests,
+-- agent_oauth_refresh_tokens, FORCE RLS isolation (divergent user_id != mailbox_id),
+-- CIMD cache upsert, PKCE S256 single-use code exchange & burn, refresh rotation,
+-- reuse family/grant revocation, and grant revocation cascade.
+BEGIN;
+SELECT plan(36);
+
+-- 1. FORCE RLS posture on user-scoped OAuth 2.1 tables
+SELECT is(
+  (SELECT count(*)::int FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+   WHERE n.nspname = 'public'
+     AND c.relname IN ('agent_oauth_auth_requests', 'agent_oauth_refresh_tokens')
+     AND c.relrowsecurity = TRUE AND c.relforcerowsecurity = TRUE),
+  2,
+  'agent_oauth_auth_requests and agent_oauth_refresh_tokens both have ENABLE + FORCE ROW LEVEL SECURITY'
+);
+
+-- 2. Divergent tenant fixtures (user_id != mailbox_id)
+CREATE TEMP TABLE _ao_fx (
+  mb_a BIGINT, uid_a BIGINT,
+  mb_b BIGINT, uid_b BIGINT,
+  uid_guest BIGINT,
+  grant_a UUID, grant_b UUID
+);
+GRANT SELECT ON TABLE _ao_fx TO setjoin_app;
+
+DO $$
+DECLARE
+  v_mb_a BIGINT := mk_account('ao-a');
+  v_mb_b BIGINT := mk_account('ao-b');
+  v_uid_a BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_a);
+  v_uid_b BIGINT := (SELECT user_id FROM mailboxes WHERE id = v_mb_b);
+  v_dom_id BIGINT := (SELECT domain_id FROM users WHERE id = v_uid_a);
+  v_uid_g BIGINT := nextval('mk_account_user_seq');
+  v_grant_a UUID;
+  v_grant_b UUID;
+BEGIN
+  INSERT INTO users (id, username, domain_id, email, display_name, password_hash)
+    VALUES (v_uid_g, 'ao-guest-' || v_uid_g, v_dom_id, 'ao-guest-' || v_uid_g || '@mk.test', 'Guest', 'x');
+  INSERT INTO guest_accounts (user_id, invited_email, invited_by_email, status, expires_at, host_domain_id)
+    VALUES (v_uid_g, 'ao-guest-' || v_uid_g || '@mk.test', 'admin@mk.test', 'active', now() + interval '7 days', v_dom_id);
+
+  INSERT INTO agent_oauth_clients (client_id, client_name, source_kind, redirect_uris)
+    VALUES
+      ('allowlisted-cli', 'Allowlisted CLI', 'allowlist', ARRAY['http://127.0.0.1:4100/callback']),
+      ('https://revoked.example/client.json', 'Revoked Client', 'cimd', ARRAY['http://127.0.0.1:4100/callback']);
+  UPDATE agent_oauth_clients SET revoked_at = now() WHERE client_id = 'https://revoked.example/client.json';
+
+  INSERT INTO agent_grants (user_id, name, client_id, token_kind, expires_at)
+    VALUES (v_uid_a, 'Alice OAuth Seed', 'allowlisted-cli', 'oauth_client', now() + interval '30 days')
+    RETURNING id INTO v_grant_a;
+  INSERT INTO agent_grants (user_id, name, client_id, token_kind, expires_at)
+    VALUES (v_uid_b, 'Bob OAuth Seed', 'allowlisted-cli', 'oauth_client', now() + interval '30 days')
+    RETURNING id INTO v_grant_b;
+
+  INSERT INTO agent_oauth_auth_requests (
+    user_id, client_id, client_name, redirect_uri, resource,
+    code_challenge, code_challenge_method, code_hash, scopes, expires_at
+  ) VALUES
+    (v_uid_a, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp',
+     repeat('a', 43), 'S256', repeat('1', 64), ARRAY['mail:read']::TEXT[], now() + interval '5 minutes'),
+    (v_uid_b, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp',
+     repeat('b', 43), 'S256', repeat('2', 64), ARRAY['mail:read']::TEXT[], now() + interval '5 minutes');
+
+  INSERT INTO agent_oauth_refresh_tokens (
+    family_id, grant_id, user_id, client_id, resource, token_hash, scopes, expires_at, family_expires_at
+  ) VALUES
+    (gen_random_uuid(), v_grant_a, v_uid_a, 'allowlisted-cli', 'https://mail.test/mcp',
+     repeat('3', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days'),
+    (gen_random_uuid(), v_grant_b, v_uid_b, 'allowlisted-cli', 'https://mail.test/mcp',
+     repeat('4', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days');
+
+  INSERT INTO _ao_fx VALUES (v_mb_a, v_uid_a, v_mb_b, v_uid_b, v_uid_g, v_grant_a, v_grant_b);
+END $$;
+
+-- 3. Feature OFF gate fails closed before feature is enabled
+SELECT throws_ok(
+  format($$SELECT agent_oauth_authorize_issue(%s, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp', repeat('x', 43), 'S256', repeat('9', 64), ARRAY['mail:read']::TEXT[], FALSE, 's1', 300, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _ao_fx)),
+  'BZ330',
+  NULL,
+  'agent_oauth_authorize_issue rejects when feature.agent_access is OFF (BZ330)'
+);
+
+-- Enable feature.agent_access for remaining runtime flow tests
+UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access';
+
+-- Switch to non-owner constrained runtime role setjoin_app
+SET LOCAL ROLE setjoin_app;
+
+-- 4. agent_oauth_clients is org_global read-only for setjoin_app
+SELECT is(
+  (SELECT count(*)::int FROM agent_oauth_clients WHERE revoked_at IS NULL),
+  1,
+  'setjoin_app can SELECT active agent_oauth_clients'
+);
+SELECT throws_ok(
+  $$INSERT INTO agent_oauth_clients (client_id, client_name, source_kind, redirect_uris) VALUES ('evil', 'Evil', 'allowlist', ARRAY['http://127.0.0.1:9999/cb'])$$,
+  '42501',
+  NULL,
+  'setjoin_app INSERT into agent_oauth_clients denied (42501)'
+);
+
+-- 5. FORCE RLS unset GUC and divergent mailbox_id GUC fail closed
+SELECT set_config('app.current_user_id', '', TRUE);
+SELECT is((SELECT count(*)::int FROM agent_oauth_auth_requests), 0, 'agent_oauth_auth_requests empty GUC returns 0 rows');
+SELECT is((SELECT count(*)::int FROM agent_oauth_refresh_tokens), 0, 'agent_oauth_refresh_tokens empty GUC returns 0 rows');
+
+SELECT set_config('app.current_user_id', (SELECT mb_a::text FROM _ao_fx), TRUE);
+SELECT is((SELECT count(*)::int FROM agent_oauth_auth_requests), 0, 'agent_oauth_auth_requests divergent mailbox_id GUC sees 0 rows');
+SELECT is((SELECT count(*)::int FROM agent_oauth_refresh_tokens), 0, 'agent_oauth_refresh_tokens divergent mailbox_id GUC sees 0 rows');
+
+-- 6. Cross-tenant isolation under Alice's GUC
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _ao_fx), TRUE);
+SELECT is((SELECT count(*)::int FROM agent_oauth_auth_requests), 1, 'Alice sees only her own agent_oauth_auth_requests row');
+SELECT is(
+  (SELECT count(*)::int FROM agent_oauth_auth_requests WHERE user_id = (SELECT uid_b FROM _ao_fx)),
+  0,
+  'agent_oauth_auth_requests: Bob''s row is invisible to Alice under setjoin_app'
+);
+SELECT is((SELECT count(*)::int FROM agent_oauth_refresh_tokens), 1, 'Alice sees only her own agent_oauth_refresh_tokens row');
+SELECT is(
+  (SELECT count(*)::int FROM agent_oauth_refresh_tokens WHERE user_id = (SELECT uid_b FROM _ao_fx)),
+  0,
+  'agent_oauth_refresh_tokens: Bob''s row is invisible to Alice under setjoin_app'
+);
+
+SELECT throws_ok(
+  format($$INSERT INTO agent_oauth_auth_requests (user_id, client_id, client_name, redirect_uri, resource, code_challenge, code_challenge_method, code_hash, scopes, expires_at) VALUES (%s, 'allowlisted-cli', 'Evil', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp', repeat('z', 43), 'S256', repeat('8', 64), ARRAY['mail:read']::TEXT[], now() + interval '5 minutes')$$,
+    (SELECT uid_b FROM _ao_fx)),
+  '42501',
+  NULL,
+  'setjoin_app cross-tenant INSERT into agent_oauth_auth_requests denied (42501)'
+);
+SELECT throws_ok(
+  format($$INSERT INTO agent_oauth_refresh_tokens (family_id, grant_id, user_id, client_id, resource, token_hash, scopes, expires_at, family_expires_at) VALUES (gen_random_uuid(), %L::uuid, %s, 'allowlisted-cli', 'https://mail.test/mcp', repeat('7', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '10 days')$$,
+    (SELECT grant_b FROM _ao_fx), (SELECT uid_b FROM _ao_fx)),
+  '42501',
+  NULL,
+  'setjoin_app cross-tenant INSERT into agent_oauth_refresh_tokens denied (42501)'
+);
+
+-- 7. CIMD cache upsert rules
+SELECT throws_ok(
+  $$SELECT agent_oauth_cimd_cache_upsert('https://cimd.example/c.json', 'CIMD App', ARRAY['http://127.0.0.1:4100/callback'], ARRAY['mail:read'], '{"client_name":"CIMD App"}'::jsonb, 3600)$$,
+  'BZ330',
+  NULL,
+  'agent_oauth_cimd_cache_upsert rejects when cimd_enabled is FALSE (BZ330)'
+);
+SELECT throws_ok(
+  $$SELECT agent_oauth_cimd_cache_upsert('http://insecure.example/c.json', 'Bad App', ARRAY['http://127.0.0.1:4100/callback'], ARRAY['mail:read'], '{}'::jsonb, 3600)$$,
+  'BZ331',
+  NULL,
+  'agent_oauth_cimd_cache_upsert rejects non-HTTPS client_id (BZ331)'
+);
+
+RESET ROLE;
+UPDATE agent_org_policies SET cimd_enabled = TRUE WHERE id = 1;
+SET LOCAL ROLE setjoin_app;
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _ao_fx), TRUE);
+
+SELECT throws_ok(
+  $$SELECT agent_oauth_cimd_cache_upsert('https://revoked.example/client.json', 'Revoked', ARRAY['http://127.0.0.1:4100/callback'], ARRAY['mail:read'], '{}'::jsonb, 3600)$$,
+  'BZ330',
+  NULL,
+  'agent_oauth_cimd_cache_upsert refuses to un-revoke a revoked client (BZ330)'
+);
+SELECT is(
+  agent_oauth_cimd_cache_upsert('https://cimd.example/c.json', 'CIMD App', ARRAY['http://127.0.0.1:4100/callback'], ARRAY['mail:read'], '{"client_name":"CIMD App"}'::jsonb, 3600)->>'status',
+  'cached',
+  'agent_oauth_cimd_cache_upsert caches verified CIMD client when enabled'
+);
+SELECT is(
+  (SELECT source_kind FROM agent_oauth_clients WHERE client_id = 'https://cimd.example/c.json'),
+  'cimd',
+  'agent_oauth_clients row persisted with source_kind=cimd'
+);
+
+-- 8. Guest and non-S256 PKCE rejections
+SELECT set_config('app.current_user_id', (SELECT uid_guest::text FROM _ao_fx), TRUE);
+SELECT throws_ok(
+  format($$SELECT agent_oauth_authorize_issue(%s, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp', repeat('g', 43), 'S256', repeat('g', 64), ARRAY['mail:read']::TEXT[], FALSE, 's1', 300, '127.0.0.1'::inet)$$,
+    (SELECT uid_guest FROM _ao_fx)),
+  'BZ330',
+  NULL,
+  'agent_oauth_authorize_issue rejects Guest account (BZ330)'
+);
+
+SELECT set_config('app.current_user_id', (SELECT uid_a::text FROM _ao_fx), TRUE);
+SELECT throws_ok(
+  format($$SELECT agent_oauth_authorize_issue(%s, 'allowlisted-cli', 'Allowlisted CLI', 'http://127.0.0.1:4100/callback', 'https://mail.test/mcp', repeat('p', 43), 'plain', repeat('p', 64), ARRAY['mail:read']::TEXT[], FALSE, 's1', 300, '127.0.0.1'::inet)$$,
+    (SELECT uid_a FROM _ao_fx)),
+  'BZ331',
+  NULL,
+  'agent_oauth_authorize_issue rejects plain PKCE method (BZ331)'
+);
+
+-- 9. ALLOW flow: agent_oauth_authorize_issue + code exchange PKCE burn + success + refresh rotation + reuse revocation
+SELECT is(
+  (SELECT (agent_oauth_authorize_issue(
+    (SELECT uid_a FROM _ao_fx),
+    'https://cimd.example/c.json',
+    'CIMD App',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    'S256',
+    repeat('a', 64),
+    ARRAY['mail:read', 'calendar:read']::TEXT[],
+    FALSE,
+    'state-1',
+    300,
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'issued',
+  'agent_oauth_authorize_issue succeeds as setjoin_app under FORCE RLS'
+);
+
+-- PKCE mismatch returns invalid_grant and COMMITS burning consumed_at
+SELECT is(
+  (SELECT (agent_oauth_code_exchange(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('a', 64),
+    'https://cimd.example/c.json',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('w', 43),
+    repeat('f', 64),
+    NULL,
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'invalid_grant',
+  'agent_oauth_code_exchange rejects PKCE verifier mismatch'
+);
+SELECT is(
+  (SELECT consumed_at IS NOT NULL FROM agent_oauth_auth_requests WHERE code_hash = repeat('a', 64)),
+  TRUE,
+  'PKCE mismatch burned single-use authorization code consumed_at'
+);
+SELECT is(
+  (SELECT (agent_oauth_code_exchange(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('a', 64),
+    'https://cimd.example/c.json',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    repeat('f', 64),
+    NULL,
+    '127.0.0.1'::inet
+  ))->>'reason'),
+  'code_already_consumed',
+  'burned authorization code cannot be replayed even with correct verifier'
+);
+
+-- Issue code #2 and exchange cleanly
+SELECT ok(
+  (agent_oauth_authorize_issue(
+    (SELECT uid_a FROM _ao_fx),
+    'https://cimd.example/c.json',
+    'CIMD App',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    'S256',
+    repeat('b', 64),
+    ARRAY['mail:read', 'calendar:read']::TEXT[],
+    FALSE,
+    'state-2',
+    300,
+    '127.0.0.1'::inet
+  ))->>'status' = 'issued',
+  'issue second code for exchange'
+);
+
+SELECT is(
+  (SELECT (agent_oauth_code_exchange(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('b', 64),
+    'https://cimd.example/c.json',
+    'http://127.0.0.1:4100/callback',
+    'https://mail.test/mcp',
+    repeat('k', 43),
+    repeat('c', 64),
+    'CIMD Session',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'ok',
+  'agent_oauth_code_exchange creates oauth_client grant and refresh token R1'
+);
+
+SELECT is(
+  (SELECT count(*)::int FROM agent_grants
+    WHERE user_id = (SELECT uid_a FROM _ao_fx)
+      AND client_id = 'https://cimd.example/c.json'
+      AND token_kind = 'oauth_client'
+      AND token_hash IS NULL),
+  1,
+  'exchanged oauth_client grant has NULL token_hash'
+);
+
+-- Rotate R1 -> R2
+SELECT is(
+  (SELECT (agent_oauth_refresh_rotate(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('c', 64),
+    repeat('d', 64),
+    'https://cimd.example/c.json',
+    'https://mail.test/mcp',
+    ARRAY['mail:read']::TEXT[],
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'ok',
+  'agent_oauth_refresh_rotate succeeds as setjoin_app under FORCE RLS'
+);
+
+SELECT is(
+  (SELECT used_at IS NOT NULL FROM agent_oauth_refresh_tokens WHERE token_hash = repeat('c', 64)),
+  TRUE,
+  'rotated refresh token R1 is marked used_at'
+);
+
+-- Reuse R1 revokes ENTIRE family (including R2) and bound AgentGrant
+SELECT is(
+  (SELECT (agent_oauth_refresh_rotate(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('c', 64),
+    repeat('e', 64),
+    'https://cimd.example/c.json',
+    'https://mail.test/mcp',
+    NULL,
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'reused',
+  'presenting spent refresh token R1 triggers reuse detection'
+);
+
+SELECT is(
+  (SELECT count(*)::int FROM agent_oauth_refresh_tokens
+    WHERE user_id = (SELECT uid_a FROM _ao_fx)
+      AND token_hash IN (repeat('c', 64), repeat('d', 64))
+      AND revoked_at IS NOT NULL
+      AND revoked_reason = 'refresh_token_reuse'),
+  2,
+  'refresh token reuse revokes entire family including rotated R2'
+);
+
+SELECT is(
+  (SELECT revoked_reason FROM agent_grants
+    WHERE user_id = (SELECT uid_a FROM _ao_fx)
+      AND client_id = 'https://cimd.example/c.json'),
+  'refresh_token_reuse',
+  'refresh token reuse revokes bound AgentGrant immediately'
+);
+
+SELECT is(
+  (SELECT (agent_oauth_refresh_rotate(
+    (SELECT uid_a FROM _ao_fx),
+    repeat('d', 64),
+    repeat('f', 64),
+    'https://cimd.example/c.json',
+    'https://mail.test/mcp',
+    NULL,
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'reused',
+  'revoked descendant R2 is also rejected after family revocation'
+);
+
+-- 10. agent_grant_revoke cascades to active refresh tokens
+SELECT is(
+  (SELECT (agent_grant_revoke(
+    (SELECT uid_a FROM _ao_fx),
+    (SELECT grant_a FROM _ao_fx),
+    'user_revoked_test',
+    '127.0.0.1'::inet
+  ))->>'status'),
+  'revoked',
+  'agent_grant_revoke revokes owned grant_a'
+);
+
+SELECT is(
+  (SELECT revoked_reason FROM agent_oauth_refresh_tokens
+    WHERE grant_id = (SELECT grant_a FROM _ao_fx)
+      AND user_id = (SELECT uid_a FROM _ao_fx)),
+  'user_revoked_test',
+  'agent_grant_revoke cascades revocation to active refresh tokens on that grant'
+);
+
+SELECT * FROM finish();
+ROLLBACK;

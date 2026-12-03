@@ -7181,7 +7181,7 @@ paths:
   /api/v1/agent/me:
     get:
       operationId: AgentOperations_getAgentMe
-      summary: Inspect the authenticated AgentGrant and live intersected scopes (ProtocolSurface::Agent)
+      summary: Inspect authenticated AgentGrant identity and live intersected scopes (ProtocolSurface::Agent)
       parameters: []
       responses:
         '200':
@@ -7222,6 +7222,217 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/oauth/authorize:
+    get:
+      operationId: AgentOperations_previewAgentOAuthAuthorize
+      summary: Validate OAuth 2.1 + PKCE + RFC 8707 authorization parameters and preview client consent
+      parameters:
+        - name: client_id
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: redirect_uri
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: response_type
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: resource
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: code_challenge
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: code_challenge_method
+          in: query
+          required: true
+          schema:
+            type: string
+          explode: false
+        - name: scope
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthAuthorizePreviewResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+    post:
+      operationId: AgentOperations_approveAgentOAuthAuthorize
+      summary: Approve an OAuth 2.1 + PKCE S256 + RFC 8707 authorization request for an authenticated member
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthAuthorizeIssuedResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentOAuthAuthorizeRequest'
+  /api/v1/agent/oauth/register:
+    post:
+      operationId: AgentOperations_rejectAgentOAuthRegister
+      summary: Reject open Dynamic Client Registration (DCR forbidden; use allowlist or CIMD)
+      parameters: []
+      responses:
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/oauth/token:
+    post:
+      operationId: AgentOperations_exchangeAgentOAuthToken
+      summary: Exchange an OAuth 2.1 PKCE authorization_code or rotate a grant-bound refresh_token
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthTokenResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentOAuthErrorResponse'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentOAuthTokenRequest'
   /auth/admin/users/{id}/impersonate:
     post:
       operationId: AuthApi_impersonateUser
@@ -9608,6 +9819,143 @@ components:
         allowDelegatedMailboxes:
           type: boolean
       description: Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
+    Agent.AgentOAuthAuthorizeIssuedResponse:
+      type: object
+      required:
+        - code
+        - redirectUri
+        - redirectTo
+        - state
+        - scopes
+      properties:
+        code:
+          type: string
+        redirectUri:
+          type: string
+        redirectTo:
+          type: string
+        state:
+          anyOf:
+            - type: string
+            - type: 'null'
+        scopes:
+          type: array
+          items:
+            type: string
+      description: Issued OAuth 2.1 authorization code response (JSON mode).
+    Agent.AgentOAuthAuthorizePreviewResponse:
+      type: object
+      required:
+        - clientId
+        - clientName
+        - redirectUri
+        - resource
+        - scopes
+        - state
+        - codeChallengeMethod
+      properties:
+        clientId:
+          type: string
+        clientName:
+          type: string
+        redirectUri:
+          type: string
+        resource:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        state:
+          anyOf:
+            - type: string
+            - type: 'null'
+        codeChallengeMethod:
+          type: string
+      description: OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize.
+    Agent.AgentOAuthAuthorizeRequest:
+      type: object
+      required:
+        - clientId
+        - redirectUri
+        - responseType
+        - resource
+        - codeChallenge
+        - codeChallengeMethod
+      properties:
+        clientId:
+          type: string
+        redirectUri:
+          type: string
+        responseType:
+          type: string
+        resource:
+          type: string
+        codeChallenge:
+          type: string
+        codeChallengeMethod:
+          type: string
+        scope:
+          type: string
+        state:
+          type: string
+        allowDelegatedMailboxes:
+          type: boolean
+      description: Request body to approve an OAuth 2.1 + PKCE authorization request.
+    Agent.AgentOAuthErrorResponse:
+      type: object
+      required:
+        - error
+        - error_description
+      properties:
+        error:
+          type: string
+        error_description:
+          type: string
+      description: RFC 6749 OAuth error body.
+    Agent.AgentOAuthTokenRequest:
+      type: object
+      required:
+        - grant_type
+      properties:
+        grant_type:
+          type: string
+        code:
+          type: string
+        redirect_uri:
+          type: string
+        client_id:
+          type: string
+        resource:
+          type: string
+        code_verifier:
+          type: string
+        refresh_token:
+          type: string
+        scope:
+          type: string
+      description: OAuth 2.1 authorization_code or refresh_token exchange request.
+    Agent.AgentOAuthTokenResponse:
+      type: object
+      required:
+        - access_token
+        - token_type
+        - expires_in
+        - refresh_token
+        - scope
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+        expires_in:
+          type: integer
+          format: int64
+        refresh_token:
+          type: string
+        scope:
+          type: string
+      description: OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
     Agent.AgentPolicySummary:
       type: object
       required:

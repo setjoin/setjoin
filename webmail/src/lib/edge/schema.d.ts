@@ -1634,10 +1634,62 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Inspect the authenticated AgentGrant and live intersected scopes (ProtocolSurface::Agent) */
+        /** Inspect authenticated AgentGrant identity and live intersected scopes (ProtocolSurface::Agent) */
         get: operations["AgentOperations_getAgentMe"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/oauth/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Validate OAuth 2.1 + PKCE + RFC 8707 authorization parameters and preview client consent */
+        get: operations["AgentOperations_previewAgentOAuthAuthorize"];
+        put?: never;
+        /** Approve an OAuth 2.1 + PKCE S256 + RFC 8707 authorization request for an authenticated member */
+        post: operations["AgentOperations_approveAgentOAuthAuthorize"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/oauth/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reject open Dynamic Client Registration (DCR forbidden; use allowlist or CIMD) */
+        post: operations["AgentOperations_rejectAgentOAuthRegister"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/oauth/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Exchange an OAuth 2.1 PKCE authorization_code or rotate a grant-bound refresh_token */
+        post: operations["AgentOperations_exchangeAgentOAuthToken"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2508,6 +2560,61 @@ export interface components {
             tokenKind: string;
             scopes: string[];
             allowDelegatedMailboxes: boolean;
+        };
+        /** @description Issued OAuth 2.1 authorization code response (JSON mode). */
+        "Agent.AgentOAuthAuthorizeIssuedResponse": {
+            code: string;
+            redirectUri: string;
+            redirectTo: string;
+            state: string | null;
+            scopes: string[];
+        };
+        /** @description OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize. */
+        "Agent.AgentOAuthAuthorizePreviewResponse": {
+            clientId: string;
+            clientName: string;
+            redirectUri: string;
+            resource: string;
+            scopes: string[];
+            state: string | null;
+            codeChallengeMethod: string;
+        };
+        /** @description Request body to approve an OAuth 2.1 + PKCE authorization request. */
+        "Agent.AgentOAuthAuthorizeRequest": {
+            clientId: string;
+            redirectUri: string;
+            responseType: string;
+            resource: string;
+            codeChallenge: string;
+            codeChallengeMethod: string;
+            scope?: string;
+            state?: string;
+            allowDelegatedMailboxes?: boolean;
+        };
+        /** @description RFC 6749 OAuth error body. */
+        "Agent.AgentOAuthErrorResponse": {
+            error: string;
+            error_description: string;
+        };
+        /** @description OAuth 2.1 authorization_code or refresh_token exchange request. */
+        "Agent.AgentOAuthTokenRequest": {
+            grant_type: string;
+            code?: string;
+            redirect_uri?: string;
+            client_id?: string;
+            resource?: string;
+            code_verifier?: string;
+            refresh_token?: string;
+            scope?: string;
+        };
+        /** @description OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token). */
+        "Agent.AgentOAuthTokenResponse": {
+            access_token: string;
+            token_type: string;
+            /** Format: int64 */
+            expires_in: number;
+            refresh_token: string;
+            scope: string;
         };
         /** @description Org-wide Agent Access policy bounds exposed to grant management. */
         "Agent.AgentPolicySummary": {
@@ -13096,6 +13203,247 @@ export interface operations {
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_previewAgentOAuthAuthorize: {
+        parameters: {
+            query: {
+                client_id: string;
+                redirect_uri: string;
+                response_type: string;
+                resource: string;
+                code_challenge: string;
+                code_challenge_method: string;
+                scope?: string;
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthAuthorizePreviewResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_approveAgentOAuthAuthorize: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentOAuthAuthorizeRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthAuthorizeIssuedResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_rejectAgentOAuthRegister: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_exchangeAgentOAuthToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentOAuthTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthTokenResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentOAuthErrorResponse"];
                 };
             };
             /** @description Server error */

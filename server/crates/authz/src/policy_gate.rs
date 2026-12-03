@@ -375,6 +375,12 @@ pub enum GateCredential<'a> {
     Negotiate { headers: &'a HeaderMap },
     /// Opaque `sja_...` Agent Access personal token (exclusively `ProtocolSurface::Agent`).
     AgentToken(&'a str),
+    /// Short-lived ES256 Agent OAuth 2.1 access JWT bound to an RFC 8707 `resource`
+    /// and RFC 8693 `act` grant (exclusively `ProtocolSurface::Agent`, #720).
+    AgentOAuthJwt {
+        token: &'a str,
+        expected_resource: &'a str,
+    },
 }
 
 /// Normalized request envelope presented to [`PolicyGate::admit`].
@@ -494,6 +500,7 @@ pub enum AuthKind {
     AccountPassword,
     Kerberos,
     AgentToken,
+    AgentOAuthJwt,
 }
 
 impl AuthKind {
@@ -503,6 +510,7 @@ impl AuthKind {
             Self::AppPassword | Self::AccountPassword => "basic_auth",
             Self::Kerberos => "kerberos",
             Self::AgentToken => "agent_token",
+            Self::AgentOAuthJwt => "agent_oauth_jwt",
         }
     }
 }
@@ -946,7 +954,8 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
             GateCredential::Jwt { .. }
             | GateCredential::AttachmentToken(_)
-            | GateCredential::AgentToken(_) => {}
+            | GateCredential::AgentToken(_)
+            | GateCredential::AgentOAuthJwt { .. } => {}
         }
 
         // CSRF / Origin check BEFORE EdgeLimiter and DB (#491 CSRF-before-over-budget).
@@ -962,10 +971,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
         }
 
-        // Reject AgentToken on all 11 non-Agent surfaces and non-AgentToken credentials on Agent.
+        // Reject Agent credentials on all 11 non-Agent surfaces and non-Agent credentials on Agent.
         match (req.surface, &req.credential) {
-            (ProtocolSurface::Agent, GateCredential::AgentToken(_)) => {}
-            (ProtocolSurface::Agent, _) | (_, GateCredential::AgentToken(_)) => {
+            (
+                ProtocolSurface::Agent,
+                GateCredential::AgentToken(_) | GateCredential::AgentOAuthJwt { .. },
+            ) => {}
+            (ProtocolSurface::Agent, _)
+            | (_, GateCredential::AgentToken(_) | GateCredential::AgentOAuthJwt { .. }) => {
                 return Err(GateDenial::InvalidCredential);
             }
             _ => {}
@@ -1617,6 +1630,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
 
             GateCredential::AgentToken(raw) => self.verify_agent_token(raw, now).await,
+
+            GateCredential::AgentOAuthJwt {
+                token,
+                expected_resource,
+            } => {
+                self.verify_agent_oauth_jwt(token, expected_resource, now)
+                    .await
+            }
         }
     }
 
@@ -1648,26 +1669,187 @@ impl<K: KeySource + 'static> PolicyGate<K> {
               CROSS JOIN public.agent_org_policies p \
              WHERE p.id = 1 \
                AND ag.token_hash = $1";
+        let rows = self
+            .run_agent_grant_query(SQL, &[(&token_hash, Type::TEXT)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(GateDenial::InvalidCredential);
+        };
+        let grant_id: String = row
+            .try_get(0)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let created_at: i64 = row
+            .try_get(8)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let expires_at: f64 = row
+            .try_get(9)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        self.evaluate_agent_grant_row(
+            row,
+            now,
+            None,
+            None,
+            AuthKind::AgentToken,
+            format!("agent:{grant_id}"),
+            created_at,
+            Some(expires_at as i64),
+        )
+    }
+
+    async fn verify_agent_oauth_jwt<'a>(
+        &self,
+        token: &'a str,
+        expected_resource: &'a str,
+        now: f64,
+    ) -> Result<VerifiedStep<'a>, GateDenial> {
+        if token.starts_with("sja_") || expected_resource.is_empty() {
+            return Err(GateDenial::InvalidCredential);
+        }
+        let claims = tokio::time::timeout(
+            crate::precheck_timeout(),
+            token::decoded_es256_claims(token, &*self.keys),
+        )
+        .await
+        .map_err(|_| GateDenial::Unavailable("jwks verification timed out".into()))?
+        .ok_or(GateDenial::InvalidCredential)?;
+
+        let str_claim = |k: &str| claims.get(k).and_then(Value::as_str).unwrap_or("");
+        if self.issuer.is_empty()
+            || str_claim("iss") != self.issuer
+            || str_claim("typ") != "agent_access"
+        {
+            return Err(GateDenial::InvalidCredential);
+        }
+
+        let aud_ok = claims.get("aud").is_some_and(|aud| {
+            aud.as_str() == Some(expected_resource)
+                || aud
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(expected_resource)))
+        });
+        if !aud_ok {
+            return Err(GateDenial::InvalidCredential);
+        }
+
+        let exp = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .ok_or(GateDenial::InvalidCredential)?;
+        let iat = claims
+            .get("iat")
+            .and_then(Value::as_i64)
+            .ok_or(GateDenial::InvalidCredential)?;
+        if exp <= iat || (exp - iat) > 900 || crate::numeric_date::expired(now, exp) {
+            return Err(GateDenial::InvalidCredential);
+        }
+        if let Some(nbf_val) = claims.get("nbf").filter(|v| !v.is_null()) {
+            let nbf = nbf_val.as_i64().ok_or(GateDenial::InvalidCredential)?;
+            if crate::numeric_date::not_yet_valid(now, nbf) {
+                return Err(GateDenial::InvalidCredential);
+            }
+        }
+
+        let jti = str_claim("jti");
+        if jti.is_empty() {
+            return Err(GateDenial::InvalidCredential);
+        }
+        let sub_id = str_claim("sub")
+            .parse::<i64>()
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or(GateDenial::InvalidCredential)?;
+        if let Some(uid_val) = claims.get("uid").filter(|v| !v.is_null()) {
+            let uid = uid_val.as_i64().ok_or(GateDenial::InvalidCredential)?;
+            if uid != sub_id {
+                return Err(GateDenial::InvalidCredential);
+            }
+        }
+
+        let act = claims
+            .get("act")
+            .and_then(Value::as_object)
+            .ok_or(GateDenial::InvalidCredential)?;
+        let act_grant_id = act.get("grant_id").and_then(Value::as_str).unwrap_or("");
+        let act_client_id = act.get("client_id").and_then(Value::as_str).unwrap_or("");
+        if !is_uuid_syntax(act_grant_id) || act_client_id.is_empty() {
+            return Err(GateDenial::InvalidCredential);
+        }
+
+        let scope_str = str_claim("scope");
+        let token_scopes: Vec<&str> = scope_str
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if token_scopes.is_empty() {
+            return Err(GateDenial::InvalidCredential);
+        }
+
+        const SQL: &str = "\
+            SELECT ag.id::text, ag.user_id, u.email, u.enabled, \
+                   ag.client_id, ag.token_kind, ag.scopes, ag.allow_delegated_mailboxes, \
+                   EXTRACT(EPOCH FROM ag.created_at)::bigint, \
+                   EXTRACT(EPOCH FROM ag.expires_at)::float8, \
+                   EXTRACT(EPOCH FROM ag.last_used_at)::float8, \
+                   ag.revoked_at IS NOT NULL, \
+                   p.max_scopes, \
+                   p.grant_idle_ttl_seconds \
+              FROM public.agent_grants ag \
+              JOIN public.users u ON u.id = ag.user_id \
+              CROSS JOIN public.agent_org_policies p \
+             WHERE p.id = 1 \
+               AND ag.id = $1::text::uuid \
+               AND ag.user_id = $2 \
+               AND ag.token_kind = 'oauth_client'";
+        let rows = self
+            .run_agent_grant_query(SQL, &[(&act_grant_id, Type::TEXT), (&sub_id, Type::INT8)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(GateDenial::InvalidCredential);
+        };
+        self.evaluate_agent_grant_row(
+            row,
+            now,
+            Some(act_client_id),
+            Some(&token_scopes),
+            AuthKind::AgentOAuthJwt,
+            jti.to_owned(),
+            iat,
+            Some(exp),
+        )
+    }
+
+    async fn run_agent_grant_query(
+        &self,
+        sql: &'static str,
+        params: &[(&(dyn ToSql + Sync), Type)],
+    ) -> Result<Vec<Row>, GateDenial> {
         let pre_auth = self
             .tx_factory
             .as_ref()
             .and_then(TxFactory::admin_worker_pool);
-        let rows = tokio::time::timeout(crate::precheck_timeout(), async {
+        tokio::time::timeout(crate::precheck_timeout(), async {
             match pre_auth {
-                Some(pool) => {
-                    pool.run_pre_auth_read_pipelined(SQL, &[(&token_hash, Type::TEXT)])
-                        .await
-                }
-                None => self.exec.read(SQL, &[(&token_hash, Type::TEXT)]).await,
+                Some(pool) => pool.run_pre_auth_read_pipelined(sql, params).await,
+                None => self.exec.read(sql, params).await,
             }
         })
         .await
-        .map_err(|_| GateDenial::Unavailable("agent token lookup timed out".into()))?
-        .map_err(|e| GateDenial::Unavailable(e.message))?;
+        .map_err(|_| GateDenial::Unavailable("agent grant lookup timed out".into()))?
+        .map_err(|e| GateDenial::Unavailable(e.message))
+    }
 
-        let Some(row) = rows.first() else {
-            return Err(GateDenial::InvalidCredential);
-        };
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_agent_grant_row<'a>(
+        &self,
+        row: &Row,
+        now: f64,
+        expected_client_id: Option<&str>,
+        token_scopes: Option<&[&str]>,
+        auth_kind: AuthKind,
+        jti: String,
+        issued_at: i64,
+        expires_at_claim: Option<i64>,
+    ) -> Result<VerifiedStep<'a>, GateDenial> {
         let grant_id: String = row
             .try_get(0)
             .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
@@ -1714,6 +1896,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         if !user_enabled {
             return Err(GateDenial::InvalidCredential);
         }
+        if expected_client_id.is_some_and(|cid| cid != client_id) {
+            return Err(GateDenial::InvalidCredential);
+        }
         if revoked {
             return Err(GateDenial::SessionRevoked);
         }
@@ -1722,9 +1907,13 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         }
 
         let org_set: BTreeSet<&str> = org_max_scopes.iter().map(String::as_str).collect();
+        let token_set: Option<BTreeSet<&str>> = token_scopes.map(|ts| ts.iter().copied().collect());
         let candidate_scopes: BTreeSet<String> = grant_scopes
             .into_iter()
-            .filter(|s| org_set.contains(s.as_str()))
+            .filter(|s| {
+                org_set.contains(s.as_str())
+                    && token_set.as_ref().is_none_or(|ts| ts.contains(s.as_str()))
+            })
             .collect();
         if candidate_scopes.is_empty() {
             return Err(GateDenial::EntitlementDenied("agent_scopes".into()));
@@ -1733,11 +1922,11 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         Ok(VerifiedStep {
             user_id,
             email,
-            auth_kind: AuthKind::AgentToken,
+            auth_kind,
             claimed_guest: false,
-            issued_at: created_at,
-            expires_at: Some(expires_at as i64),
-            jti: format!("agent:{grant_id}"),
+            issued_at,
+            expires_at: expires_at_claim.or(Some(expires_at as i64)),
+            jti,
             family: String::new(),
             device_id: String::new(),
             impersonator: None,
@@ -1965,7 +2154,12 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         verified: &VerifiedStep<'_>,
         flags: &RuntimeFlags,
     ) -> Result<(), GateDenial> {
-        if flags.device_trust_enforcement && verified.auth_kind != AuthKind::AgentToken {
+        if flags.device_trust_enforcement
+            && !matches!(
+                verified.auth_kind,
+                AuthKind::AgentToken | AuthKind::AgentOAuthJwt
+            )
+        {
             let device = &verified.claims["device"];
             if device.is_null() {
                 return Err(GateDenial::DeviceComplianceFailed {
@@ -2885,4 +3079,58 @@ mod tests {
             Err(GateDenial::CsrfOrOriginRejected)
         ));
     }
+
+    #[tokio::test]
+    async fn agent_oauth_jwt_rejected_on_all_non_agent_surfaces_before_db() {
+        use hyper::header::{HeaderValue, HOST};
+
+        let exec = ScopedExecutor::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
+        let gate = PolicyGate::new(exec, Arc::new(DummyKeys), "https://mail.test");
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("mail.test"));
+        headers.insert("origin", HeaderValue::from_static("https://mail.test"));
+
+        for surface in ProtocolSurface::ALL {
+            if surface == ProtocolSurface::Agent {
+                continue;
+            }
+            let req = GateRequest {
+                surface,
+                credential: GateCredential::AgentOAuthJwt {
+                    token: "eyJhbGciOiJFUzI1NiIsImtpZCI6ImsxIn0.e30.sig",
+                    expected_resource: "https://mail.test/mcp",
+                },
+                client_ip: ip,
+                user_agent: "agent-oauth-test",
+                scheme: "https",
+                method: "POST",
+                path: "/api/test",
+                headers: Some(&headers),
+                body: b"",
+                tls_active: true,
+                require_tls: true,
+                production: true,
+                allowed_origin_host: "",
+                required_app: None,
+                drive_path: false,
+                now_secs: Some(1_700_000_000.0),
+            };
+            assert!(
+                matches!(gate.admit(&req).await, Err(GateDenial::InvalidCredential)),
+                "AgentOAuthJwt must be rejected on non-Agent surface {surface:?}"
+            );
+        }
+    }
+}
+
+fn is_uuid_syntax(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => *b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
 }

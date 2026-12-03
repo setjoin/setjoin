@@ -29,6 +29,7 @@ async fn db_connect(dsn: &str) -> tokio_postgres::Client {
 
 #[tokio::test]
 async fn agent_access_foundation_end_to_end() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
     let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();

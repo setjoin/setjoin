@@ -31,6 +31,13 @@ BEGIN
       USING ERRCODE = 'BZ332', HINT = '{"type":"agent_grant_not_found"}';
   END IF;
 
+  UPDATE public.agent_oauth_refresh_tokens
+     SET revoked_at = COALESCE(revoked_at, v_grant.revoked_at),
+         revoked_reason = COALESCE(revoked_reason, v_grant.revoked_reason)
+   WHERE grant_id = v_grant.id
+     AND user_id = p_user_id
+     AND revoked_at IS NULL;
+
   INSERT INTO public.agent_audit_log (
     user_id, agent_grant_id, client_id, surface, tool_or_action,
     target_type, target_ids, outcome, metadata, client_ip

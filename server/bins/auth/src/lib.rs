@@ -712,7 +712,9 @@ impl AuthServer {
             {
                 Some("POST")
             }
-            "/auth/scim/disable" | "/admin/reload" if !self.config.internal_api_key.is_empty() => {
+            "/auth/scim/disable" | "/auth/agent/token" | "/admin/reload"
+                if !self.config.internal_api_key.is_empty() =>
+            {
                 Some("POST")
             }
             "/auth/password" => Some("PUT"),
@@ -923,7 +925,10 @@ impl AuthServer {
             return reply;
         }
         if self.config.internal_api_key.is_empty()
-            && matches!(req.uri().path(), "/admin/reload" | "/auth/scim/disable")
+            && matches!(
+                req.uri().path(),
+                "/admin/reload" | "/auth/scim/disable" | "/auth/agent/token"
+            )
         {
             return Self::mux_reply(&req, None);
         }
@@ -969,6 +974,9 @@ impl AuthServer {
         }
         if req.method() == Method::POST && req.uri().path() == "/auth/scim/disable" {
             return boxed(|| self.scim_disable(req)).await;
+        }
+        if req.method() == Method::POST && req.uri().path() == "/auth/agent/token" {
+            return boxed(|| self.agent_token_mint(req)).await;
         }
         if req.method() == Method::POST && req.uri().path() == "/admin/reload" {
             return boxed(|| self.reload_http(req)).await;
@@ -1695,6 +1703,62 @@ impl AuthServer {
     /// Effective JWT signing algorithm for this auth server (#268).
     pub fn signing_alg(&self) -> &str {
         self.config.effective_signing_alg()
+    }
+
+    /// Mint a 15-minute asymmetric ES256 agent access JWT via ARCH-005 `KeySet` (#720).
+    pub(crate) fn mint_agent_access_token(
+        &self,
+        req: &setjoin_authz::auth_authority::AgentTokenMintRequest,
+    ) -> Result<
+        setjoin_authz::auth_authority::AgentTokenMintResponse,
+        setjoin_authz::auth_authority::AuthAuthorityError,
+    > {
+        use setjoin_authz::auth_authority::{AgentTokenMintResponse, AuthAuthorityError};
+
+        if req.user_id <= 0
+            || req.grant_id.is_empty()
+            || req.client_id.is_empty()
+            || req.resource.is_empty()
+            || req.scopes.is_empty()
+            || req.jti.is_empty()
+        {
+            return Err(AuthAuthorityError::Unauthorized(
+                "invalid agent access token mint request".into(),
+            ));
+        }
+        let keys = self.keys.as_ref().ok_or_else(|| {
+            AuthAuthorityError::Unavailable("ES256 signing keys unavailable".into())
+        })?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let ttl_secs: i64 = 900;
+        let exp = now + ttl_secs;
+        let claims = serde_json::json!({
+            "iss": self.config.issuer,
+            "sub": req.user_id.to_string(),
+            "uid": req.user_id,
+            "email": req.email,
+            "typ": "agent_access",
+            "aud": [req.resource],
+            "act": {
+                "grant_id": req.grant_id,
+                "client_id": req.client_id,
+            },
+            "scope": req.scopes.join(" "),
+            "jti": req.jti,
+            "iat": now,
+            "nbf": now,
+            "exp": exp,
+        });
+        let access_token = keys
+            .sign(&claims.to_string())
+            .map_err(AuthAuthorityError::Internal)?;
+        Ok(AgentTokenMintResponse {
+            access_token,
+            expires_in: ttl_secs,
+        })
     }
     fn sign(&self, claims: &Value) -> Result<String, String> {
         let text = claims.to_string();

@@ -95,20 +95,42 @@ const ATT_SECRET: &[u8] = b"policy-gate-542-attachment-secret-key-32b!";
 
 struct StaticKeys {
     legacy: setjoin_authz::legacy_jwt::LegacyKeys,
+    es256_kp: Arc<ring::signature::EcdsaKeyPair>,
+    es256_vk: setjoin_authz::es256::VerifyingKey,
 }
 
 impl StaticKeys {
     fn new() -> Self {
+        use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let es256_kp =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+                .unwrap();
+        let es256_vk =
+            setjoin_authz::es256::VerifyingKey::from_sec1(es256_kp.public_key().as_ref()).unwrap();
         Self {
             legacy: setjoin_authz::legacy_jwt::LegacyKeys::new(JWT_SECRET, &["hs256-test"], None)
                 .unwrap(),
+            es256_kp: Arc::new(es256_kp),
+            es256_vk,
         }
+    }
+
+    fn sign_es256(&self, claims: &Value) -> String {
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"ES256","typ":"JWT","kid":"es256-test"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let signing_input = format!("{header}.{payload}");
+        let rng = ring::rand::SystemRandom::new();
+        let sig = self.es256_kp.sign(&rng, signing_input.as_bytes()).unwrap();
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        format!("{signing_input}.{sig_b64}")
     }
 }
 
 impl KeySource for StaticKeys {
-    async fn key(&self, _kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
-        None
+    async fn key(&self, kid: &str) -> Option<setjoin_authz::es256::VerifyingKey> {
+        (kid == "es256-test").then_some(self.es256_vk)
     }
     fn legacy_keys(&self) -> Option<&setjoin_authz::legacy_jwt::LegacyKeys> {
         Some(&self.legacy)
@@ -2426,10 +2448,14 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
     }
 }
 
+static AGENT_POLICY_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn agent_access_policy_gate_surface_matrix() {
     use setjoin_authz::principals::TxFactory;
     use setjoin_pg::AdminWorkerPool;
+
+    let _guard = AGENT_POLICY_TEST_LOCK.lock().await;
 
     let Some(db) = Db::for_case("agent_access_gate_719") else {
         return;
@@ -2670,4 +2696,278 @@ async fn agent_access_policy_gate_surface_matrix() {
     for a in [&alice, &guest] {
         fixture::remove(&owner, a).await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn agent_oauth_jwt_policy_gate_isolation() {
+    use setjoin_authz::principals::TxFactory;
+    use setjoin_pg::AdminWorkerPool;
+
+    let _guard = AGENT_POLICY_TEST_LOCK.lock().await;
+
+    let Some(db) = Db::for_case("agent_oauth_gate_720") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
+    let worker_dsn = std::env::var("DB_WORKER_DSN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| db.dsn.clone());
+    let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
+    let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
+    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
+    let groups = Arc::new(GroupResolver::new(app_pool.clone()));
+    let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
+    let keys = Arc::new(StaticKeys::new());
+    let gate = PolicyGate::new(app_exec, keys.clone(), ISSUER).with_tx_factory(factory.clone());
+
+    let alice = fixture::account(&owner, "ao720-alice").await.unwrap();
+    let grant_id: String = owner
+        .query_one(
+            "INSERT INTO agent_grants (user_id, name, client_id, token_kind, scopes, expires_at) \
+             VALUES ($1, 'Alice OAuth Agent', 'https://client.example/meta.json', 'oauth_client', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days') \
+             RETURNING id::text",
+            &[&alice.user],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let resource = "https://mail.ag720.test/mcp";
+
+    let valid_jwt = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "email": format!("ao720-alice-{}@example.test", alice.user),
+        "typ": "agent_access",
+        "aud": [resource],
+        "act": {
+            "grant_id": grant_id,
+            "client_id": "https://client.example/meta.json",
+        },
+        "scope": "mail:read drive:read",
+        "jti": "jti-agent-oauth-720-1",
+        "iat": now_ts,
+        "nbf": now_ts,
+        "exp": now_ts + 900,
+    }));
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("host"),
+        HeaderValue::from_static("mail.ag720.test"),
+    );
+    headers.insert(
+        HeaderName::from_static("origin"),
+        HeaderValue::from_static("https://mail.ag720.test"),
+    );
+
+    fn make_req<'a>(
+        surface: ProtocolSurface,
+        tok: &'a str,
+        expected_res: &'a str,
+        headers: &'a HeaderMap,
+        now_ts: i64,
+    ) -> GateRequest<'a> {
+        GateRequest {
+            surface,
+            credential: GateCredential::AgentOAuthJwt {
+                token: tok,
+                expected_resource: expected_res,
+            },
+            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            user_agent: "agent-oauth-db-test",
+            scheme: "https",
+            method: "POST",
+            path: "/mcp",
+            headers: Some(headers),
+            body: b"",
+            tls_active: true,
+            require_tls: true,
+            production: true,
+            allowed_origin_host: "",
+            required_app: None,
+            drive_path: false,
+            now_secs: Some(now_ts as f64),
+        }
+    }
+
+    // 1. Feature OFF fails closed.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &valid_jwt,
+            resource,
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::AgentAccessDisabled)
+    ));
+
+    // 2. Enable feature -> admits ProtocolSurface::Agent and intersects scopes.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let adm = gate
+        .admit(&make_req(
+            ProtocolSurface::Agent,
+            &valid_jwt,
+            resource,
+            &headers,
+            now_ts,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(adm.agent_grant_id(), Some(grant_id.as_str()));
+    let agent = adm.mint_agent(&factory).await.unwrap();
+    assert_eq!(agent.user().get(), alice.user);
+    assert!(agent.has_scope("mail:read"));
+    assert!(agent.has_scope("drive:read"));
+
+    // 3. Rejected on all 11 other surfaces.
+    for surface in ProtocolSurface::ALL {
+        if surface == ProtocolSurface::Agent {
+            continue;
+        }
+        assert!(matches!(
+            gate.admit(&make_req(surface, &valid_jwt, resource, &headers, now_ts))
+                .await,
+            Err(GateDenial::InvalidCredential)
+        ));
+    }
+
+    // 4. First-party human JWT cannot be used as AgentOAuthJwt, nor can HS256 agent_access JWT,
+    //    nor wrong audience, nor >15m lifetime.
+    let human_jwt = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "typ": "access",
+        "aud": ["mailserver-gateway"],
+        "jti": "j-human",
+        "fam": "f-human",
+        "iat": now_ts,
+        "exp": now_ts + 900,
+    }));
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &human_jwt,
+            resource,
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    let hs_agent_jwt = sign_hs256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "typ": "agent_access",
+        "aud": [resource],
+        "act": { "grant_id": grant_id, "client_id": "https://client.example/meta.json" },
+        "scope": "mail:read",
+        "jti": "j-hs-forged",
+        "iat": now_ts,
+        "exp": now_ts + 900,
+    }));
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &hs_agent_jwt,
+            resource,
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &valid_jwt,
+            "https://other.example/mcp",
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    let too_long_jwt = keys.sign_es256(&json!({
+        "iss": ISSUER,
+        "sub": alice.user.to_string(),
+        "uid": alice.user,
+        "typ": "agent_access",
+        "aud": [resource],
+        "act": { "grant_id": grant_id, "client_id": "https://client.example/meta.json" },
+        "scope": "mail:read",
+        "jti": "j-long",
+        "iat": now_ts,
+        "exp": now_ts + 901,
+    }));
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &too_long_jwt,
+            resource,
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+
+    // 5. Revoking AgentGrant invalidates the already-issued ES256 JWT immediately.
+    owner
+        .execute(
+            "UPDATE agent_grants SET revoked_at = now() WHERE id = $1::text::uuid",
+            &[&grant_id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.admit(&make_req(
+            ProtocolSurface::Agent,
+            &valid_jwt,
+            resource,
+            &headers,
+            now_ts
+        ))
+        .await,
+        Err(GateDenial::SessionRevoked)
+    ));
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let _ = owner
+        .execute(
+            "DELETE FROM agent_grants WHERE id = $1::text::uuid",
+            &[&grant_id],
+        )
+        .await;
+    fixture::remove(&owner, &alice).await.unwrap();
 }

@@ -94,8 +94,7 @@ order and no added cache policy; HEAD preserves representation length. Terms
 acceptance ignores request identity, maps stale/missing/disabled documents to
 Go's reducer hint, and never reports success after an unknown COMMIT.
 
-`POST /auth/scim/disable` (#333) is internal-key-only. It never accepts an
-ordinary user JWT or OAuth client as service authority. User ID precedence,
+`POST /auth/scim/disable` (#333) and `POST /auth/agent/token` (#720) are internal-key-only (`INTERNAL_API_KEY`, blocked with 404 on the public unified listener). They never accept an ordinary user JWT or OAuth client as service authority. `POST /auth/agent/token` (and `InProcessAuthAuthority::mint_agent_token`) mints 15-minute asymmetric `ES256` agent access JWTs via `KeySet::sign` (`typ = "agent_access"`, `aud`, RFC 8693 `act`). User ID precedence,
 external lookup misses, malformed values and reducer errors mirror Go. The
 complete store/audit/notify oracle also injects an OAuth write failure and
 suppresses app_notify as a live planted mutant, restoring fixtures before

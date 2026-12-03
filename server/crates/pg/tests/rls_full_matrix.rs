@@ -1923,6 +1923,24 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO agent_grants (id, user_id, name, token_hash, token_prefix, expires_at) VALUES ('91000100-0000-4000-8000-00000000a002'::uuid, 910001, 'probe-grant-ins', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'sja_bbbb', now() + interval '1 day')",
     },
     TableProbe {
+        table: "agent_oauth_auth_requests",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_oauth_auth_requests (id, user_id, client_id, client_name, redirect_uri, resource, code_challenge, code_challenge_method, code_hash, scopes, expires_at) VALUES ('91000100-0000-4000-8000-00000000b001'::uuid, 910001, 'probe-client', 'Probe Client', 'http://127.0.0.1:4100/cb', 'https://mail.example/mcp', repeat('a', 43), 'S256', repeat('c', 64), ARRAY['mail:read']::TEXT[], now() + interval '5 minutes')",
+        where_a: "id = '91000100-0000-4000-8000-00000000b001'::uuid",
+        update_set: "client_name = client_name",
+        insert_a_sql: "INSERT INTO agent_oauth_auth_requests (id, user_id, client_id, client_name, redirect_uri, resource, code_challenge, code_challenge_method, code_hash, scopes, expires_at) VALUES ('91000100-0000-4000-8000-00000000b002'::uuid, 910001, 'probe-client', 'Probe Client', 'http://127.0.0.1:4100/cb', 'https://mail.example/mcp', repeat('a', 43), 'S256', repeat('d', 64), ARRAY['mail:read']::TEXT[], now() + interval '5 minutes')",
+    },
+    TableProbe {
+        table: "agent_oauth_refresh_tokens",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_oauth_refresh_tokens (id, family_id, grant_id, user_id, client_id, resource, token_hash, scopes, expires_at, family_expires_at) VALUES ('91000100-0000-4000-8000-00000000c001'::uuid, '91000100-0000-4000-8000-00000000d001'::uuid, '91000100-0000-4000-8000-00000000a001'::uuid, 910001, 'probe-client', 'https://mail.example/mcp', repeat('e', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days')",
+        where_a: "id = '91000100-0000-4000-8000-00000000c001'::uuid",
+        update_set: "client_id = client_id",
+        insert_a_sql: "INSERT INTO agent_oauth_refresh_tokens (id, family_id, grant_id, user_id, client_id, resource, token_hash, scopes, expires_at, family_expires_at) VALUES ('91000100-0000-4000-8000-00000000c002'::uuid, '91000100-0000-4000-8000-00000000d001'::uuid, '91000100-0000-4000-8000-00000000a001'::uuid, 910001, 'probe-client', 'https://mail.example/mcp', repeat('f', 64), ARRAY['mail:read']::TEXT[], now() + interval '1 day', now() + interval '30 days')",
+    },
+    TableProbe {
         table: "agent_audit_log",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -2781,8 +2799,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 66, "expected 66 mailbox_scoped tables");
-    assert_eq!(user_count, 125, "expected 125 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 191, "expected 191 scoped tables");
+    assert_eq!(user_count, 127, "expected 127 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 193, "expected 193 scoped tables");
 
     // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
@@ -2807,7 +2825,7 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 191);
+    assert_eq!(PROBES.len(), 193);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
@@ -2920,8 +2938,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        191,
-        "all 191 scoped tables must exist in pg_class"
+        193,
+        "all 193 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -3244,7 +3262,7 @@ async fn run_live_187_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 191, "must verify all 191 scoped tables");
+    assert_eq!(verified_count, 193, "must verify all 193 scoped tables");
 
     // Verify `app_unset` still has truly NULL GUCs after all 187 table probes.
     let still_unset: bool = app_unset
