@@ -944,6 +944,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         production: push.production,
         denylist: runtime.session_cache(),
         auth_authority: auth_authority.clone(),
+        drive_store: Some(Arc::new(crate::recovery_worker::S3Store::from_env()?)),
     };
     let mut table = table
         .with_admission(

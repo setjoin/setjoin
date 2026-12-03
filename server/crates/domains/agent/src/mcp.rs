@@ -1,6 +1,8 @@
 //! Stateless Streamable HTTP MCP JSON-RPC shell (`ProtocolSurface::Agent` ONLY).
 use crate::{
     calendar::{self, CalendarListQuery},
+    chat::{self, ChatChannelListQuery, ChatReadMessagesQuery},
+    drive::{self, DriveBlobReader},
     mail, record_agent_audit, AgentError,
 };
 use serde_json::{json, Value};
@@ -9,7 +11,7 @@ use setjoin_authz::{
     principals::{AgentPrincipal, TxFactory},
 };
 use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentMailSearchRequest, AgentMeResponse,
+    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentMailSearchRequest, AgentMeResponse,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -35,6 +37,7 @@ pub async fn handle_jsonrpc(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
+    drive_blobs: Option<&dyn DriveBlobReader>,
     client_ip: &str,
     body: &[u8],
 ) -> McpDispatch {
@@ -148,7 +151,17 @@ pub async fn handle_jsonrpc(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            dispatch_tool_call(tx, admission, agent, client_ip, rpc_id, tool_name, args).await
+            dispatch_tool_call(
+                tx,
+                admission,
+                agent,
+                drive_blobs,
+                client_ip,
+                rpc_id,
+                tool_name,
+                args,
+            )
+            .await
         }
         other => {
             let _ = record_agent_audit(
@@ -167,10 +180,12 @@ pub async fn handle_jsonrpc(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_tool_call(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
+    drive_blobs: Option<&dyn DriveBlobReader>,
     client_ip: &str,
     rpc_id: Value,
     tool_name: &str,
@@ -292,6 +307,71 @@ async fn dispatch_tool_call(
                 mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
             };
             match calendar::calendar_freebusy(tx, admission, agent, client_ip, "mcp", req).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "drive_search" => {
+            let req = AgentDriveSearchRequest {
+                query: arg_str(&args, &["query", "q"]),
+                space_id: arg_i64(&args, &["spaceId", "space_id"]),
+                limit: arg_i32(&args, &["limit"]),
+                offset: arg_i32(&args, &["offset"]),
+            };
+            match drive::drive_search(tx, agent, client_ip, "mcp", req).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "drive_read_text" => {
+            let Some(node_id) = arg_i64(&args, &["nodeId", "node_id", "fileId", "file_id", "id"])
+            else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("node_id is required".into()),
+                );
+            };
+            let version_id = arg_i64(&args, &["versionId", "version_id"]);
+            match drive::drive_read_text(
+                tx,
+                agent,
+                drive_blobs,
+                client_ip,
+                "mcp",
+                node_id,
+                version_id,
+            )
+            .await
+            {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "chat_list_channels" => {
+            let q = ChatChannelListQuery {
+                query: arg_str(&args, &["query", "q"]),
+                limit: arg_i32(&args, &["limit"]),
+                offset: arg_i32(&args, &["offset"]),
+            };
+            match chat::chat_list_channels(tx, agent, client_ip, "mcp", q).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "chat_read_messages" => {
+            let Some(channel_id) = arg_i64(&args, &["channelId", "channel_id", "id"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("channel_id is required".into()),
+                );
+            };
+            let q = ChatReadMessagesQuery {
+                channel_id,
+                before_seq: arg_i64(&args, &["beforeSeq", "before_seq"]),
+                around_seq: arg_i64(&args, &["aroundSeq", "around_seq"]),
+                limit: arg_i32(&args, &["limit"]),
+            };
+            match chat::chat_read_messages(tx, agent, client_ip, "mcp", q).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
@@ -436,6 +516,10 @@ fn readonly_annotations() -> Value {
 
 fn foundation_tools(agent: &AgentPrincipal) -> Vec<Value> {
     let active_scopes: Vec<&str> = agent.scopes().iter().map(String::as_str).collect();
+    tool_definitions(&active_scopes)
+}
+
+fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
     vec![
         json!({
             "name": "agent_who_am_i",
@@ -552,6 +636,77 @@ fn foundation_tools(agent: &AgentPrincipal) -> Vec<Value> {
                 "requiredScope": "calendar:read"
             }
         }),
+        json!({
+            "name": "drive_search",
+            "description": "Metadata-first Drive search across regular unbound spaces (max 25 items; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "space_id": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": readonly_annotations(),
+            "_meta": {
+                "requiredScope": "drive:read"
+            }
+        }),
+        json!({
+            "name": "drive_read_text",
+            "description": "Stream and frame plain-text Drive file content (text MIME allowlist, rejects binaries/executables, 64 KiB cap; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["node_id"],
+                "properties": {
+                    "node_id": { "type": ["string", "integer"] },
+                    "version_id": { "type": ["string", "integer"] }
+                },
+                "additionalProperties": false
+            },
+            "annotations": readonly_annotations(),
+            "_meta": {
+                "requiredScope": "drive:read"
+            }
+        }),
+        json!({
+            "name": "chat_list_channels",
+            "description": "Metadata-first list of joined Chat channels and DMs (max 25 items; marks Federated DM and Federated room provenance).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "offset": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": readonly_annotations(),
+            "_meta": {
+                "requiredScope": "chat:read"
+            }
+        }),
+        json!({
+            "name": "chat_read_messages",
+            "description": "Read framed Chat channel messages (max 25 items, 64 KiB/item, 256 KiB/response; tags Federated DM and Federated room reads with [EXTERNAL FEDERATED] provenance).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["channel_id"],
+                "properties": {
+                    "channel_id": { "type": ["string", "integer"] },
+                    "before_seq": { "type": "integer" },
+                    "around_seq": { "type": "integer" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                },
+                "additionalProperties": false
+            },
+            "annotations": readonly_annotations(),
+            "_meta": {
+                "requiredScope": "chat:read"
+            }
+        }),
     ]
 }
 
@@ -597,5 +752,27 @@ mod tests {
         assert_eq!(ann["destructiveHint"], false);
         assert_eq!(ann["idempotentHint"], true);
         assert_eq!(ann["openWorldHint"], false);
+    }
+
+    #[test]
+    fn foundation_tools_include_drive_and_chat_readonly_tools() {
+        let tools = tool_definitions(&["drive:read", "chat:read"]);
+        for (name, scope) in [
+            ("drive_search", "drive:read"),
+            ("drive_read_text", "drive:read"),
+            ("chat_list_channels", "chat:read"),
+            ("chat_read_messages", "chat:read"),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+            assert_eq!(tool["annotations"]["idempotentHint"], true, "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+            assert_eq!(tool["_meta"]["requiredScope"], scope, "{name}");
+            assert!(tool["inputSchema"]["properties"].is_object(), "{name}");
+        }
     }
 }

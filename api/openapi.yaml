@@ -10417,6 +10417,62 @@ paths:
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/drive/search:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Search regular unbound Drive nodes metadata-first (max 25 items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Metadata-first Drive search results, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/drive/files/{nodeId}/text:
+    x-visibility: public
+    parameters:
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Stream and frame plain-text Drive file content
+      responses:
+        "200": { description: Framed plain-text Drive file content, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/chat/channels:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List joined Chat channels metadata-first (max 25 items)
+      responses:
+        "200": { description: Metadata-first Chat channel list, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/chat/channels/{channelId}/messages:
+    x-visibility: public
+    parameters:
+      - { name: channelId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Read framed Chat channel messages with [EXTERNAL FEDERATED] provenance
+      responses:
+        "200": { description: Framed Chat channel messages, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
 components:
   securitySchemes:
     bearerAuth:

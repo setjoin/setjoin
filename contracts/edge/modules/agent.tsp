@@ -272,6 +272,112 @@ model AgentCalendarFreeBusyResponse {
   truncated: boolean;
 }
 
+@doc("Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).")
+model AgentDriveSearchRequest {
+  query?: string;
+  spaceId?: int64;
+  limit?: int32;
+  offset?: int32;
+}
+
+model AgentDriveSearchItem {
+  id: string;
+  spaceId: int64;
+  spaceName: string;
+  parentId: string | null;
+  kind: string;
+  name: string;
+  contentType: string | null;
+  sizeBytes: int64 | null;
+  headVersionId: string | null;
+  createdAt: string;
+}
+
+model AgentDriveSearchResponse {
+  items: AgentDriveSearchItem[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+model AgentDriveReadTextResponse {
+  nodeId: string;
+  spaceId: int64;
+  spaceName: string;
+  versionId: string;
+  name: string;
+  contentType: string;
+  sizeBytes: int64;
+  body: AgentUntrustedContent;
+}
+
+model AgentChatChannelSummary {
+  id: string;
+  kind: string;
+  name: string | null;
+  topic: string | null;
+  classification: string;
+  unreadCount: int32;
+  hasMention: boolean;
+  hasExternalMembers: boolean;
+  federated: boolean;
+  federatedKind: string | null;
+  federatedPeerDomain: string | null;
+  federatedRemoteId: string | null;
+  federatedRoomId: string | null;
+  isFederatedRoomHub: boolean;
+  federatedRoomRemoved: boolean;
+  provenance: string | null;
+}
+
+model AgentChatChannelListResponse {
+  channels: AgentChatChannelSummary[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+model AgentChatAttachmentMeta {
+  id: string;
+  fileNodeId: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: int64;
+}
+
+model AgentChatMessageItem {
+  id: string;
+  channelId: string;
+  seq: int64;
+  authorId: int64 | null;
+  authorExternal: boolean;
+  authorRemoved: boolean;
+  federated: boolean;
+  federatedSenderAddr: string | null;
+  federatedOriginDomain: string | null;
+  provenance: string | null;
+  parentMessageId: string | null;
+  msgType: string;
+  replyCount: int64;
+  createdAt: string;
+  editedAt: string | null;
+  deleted: boolean;
+  attachments: AgentChatAttachmentMeta[];
+  body: AgentUntrustedContent;
+}
+
+model AgentChatMessagesResponse {
+  channelId: string;
+  kind: string;
+  name: string | null;
+  federated: boolean;
+  federatedKind: string | null;
+  federatedPeerDomain: string | null;
+  federatedRoomId: string | null;
+  provenance: string | null;
+  messages: AgentChatMessageItem[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
 model AgentGrantsOkResponse {
   @statusCode statusCode: 200;
   @header("content-type") contentType: "application/json";
@@ -432,6 +538,30 @@ model AgentCalendarFreeBusyOkResponse {
   @statusCode statusCode: 200;
   @header("content-type") contentType: "application/json";
   @body body: AgentCalendarFreeBusyResponse;
+}
+
+model AgentDriveSearchOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentDriveSearchResponse;
+}
+
+model AgentDriveReadTextOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentDriveReadTextResponse;
+}
+
+model AgentChatChannelListOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentChatChannelListResponse;
+}
+
+model AgentChatMessagesOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentChatMessagesResponse;
 }
 
 @tag("Agent")
@@ -649,6 +779,71 @@ interface AgentOperations {
     | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/drive/search")
+  @summary("Search regular unbound Drive nodes metadata-first (max 25 items; excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)")
+  searchAgentDrive(
+    @body body: AgentDriveSearchRequest,
+  ):
+    | AgentDriveSearchOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/drive/files/{nodeId}/text")
+  @summary("Stream and frame plain-text Drive file content (text MIME allowlist, 64 KiB cap, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)")
+  readAgentDriveText(
+    @path nodeId: string,
+    @query versionId?: int64,
+  ):
+    | AgentDriveReadTextOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/chat/channels")
+  @summary("List joined Chat channels metadata-first (max 25 items, federated provenance flags, ProtocolSurface::Agent)")
+  listAgentChatChannels(
+    @query query?: string,
+    @query limit?: int32,
+    @query offset?: int32,
+  ):
+    | AgentChatChannelListOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/chat/channels/{channelId}/messages")
+  @summary("Read framed Chat channel messages with [EXTERNAL FEDERATED] provenance markers (max 25 items, ProtocolSurface::Agent)")
+  readAgentChatMessages(
+    @path channelId: string,
+    @query beforeSeq?: int64,
+    @query aroundSeq?: int64,
+    @query limit?: int32,
+  ):
+    | AgentChatMessagesOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;

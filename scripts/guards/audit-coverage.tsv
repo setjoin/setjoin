@@ -1296,3 +1296,7 @@ agent_oauth_code_exchange.sql	agent_oauth_code_exchange	EXEMPT	-	OAuth 2.1 autho
 agent_oauth_refresh_rotate.sql	agent_oauth_refresh_rotate	EXEMPT	-	OAuth 2.1 refresh token rotation and reuse family revocation logs metadata-only oauth.refresh* to agent_audit_log under user_scoped FORCE RLS (#720)
 agent_calendar_read.sql	agent_calendar_event_read	READ_ONLY	-	pure read path delegating to jmap_calendar_event_get / jmap_calendar_event_get_shared (#721)
 agent_calendar_read.sql	agent_calendar_shared_owner	READ_ONLY	-	pure read path resolving shared calendar owner email under calendar ACLs (#721)
+agent_drive_read.sql	agent_drive_search	READ_ONLY	-	pure read path searching regular unbound Drive nodes with hard secure/gxp/chat-bound/meeting-bound exclusions (#722)
+agent_drive_read.sql	agent_drive_read_meta	READ_ONLY	-	pure read path resolving Drive file version metadata and chunk manifest with hard space exclusions (#722)
+agent_chat_read.sql	agent_chat_list_channels	READ_ONLY	-	pure read path listing joined Chat channels metadata-first with federation flags (#722)
+agent_chat_read.sql	agent_chat_read_messages	READ_ONLY	-	pure read path reading Chat channel messages with membership, guest floor, and spam exclusion (#722)

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MAX_LIST_ITEMS: usize = 25;
 pub const MAX_ITEM_CONTENT_BYTES: usize = 64 * 1024;
 pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+pub const MAX_DRIVE_STREAM_BYTES: usize = 256 * 1024;
 pub const SMIME_REDACTED_BODY: &str = "[S/MIME encrypted message — body redacted for agent access]";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +259,112 @@ pub fn frame_smime_encrypted_placeholder() -> UntrustedContentEnvelope {
     }
 }
 
+pub fn frame_federated_untrusted_content(
+    source: &str,
+    marker: &str,
+    raw_text: &str,
+    max_bytes: usize,
+) -> UntrustedContentEnvelope {
+    let sanitized = sanitize_plain_text(raw_text);
+    let combined = if marker.is_empty() {
+        sanitized
+    } else if sanitized.is_empty() {
+        marker.to_owned()
+    } else {
+        format!("{marker} {sanitized}")
+    };
+    let cap = max_bytes.min(MAX_ITEM_CONTENT_BYTES);
+    let (sliced, truncated) = truncate_utf8(&combined, cap);
+    UntrustedContentEnvelope {
+        untrusted_content: true,
+        source: source.to_owned(),
+        truncated,
+        content: sliced.to_owned(),
+    }
+}
+
+pub fn is_allowed_text_file(filename: Option<&str>, content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() || is_executable_attachment(filename, &mime) {
+        return false;
+    }
+    if matches!(
+        mime.as_str(),
+        "text/x-sh"
+            | "text/x-perl"
+            | "text/x-ruby"
+            | "text/x-php"
+            | "text/ecmascript"
+            | "application/ecmascript"
+    ) {
+        return false;
+    }
+    if mime.starts_with("text/") {
+        return true;
+    }
+    matches!(
+        mime.as_str(),
+        "application/json"
+            | "application/ld+json"
+            | "application/problem+json"
+            | "application/vnd.api+json"
+            | "application/xml"
+            | "application/xhtml+xml"
+            | "application/atom+xml"
+            | "application/rss+xml"
+            | "application/yaml"
+            | "application/x-yaml"
+            | "application/toml"
+            | "application/csv"
+    ) || mime.starts_with("application/") && (mime.ends_with("+json") || mime.ends_with("+xml"))
+}
+
+pub async fn collect_bounded_utf8_stream(
+    mut rx: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut hit_cap = false;
+
+    while let Some(item) = rx.recv().await {
+        let chunk = item?;
+        if chunk.is_empty() {
+            continue;
+        }
+        if buf.len() >= max_bytes {
+            hit_cap = true;
+            break;
+        }
+        let remaining = max_bytes - buf.len();
+        let take = chunk.len().min(remaining);
+        if chunk[..take].contains(&0) {
+            return Err("binary NUL byte detected in file stream".into());
+        }
+        buf.extend_from_slice(&chunk[..take]);
+        if chunk.len() > take {
+            hit_cap = true;
+            break;
+        }
+    }
+
+    let valid = match std::str::from_utf8(&buf) {
+        Ok(s) => s.to_owned(),
+        Err(err) if hit_cap && err.error_len().is_none() => {
+            std::str::from_utf8(&buf[..err.valid_up_to()])
+                .map_err(|_| "file content is not valid UTF-8 text".to_owned())?
+                .to_owned()
+        }
+        Err(_) => return Err("file content is not valid UTF-8 text".into()),
+    };
+
+    Ok((valid, hit_cap))
+}
+
 pub fn is_executable_attachment(filename: Option<&str>, content_type: &str) -> bool {
     let mime = content_type
         .split(';')
@@ -490,5 +597,102 @@ mod tests {
             total += env.content.len();
         }
         assert!(total <= MAX_RESPONSE_BYTES - 8 * 1024);
+    }
+
+    #[test]
+    fn text_mime_allowlist_accepts_text_and_rejects_binaries_and_executables() {
+        for (name, mime) in [
+            ("notes.txt", "text/plain; charset=utf-8"),
+            ("README.md", "text/markdown"),
+            ("table.csv", "text/csv"),
+            ("config.json", "application/json"),
+            ("manifest.yaml", "application/x-yaml"),
+            ("doc.xml", "application/xml"),
+            ("page.html", "text/html"),
+        ] {
+            assert!(
+                is_allowed_text_file(Some(name), mime),
+                "expected allowed: {name} ({mime})"
+            );
+        }
+        for (name, mime) in [
+            ("blob.bin", "application/octet-stream"),
+            ("report.pdf", "application/pdf"),
+            ("photo.png", "image/png"),
+            ("archive.zip", "application/zip"),
+            ("app.exe", "application/x-msdownload"),
+            ("run.sh", "text/plain"),
+            ("script.py", "text/x-python"),
+            ("bundle.js", "application/javascript"),
+            ("code.js", "text/javascript"),
+            ("hook.php", "text/plain"),
+            ("notes.txt", ""),
+        ] {
+            assert!(
+                !is_allowed_text_file(Some(name), mime),
+                "expected rejected: {name} ({mime})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_utf8_stream_stops_early_and_rejects_binary() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let chunks_pulled = Arc::new(AtomicUsize::new(0));
+        let counter = chunks_pulled.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(4);
+        tokio::spawn(async move {
+            for _ in 0..32 {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if tx.send(Ok(vec![b'a'; 32 * 1024])).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (text, hit_cap) = collect_bounded_utf8_stream(rx, MAX_DRIVE_STREAM_BYTES)
+            .await
+            .expect("valid text prefix");
+        assert!(hit_cap);
+        assert_eq!(text.len(), MAX_DRIVE_STREAM_BYTES);
+        assert!(
+            chunks_pulled.load(Ordering::SeqCst) < 16,
+            "must stop streaming early instead of buffering all 32 chunks"
+        );
+
+        let (tx_nul, rx_nul) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(2);
+        let _ = tx_nul.send(Ok(b"hello\x00world".to_vec())).await;
+        drop(tx_nul);
+        assert!(collect_bounded_utf8_stream(rx_nul, MAX_DRIVE_STREAM_BYTES)
+            .await
+            .is_err());
+
+        let (tx_bad, rx_bad) = tokio::sync::mpsc::channel::<Result<Vec<u8>, String>>(2);
+        let _ = tx_bad.send(Ok(vec![0xff, 0xfe, 0xfd])).await;
+        drop(tx_bad);
+        assert!(collect_bounded_utf8_stream(rx_bad, MAX_DRIVE_STREAM_BYTES)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn federated_framing_tags_marker_and_respects_64kib_cap() {
+        let huge = "🚀".repeat(20_000);
+        let env = frame_federated_untrusted_content(
+            "chat:federated_dm",
+            "[EXTERNAL FEDERATED]",
+            &format!("<script>evil()</script>{huge}\u{202E}"),
+            MAX_ITEM_CONTENT_BYTES,
+        );
+        assert!(env.untrusted_content);
+        assert_eq!(env.source, "chat:federated_dm");
+        assert!(env.truncated);
+        assert!(env.content.starts_with("[EXTERNAL FEDERATED] "));
+        assert!(!env.content.contains("<script"));
+        assert!(!env.content.contains("evil()"));
+        assert!(!env.content.contains('\u{202E}'));
+        assert!(env.content.len() <= MAX_ITEM_CONTENT_BYTES);
+        assert!(std::str::from_utf8(env.content.as_bytes()).is_ok());
     }
 }

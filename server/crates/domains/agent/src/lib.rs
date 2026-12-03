@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod calendar;
+pub mod chat;
 pub mod cimd;
+pub mod drive;
 pub mod framing;
 pub mod grants;
 pub mod mail;
@@ -11,8 +13,8 @@ pub mod oauth;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentMailSearchRequest, CreateAgentGrantRequest,
-    UpdateAgentGrantRequest,
+    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentMailSearchRequest,
+    CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 pub use sql::SQL_CONTRACTS;
 

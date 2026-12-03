@@ -1368,3 +1368,955 @@ async fn agent_read_mail_and_calendar_end_to_end() {
         .await
         .unwrap();
 }
+
+async fn spawn_agent_mock_s3(
+    objects: std::collections::HashMap<String, Vec<u8>>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use bytes::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::sync::{Arc, Mutex};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock S3");
+    let addr = listener.local_addr().expect("mock S3 addr");
+    let map = Arc::new(objects);
+    let gets = Arc::new(Mutex::new(Vec::new()));
+    let gets_clone = gets.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let map = map.clone();
+            let gets = gets_clone.clone();
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let map = map.clone();
+                    let gets = gets.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let path = req.uri().path().to_owned();
+                        let query = req.uri().query().map(str::to_owned);
+                        let _ = req.into_body().collect().await;
+
+                        if query.as_deref() == Some("location=") {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("content-type", "application/xml")
+                                    .body(Full::new(Bytes::from_static(
+                                        b"<LocationConstraint>us-east-1</LocationConstraint>",
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        if method == hyper::Method::GET
+                            && query.as_deref().is_some_and(|q| q.contains("uploads"))
+                        {
+                            return Ok(Response::builder()
+                                .status(200)
+                                .header("content-type", "application/xml")
+                                .body(Full::new(Bytes::from_static(
+                                    b"<ListMultipartUploadsResult><Bucket>mailblobs</Bucket><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>",
+                                )))
+                                .unwrap());
+                        }
+                        if matches!(method, hyper::Method::HEAD | hyper::Method::PUT)
+                            && path == "/mailblobs"
+                        {
+                            return Ok(Response::builder()
+                                .status(200)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+
+                        if method == hyper::Method::GET && path.starts_with("/mailblobs/drive/") {
+                            gets.lock().unwrap().push(path.clone());
+                        }
+                        if let Some(bytes) = map.get(&path) {
+                            Ok(Response::builder()
+                                .status(200)
+                                .header("content-length", bytes.len().to_string())
+                                .body(Full::new(Bytes::from(bytes.clone())))
+                                .unwrap())
+                        } else {
+                            Ok(Response::builder()
+                                .status(404)
+                                .body(Full::new(Bytes::from_static(b"not found")))
+                                .unwrap())
+                        }
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    (addr, gets)
+}
+
+async fn seed_drive_file_with_chunks(
+    owner: &tokio_postgres::Client,
+    space_id: i64,
+    user_id: i64,
+    name: &str,
+    content_type: &str,
+    chunks: &[(&str, usize)],
+    objects: &mut std::collections::HashMap<String, Vec<u8>>,
+    chunk_payloads: &[Vec<u8>],
+) -> i64 {
+    let node_id: i64 = owner
+        .query_one(
+            "SELECT public.drive_node_create($1, $2, NULL, 'file', $3, $4)",
+            &[&user_id, &space_id, &name, &content_type],
+        )
+        .await
+        .expect("drive_node_create")
+        .get(0);
+
+    let total_size: i64 = chunks.iter().map(|(_, s)| *s as i64).sum();
+    let scope_key: String = owner
+        .query_one(
+            "SELECT CASE WHEN classification = 'regular' THEN 'g' ELSE 's' || id::text END FROM drive_spaces WHERE id = $1",
+            &[&space_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let file_sha = "b".repeat(64);
+    let ver_id: i64 = owner
+        .query_one(
+            "INSERT INTO drive_file_versions (file_node_id, space_id, content_sha256, size_bytes, content_type, author_user_id)
+             VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+            &[&node_id, &space_id, &file_sha, &total_size, &content_type, &user_id],
+        )
+        .await
+        .expect("insert drive_file_version")
+        .get(0);
+
+    for (ord, ((sha, size), payload)) in chunks.iter().zip(chunk_payloads.iter()).enumerate() {
+        let storage_ref = format!("drive/{scope_key}/{sha}");
+        owner
+            .execute(
+                "INSERT INTO drive_chunks (scope_key, sha256, size_bytes, ref_count, storage_ref)
+                 VALUES ($1, $2, $3, 1, $4)
+                 ON CONFLICT (scope_key, sha256) DO NOTHING",
+                &[&scope_key, sha, &(*size as i32), &storage_ref],
+            )
+            .await
+            .expect("insert drive_chunks");
+        owner
+            .execute(
+                "INSERT INTO drive_version_chunks (version_id, stream, ordinal, scope_key, chunk_sha256)
+                 VALUES ($1, 'content', $2, $3, $4)",
+                &[&ver_id, &(ord as i32), &scope_key, sha],
+            )
+            .await
+            .expect("insert drive_version_chunks");
+        objects.insert(format!("/mailblobs/{storage_ref}"), payload.clone());
+    }
+    owner
+        .execute(
+            "UPDATE drive_files SET head_version_id = $2, size_bytes = $3 WHERE node_id = $1",
+            &[&node_id, &ver_id, &total_size],
+        )
+        .await
+        .expect("update drive_files head_version_id");
+
+    node_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_access_drive_and_chat_read_tools_end_to_end() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let alice_email = format!("agent722-alice-{nonce}@example.test");
+    let bob_email = format!("agent722-bob-{nonce}@example.test");
+    let password = "AgentPassword123!";
+    let alice_uid = common::seed_test_user(&owner_dsn, &alice_email, password).await;
+    let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
+
+    let owner = db_connect(&owner_dsn).await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.drive_compliance'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // Seed Drive spaces: regular, secure, gxp, chat-bound, meeting-bound, and Bob's regular space.
+    let reg_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, 'Alice Regular 722', 'regular', FALSE)",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let sec_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, 'Alice Secure 722', 'secure', FALSE)",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let gxp_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, 'Alice GxP 722', 'gxp', FALSE, 365, 'governance')",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let bob_space: i64 = owner
+        .query_one(
+            "SELECT public.drive_space_create($1, 'Bob Regular 722', 'regular', FALSE)",
+            &[&bob_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // Seed Chat channels for Alice: local, Federated DM, Federated room, plus 27 extra for 25-item cap.
+    let local_ch: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, name, topic, visibility, created_by)
+             VALUES ('channel', 'Eng Local 722', '<b>Topic</b>', 'private', $1) RETURNING id",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&local_ch, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    let fed_dm_ch: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, visibility, created_by, change_seq, federated_peer_domain, federated_remote_id, federated_local_key)
+             VALUES ('dm', 'private', $1, 100, 'bravo.test', 'ext@bravo.test', $2) RETURNING id",
+            &[&alice_uid, &format!("fed-dm-722-{nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&fed_dm_ch, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    let fed_room_ch: i64 = owner
+        .query_one(
+            "INSERT INTO chat_channels (kind, name, visibility, created_by, change_seq, federated_room_id, federated_peer_domain)
+             VALUES ('channel', 'Shared Fed Room', 'private', $1, 99, $2, 'hub.test') RETURNING id",
+            &[&alice_uid, &format!("room-e2e-722-{nonce}")],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+            &[&fed_room_ch, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    for idx in 0..27 {
+        let cid: i64 = owner
+            .query_one(
+                "INSERT INTO chat_channels (kind, name, visibility, created_by)
+                 VALUES ('channel', $2, 'private', $1) RETURNING id",
+                &[&alice_uid, &format!("Cap Channel {idx:02}")],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        owner
+            .execute(
+                "INSERT INTO chat_channel_members (channel_id, user_id, role) VALUES ($1, $2, 'owner')",
+                &[&cid, &alice_uid],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seed Chat messages: local, Federated DM (clean + spam_quarantined), Federated room (including big emoji msg).
+    owner
+        .execute(
+            "INSERT INTO chat_messages (channel_id, seq, author_id, body)
+             VALUES ($1, 1, $2, '<script>evil()</script>LocalMsg722\u{202E}')",
+            &[&local_ch, &alice_uid],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO chat_messages (channel_id, seq, author_id, federated_sender_addr, federated_origin_domain, body, spam_quarantined)
+             VALUES
+               ($1, 1, NULL, 'ext@bravo.test', 'bravo.test', 'FED_DM_SECRET_PAYLOAD_722<script>bad()</script>', FALSE),
+               ($1, 2, NULL, 'spam@bravo.test', 'bravo.test', 'SPAM_QUARANTINE_HIDE_722', TRUE)",
+            &[&fed_dm_ch],
+        )
+        .await
+        .unwrap();
+    let big_fed_body = format!("FED_ROOM_PAYLOAD_722_{}", "🚀".repeat(20_000));
+    owner
+        .execute(
+            "INSERT INTO chat_messages (channel_id, seq, author_id, federated_sender_addr, federated_origin_domain, body, spam_quarantined)
+             VALUES ($1, 1, NULL, 'carol@charlie.test', 'charlie.test', $2, FALSE)",
+            &[&fed_room_ch, &big_fed_body],
+        )
+        .await
+        .unwrap();
+
+    // Seed Chat-bound Drive space (DES-009) and Meeting-bound Drive space (DES-009 Extension).
+    let chat_bound_space: i64 = owner
+        .query_one(
+            "INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, chat_channel_id)
+             VALUES ('Chat Bound 722', FALSE, 'regular', $1, $2) RETURNING id",
+            &[&alice_uid, &local_ch],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let chat_bound_node: i64 = owner
+        .query_one(
+            "INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+             VALUES ($1, NULL, 'file', 'chat_bound_secret.txt', $2) RETURNING id",
+            &[&chat_bound_space, &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO drive_files (node_id, space_id, content_type) VALUES ($1, $2, 'text/plain')",
+            &[&chat_bound_node, &chat_bound_space],
+        )
+        .await
+        .unwrap();
+
+    let meet_id: i64 = owner
+        .query_one(
+            "INSERT INTO meetings (title, owner_user_id) VALUES ('Meet 722', $1) RETURNING id",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO meeting_participants (meeting_id, user_id, identity, role, joined_at)
+             VALUES ($1, $2, $3, 'host', now())",
+            &[&meet_id, &alice_uid, &format!("u-{alice_uid}")],
+        )
+        .await
+        .unwrap();
+    let meet_bound_space: i64 = owner
+        .query_one(
+            "INSERT INTO drive_spaces (name, is_personal, classification, owner_user_id, meeting_id)
+             VALUES ('Meet Bound 722', FALSE, 'regular', $1, $2) RETURNING id",
+            &[&alice_uid, &meet_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let meet_bound_node: i64 = owner
+        .query_one(
+            "INSERT INTO drive_nodes (space_id, parent_id, kind, name, created_by)
+             VALUES ($1, NULL, 'file', 'meeting_transcript_secret.txt', $2) RETURNING id",
+            &[&meet_bound_space, &alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO drive_files (node_id, space_id, content_type) VALUES ($1, $2, 'text/plain')",
+            &[&meet_bound_node, &meet_bound_space],
+        )
+        .await
+        .unwrap();
+
+    // Seed Drive files + mock S3 chunks:
+    // 1. Regular plain text file (with HTML/script/bidi injection attempt)
+    // 2. Multi-chunk 12 MiB text file (3 x 4 MiB chunks -> must stop after chunk 0!)
+    // 3. Binary PDF (`application/pdf`), octet-stream (`application/octet-stream`), script (`run.sh` as `text/plain`), NUL-byte fake `text/plain`
+    // 4. Secure space file & GxP space file & Bob's regular file
+    // 5. 27 extra regular files to verify 25-item drive_search cap
+    let mut s3_objects = std::collections::HashMap::new();
+    let clean_bytes = b"<script>evil()</script>DRIVE_SECRET_TEXT_722\xE2\x80\xAEend".to_vec();
+    let clean_sha = format!("{:064x}", 1);
+    let reg_text_node = seed_drive_file_with_chunks(
+        &owner,
+        reg_space,
+        alice_uid,
+        "notes-722.txt",
+        "text/plain; charset=utf-8",
+        &[(&clean_sha, clean_bytes.len())],
+        &mut s3_objects,
+        &[clean_bytes],
+    )
+    .await;
+
+    let chunk_4m = vec![b'Z'; 4 * 1024 * 1024];
+    let c0_sha = format!("{:064x}", 10);
+    let c1_sha = format!("{:064x}", 11);
+    let c2_sha = format!("{:064x}", 12);
+    let big_text_node = seed_drive_file_with_chunks(
+        &owner,
+        reg_space,
+        alice_uid,
+        "huge-log-722.txt",
+        "text/plain",
+        &[
+            (&c0_sha, chunk_4m.len()),
+            (&c1_sha, chunk_4m.len()),
+            (&c2_sha, chunk_4m.len()),
+        ],
+        &mut s3_objects,
+        &[chunk_4m.clone(), chunk_4m.clone(), chunk_4m],
+    )
+    .await;
+
+    let pdf_sha = format!("{:064x}", 20);
+    let pdf_node = seed_drive_file_with_chunks(
+        &owner,
+        reg_space,
+        alice_uid,
+        "report.pdf",
+        "application/pdf",
+        &[(&pdf_sha, 8)],
+        &mut s3_objects,
+        &[b"%PDF-1.7".to_vec()],
+    )
+    .await;
+
+    let sh_sha = format!("{:064x}", 21);
+    let sh_node = seed_drive_file_with_chunks(
+        &owner,
+        reg_space,
+        alice_uid,
+        "run.sh",
+        "text/plain",
+        &[(&sh_sha, 12)],
+        &mut s3_objects,
+        &[b"#!/bin/sh\nid".to_vec()],
+    )
+    .await;
+
+    let nul_sha = format!("{:064x}", 22);
+    let nul_node = seed_drive_file_with_chunks(
+        &owner,
+        reg_space,
+        alice_uid,
+        "disguised.txt",
+        "text/plain",
+        &[(&nul_sha, 10)],
+        &mut s3_objects,
+        &[b"\x7fELF\x00\x01\x02\x03\x04\x05".to_vec()],
+    )
+    .await;
+
+    let sec_sha = format!("{:064x}", 30);
+    let sec_node = seed_drive_file_with_chunks(
+        &owner,
+        sec_space,
+        alice_uid,
+        "secure_vault_722.txt",
+        "text/plain",
+        &[(&sec_sha, 14)],
+        &mut s3_objects,
+        &[b"SECURE_BODY_722".to_vec()],
+    )
+    .await;
+
+    let gxp_sha = format!("{:064x}", 31);
+    let gxp_node = seed_drive_file_with_chunks(
+        &owner,
+        gxp_space,
+        alice_uid,
+        "gxp_record_722.txt",
+        "text/plain",
+        &[(&gxp_sha, 11)],
+        &mut s3_objects,
+        &[b"GXP_BODY_722".to_vec()],
+    )
+    .await;
+
+    let bob_sha = format!("{:064x}", 32);
+    let bob_node = seed_drive_file_with_chunks(
+        &owner,
+        bob_space,
+        bob_uid,
+        "bob_private.txt",
+        "text/plain",
+        &[(&bob_sha, 11)],
+        &mut s3_objects,
+        &[b"BOB_BODY_722".to_vec()],
+    )
+    .await;
+
+    for idx in 0..27 {
+        owner
+            .execute(
+                "SELECT public.drive_node_create($1, $2, NULL, 'file', $3, 'text/plain')",
+                &[&alice_uid, &reg_space, &format!("extra-file-{idx:02}.txt")],
+            )
+            .await
+            .unwrap();
+    }
+
+    let (s3_addr, s3_gets) = spawn_agent_mock_s3(s3_objects).await;
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key IN ('feature.agent_access', 'feature.drive', 'feature.chat')",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
+        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
+        .env("S3_BUCKET", "mailblobs")
+        .env("S3_ACCESS_KEY", "test-access")
+        .env("S3_SECRET_KEY", "test-secret");
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    let (alice_jwt, alice_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &alice_email,
+        password,
+        "Alice DriveChat",
+        &["drive:read", "chat:read"],
+        false,
+    )
+    .await;
+    let (_, alice_drive_only_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &alice_email,
+        password,
+        "Alice Drive Only",
+        &["drive:read"],
+        false,
+    )
+    .await;
+    let (_, bob_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &bob_email,
+        password,
+        "Bob DriveChat",
+        &["drive:read", "chat:read"],
+        false,
+    )
+    .await;
+
+    // 1. /mcp tools/list exposes all 4 new tools with exact readOnlyHint annotations.
+    let tools_json: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    for name in [
+        "drive_search",
+        "drive_read_text",
+        "chat_list_channels",
+        "chat_read_messages",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name} in /mcp tools/list"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+        assert_eq!(tool["annotations"]["idempotentHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+    }
+
+    // 2. Scope enforcement & surface isolation.
+    let chat_denied = client
+        .get(format!("{base}/api/v1/agent/chat/channels"))
+        .header("authorization", format!("Bearer {alice_drive_only_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_denied.status(), 403);
+
+    let jwt_on_drive = client
+        .post(format!("{base}/api/v1/agent/drive/search"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .body(json!({}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jwt_on_drive.status(), 401);
+
+    // 3. drive_search: 25-item cap, excludes secure, gxp, chat-bound, and meeting-bound spaces.
+    let dsearch: Value = client
+        .post(format!("{base}/api/v1/agent/drive/search"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"limit": 100}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dsearch["items"].as_array().unwrap().len(), 25);
+    assert_eq!(dsearch["hasMore"], true);
+    let dsearch_str = dsearch.to_string();
+    for forbidden_name in [
+        "secure_vault_722.txt",
+        "gxp_record_722.txt",
+        "chat_bound_secret.txt",
+        "meeting_transcript_secret.txt",
+        "bob_private.txt",
+    ] {
+        assert!(
+            !dsearch_str.contains(forbidden_name),
+            "drive_search leaked excluded/foreign file {forbidden_name}"
+        );
+    }
+
+    // Direct spaceId probe on secure, gxp, chat-bound, meeting-bound -> 403 without leaking sensitive metadata;
+    // foreign spaceId -> 404.
+    for (excl_space, leak_word) in [
+        (sec_space, "Secure"),
+        (gxp_space, "GxP"),
+        (chat_bound_space, "Chat Bound"),
+        (meet_bound_space, "Meet Bound"),
+    ] {
+        let resp = client
+            .post(format!("{base}/api/v1/agent/drive/search"))
+            .header("authorization", format!("Bearer {alice_sja}"))
+            .header("content-type", "application/json")
+            .body(json!({"spaceId": excl_space}).to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let body = resp.text().await.unwrap();
+        assert!(!body.contains(leak_word));
+        assert!(!body.contains("gxp"));
+        assert!(!body.contains("secure"));
+    }
+    let foreign_space_resp = client
+        .post(format!("{base}/api/v1/agent/drive/search"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"spaceId": bob_space}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_space_resp.status(), 404);
+
+    // 4. drive_read_text: hard-excludes secure, gxp, chat-bound, meeting-bound, foreign.
+    for excl_node in [sec_node, gxp_node, chat_bound_node, meet_bound_node] {
+        let resp = client
+            .get(format!("{base}/api/v1/agent/drive/files/{excl_node}/text"))
+            .header("authorization", format!("Bearer {alice_sja}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("SECURE_BODY_722"));
+        assert!(!text.contains("GXP_BODY_722"));
+    }
+    let foreign_node_resp = client
+        .get(format!("{base}/api/v1/agent/drive/files/{bob_node}/text"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_node_resp.status(), 404);
+
+    // 5. drive_read_text: allowlists text MIME, rejects PDF/script/NUL binary, frames & sanitizes text.
+    for bad_node in [pdf_node, sh_node, nul_node] {
+        let resp = client
+            .get(format!("{base}/api/v1/agent/drive/files/{bad_node}/text"))
+            .header("authorization", format!("Bearer {alice_sja}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "binary/script node {bad_node} must be rejected"
+        );
+    }
+
+    let read_ok: Value = client
+        .get(format!(
+            "{base}/api/v1/agent/drive/files/{reg_text_node}/text"
+        ))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(read_ok["body"]["untrusted_content"], true);
+    assert_eq!(read_ok["body"]["source"], "drive");
+    assert_eq!(read_ok["body"]["truncated"], false);
+    assert_eq!(read_ok["body"]["content"], "DRIVE_SECRET_TEXT_722end");
+
+    // 6. drive_read_text streaming cap on 12 MiB (3 x 4 MiB chunks) via MCP: stops in chunk 0, never touches chunk 1/2!
+    s3_gets.lock().unwrap().clear();
+    let big_mcp: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"drive_read_text","arguments":{"node_id": big_text_node}}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(big_mcp["result"]["isError"], false);
+    let big_payload: Value =
+        serde_json::from_str(big_mcp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(big_payload["body"]["untrusted_content"], true);
+    assert_eq!(big_payload["body"]["truncated"], true);
+    assert_eq!(
+        big_payload["body"]["content"].as_str().unwrap().len(),
+        64 * 1024
+    );
+    let fetched_paths = s3_gets.lock().unwrap().clone();
+    assert!(
+        fetched_paths.iter().all(|p| p.ends_with(&c0_sha)),
+        "expected streaming cap to never request chunk1/chunk2, got {fetched_paths:?}"
+    );
+
+    // 7. chat_list_channels: 25-item cap, metadata-first, federated flags & [EXTERNAL FEDERATED] provenance.
+    let ch_list_resp = client
+        .get(format!("{base}/api/v1/agent/chat/channels?limit=50"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap();
+    let ch_list_status = ch_list_resp.status();
+    let ch_list: Value = ch_list_resp.json().await.unwrap();
+    assert_eq!(ch_list_status, 200, "chat/channels failed: {ch_list}");
+    assert_eq!(ch_list["channels"].as_array().unwrap().len(), 25);
+    assert_eq!(ch_list["hasMore"], true);
+    let ch_list_str = ch_list.to_string();
+    assert!(!ch_list_str.contains("FED_DM_SECRET_PAYLOAD_722"));
+    assert!(!ch_list_str.contains("LocalMsg722"));
+
+    let dm_chan = ch_list["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == fed_dm_ch.to_string())
+        .expect("federated DM in channel list");
+    assert_eq!(dm_chan["federated"], true);
+    assert_eq!(dm_chan["federatedKind"], "federated_dm");
+    assert!(dm_chan["provenance"]
+        .as_str()
+        .unwrap()
+        .contains("[EXTERNAL FEDERATED]"));
+
+    // 8. chat_read_messages: local vs Federated DM vs Federated room [EXTERNAL FEDERATED] provenance,
+    //    spam exclusion, 64 KiB cap, and non-member denial.
+    let fed_dm_msgs: Value = client
+        .get(format!(
+            "{base}/api/v1/agent/chat/channels/{fed_dm_ch}/messages"
+        ))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fed_dm_msgs["federated"], true);
+    assert_eq!(fed_dm_msgs["federatedKind"], "federated_dm");
+    assert!(fed_dm_msgs["provenance"]
+        .as_str()
+        .unwrap()
+        .contains("[EXTERNAL FEDERATED]"));
+    let dm_items = fed_dm_msgs["messages"].as_array().unwrap();
+    assert_eq!(dm_items.len(), 1, "spam_quarantined row must be excluded");
+    assert!(!fed_dm_msgs.to_string().contains("SPAM_QUARANTINE_HIDE_722"));
+    assert_eq!(dm_items[0]["body"]["untrusted_content"], true);
+    assert_eq!(dm_items[0]["body"]["source"], "chat:federated_dm");
+    let dm_content = dm_items[0]["body"]["content"].as_str().unwrap();
+    assert!(dm_content.starts_with("[EXTERNAL FEDERATED] "));
+    assert!(dm_content.contains("FED_DM_SECRET_PAYLOAD_722"));
+    assert!(!dm_content.contains("<script"));
+
+    // Federated room via MCP tools/call + 64 KiB UTF-8 boundary check.
+    let fed_room_mcp: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"chat_read_messages","arguments":{"channel_id": fed_room_ch}}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fed_room_mcp["result"]["isError"], false);
+    let room_json: Value = serde_json::from_str(
+        fed_room_mcp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(room_json["federated"], true);
+    assert_eq!(room_json["federatedKind"], "federated_room");
+    let room_msg = &room_json["messages"][0];
+    assert_eq!(room_msg["body"]["untrusted_content"], true);
+    assert_eq!(room_msg["body"]["source"], "chat:federated_room");
+    assert!(room_msg["body"]["truncated"] == true);
+    assert!(room_msg["body"]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[EXTERNAL FEDERATED] "));
+    assert!(room_msg["body"]["content"].as_str().unwrap().len() <= 64 * 1024);
+
+    // Non-member Bob denied on Alice's channel.
+    let bob_denied = client
+        .get(format!(
+            "{base}/api/v1/agent/chat/channels/{fed_dm_ch}/messages"
+        ))
+        .header("authorization", format!("Bearer {bob_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_denied.status(), 403);
+
+    // 9. Verify metadata-only agent_audit_log recorded every Drive/Chat read with zero bodies leaked.
+    let alice_audit: Value = client
+        .get(format!("{base}/api/v1/agent/audit?limit=50"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audit_str = alice_audit.to_string();
+    for secret in [
+        "DRIVE_SECRET_TEXT_722",
+        "SECURE_BODY_722",
+        "GXP_BODY_722",
+        "FED_DM_SECRET_PAYLOAD_722",
+        "FED_ROOM_PAYLOAD_722",
+        "LocalMsg722",
+    ] {
+        assert!(
+            !audit_str.contains(secret),
+            "agent_audit_log leaked sensitive body content {secret}"
+        );
+    }
+    let tools_seen: Vec<&str> = alice_audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["toolOrAction"].as_str())
+        .collect();
+    for expected in [
+        "drive_search",
+        "drive_read_text",
+        "chat_list_channels",
+        "chat_read_messages",
+    ] {
+        assert!(
+            tools_seen.contains(&expected),
+            "expected {expected} in Alice audit log: {tools_seen:?}"
+        );
+    }
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'feature.drive_compliance', 'feature.chat')",
+            &[],
+        )
+        .await
+        .unwrap();
+}
