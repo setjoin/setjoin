@@ -5,7 +5,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { Card, Badge, EmptyState, Button } from '$lib/components/ui';
+	import { EmptyState, Button } from '$lib/components/ui';
 	import { t, formatNumber } from '$lib/i18n';
 	import { adminFetch } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';

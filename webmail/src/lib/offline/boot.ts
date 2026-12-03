@@ -68,7 +68,6 @@ import {
 import {
 	getSharedCriticalActivity,
 	resetSharedCriticalActivityForTests,
-	type CriticalActivityCounter,
 } from './criticalScope';
 export { getSharedCriticalActivity };
 import {

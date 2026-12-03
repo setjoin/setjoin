@@ -133,7 +133,7 @@
 		return bodyEl; // default: body caret-at-end behavior
 	}
 
-	async function insertToken(token: string, tokenName: string) {
+	async function insertToken(token: string, _tokenName: string) {
 		const field: 'subject' | 'body_text' = lastFocusedField === 'subject' ? 'subject' : 'body_text';
 		const el = targetEl();
 		const len = (field === 'subject' ? current.subject : current.body_text).length;

@@ -27,7 +27,6 @@ import {
 	scenarioFailed,
 	writeCaseResult,
 	type HarnessCoordinator,
-	type StepBoundsAudit,
 } from '$lib/native/testing/backgroundWorkHarness';
 import { createSyncDeltaStep, isBoundedSyncStep } from './steps';
 import { createCoordinator } from './coordinator';

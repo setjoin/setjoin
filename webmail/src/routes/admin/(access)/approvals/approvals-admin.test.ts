@@ -110,7 +110,7 @@ describe('approvals admin page', () => {
 		const { getByText } = await renderAsUser(ApprovalsPage, {}, { isAdmin: true });
 		await new Promise((r) => setTimeout(r, 30));
 
-		fireEvent.click(getByText('Leave'));
+		await fireEvent.click(getByText('Leave'));
 		await new Promise((r) => setTimeout(r, 30));
 
 		expect(lastUrl).toContain(encodeURIComponent('hr.leave'));
@@ -133,7 +133,7 @@ describe('approvals admin page', () => {
 		const { getByText } = await renderAsUser(ApprovalsPage, {}, { isAdmin: true });
 		await new Promise((r) => setTimeout(r, 30));
 
-		fireEvent.click(getByText('Expense'));
+		await fireEvent.click(getByText('Expense'));
 		await new Promise((r) => setTimeout(r, 30));
 
 		expect(lastUrl).toContain(encodeURIComponent('hr.expense'));
@@ -169,7 +169,7 @@ describe('approvals admin page', () => {
 			(b) => !b.hasAttribute('disabled') && !(b as HTMLButtonElement).disabled
 		);
 		if (moveDownBtns.length > 0) {
-			fireEvent.click(moveDownBtns[0]);
+			await fireEvent.click(moveDownBtns[0]);
 			await new Promise((r) => setTimeout(r, 30));
 		}
 		// The fetch mock should have been called at least once (initial load)

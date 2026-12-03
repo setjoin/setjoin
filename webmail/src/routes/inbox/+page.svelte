@@ -1404,7 +1404,7 @@
 				</div>
 				{#if $effectiveCaps.sharedMailWork}
 					<div class="sj-inbox__work-filters" role="group" aria-label={t('inbox.work.filter')}>
-						{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter}
+						{#each (['all', 'unassigned', 'mine', 'owned', 'waiting', 'due_soon', 'breached', 'done'] as MailWorkFilter[]) as filter (filter)}
 							<button type="button" class:active={mailWorkFilter === filter} aria-pressed={mailWorkFilter === filter}
 								onclick={() => (mailWorkFilter = filter)}>{t(`inbox.work.filter_${filter}`)}</button>
 						{/each}

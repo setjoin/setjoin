@@ -4,7 +4,6 @@
 	import { onMount } from 'svelte';
 	import { Button, Badge } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
-	import { user } from '$lib/stores/auth';
 	import { logger } from '$lib/logger';
 	import { getGlobalSourceConfig, type GlobalIMAPConfig, type GlobalEWSConfig } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';

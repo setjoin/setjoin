@@ -112,6 +112,22 @@ describe('offline.wipe self-wipe (offline-core mail store target)', () => {
 		expect(logout).toHaveBeenCalledOnce();
 		off();
 	});
+
+	it('logs unexpected rejections inside the wipe handler instead of leaving unhandled rejections', async () => {
+		const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+		nativeBridge(42);
+		const logout = vi.fn(() => {
+			throw new Error('logout failed');
+		});
+		const off = installWipeHandler({ logout });
+		__handleRawMessage(JSON.stringify({ type: 'offline.wipe', deviceId: 42 }));
+		await vi.waitFor(() => {
+			expect(logout).toHaveBeenCalledOnce();
+			expect(err).toHaveBeenCalledWith('offline wipe: handler failed', expect.any(Error));
+		});
+		err.mockRestore();
+		off();
+	});
 });
 
 describe('installCapsHandler: capsChanged → offline state', () => {

@@ -37,7 +37,6 @@
 	let setMembers = $state<ScopeSetMember[]>([]);
 	// ponytail: flat dept id→name lookup for scope column labels; populated once on mount
 	let deptMap = $state<Map<number, string>>(new Map());
-	let deptFetchFailed = $state(false);
 
 	// ── Audit policy: reason-required gate ──
 	// ponytail: fetched once on mount; false = no prompt (default policy)
@@ -90,7 +89,7 @@
 			}
 			walk(nodes);
 			deptMap = map;
-		}).catch(() => { deptFetchFailed = true; /* non-fatal: show "unavailable" instead of "removed" */ });
+		}).catch(() => { /* non-fatal: show "unavailable" instead of "removed" */ });
 		// ponytail: one toggle read; default standing when off or on failure.
 		void adminFeatureList().then((list) => {
 			jitEnabled = list.find((f) => f.key === 'rbac.jit')?.enabled ?? false;
@@ -455,7 +454,7 @@
 		{#if blocked.length > 0}
 			<div class="sj-bulk-blocked">
 				<strong>{t('admin.bulkRole.report.blocked')}: {blocked.length}</strong>
-				{#each [...grouped.entries()] as [reason, ids]}
+				{#each [...grouped.entries()] as [reason, ids] (reason)}
 					<div class="sj-bulk-reason">
 						<span class="sj-bulk-reason-label">{reasonLabel(reason)}</span>
 						<span class="sj-muted">({ids.length})</span>
@@ -621,7 +620,7 @@
 							<div class="sj-scope-set-reach" aria-live="polite">
 								<span class="sj-scope-set-reach-line">{t('admin.roles.scope_set_reach_preview', { depts: String(setReach.depts), groups: String(setReach.groups), users: String(setReach.users) })}</span>
 								<div class="sj-scope-set-chips">
-									{#each setDeptChips.slice(0, 4) as d}
+									{#each setDeptChips.slice(0, 4) as d, i (`${d}-${i}`)}
 										<span class="sj-set-chip sj-set-chip--dept">{d}</span>
 									{/each}
 									{#if setDeptChips.length > 4}
@@ -700,7 +699,7 @@
 			/>
 			{#if bulkUserResults.length > 0}
 				<div class="sj-bulk-picker-list" role="listbox" aria-label={t('admin.roles.search_user')}>
-					{#each bulkUserResults as u}
+					{#each bulkUserResults as u (u.id)}
 						<label class="sj-bulk-picker-item">
 							<input
 								type="checkbox"
@@ -718,7 +717,7 @@
 			<!-- Chips of selected users -->
 			{#if bulkSelectedIds.size > 0}
 				<div class="sj-bulk-chips" aria-live="polite">
-					{#each bulkUserResults.filter((u) => bulkSelectedIds.has(u.id)) as u}
+					{#each bulkUserResults.filter((u) => bulkSelectedIds.has(u.id)) as u (u.id)}
 						<span class="sj-chip">
 							{u.email}
 							<button

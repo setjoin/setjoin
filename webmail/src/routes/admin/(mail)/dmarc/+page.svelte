@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
-	import { Card, Badge, Button, Checkbox } from '$lib/components/ui';
+	import { Card, Badge, Checkbox } from '$lib/components/ui';
 
 	let stats = $state<any>({ pass: 0, fail: 0, none: 0, temperror: 0, byDomain: [] });
 	let failures = $state<any[]>([]);

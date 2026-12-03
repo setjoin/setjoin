@@ -159,7 +159,7 @@
 						</tr>
 					</thead>
 					<tbody>
-						{#each FIELDS as field}
+						{#each FIELDS as field (field)}
 							<tr>
 								<td>{fieldLabel(field)}</td>
 								<td>
@@ -192,11 +192,11 @@
 					<div class="csv-section-label">{t('contacts.csv.sample')}</div>
 					<table class="csv-sample">
 						<thead>
-							<tr>{#each headers as h}<th>{h}</th>{/each}</tr>
+							<tr>{#each headers as h, i (`${h}-${i}`)}<th>{h}</th>{/each}</tr>
 						</thead>
 						<tbody>
-							{#each sample as row}
-								<tr>{#each row as cell}<td>{cell}</td>{/each}</tr>
+							{#each sample as row, ri (ri)}
+								<tr>{#each row as cell, ci (ci)}<td>{cell}</td>{/each}</tr>
 							{/each}
 						</tbody>
 					</table>
@@ -210,7 +210,7 @@
 				</div>
 				{#if result.errors?.length}
 					<ul class="csv-errors">
-						{#each result.errors as err}<li>{err}</li>{/each}
+						{#each result.errors as err, i (i)}<li>{err}</li>{/each}
 					</ul>
 				{/if}
 			{/if}

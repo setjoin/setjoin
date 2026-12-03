@@ -347,7 +347,6 @@
 				{/if}
 
 				<!-- WAI-ARIA tree widget -->
-				<!-- svelte-ignore a11y_interactive_supports_focus -->
 				<ul
 					role="tree"
 					class="dtp-tree"
@@ -361,7 +360,6 @@
 						{@const isExpanded = expanded.has(node.id)}
 						{@const hasChildren = node.children.length > 0}
 						{@const subCount = countDescendants(node)}
-						<!-- svelte-ignore a11y_interactive_supports_focus -->
 						<li
 							role="treeitem"
 							aria-selected={isSelected}

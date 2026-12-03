@@ -191,7 +191,7 @@
 							<td colspan="4" style="color:var(--text-tertiary)">No global policies configured.</td>
 						</tr>
 					{:else}
-						{#each globalPolicies as p}
+						{#each globalPolicies as p (p.policy_key)}
 							<tr>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_key}</td>
 								<td style="font-family:var(--font-mono); font-size:var(--text-sm)">{p.policy_value}</td>
@@ -254,7 +254,7 @@
 							<td colspan="6" style="color:var(--text-tertiary)">No group policies configured.</td>
 						</tr>
 					{:else}
-						{#each groupPolicies as p}
+						{#each groupPolicies as p (`${p.group_type}:${p.group_id}:${p.policy_key}`)}
 							<tr>
 								<td>{groupTypeLabels[p.group_type] ?? p.group_type}</td>
 								<td style="font-family:var(--font-mono)">{p.group_id}</td>

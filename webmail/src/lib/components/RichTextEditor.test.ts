@@ -55,12 +55,10 @@ describe('RichTextEditor', () => {
 	});
 
 	it('emits content changes via onUpdate callback', async () => {
-		let lastHtml = '';
 		let lastText = '';
 		const { container } = render(RichTextEditor, {
 			content: '<p>Initial</p>',
-			onUpdate: (html: string, text: string) => {
-				lastHtml = html;
+			onUpdate: (_html: string, text: string) => {
 				lastText = text;
 			},
 		});

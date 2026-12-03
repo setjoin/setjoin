@@ -42,7 +42,6 @@ import {
 	CRITICAL_QUIET_RESUME_MS,
 	GLOBAL_OPTIONAL_CONCURRENCY,
 	MAX_RECORDS_PER_STEP,
-	WORK_CLASS_QUANTA,
 	isPauseReason,
 	type EligibilityDecision,
 	type JobResult,

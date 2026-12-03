@@ -9,7 +9,7 @@
 	import { page } from '$app/stores';
 	import { tick } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
-	import { t, formatNumber } from '$lib/i18n';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { Button, Input, Select, EmptyState } from '$lib/components/ui';
 	import OutcomeLegend from '$lib/components/ca/OutcomeLegend.svelte';

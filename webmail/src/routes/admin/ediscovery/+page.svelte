@@ -143,7 +143,7 @@
         <table class="data-table">
             <thead><tr><th>#</th><th>Subject</th><th>From</th><th>Mailbox</th><th>Date</th></tr></thead>
             <tbody>
-                {#each results as r}
+                {#each results as r (r.id)}
                     <tr>
                         <td><Checkbox checked={selected.has(r.id)} onchange={() => toggleSelect(r.id)} /></td>
                         <td>{r.subject}</td>

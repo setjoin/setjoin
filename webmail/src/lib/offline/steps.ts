@@ -48,7 +48,6 @@ import {
 } from './work-contract';
 import { applyRecord, METADATA_PROPS, pendingMessageIds, serverVersion, toStored } from './sync';
 import type { Email } from '$lib/types/jmap';
-import type { OfflineStore } from './store';
 import { MailPageCapacityError } from './mailPagePersistence';
 
 /** Cancellation carrier passed into every JMAP request. */

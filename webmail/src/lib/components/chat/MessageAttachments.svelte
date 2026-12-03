@@ -89,11 +89,6 @@
 		status: 'pending' | 'ready' | 'unavailable';
 		headVersionId?: number;
 	}
-	interface NodeMetaLite {
-		nodeId: number;
-		headVersionId: number | null;
-		deletedAt: string | null;
-	}
 
 	let resolved = $state<Record<number, AttachmentResolution>>({});
 	let imageBlobUrls = $state<Record<number, string>>({});
@@ -198,7 +193,6 @@
 		{#if voiceAttachment && resolved[voiceAttachment.id]?.status === 'ready' && guestViewOnly}
 			<span class="mrow__voice-tombstone">{t('chat.attach.viewOnly')}</span>
 		{:else if voiceAttachment && resolved[voiceAttachment.id]?.status === 'ready'}
-			<!-- svelte-ignore a11y_media_has_caption -->
 			<audio controls data-testid="voice-player" src={contentUrl(resolved[voiceAttachment.id].headVersionId!)}></audio>
 		{:else if voiceAttachment && resolved[voiceAttachment.id]?.status === 'unavailable'}
 			<span class="mrow__voice-tombstone">{t('chat.attach.unavailable')}</span>

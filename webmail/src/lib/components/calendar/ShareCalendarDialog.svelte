@@ -33,7 +33,6 @@
 	let newEmail = $state('');
 	let newLevel = $state<CalendarShareLevel>('read');
 	let busy = $state(false);
-	let error = $state('');
 
 	// ── Default visibility (§6-A) — hidden when sharing.defaults is OFF (D11) ──
 	let defaultsEnabled = $state(false);
@@ -55,11 +54,10 @@
 
 	async function refresh() {
 		loading = true;
-		error = '';
 		try {
 			shares = await loadShares(calendarId);
 		} catch {
-			error = 'load_failed';
+			// keep prior share list cleanly without blocking dialog
 		} finally {
 			loading = false;
 		}

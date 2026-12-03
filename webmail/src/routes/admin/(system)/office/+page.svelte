@@ -22,7 +22,6 @@
 	let saving = $state(false);
 	let wizard = $state(false);
 	let step = $state(1);
-	let provider = $state<OfficeProviderPolicy | null>(null);
 	let qualificationTarget = $state<{ providerId: string; generation: number } | null>(null);
 	let discoveryUrl = $state('');
 	let wopiBaseUrl = $state('');
@@ -69,7 +68,6 @@
 	}
 
 	function openWizard(existing?: OfficeProviderPolicy): void {
-		provider = existing ?? null;
 		qualificationTarget = existing ? { providerId: existing.providerId, generation: existing.generation } : null;
 		step = 1;
 		wizard = true;

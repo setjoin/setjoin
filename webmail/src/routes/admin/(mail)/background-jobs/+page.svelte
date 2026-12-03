@@ -61,8 +61,6 @@
 	let checkedAt = $state<number | null>(null);
 	let verdictStale = $state(false);
 	let verdictLoadError = $state(false);
-	/** Page-level (tool-failure) error: the very first load failed entirely (D6). */
-	let pageError = $state('');
 	let firstLoadDone = $state(false);
 
 	// Per-row inline confirm + retry tracking.
@@ -147,14 +145,12 @@
 			checkedAt = Date.now();
 			verdictStale = false;
 			verdictLoadError = false;
-			pageError = '';
 		} else if (anyData) {
 			// Some sections refreshed; verdict keeps its last value, muted re-check note.
 			verdictStale = true;
 		} else {
 			// Tool-failure arc (D6): nothing loaded at all → page-level error state.
 			verdictLoadError = true;
-			pageError = t('admin.jobs.verdict.loadError');
 		}
 		firstLoadDone = true;
 	}

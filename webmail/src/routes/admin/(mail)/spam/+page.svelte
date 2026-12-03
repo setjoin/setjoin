@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Card, Badge, Button, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Button, Dialog, showToast } from '$lib/components/ui';
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { t } from '$lib/i18n';

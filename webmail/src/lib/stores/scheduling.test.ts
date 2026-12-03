@@ -6,7 +6,7 @@ import {
 	mergeIntervals,
 	type SchedulingState
 } from './scheduling.svelte';
-import type { BusyInterval, MutualFreeSlot } from '$lib/types/scheduling';
+import type { BusyInterval } from '$lib/types/scheduling';
 
 // ── Helpers ──
 

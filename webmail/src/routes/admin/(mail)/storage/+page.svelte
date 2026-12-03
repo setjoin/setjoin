@@ -3,7 +3,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { formatBytes } from '$lib/utils/display';
-	import Icon from '$lib/components/Icon.svelte';
 	import {
 		Card, Table, Tabs, Badge, Button, Dialog, Progress,
 		EmptyState, Spinner, showToast,

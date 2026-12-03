@@ -20,22 +20,22 @@ function fakeParticipant(identity: string, over: Partial<Participant> = {}): Par
 }
 
 describe('ParticipantTile', () => {
-	it('shows a Guest badge for a g: identity and none for a u: identity', () => {
+	it('shows a Guest badge for a g: identity and none for a u: identity', async () => {
 		const { rerender } = render(ParticipantTile, { participant: fakeParticipant('g:42') });
 		expect(screen.getByText('Guest')).toBeTruthy();
 
-		rerender({ participant: fakeParticipant('u:42') });
+		await rerender({ participant: fakeParticipant('u:42') });
 		expect(screen.queryByText('Guest')).toBeNull();
 	});
 
-	it('shows External only for a signed u: participant attribute and keeps g: identities Guest', () => {
+	it('shows External only for a signed u: participant attribute and keeps g: identities Guest', async () => {
 		const { rerender } = render(ParticipantTile, {
 			participant: fakeParticipant('u:42', { attributes: { 'setjoin.external': 'true' } }),
 		});
 		expect(screen.getByText('External')).toBeTruthy();
 		expect(screen.queryByText('Guest')).toBeNull();
 
-		rerender({ participant: fakeParticipant('g:42', { attributes: { 'setjoin.external': 'true' } }) });
+		await rerender({ participant: fakeParticipant('g:42', { attributes: { 'setjoin.external': 'true' } }) });
 		expect(screen.getByText('Guest')).toBeTruthy();
 		expect(screen.queryByText('External')).toBeNull();
 	});
@@ -56,7 +56,7 @@ describe('ParticipantTile', () => {
 		expect(screen.getByLabelText('Connection: poor')).toBeTruthy();
 	});
 
-	it('renders local presence for intra-org participants and structurally omits it for guests and external participants', () => {
+	it('renders local presence for intra-org participants and structurally omits it for guests and external participants', async () => {
 		const { container, rerender } = render(ParticipantTile, {
 			participant: fakeParticipant('u:1', { name: 'Alice' }),
 			presence: 'busy',
@@ -65,7 +65,7 @@ describe('ParticipantTile', () => {
 		expect(screen.getByRole('img', { name: 'Alice, Busy' })).toBeTruthy();
 
 		// Guest participant (g: identity) structurally omits presence even if passed
-		rerender({
+		await rerender({
 			participant: fakeParticipant('g:42', { name: 'Guest Sam' }),
 			presence: 'available',
 		});
@@ -73,7 +73,7 @@ describe('ParticipantTile', () => {
 		expect(container.querySelector('.avatar__presence')).toBeNull();
 
 		// External participant (setjoin.external=true) structurally omits presence even if passed
-		rerender({
+		await rerender({
 			participant: fakeParticipant('u:99', {
 				name: 'External Bob',
 				attributes: { 'setjoin.external': 'true' },

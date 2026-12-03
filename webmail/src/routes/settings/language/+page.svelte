@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { t, switchLocale, META, type Locale, locale } from '$lib/i18n';
+	import { t, switchLocale, type Locale, locale } from '$lib/i18n';
 	import { onMount } from 'svelte';
 	import { Card, showToast, Toast } from '$lib/components/ui';
 

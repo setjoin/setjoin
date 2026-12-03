@@ -74,7 +74,7 @@ describe('Avatar', () => {
 
 		it.each(ALL_STATES)(
 			'renders distinct SVG glyph, aria-hidden non-focusable badge, and localized status for $state',
-			({ state, enLabel, deLabel }) => {
+			async ({ state, enLabel, deLabel }) => {
 				const { container, rerender } = render(Avatar, {
 					name: 'Lena Fischer',
 					presence: state,
@@ -97,7 +97,7 @@ describe('Avatar', () => {
 
 				// Localized status in another locale
 				setLocale('de');
-				rerender({ name: 'Lena Fischer', presence: state });
+				await rerender({ name: 'Lena Fischer', presence: state });
 				expect(screen.getByRole('img', { name: `Lena Fischer, ${deLabel}` })).toBeTruthy();
 			},
 		);

@@ -131,7 +131,7 @@ describe('Drive App', () => {
 	it('selecting a file opens the VersionDrawer listing versions, with a conflict badge on the conflicting one', async () => {
 		await renderAsUser(DriveApp);
 		await waitFor(() => expect(screen.getByText('report.pdf')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('report.pdf'));
+		await fireEvent.click(screen.getByText('report.pdf'));
 		await waitFor(() => expect(screen.getByText(t('drive.version.conflict'))).toBeInTheDocument());
 		// Only the conflicting version (id 702) carries the badge — the earlier
 		// clean version (701) shows Current instead (it renders first in the
@@ -177,7 +177,7 @@ describe('Drive App', () => {
 
 		const { container } = await renderAsUser(DriveApp);
 		await waitFor(() => expect(screen.getByText('report.pdf')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('report.pdf'));
+		await fireEvent.click(screen.getByText('report.pdf'));
 		await waitFor(() => expect(container.querySelector('.vd__file-input')).toBeTruthy());
 
 		const versionInput = container.querySelector('.vd__file-input') as HTMLInputElement;
@@ -201,7 +201,7 @@ describe('Drive App', () => {
 
 		const { container } = await renderAsUser(DriveApp);
 		await waitFor(() => expect(screen.getByText('report.pdf')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('report.pdf'));
+		await fireEvent.click(screen.getByText('report.pdf'));
 		await waitFor(() => expect(container.querySelector('.vd__file-input')).toBeTruthy());
 
 		const versionInput = container.querySelector('.vd__file-input') as HTMLInputElement;

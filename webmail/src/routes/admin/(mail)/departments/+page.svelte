@@ -14,7 +14,7 @@
     } from '$lib/admin/client';
     import { parseError } from '$lib/errors';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
-    import { Card, Badge, Button, Input, Dialog, Select, EmptyState, Spinner, showToast } from '$lib/components/ui';
+    import { Card, Badge, Button, Input, Dialog, EmptyState, showToast } from '$lib/components/ui';
 
     const canWrite = $derived(hasPermission($adminPermissions, 'users.create'));
 
@@ -131,7 +131,7 @@
                         <tr><th>Name</th><th>Path</th><th>LDAP OU</th><th>Users</th><th>Actions</th></tr>
                     </thead>
                     <tbody>
-                        {#each flatList as { node, depth }}
+                        {#each flatList as { node, depth } (node.id)}
                             <tr>
                                 <td style="padding-left: {depth * 24 + 12}px">{node.name}</td>
                                 <td class="sj-mono">{node.path}</td>
@@ -177,14 +177,14 @@
                         <tr><th>User</th><th>Current department</th><th>Assign to</th></tr>
                     </thead>
                     <tbody>
-                        {#each users as u}
+                        {#each users as u (u.id)}
                             <tr>
                                 <td class="sj-user-name">{u.displayName || u.email}</td>
                                 <td>{flatList.find(f => f.node.id === u.departmentId)?.node.name || '—'}</td>
                                 <td>
                                     <select class="sj-select" disabled={!canWrite} onchange={(e) => assignUser(u.id, e.currentTarget.value ? Number(e.currentTarget.value) : null)}>
                                         <option value="">— None —</option>
-                                        {#each flatList as { node }}
+                                        {#each flatList as { node } (node.id)}
                                             <option value={node.id} selected={u.departmentId === node.id}>{node.path}</option>
                                         {/each}
                                     </select>
@@ -212,7 +212,7 @@
                     <label for="create-parent">Parent department</label>
                     <select id="create-parent" class="sj-select" bind:value={createParentId}>
                         <option value={null}>No parent (top level)</option>
-                        {#each flatList as { node }}
+                        {#each flatList as { node } (node.id)}
                             <option value={node.id}>{node.path}</option>
                         {/each}
                     </select>

@@ -65,7 +65,7 @@
 			</div>
 		</div>
 		<div class="bundle-avatars">
-			{#each senders.slice(0, 3) as sender}
+			{#each senders.slice(0, 3) as sender (sender.id)}
 				<Avatar name={sender.fromName} size="sm" />
 			{/each}
 			{#if senders.length > 3}

@@ -244,7 +244,8 @@
 	});
 </script>
 
-<!-- svelte-ignore a11y_interactive_supports_focus — roving tabindex places tabindex="0" on the active toolbar item rather than the role="toolbar" container (DESIGN_PATTERNS.md §3.3) -->
+<!-- Roving tabindex places tabindex="0" on the active toolbar item rather than the role="toolbar" container (DESIGN_PATTERNS.md §3.3). -->
+<!-- svelte-ignore a11y_interactive_supports_focus -->
 <div
 	bind:this={toolbarEl}
 	role="toolbar"

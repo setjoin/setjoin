@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-    import { Checkbox, Card, Badge, Button, Input, Dialog, EmptyState } from '$lib/components/ui';
+    import { Checkbox, Card, Button, Input, Dialog, EmptyState } from '$lib/components/ui';
     import { adminFetch } from '$lib/admin/client';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
 
@@ -106,7 +106,7 @@
                 <table class="sj-table">
                     <thead><tr><th><Checkbox checked={false} label="" /></th><th>Subject</th><th>From</th><th>Mailbox</th><th>Date</th></tr></thead>
                     <tbody>
-                        {#each results as r}
+                        {#each results as r (r.id)}
                             <tr>
                                 <td><Checkbox checked={selected.has(r.id)} onchange={() => toggleSelect(r.id)} label="" /></td>
                                 <td>{r.subject}</td>

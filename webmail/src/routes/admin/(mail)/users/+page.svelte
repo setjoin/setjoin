@@ -467,7 +467,7 @@
 			<p>{t('admin.mailbox_lifecycle.retained_description')}</p>
 			<Card flush={true}>
 				<ul class="sj-retained-list">
-					{#each retainedMailboxes as mailbox}
+					{#each retainedMailboxes as mailbox, i (`${mailbox.email}-${i}`)}
 						<li>
 							<div><strong>{mailbox.displayName || mailbox.email}</strong><span>{mailbox.email} · {t('admin.mailbox_lifecycle.retained_until')} {new Date(mailbox.retentionUntil).toLocaleDateString()}</span></div>
 							<Button variant="secondary" size="sm" onclick={() => { retainedTarget = mailbox; lifecycleReason = ''; reconnectUserId = null; purgeApproverId = null; }}>{t('admin.mailbox_lifecycle.manage')}</Button>
@@ -518,7 +518,7 @@
 					{#if importResult.failed.length}
 						<p class="sj-import-fail">Failed: {importResult.failed.length}</p>
 						<ul>
-							{#each importResult.failed as f}
+							{#each importResult.failed as f, i (`${f.row}-${f.email}-${i}`)}
 								<li>Row {f.row} ({f.email}): {f.error}</li>
 							{/each}
 						</ul>
@@ -548,7 +548,7 @@
 				{/if}
 				<select id="edit-dept" bind:value={editDeptId}>
 					<option value={null}>No department</option>
-					{#each flatDeptList as d}
+					{#each flatDeptList as d (d.id)}
 						<option value={d.id}>{d.path}</option>
 					{/each}
 				</select>
@@ -594,7 +594,7 @@
 				<EmptyState title="No aliases." />
 			{:else}
 				<ul class="sj-alias-list">
-					{#each aliases as a}
+					{#each aliases as a, i (`${a.email}-${i}`)}
 						<li>
 							<span>{a.email} {#if a.isPrimary}<Badge variant="info" label="primary" />{/if}</span>
 							<Button variant="ghost" size="sm" onclick={() => removeAlias(a)} disabled={!hasPermission($adminPermissions, 'users.create')}>Remove</Button>
@@ -710,7 +710,7 @@
 				<label for="reconnect-user">{t('admin.mailbox_lifecycle.verified_identity')}</label>
 				<select id="reconnect-user" bind:value={reconnectUserId}>
 					<option value={null}>{t('admin.mailbox_lifecycle.select_user')}</option>
-					{#each users.filter((u) => u.manageable && !u.mailboxId) as u}
+					{#each users.filter((u) => u.manageable && !u.mailboxId) as u (u.id)}
 						<option value={u.id}>{u.displayName || u.email} — {u.email}</option>
 					{/each}
 				</select>
@@ -719,7 +719,7 @@
 				<label for="purge-approver">{t('admin.mailbox_lifecycle.approver')}</label>
 				<select id="purge-approver" bind:value={purgeApproverId}>
 					<option value={null}>{t('admin.mailbox_lifecycle.select_approver')}</option>
-					{#each users.filter((u) => u.manageable) as u}
+					{#each users.filter((u) => u.manageable) as u (u.id)}
 						<option value={u.id}>{u.displayName || u.email} — {u.email}</option>
 					{/each}
 				</select>

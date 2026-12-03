@@ -9,7 +9,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { untrack, onMount } from 'svelte';
+	import { untrack } from 'svelte';
 	import { Button, Spinner } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { createEdgeClient } from '$lib/edge/client';

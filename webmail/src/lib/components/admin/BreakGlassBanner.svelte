@@ -14,7 +14,7 @@
 -->
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Avatar, Spinner, Button } from '$lib/components/ui';
+	import { Avatar, Button } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { adminFetch } from '$lib/admin/client';
 

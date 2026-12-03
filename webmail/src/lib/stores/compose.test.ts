@@ -65,7 +65,7 @@ describe('composeStore — multi-compose sessions (QoL #18)', () => {
 
 	it('close() with no id closes the current maximized window', () => {
 		const a = composeStore.open()!;
-		const b = composeStore.open()!; // b is maximized
+		composeStore.open()!; // b is maximized
 		composeStore.close();
 		expect(sessions().map((s) => s.id)).toEqual([a]);
 	});

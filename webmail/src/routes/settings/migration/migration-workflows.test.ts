@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
 
 const admin = vi.hoisted(() => ({ globalConfig: vi.fn() }));
 vi.mock('$lib/admin/client', () => ({ getGlobalSourceConfig: admin.globalConfig }));

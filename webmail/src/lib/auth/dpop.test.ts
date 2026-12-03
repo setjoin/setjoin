@@ -439,8 +439,12 @@ describe('per-tab access-token admission recovery (r3)', () => {
 
 	it('a caller cancellation propagates INTO the recovery: it settles aborted while the shared fetch continues for the others', async () => {
 		const dpop = await freshModule();
+		let releaseFetch!: () => void;
+		const fetchGate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
 		vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => {
-			await new Promise((r) => setTimeout(r, 20));
+			await fetchGate;
 			return new Response(JSON.stringify({ access_token: 'tok-slow' }), {
 				status: 200, headers: { 'content-type': 'application/json' }
 			});
@@ -448,14 +452,15 @@ describe('per-tab access-token admission recovery (r3)', () => {
 		const ownerAbort = new AbortController();
 		const sharerAbort = new AbortController();
 		const owner = dpop.recoverAccessTokenForProofs(ownerAbort.signal); // owns the wire
-		await new Promise((r) => setTimeout(r, 2));
+		await Promise.resolve();
 		const sharer = dpop.recoverAccessTokenForProofs(sharerAbort.signal); // joined the shared fetch
-		await new Promise((r) => setTimeout(r, 2));
+		await Promise.resolve();
 
 		// The SHARER cancels: it settles immediately with the typed aborted
 		// error; the shared fetch (and the owner) are untouched.
 		sharerAbort.abort();
 		await expect(sharer).rejects.toMatchObject({ name: 'DpopRecoveryError', reason: 'aborted' });
+		releaseFetch();
 		await expect(owner).resolves.toBe('tok-slow');
 		expect(dpop.accessTokenForProofs()).toBe('tok-slow');
 

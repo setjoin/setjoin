@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
-import { beforeNavigate, goto } from '$app/navigation';
+import { beforeNavigate } from '$app/navigation';
 import AutoRepliesPage from './+page.svelte';
 
 interface AutoReplyWire {

@@ -380,7 +380,7 @@
       "introducedBy": "E4-I",
       "owner": "webmail-e4i-coordinator",
       "fixture": "webmail/src/lib/offline/e4i.triggerStepBounds.test.ts",
-      "fixtureDigest": "a02301b3244c5d85846ee5fb598549d6a26704943cfa5762e7d9072e0b38cf3d",
+      "fixtureDigest": "9d27690b96171d7e918c1c22f02910f775034b45b781759f3c948126829fa11c",
       "seed": "e4i-deterministic-clock-v1",
       "lane": "core",
       "requiredState": "required",

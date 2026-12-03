@@ -7,7 +7,7 @@
 	import { parseError } from '$lib/errors';
 	import { logger } from '$lib/logger';
 	import { httpRequest } from '$lib/http';
-	import { setupTOTP, confirmTOTP, beginTOTPRemoval, removeTOTP, generateBackupCodes, ReauthRequiredError, fetchPasskeyCredentials, user, authIdentity, authGeneration, type MFAReauthOperation } from '$lib/stores/auth';
+	import { setupTOTP, confirmTOTP, beginTOTPRemoval, removeTOTP, generateBackupCodes, ReauthRequiredError, fetchPasskeyCredentials, user, authIdentity, authGeneration } from '$lib/stores/auth';
 	import MfaReauthHandoff, { type ReauthProofMethod } from '$lib/components/MfaReauthHandoff.svelte';
 	import { Card, Tabs, type TabItem, Button, Input, Badge, Progress, Dialog, showToast, Toast, EmptyState } from '$lib/components/ui';
 	import CertStatusCard, { type CertStatus } from '$lib/components/CertStatusCard.svelte';
@@ -878,7 +878,7 @@
 				<div class="sj-score-layout">
 					<Progress value={score.score} max={100} label="Security score" />
 					<div class="sj-score-checks">
-						{#each score.checks as check}
+						{#each score.checks as check, i (`${check.name}-${i}`)}
 							<div class="sj-check-row">
 								<Badge variant={check.pass ? 'success' : 'danger'} dot />
 								<span class="sj-check-name">{check.name}</span>
@@ -906,7 +906,7 @@
 							<tr><th>Device</th><th>Platform</th><th>Last Seen</th><th>Trust</th><th></th></tr>
 						</thead>
 						<tbody>
-							{#each devices as d}
+							{#each devices as d, i (`${d.device_name}-${i}`)}
 								<tr class:sj-current-row={d.is_current_device}>
 									<td>{d.device_name} {d.is_current_device ? '(this device)' : ''}</td>
 									<td><Badge variant="neutral" dot label={d.platform} /></td>
@@ -946,7 +946,7 @@
 
 				{#if signInsLoading}
 					<ul data-testid="signins-skeleton" role="status" aria-label={t('security.signins.loading')} class="sj-skeleton-list">
-						{#each Array(5) as _}<li class="sj-skeleton-row"></li>{/each}
+						{#each Array(5) as _, i (i)}<li class="sj-skeleton-row"></li>{/each}
 					</ul>
 				{:else if signInsError}
 					<div data-testid="signins-error" role="alert" class="sj-error-bed">
@@ -1155,7 +1155,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each smimeCerts as cert}
+					{#each smimeCerts as cert (cert.id)}
 						<tr>
 							<td>
 								<span class="sj-smime-label">{cert.label}</span>
@@ -1287,7 +1287,7 @@
 	{:else}
 		{#if revocableSessions.length > 0}
 			<ul role="list" class="sj-sessions-mini">
-				{#each revocableSessions as s}
+				{#each revocableSessions as s (s.id)}
 					<li>{s.device ?? t('security.signins.unknownDevice')} · {t('security.sessions.lastUsed', { when: fmtTime(s.last_used_at) })}</li>
 				{/each}
 			</ul>
@@ -1331,7 +1331,7 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#each contactCerts as cert}
+				{#each contactCerts as cert (cert.id)}
 					<tr>
 						<td>
 							<span class="sj-contacts-cert-email">{cert.email}</span>

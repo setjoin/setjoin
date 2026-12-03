@@ -41,7 +41,7 @@ test.describe('Forward @user', () => {
     });
   });
 
-  test('forwarding opens an empty-To "Fwd:" composer and lands in Sent', async ({ page }, testInfo) => {
+  test('forwarding opens an empty-To "Fwd:" composer and lands in Sent', async ({ page }, _testInfo) => {
 
     const stamp = Date.now();
     const subject = `Forward target ${stamp}`;
@@ -80,7 +80,7 @@ test.describe('Forward @user', () => {
   // review/edit (the open-$effect now pushes it via editorRef.setContent() once the
   // editor is ready — it snapshots its content prop only at mount and stays mounted
   // across opens, so the state assignment alone left it empty).
-  test('forwarded composer shows the quoted original body', async ({ page }, testInfo) => {
+  test('forwarded composer shows the quoted original body', async ({ page }, _testInfo) => {
 
     const stamp = Date.now();
     const subject = `Forward quote ${stamp}`;

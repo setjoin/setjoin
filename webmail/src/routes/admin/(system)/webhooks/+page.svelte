@@ -4,7 +4,7 @@
     import { onMount } from 'svelte';
     import { adminFetch } from '$lib/admin/client';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
-    import { Card, Badge, Button, Input, Dialog, Tabs, EmptyState, Spinner, showToast } from '$lib/components/ui';
+    import { Card, Badge, Button, Input, Dialog, Tabs, EmptyState, showToast } from '$lib/components/ui';
     import type { TabItem } from '$lib/components/ui';
     import { t } from '$lib/i18n';
 
@@ -166,7 +166,7 @@
                     <table class="sj-table">
                         <thead><tr><th>URL</th><th>Events</th><th>Active</th><th></th></tr></thead>
                         <tbody>
-                            {#each subscriptions as sub}
+                            {#each subscriptions as sub (sub.id)}
                                 <tr>
                                     <td><span class="sj-ellipsis">{sub.url}</span></td>
                                     <td><Badge variant="info" label={String(sub.eventTypes?.length || 0) + ' events'} /></td>
@@ -196,7 +196,7 @@
                         <table class="sj-table">
                             <thead><tr><th>Event</th><th>Status</th><th>Code</th><th>Latency</th><th>Time</th></tr></thead>
                             <tbody>
-                                {#each deliveries as d}
+                                {#each deliveries as d, i (`${d.eventType}-${i}`)}
                                     <tr>
                                         <td><Badge variant="accent" label={d.eventType} /></td>
                                         <td><Badge variant={deliveryStatusVariant(d.status)} label={d.status} dot={true} /></td>
@@ -235,7 +235,7 @@
                     <div class="sj-events-group">
                         <span class="sj-events-label">Event types</span>
                         <div class="sj-events-chips">
-                            {#each allEvents as ev}
+                            {#each allEvents as ev (ev)}
                                 <button
                                     class="sj-event-chip"
                                     class:sj-event-chip--on={createEvents.includes(ev)}

@@ -80,7 +80,7 @@ describe('SyncIssuesInspector', () => {
 		const { findByRole } = render(Inspector, { open: true });
 		// wait for list to render
 		await findByRole('list');
-		const retryBtn = document.querySelector('[data-testid="issue-retry-9"]') as HTMLButtonElement | null;
+		expect(document.querySelector('[data-testid="issue-retry-9"]')).toBeNull();
 		// The retry button may not have a testid — find by text instead
 		const buttons = document.querySelectorAll('button');
 		const retryButton = Array.from(buttons).find(b => /retry/i.test(b.textContent ?? ''));

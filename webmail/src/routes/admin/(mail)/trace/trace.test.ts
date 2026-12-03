@@ -42,7 +42,7 @@ describe('message trace page', () => {
 		await fireEvent.input(screen.getByPlaceholderText('From'), { target: { value: 'sender@example.test' } });
 		await fireEvent.input(screen.getByPlaceholderText('To'), { target: { value: 'recipient@example.test' } });
 		await fireEvent.input(screen.getByPlaceholderText('Subject'), { target: { value: 'quarterly' } });
-		await fireEvent.change(screen.getByRole('combobox'), { target: { value: 'bounced' } });
+		await fireEvent.change(screen.getByRole('combobox', { name: 'Filter by event' }), { target: { value: 'bounced' } });
 		await fireEvent.click(screen.getByRole('button', { name: 'Search' }));
 		await waitFor(() => expect(api.search).toHaveBeenCalledTimes(2));
 		expect(api.search).toHaveBeenLastCalledWith(expect.objectContaining({

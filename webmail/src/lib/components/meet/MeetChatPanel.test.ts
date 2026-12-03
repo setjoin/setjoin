@@ -133,7 +133,7 @@ describe('MeetChatPanel', () => {
 	});
 
 	it('shows the guest-visibility note only when hasGuestParticipant is true', () => {
-		const { rerender } = render(MeetChatPanel, { channelId: 501, hasGuestParticipant: false });
+		render(MeetChatPanel, { channelId: 501, hasGuestParticipant: false });
 		expect(screen.queryByTestId('meet-chat-guest-notice')).toBeNull();
 	});
 

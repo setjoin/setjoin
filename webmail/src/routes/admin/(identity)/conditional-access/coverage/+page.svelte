@@ -9,7 +9,7 @@
 	import { adminFetch } from '$lib/admin/client';
 	import { t, formatNumber } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
-	import { Card, Badge, Button, EmptyState, Spinner } from '$lib/components/ui';
+	import { Card, Badge, Button, EmptyState } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import ImpactCard from '$lib/components/ca/ImpactCard.svelte';
 

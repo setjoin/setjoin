@@ -53,10 +53,10 @@ function hangingFetch(): void {
 	});
 }
 
-let fetchMock: ReturnType<typeof vi.fn>;
+let fetchMock: ReturnType<typeof vi.fn<(...args: any[]) => Promise<Response>>>;
 
 beforeEach(() => {
-	fetchMock = vi.fn();
+	fetchMock = vi.fn<(...args: any[]) => Promise<Response>>();
 	vi.stubGlobal('fetch', fetchMock);
 });
 

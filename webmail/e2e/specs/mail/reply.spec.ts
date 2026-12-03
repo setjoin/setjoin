@@ -24,7 +24,7 @@ test.describe('Reply @user', () => {
     });
   });
 
-  test('replying to a message opens a prefilled composer and lands in Sent', async ({ page }, testInfo) => {
+  test('replying to a message opens a prefilled composer and lands in Sent', async ({ page }, _testInfo) => {
 
     const stamp = Date.now();
     const subject = `Reply target ${stamp}`;

@@ -51,7 +51,7 @@ import { makeNativeStore } from './store-native';
 import { durableJobPersistenceAvailable } from './jobStore';
 import { executeBatch, nativeBatchAvailable } from './nativeBatch';
 import { nativeMigrationAvailable } from './migrations';
-import { createContractBridge, type ContractBridge } from '$lib/native/testing/backgroundWorkHarness';
+import { createContractBridge } from '$lib/native/testing/backgroundWorkHarness';
 import type { OfflineDbBridge } from '$lib/native/types';
 
 // ── fixtures ─────────────────────────────────────────────────────────────────

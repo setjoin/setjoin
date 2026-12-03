@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
-	import { Button, Input, Card, Badge, Spinner, EmptyState } from '$lib/components/ui';
+	import { Button, Input, Card, Badge } from '$lib/components/ui';
 
 	interface NodeConfig {
 		host: string;
@@ -30,7 +30,6 @@
 	}
 
 	let deployState = $state<DeployState | null>(null);
-	let polling = $state(false);
 	let pollTimer = $state<ReturnType<typeof setInterval> | null>(null);
 
 	let nodes = $state<NodeConfig[]>([
@@ -54,7 +53,6 @@
 	}
 
 	function startPolling() {
-		polling = true;
 		pollTimer = setInterval(async () => {
 			await loadStatus();
 			if (deployState && (deployState.status === 'done' || deployState.status === 'failed')) {
@@ -64,7 +62,6 @@
 	}
 
 	function stopPolling() {
-		polling = false;
 		if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
 	}
 

@@ -29,7 +29,7 @@
 	{#snippet children()}
 		<p>{t('admin.roles.confirm_sensitive_body', { role: roleName })}</p>
 		<div class="sj-sens-list">
-			{#each sensitiveKeys as k}
+			{#each sensitiveKeys as k (k)}
 				<Badge variant="warning" label={k} />
 			{/each}
 		</div>

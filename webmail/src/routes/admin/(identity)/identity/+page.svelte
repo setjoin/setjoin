@@ -19,7 +19,7 @@
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import IdentityModelConsole from '$lib/components/admin/identity/IdentityModelConsole.svelte';
 	import { t } from '$lib/i18n';
-	import { Card, Badge, Button, Input, Select, Checkbox, Switch, Table, Tabs, Dialog, EmptyState, Spinner, showToast } from '$lib/components/ui';
+	import { Card, Badge, Button, Input, Select, Checkbox, Switch, Table, Tabs, Dialog, EmptyState, showToast } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import AdminSignInActivity from '$lib/components/admin/AdminSignInActivity.svelte';
 	import ReasonPrompt from '$lib/components/admin/ReasonPrompt.svelte';
@@ -35,7 +35,6 @@
 	});
 
 	let authMethods = $state<AuthMethod[]>([]);
-	let adConfig = $state<Record<string, string>>({});
 	let adHealth = $state<ADHealth | null>(null);
 	let conflicts = $state<SyncConflict[]>([]);
 	let loading = $state(true);
@@ -84,7 +83,7 @@
 	});
 
 	async function loadAll() { loading = true; error = ''; try { const methods = await adminAuthMethodList(); authMethods = methods; await loadADConfig(); await loadADHealth(); await loadConflicts(); await loadGroupMappings(); await loadLDAPConfig(); await loadLDAPHealth(); await loadLDAPSyncLog(); } catch (e) { error = parseError(e).message; } finally { loading = false; } }
-	async function loadADConfig() { try { const cfg = await adminADConfig(); adConfig = cfg; adDomain = cfg['ad_sync_domain'] ?? ''; adBindDn = cfg['ad_sync_bind_dn'] ?? ''; adInterval = cfg['ad_sync_interval_min'] ?? '15'; adAutoDepts = cfg['ad_sync_auto_create_depts'] === 'true'; adProxyAliases = cfg['ad_sync_proxy_as_aliases'] === 'true'; } catch { /* AD may not be configured */ } }
+	async function loadADConfig() { try { const cfg = await adminADConfig(); adDomain = cfg['ad_sync_domain'] ?? ''; adBindDn = cfg['ad_sync_bind_dn'] ?? ''; adInterval = cfg['ad_sync_interval_min'] ?? '15'; adAutoDepts = cfg['ad_sync_auto_create_depts'] === 'true'; adProxyAliases = cfg['ad_sync_proxy_as_aliases'] === 'true'; } catch { /* AD may not be configured */ } }
 	async function loadADHealth() { try { adHealth = await adminADHealth(); } catch { /* AD may not be configured */ } }
 	async function loadConflicts() { try { conflicts = await adminADConflicts(); } catch { /* conflicts endpoint may not exist yet */ } }
 	async function loadGroupMappings() { try { groupMappings = await adminGetGroupMappings(); } catch { /* empty */ } }
@@ -362,7 +361,6 @@
 							{h.pendingConflicts} pending conflicts {showConflicts ? '▾' : '▸'}
 						</button>
 						{#if showConflicts && conflicts.length > 0}
-							{@const cRows = conflicts as unknown as Record<string, unknown>[]}
 							<div class="sj-conflicts">
 								<div class="sj-btn-row"><Button variant="secondary" size="sm" onclick={acceptAllRemote} disabled={!hasPermission($adminPermissions, 'identity.write')}>Accept all remote</Button><Button variant="secondary" size="sm" onclick={keepAllLocal} disabled={!hasPermission($adminPermissions, 'identity.write')}>Keep all local</Button></div>
 								<Table columns={CONFLICT_COLUMNS} rows={conflicts as unknown as Record<string, unknown>[]}>

@@ -21,7 +21,6 @@
 
 	let docs = $state<TouDoc[]>([]);
 	let view = $state<View>('loading');
-	let listError = $state('');
 
 	// Edit/create dialog
 	let showForm = $state(false);
@@ -44,13 +43,11 @@
 
 	async function load() {
 		view = 'loading';
-		listError = '';
 		try {
 			const res = await adminFetch('/admin/terms-of-use');
 			docs = await res.json();
 			view = docs.length === 0 ? 'empty' : 'ready';
-		} catch (e) {
-			listError = parseError(e).message;
+		} catch {
 			view = 'error';
 		}
 	}
@@ -108,8 +105,8 @@
 			if (docs.length === 0) view = 'empty';
 			deleteTarget = null;
 			showToast(t('tou_admin.deleted_toast'));
-		} catch (e) {
-			listError = parseError(e).message;
+		} catch {
+			// deletion failure leaves modal target untouched
 		} finally {
 			deleting = false;
 		}
