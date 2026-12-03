@@ -1,11 +1,11 @@
-//! Drive tools (`drive_search`, `drive_read_text`, `drive_write_draft`) for Agent Access (`#722`, `#723`, ARCH-039).
+//! Drive tools (`drive_search`, `drive_read_text`, `drive_write_draft`, `drive_share`, `drive_delete`) for Agent Access (`#722`, `#723`, `#725`, ARCH-039).
 //!
 //! Hard-excludes Drive spaces with `classification IN ('secure', 'gxp')`,
 //! `chat_channel_id IS NOT NULL` (`Chat-bound space`, DES-009), and
 //! `meeting_id IS NOT NULL` (DES-009 Extension).
 
 use crate::{
-    deadline,
+    actions, deadline,
     framing::{
         clamp_list_limit, frame_untrusted_content, is_allowed_text_file, sanitize_plain_text,
         UntrustedContentEnvelope, MAX_DRIVE_STREAM_BYTES, MAX_ITEM_CONTENT_BYTES, MAX_LIST_ITEMS,
@@ -14,11 +14,12 @@ use crate::{
     parse_reducer_json, parse_reducer_json_owned, record_agent_audit, sha256_hex, sql,
     unwrap_user_outcome, user_envelope, AgentError,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
 use setjoin_edge_contract::generated::{
-    AgentDriveReadTextResponse, AgentDriveSearchItem, AgentDriveSearchRequest,
-    AgentDriveSearchResponse, AgentDriveWriteDraftRequest, AgentDriveWriteDraftResponse,
+    AgentConfirmationRequiredPayload, AgentDriveDeleteRequest, AgentDriveReadTextResponse,
+    AgentDriveSearchItem, AgentDriveSearchRequest, AgentDriveSearchResponse,
+    AgentDriveShareRequest, AgentDriveWriteDraftRequest, AgentDriveWriteDraftResponse,
 };
 use std::{future::Future, pin::Pin};
 use tokio::sync::mpsc;
@@ -972,6 +973,469 @@ pub async fn drive_write_draft(
     }
 }
 
+async fn require_drive_act_scope(
+    tx: &TxFactory,
+    agent: &AgentPrincipal,
+    tool_name: &str,
+    target_type: &str,
+    client_ip: &str,
+    transport: &str,
+) -> Result<(), AgentError> {
+    if agent.has_scope("drive:act") {
+        return Ok(());
+    }
+    let _ = record_agent_audit(
+        tx,
+        agent,
+        tool_name,
+        Some(target_type),
+        &[],
+        "denied",
+        &json!({
+            "reason": "missing_scope",
+            "required_scope": "drive:act",
+            "transport": transport,
+        }),
+        client_ip,
+    )
+    .await;
+    Err(AgentError::Forbidden("missing drive:act scope".into()))
+}
+
+fn validate_drive_share_input(
+    req: &AgentDriveShareRequest,
+) -> Result<(Option<i64>, String, Option<String>, Option<i64>), AgentError> {
+    if req.space_id <= 0 {
+        return Err(AgentError::InvalidArgument(
+            "spaceId must be a positive integer".into(),
+        ));
+    }
+    let folder_id_opt = match non_empty_opt(req.folder_node_id.as_deref()) {
+        Some(raw) => Some(parse_positive_drive_id(&raw, "folderNodeId")?),
+        None => None,
+    };
+    let role = req.role.trim().to_ascii_lowercase();
+    let valid_role = if folder_id_opt.is_some() {
+        matches!(role.as_str(), "editor" | "viewer")
+    } else {
+        matches!(role.as_str(), "manager" | "editor" | "viewer")
+    };
+    if !valid_role {
+        return Err(AgentError::InvalidArgument(if folder_id_opt.is_some() {
+            "folder share role must be editor or viewer".into()
+        } else {
+            "role must be manager, editor, or viewer".into()
+        }));
+    }
+    if let Some(gid) = req.grantee_user_id {
+        if gid <= 0 {
+            return Err(AgentError::InvalidArgument(
+                "granteeUserId must be a positive integer".into(),
+            ));
+        }
+    }
+    let grantee_email_opt = non_empty_opt(req.grantee_email.as_deref());
+    if let Some(email) = &grantee_email_opt {
+        if email.contains('\r') || email.contains('\n') || !email.contains('@') {
+            return Err(AgentError::InvalidArgument(
+                "granteeEmail must be a valid email address".into(),
+            ));
+        }
+    }
+    if req.grantee_user_id.is_none() && grantee_email_opt.is_none() {
+        return Err(AgentError::InvalidArgument(
+            "granteeEmail or granteeUserId is required".into(),
+        ));
+    }
+    Ok((folder_id_opt, role, grantee_email_opt, req.grantee_user_id))
+}
+
+fn build_drive_share_summary(
+    space_name: &str,
+    folder_name: Option<&str>,
+    grantee_email: &str,
+    role: &str,
+    requires_org_approval: bool,
+) -> String {
+    let clean_space = sanitize_plain_text(space_name);
+    let clean_grantee = sanitize_plain_text(grantee_email);
+    let approval_note = if requires_org_approval {
+        " (subject to org approval)"
+    } else {
+        ""
+    };
+    match folder_name.map(sanitize_plain_text).filter(|s| !s.is_empty()) {
+        Some(clean_folder) => format!(
+            "Share folder \"{clean_folder}\" in Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
+        ),
+        None => format!(
+            "Share Drive space \"{clean_space}\" with {clean_grantee} as {role}{approval_note}"
+        ),
+    }
+}
+
+/// Stage granting or updating Drive membership in a regular unbound space for human confirmation (`drive:act`).
+pub async fn drive_share(
+    tx: &TxFactory,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    origin: &str,
+    req: AgentDriveShareRequest,
+) -> Result<AgentConfirmationRequiredPayload, AgentError> {
+    require_drive_act_scope(
+        tx,
+        agent,
+        "drive_share",
+        "drive_space",
+        client_ip,
+        transport,
+    )
+    .await?;
+    let (folder_id_opt, role, grantee_email_opt, grantee_uid_opt) =
+        validate_drive_share_input(&req)?;
+
+    let uid = agent.user().get();
+    let rows = tx
+        .run_agent_read_contract(
+            agent,
+            &sql::DRIVE_SHARE_PRECHECK,
+            &[
+                &uid,
+                &req.space_id,
+                &folder_id_opt,
+                &grantee_email_opt,
+                &grantee_uid_opt,
+                &role,
+            ],
+        )
+        .await
+        .map_err(AgentError::from_failure)?;
+    let precheck = parse_reducer_json(&rows).map_err(AgentError::from_failure)?;
+    let audit_targets = vec![req.space_id.to_string()];
+
+    match precheck.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {}
+        "excluded" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_share",
+                Some("drive_space"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            return Err(AgentError::Forbidden(
+                "target Drive space is excluded from agent access (secure, gxp, chat-bound, or meeting-bound)".into(),
+            ));
+        }
+        "forbidden" => {
+            let reason = precheck
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("forbidden");
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_share",
+                Some("drive_space"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": reason, "space_id": req.space_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            let detail = match reason {
+                "guest_grantee_forbidden" => "guest accounts cannot receive direct Drive grants",
+                "folder_admin_required" => "folder-admin rights required to share folder",
+                "manage_acl_required" => "manager role required to share Drive space",
+                _ => "drive share permission denied",
+            };
+            return Err(AgentError::Forbidden(detail.into()));
+        }
+        "not_found" => {
+            return Err(AgentError::NotFound(
+                "drive space, folder, or grantee not found".into(),
+            ));
+        }
+        other => {
+            let detail = precheck
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or(other)
+                .to_owned();
+            return Err(AgentError::InvalidArgument(detail));
+        }
+    }
+
+    let space_id = precheck
+        .get("spaceId")
+        .and_then(Value::as_i64)
+        .unwrap_or(req.space_id);
+    let space_name = precheck
+        .get("spaceName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let folder_node_id = precheck
+        .get("folderNodeId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let folder_name = precheck
+        .get("folderName")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let grantee_uid = precheck
+        .get("granteeUserId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AgentError::Unavailable("missing granteeUserId in precheck".into()))?;
+    let grantee_email = precheck
+        .get("granteeEmail")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let grantee_name = precheck
+        .get("granteeName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let requires_org_approval = precheck
+        .get("requiresOrgApproval")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let summary = build_drive_share_summary(
+        space_name,
+        folder_name.as_deref(),
+        grantee_email,
+        &role,
+        requires_org_approval,
+    );
+
+    let mut payload = Map::new();
+    payload.insert("spaceId".into(), Value::Number(space_id.into()));
+    payload.insert(
+        "spaceName".into(),
+        Value::String(sanitize_plain_text(space_name)),
+    );
+    if let Some(fid) = &folder_node_id {
+        payload.insert("folderNodeId".into(), Value::String(fid.clone()));
+    }
+    if let Some(fname) = &folder_name {
+        payload.insert(
+            "folderName".into(),
+            Value::String(sanitize_plain_text(fname)),
+        );
+    }
+    payload.insert("granteeUserId".into(), Value::Number(grantee_uid.into()));
+    payload.insert(
+        "granteeEmail".into(),
+        Value::String(sanitize_plain_text(grantee_email)),
+    );
+    if !grantee_name.trim().is_empty() {
+        payload.insert(
+            "granteeName".into(),
+            Value::String(sanitize_plain_text(grantee_name)),
+        );
+    }
+    payload.insert("role".into(), Value::String(role));
+    payload.insert(
+        "requiresOrgApproval".into(),
+        Value::Bool(requires_org_approval),
+    );
+
+    actions::stage_pending_action(
+        tx,
+        agent,
+        "drive_share",
+        "drive:act",
+        None,
+        Value::Object(payload),
+        &summary,
+        req.ttl_seconds,
+        client_ip,
+        origin,
+    )
+    .await
+}
+
+fn validate_drive_delete_input(req: &AgentDriveDeleteRequest) -> Result<i64, AgentError> {
+    if let Some(sid) = req.space_id {
+        if sid <= 0 {
+            return Err(AgentError::InvalidArgument(
+                "spaceId must be a positive integer".into(),
+            ));
+        }
+    }
+    parse_positive_drive_id(&req.node_id, "nodeId")
+}
+
+fn build_drive_delete_summary(
+    space_name: &str,
+    node_name: &str,
+    node_kind: &str,
+    permanent: bool,
+) -> String {
+    let clean_space = sanitize_plain_text(space_name);
+    let clean_node = sanitize_plain_text(node_name);
+    let kind = if node_kind == "folder" {
+        "folder"
+    } else {
+        "file"
+    };
+    if permanent {
+        format!(
+            "Permanently destroy trashed Drive {kind} \"{clean_node}\" in space \"{clean_space}\""
+        )
+    } else {
+        format!("Move Drive {kind} \"{clean_node}\" in space \"{clean_space}\" to Trash")
+    }
+}
+
+/// Stage moving a Drive node to Trash (or destroying an already-trashed node) in a regular unbound space for human confirmation (`drive:act`).
+pub async fn drive_delete(
+    tx: &TxFactory,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    origin: &str,
+    req: AgentDriveDeleteRequest,
+) -> Result<AgentConfirmationRequiredPayload, AgentError> {
+    require_drive_act_scope(
+        tx,
+        agent,
+        "drive_delete",
+        "drive_node",
+        client_ip,
+        transport,
+    )
+    .await?;
+    let node_id = validate_drive_delete_input(&req)?;
+    let permanent = req.permanent.unwrap_or(false);
+    let uid = agent.user().get();
+
+    let rows = tx
+        .run_agent_read_contract(
+            agent,
+            &sql::DRIVE_DELETE_PRECHECK,
+            &[&uid, &node_id, &permanent],
+        )
+        .await
+        .map_err(AgentError::from_failure)?;
+    let precheck = parse_reducer_json(&rows).map_err(AgentError::from_failure)?;
+    let audit_targets = vec![node_id.to_string()];
+
+    match precheck.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {}
+        "excluded" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_delete",
+                Some("drive_node"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": "excluded_space", "node_id": node_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            return Err(AgentError::Forbidden(
+                "target Drive space is excluded from agent access (secure, gxp, chat-bound, or meeting-bound)".into(),
+            ));
+        }
+        "forbidden" => {
+            let reason = precheck
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("forbidden");
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_delete",
+                Some("drive_node"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": reason, "node_id": node_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            let detail = match reason {
+                "referenced_by_chat_or_meeting" => {
+                    "cannot delete Drive file referenced by a chat attachment or meeting recording"
+                }
+                "manage_acl_required" => "manager role required to permanently destroy node",
+                _ => "drive delete permission denied",
+            };
+            return Err(AgentError::Forbidden(detail.into()));
+        }
+        "not_found" => {
+            return Err(AgentError::NotFound("drive node not found".into()));
+        }
+        other => {
+            let detail = precheck
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or(other)
+                .to_owned();
+            return Err(AgentError::InvalidArgument(detail));
+        }
+    }
+
+    let space_id = precheck
+        .get("spaceId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| AgentError::Unavailable("missing spaceId in precheck".into()))?;
+    if let Some(expected_sp) = req.space_id {
+        if expected_sp != space_id {
+            return Err(AgentError::InvalidArgument(
+                "nodeId does not belong to specified spaceId".into(),
+            ));
+        }
+    }
+    let space_name = precheck
+        .get("spaceName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let node_name = precheck
+        .get("nodeName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let node_kind = precheck
+        .get("nodeKind")
+        .and_then(Value::as_str)
+        .unwrap_or("file");
+
+    let summary = build_drive_delete_summary(space_name, node_name, node_kind, permanent);
+
+    let mut payload = Map::new();
+    payload.insert("nodeId".into(), Value::String(node_id.to_string()));
+    payload.insert("spaceId".into(), Value::Number(space_id.into()));
+    payload.insert(
+        "spaceName".into(),
+        Value::String(sanitize_plain_text(space_name)),
+    );
+    payload.insert(
+        "nodeName".into(),
+        Value::String(sanitize_plain_text(node_name)),
+    );
+    payload.insert("nodeKind".into(), Value::String(node_kind.to_owned()));
+    payload.insert("permanent".into(), Value::Bool(permanent));
+
+    actions::stage_pending_action(
+        tx,
+        agent,
+        "drive_delete",
+        "drive:act",
+        None,
+        Value::Object(payload),
+        &summary,
+        req.ttl_seconds,
+        client_ip,
+        origin,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +1576,80 @@ mod tests {
             validate_drive_draft_input(&exec_ext),
             Err(AgentError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn drive_share_and_delete_validation_and_summaries() {
+        let ok_share = AgentDriveShareRequest {
+            space_id: 42,
+            folder_node_id: None,
+            grantee_email: Some("bob@example.com".into()),
+            grantee_user_id: None,
+            role: "Editor".into(),
+            ttl_seconds: Some(300),
+        };
+        let (folder_id, role, email, uid) = validate_drive_share_input(&ok_share).unwrap();
+        assert_eq!(folder_id, None);
+        assert_eq!(role, "editor");
+        assert_eq!(email.as_deref(), Some("bob@example.com"));
+        assert_eq!(uid, None);
+
+        let folder_mgr = AgentDriveShareRequest {
+            space_id: 42,
+            folder_node_id: Some("99".into()),
+            grantee_email: Some("bob@example.com".into()),
+            grantee_user_id: None,
+            role: "manager".into(),
+            ttl_seconds: None,
+        };
+        assert!(matches!(
+            validate_drive_share_input(&folder_mgr),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        let missing_grantee = AgentDriveShareRequest {
+            space_id: 42,
+            folder_node_id: None,
+            grantee_email: None,
+            grantee_user_id: None,
+            role: "viewer".into(),
+            ttl_seconds: None,
+        };
+        assert!(matches!(
+            validate_drive_share_input(&missing_grantee),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            validate_drive_delete_input(&AgentDriveDeleteRequest {
+                node_id: "123".into(),
+                space_id: Some(42),
+                permanent: Some(false),
+                ttl_seconds: None,
+            })
+            .unwrap(),
+            123
+        );
+        assert!(matches!(
+            validate_drive_delete_input(&AgentDriveDeleteRequest {
+                node_id: "abc".into(),
+                space_id: None,
+                permanent: None,
+                ttl_seconds: None,
+            }),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        let share_sum =
+            build_drive_share_summary("Team Space", None, "bob@example.com", "editor", true);
+        assert!(share_sum.contains("Team Space"));
+        assert!(share_sum.contains("bob@example.com"));
+        assert!(share_sum.contains("subject to org approval"));
+
+        let del_sum = build_drive_delete_summary("Team Space", "notes.txt", "file", false);
+        assert!(del_sum.contains("Move Drive file \"notes.txt\""));
+        assert!(del_sum.contains("to Trash"));
+        let perm_sum = build_drive_delete_summary("Team Space", "notes.txt", "file", true);
+        assert!(perm_sum.contains("Permanently destroy trashed Drive file"));
     }
 }

@@ -17667,6 +17667,34 @@
     },
     {
       "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/share",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/delete",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
       "method": "GET",
       "path": "/v1/agent/drive/files/{nodeId}/text",
       "family": "F22",
@@ -17683,6 +17711,20 @@
       "listener": "gateway",
       "method": "GET",
       "path": "/v1/agent/chat/channels",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/chat/messages",
       "family": "F22",
       "slice": "agent",
       "upstream": "local-rust",

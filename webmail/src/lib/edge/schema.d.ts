@@ -1710,6 +1710,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/chat/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (requires chat:act, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_stageAgentChatMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/confirm/{actionId}": {
         parameters: {
             query?: never;
@@ -1722,6 +1739,23 @@ export interface paths {
         put?: never;
         /** Approve or reject a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY) */
         post: operations["AgentOperations_decideAgentConfirmAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/drive/delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage moving a node to Trash or permanently destroying an already-trashed node in a regular unbound Drive space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_stageAgentDriveDelete"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1773,6 +1807,23 @@ export interface paths {
         put?: never;
         /** Search regular unbound Drive nodes metadata-first (max 25 items; excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent) */
         post: operations["AgentOperations_searchAgentDrive"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/drive/share": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage granting or updating Drive space or folder membership in a regular unbound space for human confirmation (requires drive:act, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_stageAgentDriveShare"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3006,6 +3057,16 @@ export interface components {
             hasMore: boolean;
             truncated: boolean;
         };
+        /** @description Stage posting, editing, or deleting a Chat message (including Federated DMs and Federated rooms) for out-of-band human confirmation (requires chat:act). */
+        "Agent.AgentChatPostMessageRequest": {
+            action?: string;
+            channelId?: string;
+            messageId?: string;
+            parentMessageId?: string;
+            body?: string;
+            /** Format: int32 */
+            ttlSeconds?: number;
+        };
         /** @description Human confirmation decision on a PendingAgentAction (approve or reject). */
         "Agent.AgentConfirmDecisionRequest": {
             /** @enum {string} */
@@ -3033,6 +3094,15 @@ export interface components {
             payloadSha256: string;
             expiresAt: string;
             confirmUrl: string;
+        };
+        /** @description Stage moving a file/folder in a regular unbound Drive space to Trash (or permanently destroying an already-trashed node) for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces). */
+        "Agent.AgentDriveDeleteRequest": {
+            nodeId: string;
+            /** Format: int64 */
+            spaceId?: number;
+            permanent?: boolean;
+            /** Format: int32 */
+            ttlSeconds?: number;
         };
         "Agent.AgentDriveReadTextResponse": {
             nodeId: string;
@@ -3073,6 +3143,18 @@ export interface components {
             items: components["schemas"]["Agent.AgentDriveSearchItem"][];
             hasMore: boolean;
             truncated: boolean;
+        };
+        /** @description Stage granting or updating Drive space or folder membership in a regular unbound space for out-of-band human confirmation (requires drive:act; hard-excludes secure, gxp, chat-bound, and meeting-bound spaces). */
+        "Agent.AgentDriveShareRequest": {
+            /** Format: int64 */
+            spaceId: number;
+            folderNodeId?: string;
+            granteeEmail?: string;
+            /** Format: int64 */
+            granteeUserId?: number;
+            role: string;
+            /** Format: int32 */
+            ttlSeconds?: number;
         };
         /** @description Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces). */
         "Agent.AgentDriveWriteDraftRequest": {
@@ -14210,6 +14292,102 @@ export interface operations {
             };
         };
     };
+    AgentOperations_stageAgentChatMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentChatPostMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AgentOperations_previewAgentConfirmAction: {
         parameters: {
             query?: never;
@@ -14317,6 +14495,102 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Agent.AgentConfirmDecisionResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_stageAgentDriveDelete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentDriveDeleteRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
                 };
             };
             /** @description The server could not understand the request due to invalid syntax. */
@@ -14618,6 +14892,102 @@ export interface operations {
             };
             /** @description The server cannot find the requested resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_stageAgentDriveShare: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentDriveShareRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

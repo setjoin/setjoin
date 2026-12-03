@@ -260,4 +260,147 @@ test.describe('Agent Access confirmation flow @user', () => {
     await page.goto(`/agent/confirm/${ACTION_DISABLED_ID}`);
     await expect(page.getByTestId('agent-confirm-disabled')).toBeVisible();
   });
+
+  test('previews drive_share, drive_delete, and federated chat_post_message payloads', async ({ page }) => {
+    const shareId = '91000100-0000-4000-8000-00000000e105';
+    const chatId = '91000100-0000-4000-8000-00000000e106';
+
+    await page.route(`**/api/v1/agent/confirm/${shareId}`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          actionId: shareId,
+          agentGrantId: '91000100-0000-4000-8000-00000000a001',
+          grantName: 'Claude Drive Agent',
+          grantRevoked: false,
+          clientId: 'personal_token',
+          toolName: 'drive_share',
+          requiredScope: 'drive:act',
+          summary: 'Share Drive space "Engineering Docs" with bob@example.test as editor',
+          status: 'pending',
+          payload: {
+            spaceId: 77,
+            spaceName: 'Engineering Docs',
+            granteeUserId: 9,
+            granteeEmail: 'bob@example.test',
+            role: 'editor',
+            requiresOrgApproval: true,
+          },
+          payloadSha256: 'd'.repeat(64),
+          expiresAt: futureIso(12),
+          createdAt: new Date().toISOString(),
+          decidedAt: null,
+          resultSummary: null,
+          errorDetail: null,
+          agentAccessEnabled: true,
+        }),
+      });
+    });
+
+    await page.goto(`/agent/confirm/${shareId}`);
+    await expect(page.getByTestId('agent-confirm-drive-share')).toContainText('Engineering Docs');
+    await expect(page.getByTestId('agent-confirm-drive-share')).toContainText('bob@example.test');
+    await expect(page.getByTestId('agent-confirm-drive-share')).toContainText('editor');
+    await expect(page.getByTestId('agent-confirm-drive-share')).toContainText('Requires organization approval');
+
+    const delId = '91000100-0000-4000-8000-00000000e107';
+    await page.route(`**/api/v1/agent/confirm/${delId}`, async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          actionId: delId,
+          agentGrantId: '91000100-0000-4000-8000-00000000a001',
+          grantName: 'Claude Drive Agent',
+          grantRevoked: false,
+          clientId: 'personal_token',
+          toolName: 'drive_delete',
+          requiredScope: 'drive:act',
+          summary: 'Move Drive file "stale-notes.txt" in space "Engineering Docs" to Trash',
+          status: 'pending',
+          payload: {
+            nodeId: '88',
+            spaceId: 77,
+            spaceName: 'Engineering Docs',
+            nodeName: 'stale-notes.txt',
+            nodeKind: 'file',
+            permanent: false,
+          },
+          payloadSha256: 'f'.repeat(64),
+          expiresAt: futureIso(12),
+          createdAt: new Date().toISOString(),
+          decidedAt: null,
+          resultSummary: null,
+          errorDetail: null,
+          agentAccessEnabled: true,
+        }),
+      });
+    });
+
+    await page.goto(`/agent/confirm/${delId}`);
+    await expect(page.getByTestId('agent-confirm-drive-delete')).toContainText('stale-notes.txt');
+    await expect(page.getByTestId('agent-confirm-drive-delete')).toContainText('Move to Trash');
+
+    await page.route(`**/api/v1/agent/confirm/${chatId}`, async (route) => {
+      if (route.request().method() === 'GET') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            actionId: chatId,
+            agentGrantId: '91000100-0000-4000-8000-00000000a001',
+            grantName: 'Claude Chat Agent',
+            grantRevoked: false,
+            clientId: 'personal_token',
+            toolName: 'chat_post_message',
+            requiredScope: 'chat:act',
+            summary: '[EXTERNAL FEDERATED DM] Post message to #bravo-dm (peer: bravo.test): "Hello external peer"',
+            status: 'pending',
+            payload: {
+              action: 'post',
+              channelId: '501',
+              channelName: 'bravo-dm',
+              federated: true,
+              federatedKind: 'federated_dm',
+              federatedPeerDomain: 'bravo.test',
+              provenance: '[EXTERNAL FEDERATED] Federated DM (peer: bravo.test)',
+              body: 'Hello external peer 725',
+            },
+            payloadSha256: 'e'.repeat(64),
+            expiresAt: futureIso(12),
+            createdAt: new Date().toISOString(),
+            decidedAt: null,
+            resultSummary: null,
+            errorDetail: null,
+            agentAccessEnabled: true,
+          }),
+        });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          actionId: chatId,
+          status: 'executed',
+          decidedAt: new Date().toISOString(),
+          resultSummary: { action: 'post', messageId: '8801', channelId: '501', seq: 3 },
+          errorDetail: null,
+        }),
+      });
+    });
+
+    await page.goto(`/agent/confirm/${chatId}`);
+    await expect(page.getByTestId('agent-confirm-federated-badge')).toContainText('[EXTERNAL FEDERATED]');
+    await expect(page.getByTestId('agent-confirm-chat-message')).toContainText('bravo.test');
+    await expect(page.getByTestId('agent-confirm-chat-body')).toContainText('Hello external peer 725');
+
+    const chatApproveAck = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/agent/confirm/${chatId}`) && r.request().method() === 'POST',
+    );
+    await page.getByTestId('agent-confirm-approve-btn').click();
+    expect((await chatApproveAck).status()).toBe(200);
+    await expect(page.getByTestId('agent-confirm-status-badge')).toContainText('Executed');
+  });
 });

@@ -648,9 +648,12 @@ POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
 POST /v1/agent/calendar/events	(none)
 POST /v1/agent/calendar/freebusy	(none)
+POST /v1/agent/chat/messages	(none)
 POST /v1/agent/confirm/{actionId}	requireAuth
+POST /v1/agent/drive/delete	(none)
 POST /v1/agent/drive/drafts	(none)
 POST /v1/agent/drive/search	(none)
+POST /v1/agent/drive/share	(none)
 POST /v1/agent/grants	requireAuth
 POST /v1/agent/mail/drafts	(none)
 POST /v1/agent/mail/organize	(none)

@@ -455,6 +455,97 @@
 								</div>
 							{/if}
 						</dl>
+					{:else if preview.toolName === 'drive_share'}
+						<dl class="confirm-meta" data-testid="agent-confirm-drive-share">
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.space')}</dt>
+								<dd>{String(preview.payload.spaceName ?? preview.payload.spaceId ?? '')}</dd>
+							</div>
+							{#if preview.payload.folderName || preview.payload.folderNodeId}
+								<div class="confirm-meta__row">
+									<dt>{t('agent.confirm.field.folder')}</dt>
+									<dd>{String(preview.payload.folderName ?? preview.payload.folderNodeId)}</dd>
+								</div>
+							{/if}
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.grantee')}</dt>
+								<dd>{String(preview.payload.granteeEmail ?? preview.payload.granteeUserId ?? '')}</dd>
+							</div>
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.role')}</dt>
+								<dd class="mono">{String(preview.payload.role ?? '')}</dd>
+							</div>
+							{#if preview.payload.requiresOrgApproval}
+								<div class="confirm-meta__row">
+									<dt>{t('agent.confirm.field.approval_policy')}</dt>
+									<dd><Badge variant="info" label={t('agent.confirm.field.approval_policy_hold')} /></dd>
+								</div>
+							{/if}
+						</dl>
+					{:else if preview.toolName === 'drive_delete'}
+						<dl class="confirm-meta" data-testid="agent-confirm-drive-delete">
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.space')}</dt>
+								<dd>{String(preview.payload.spaceName ?? preview.payload.spaceId ?? '')}</dd>
+							</div>
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.node')}</dt>
+								<dd>{String(preview.payload.nodeName ?? preview.payload.nodeId ?? '')}</dd>
+							</div>
+							<div class="confirm-meta__row">
+								<dt>{t('agent.confirm.field.delete_mode')}</dt>
+								<dd>
+									{#if preview.payload.permanent}
+										<Badge variant="danger" label={t('agent.confirm.field.delete_mode_permanent')} />
+									{:else}
+										<Badge variant="warning" label={t('agent.confirm.field.delete_mode_trash')} />
+									{/if}
+								</dd>
+							</div>
+						</dl>
+					{:else if preview.toolName === 'chat_post_message'}
+						<div data-testid="agent-confirm-chat-message">
+							{#if preview.payload.federated}
+								<div class="confirm-federated-banner" data-testid="agent-confirm-federated-badge">
+									<Badge variant="warning" label="[EXTERNAL FEDERATED]" />
+									<span>{String(preview.payload.provenance ?? t('agent.confirm.federated_warning'))}</span>
+								</div>
+							{/if}
+							<dl class="confirm-meta">
+								<div class="confirm-meta__row">
+									<dt>{t('agent.confirm.field.chat_action')}</dt>
+									<dd class="mono">{String(preview.payload.action ?? 'post')}</dd>
+								</div>
+								<div class="confirm-meta__row">
+									<dt>{t('agent.confirm.field.channel')}</dt>
+									<dd>{String(preview.payload.channelName || preview.payload.channelId || '')}</dd>
+								</div>
+								{#if preview.payload.federatedPeerDomain}
+									<div class="confirm-meta__row">
+										<dt>{t('agent.confirm.field.federated_peer')}</dt>
+										<dd class="mono">{String(preview.payload.federatedPeerDomain)}</dd>
+									</div>
+								{/if}
+								{#if preview.payload.messageId}
+									<div class="confirm-meta__row">
+										<dt>{t('agent.confirm.field.message_id')}</dt>
+										<dd class="mono">#{String(preview.payload.messageId)}</dd>
+									</div>
+								{/if}
+							</dl>
+							{#if preview.payload.priorBody}
+								<div class="confirm-body-block">
+									<span class="confirm-body-label">{t('agent.confirm.field.prior_body')}</span>
+									<pre class="confirm-body-pre" data-testid="agent-confirm-chat-prior-body">{String(preview.payload.priorBody)}</pre>
+								</div>
+							{/if}
+							{#if preview.payload.body}
+								<div class="confirm-body-block">
+									<span class="confirm-body-label">{t('agent.confirm.field.body')}</span>
+									<pre class="confirm-body-pre" data-testid="agent-confirm-chat-body">{String(preview.payload.body)}</pre>
+								</div>
+							{/if}
+						</div>
 					{:else}
 						<pre class="confirm-body-pre">{JSON.stringify(preview.payload, null, 2)}</pre>
 					{/if}
@@ -582,6 +673,19 @@
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-2);
+	}
+	.confirm-federated-banner {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: var(--space-2);
+		margin-bottom: var(--space-3);
+		padding: var(--space-2) var(--space-3);
+		border-radius: var(--radius-sm);
+		border: 1px solid var(--border-subtle);
+		background: var(--surface-subtle);
+		font-size: var(--text-xs);
+		color: var(--text-primary);
 	}
 	.confirm-body-label {
 		font-size: var(--text-xs);

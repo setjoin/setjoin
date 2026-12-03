@@ -1,10 +1,12 @@
-//! Read-only Chat tools (`chat_list_channels`, `chat_read_messages`) for Agent Access (`#722`, ARCH-039).
+//! Chat tools (`chat_list_channels`, `chat_read_messages`, `chat_post_message`) for Agent Access (`#722`, `#725`, ARCH-039).
 //!
 //! Enforces channel membership, guest history floors, spam_quarantined exclusion,
-//! untrusted-content framing with 25-item / 64 KiB / 256 KiB caps, and explicit
-//! `[EXTERNAL FEDERATED]` provenance framing for `Federated DM` and `Federated room` reads.
+//! untrusted-content framing with 25-item / 64 KiB / 256 KiB caps, explicit
+//! `[EXTERNAL FEDERATED]` provenance framing for `Federated DM` and `Federated room` reads,
+//! and human-confirmed `chat:act` message mutations (`post`, `edit`, `delete`).
 
 use crate::{
+    actions,
     framing::{
         clamp_list_limit, frame_federated_untrusted_content, frame_untrusted_content,
         is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
@@ -12,12 +14,15 @@ use crate::{
     },
     parse_reducer_json, record_agent_audit, sql, AgentError,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
 use setjoin_edge_contract::generated::{
     AgentChatAttachmentMeta, AgentChatChannelListResponse, AgentChatChannelSummary,
-    AgentChatMessageItem, AgentChatMessagesResponse,
+    AgentChatMessageItem, AgentChatMessagesResponse, AgentChatPostMessageRequest,
+    AgentConfirmationRequiredPayload,
 };
+
+pub const MAX_CHAT_BODY_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct ChatChannelListQuery {
@@ -553,6 +558,385 @@ pub async fn chat_read_messages(
     Ok(resp)
 }
 
+fn parse_optional_positive_chat_id(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<i64>, AgentError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .map(Some)
+        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
+}
+
+fn validate_chat_post_input(
+    req: &AgentChatPostMessageRequest,
+) -> Result<
+    (
+        String,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+    ),
+    AgentError,
+> {
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("post")
+        .to_ascii_lowercase();
+
+    let channel_id = parse_optional_positive_chat_id(req.channel_id.as_deref(), "channelId")?;
+    let message_id = parse_optional_positive_chat_id(req.message_id.as_deref(), "messageId")?;
+    let parent_id =
+        parse_optional_positive_chat_id(req.parent_message_id.as_deref(), "parentMessageId")?;
+
+    let body_opt = match req.body.as_deref() {
+        Some(raw) => {
+            if raw.as_bytes().contains(&0) {
+                return Err(AgentError::InvalidArgument(
+                    "message body must not contain NUL bytes".into(),
+                ));
+            }
+            if raw.len() > MAX_CHAT_BODY_BYTES {
+                return Err(AgentError::InvalidArgument(
+                    "message body exceeds 32 KiB limit".into(),
+                ));
+            }
+            if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    match action.as_str() {
+        "post" => {
+            if channel_id.is_none() {
+                return Err(AgentError::InvalidArgument(
+                    "channelId is required for post".into(),
+                ));
+            }
+            if message_id.is_some() {
+                return Err(AgentError::InvalidArgument(
+                    "messageId must not be set for post".into(),
+                ));
+            }
+            if body_opt.is_none() {
+                return Err(AgentError::InvalidArgument(
+                    "body must not be empty for post".into(),
+                ));
+            }
+        }
+        "edit" => {
+            if message_id.is_none() {
+                return Err(AgentError::InvalidArgument(
+                    "messageId is required for edit".into(),
+                ));
+            }
+            if parent_id.is_some() {
+                return Err(AgentError::InvalidArgument(
+                    "parentMessageId is only valid for post".into(),
+                ));
+            }
+            if body_opt.is_none() {
+                return Err(AgentError::InvalidArgument(
+                    "body must not be empty for edit".into(),
+                ));
+            }
+        }
+        "delete" => {
+            if message_id.is_none() {
+                return Err(AgentError::InvalidArgument(
+                    "messageId is required for delete".into(),
+                ));
+            }
+            if parent_id.is_some() {
+                return Err(AgentError::InvalidArgument(
+                    "parentMessageId is only valid for post".into(),
+                ));
+            }
+        }
+        _ => {
+            return Err(AgentError::InvalidArgument(
+                "action must be post, edit, or delete".into(),
+            ));
+        }
+    }
+
+    Ok((action, channel_id, message_id, parent_id, body_opt))
+}
+
+fn build_chat_post_summary(
+    action: &str,
+    channel_name: &str,
+    federated: bool,
+    federated_kind: Option<&str>,
+    peer_domain: Option<&str>,
+    message_id: Option<&str>,
+    body_preview: Option<&str>,
+) -> String {
+    let clean_channel = sanitize_plain_text(channel_name);
+    let channel_label = if clean_channel.is_empty() {
+        "channel".to_owned()
+    } else {
+        clean_channel
+    };
+    let fed_prefix = if federated {
+        match federated_kind {
+            Some("federated_dm") => "[EXTERNAL FEDERATED DM] ",
+            Some("federated_room") => "[EXTERNAL FEDERATED ROOM] ",
+            _ => "[EXTERNAL FEDERATED] ",
+        }
+    } else {
+        ""
+    };
+    let peer_suffix = peer_domain
+        .filter(|_| federated)
+        .map(|d| format!(" (peer: {})", sanitize_plain_text(d)))
+        .unwrap_or_default();
+    let snippet = body_preview
+        .map(sanitize_plain_text)
+        .map(|s| {
+            let (slice, truncated) = truncate_utf8(&s, 80);
+            if truncated {
+                format!("{slice}…")
+            } else {
+                slice.to_owned()
+            }
+        })
+        .unwrap_or_default();
+
+    match action {
+        "edit" => format!(
+            "{fed_prefix}Edit message {} in #{channel_label}{peer_suffix}: \"{snippet}\"",
+            message_id.unwrap_or("")
+        ),
+        "delete" => format!(
+            "{fed_prefix}Delete message {} in #{channel_label}{peer_suffix}",
+            message_id.unwrap_or("")
+        ),
+        _ => format!("{fed_prefix}Post message to #{channel_label}{peer_suffix}: \"{snippet}\""),
+    }
+}
+
+/// Stage posting, editing, or deleting a Chat message (including Federated DM/room) for human confirmation (`chat:act`).
+pub async fn chat_post_message(
+    tx: &TxFactory,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    origin: &str,
+    req: AgentChatPostMessageRequest,
+) -> Result<AgentConfirmationRequiredPayload, AgentError> {
+    if !agent.has_scope("chat:act") {
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "chat_post_message",
+            Some("chat_channel"),
+            &[],
+            "denied",
+            &json!({
+                "reason": "missing_scope",
+                "required_scope": "chat:act",
+                "transport": transport,
+            }),
+            client_ip,
+        )
+        .await;
+        return Err(AgentError::Forbidden("missing chat:act scope".into()));
+    }
+
+    let (action, channel_id, message_id, parent_id, body_opt) = validate_chat_post_input(&req)?;
+    let uid = agent.user().get();
+
+    let rows = tx
+        .run_agent_read_contract(
+            agent,
+            &sql::CHAT_POST_PRECHECK,
+            &[
+                &uid,
+                &action,
+                &channel_id,
+                &message_id,
+                &parent_id,
+                &body_opt,
+            ],
+        )
+        .await
+        .map_err(AgentError::from_failure)?;
+    let precheck = parse_reducer_json(&rows).map_err(AgentError::from_failure)?;
+    let target_id_vec: Vec<String> = channel_id
+        .or(message_id)
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default();
+
+    match precheck.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {}
+        "forbidden" => {
+            let reason = precheck
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("forbidden");
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "chat_post_message",
+                Some("chat_channel"),
+                &target_id_vec,
+                "denied",
+                &json!({"reason": reason, "action": action, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            let detail = match reason {
+                "channel_archived" => "cannot mutate messages in an archived channel",
+                "not_channel_member" => "not a member of the target channel",
+                "not_author_or_moderator" => {
+                    "only the author or channel moderator can act on this message"
+                }
+                "not_author" => "only the author can edit this message",
+                _ => "chat action permission denied",
+            };
+            return Err(AgentError::Forbidden(detail.into()));
+        }
+        "not_found" => {
+            return Err(AgentError::NotFound(
+                "chat channel or message not found".into(),
+            ));
+        }
+        other => {
+            let detail = precheck
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or(other)
+                .to_owned();
+            return Err(AgentError::InvalidArgument(detail));
+        }
+    }
+
+    let eff_channel_id = precheck
+        .get("channelId")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let channel_kind = precheck
+        .get("channelKind")
+        .and_then(Value::as_str)
+        .unwrap_or("channel");
+    let channel_name = precheck
+        .get("channelName")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let peer_domain = opt_clean_str(precheck.get("federatedPeerDomain"));
+    let remote_id = opt_clean_str(precheck.get("federatedRemoteId"));
+    let room_id = opt_clean_str(precheck.get("federatedRoomId"));
+    let is_room_hub = precheck
+        .get("isFederatedRoomHub")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let (derived_fed, fed_kind, provenance) =
+        channel_federation_info(peer_domain.as_deref(), room_id.as_deref());
+    let federated = precheck
+        .get("federated")
+        .and_then(Value::as_bool)
+        .unwrap_or(derived_fed)
+        || derived_fed;
+    let provenance_text = provenance.or_else(|| {
+        if federated {
+            Some("[EXTERNAL FEDERATED] Federated channel".to_owned())
+        } else {
+            None
+        }
+    });
+    let eff_message_id = precheck
+        .get("messageId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let eff_parent_id = precheck
+        .get("parentMessageId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let prior_body = precheck
+        .get("priorBody")
+        .and_then(Value::as_str)
+        .map(sanitize_plain_text)
+        .filter(|s| !s.is_empty());
+
+    let preview_text = body_opt.as_deref().or(prior_body.as_deref());
+    let summary = build_chat_post_summary(
+        &action,
+        channel_name,
+        federated,
+        fed_kind.as_deref(),
+        peer_domain.as_deref(),
+        eff_message_id.as_deref(),
+        preview_text,
+    );
+
+    let mut payload = Map::new();
+    payload.insert("action".into(), Value::String(action));
+    payload.insert("channelId".into(), Value::String(eff_channel_id));
+    payload.insert("channelKind".into(), Value::String(channel_kind.to_owned()));
+    payload.insert(
+        "channelName".into(),
+        Value::String(sanitize_plain_text(channel_name)),
+    );
+    payload.insert("federated".into(), Value::Bool(federated));
+    if let Some(kind) = &fed_kind {
+        payload.insert("federatedKind".into(), Value::String(kind.clone()));
+    }
+    if let Some(peer) = &peer_domain {
+        payload.insert("federatedPeerDomain".into(), Value::String(peer.clone()));
+    }
+    if let Some(rid) = &remote_id {
+        payload.insert("federatedRemoteId".into(), Value::String(rid.clone()));
+    }
+    if let Some(rm) = &room_id {
+        payload.insert("federatedRoomId".into(), Value::String(rm.clone()));
+    }
+    payload.insert("isFederatedRoomHub".into(), Value::Bool(is_room_hub));
+    if let Some(prov) = &provenance_text {
+        payload.insert("provenance".into(), Value::String(prov.clone()));
+    }
+    if let Some(mid) = &eff_message_id {
+        payload.insert("messageId".into(), Value::String(mid.clone()));
+    }
+    if let Some(pid) = &eff_parent_id {
+        payload.insert("parentMessageId".into(), Value::String(pid.clone()));
+    }
+    if let Some(body) = &body_opt {
+        payload.insert("body".into(), Value::String(body.clone()));
+    }
+    if let Some(prior) = &prior_body {
+        payload.insert("priorBody".into(), Value::String(prior.clone()));
+    }
+
+    actions::stage_pending_action(
+        tx,
+        agent,
+        "chat_post_message",
+        "chat:act",
+        None,
+        Value::Object(payload),
+        &summary,
+        req.ttl_seconds,
+        client_ip,
+        origin,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,5 +976,69 @@ mod tests {
         assert!(!local_fed);
         assert_eq!(local_src, "chat");
         assert!(local_prov.is_none());
+    }
+
+    #[test]
+    fn chat_post_validation_and_federated_summaries() {
+        let post_req = AgentChatPostMessageRequest {
+            action: None,
+            channel_id: Some("101".into()),
+            message_id: None,
+            parent_message_id: Some("55".into()),
+            body: Some("Hello federated world".into()),
+            ttl_seconds: Some(300),
+        };
+        let (act, cid, mid, pid, body) = validate_chat_post_input(&post_req).unwrap();
+        assert_eq!(act, "post");
+        assert_eq!(cid, Some(101));
+        assert_eq!(mid, None);
+        assert_eq!(pid, Some(55));
+        assert_eq!(body.as_deref(), Some("Hello federated world"));
+
+        let edit_req = AgentChatPostMessageRequest {
+            action: Some("edit".into()),
+            channel_id: None,
+            message_id: Some("202".into()),
+            parent_message_id: None,
+            body: Some("Edited body".into()),
+            ttl_seconds: None,
+        };
+        assert!(validate_chat_post_input(&edit_req).is_ok());
+
+        let del_req = AgentChatPostMessageRequest {
+            action: Some("delete".into()),
+            channel_id: None,
+            message_id: Some("202".into()),
+            parent_message_id: None,
+            body: None,
+            ttl_seconds: None,
+        };
+        assert!(validate_chat_post_input(&del_req).is_ok());
+
+        let bad_action = AgentChatPostMessageRequest {
+            action: Some("purge".into()),
+            channel_id: Some("1".into()),
+            message_id: None,
+            parent_message_id: None,
+            body: Some("x".into()),
+            ttl_seconds: None,
+        };
+        assert!(matches!(
+            validate_chat_post_input(&bad_action),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        let fed_sum = build_chat_post_summary(
+            "post",
+            "Fed Room",
+            true,
+            Some("federated_room"),
+            Some("hub.test"),
+            None,
+            Some("Hello hub"),
+        );
+        assert!(fed_sum.contains("[EXTERNAL FEDERATED ROOM]"));
+        assert!(fed_sum.contains("hub.test"));
+        assert!(fed_sum.contains("Hello hub"));
     }
 }
