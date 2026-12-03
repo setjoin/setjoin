@@ -355,3 +355,6 @@ agent_audit_log	COVERED	agent_access_foundation.pg	agent_audit_log: Bob''s row i
 # ── V308 Agent Access OAuth 2.1 + PKCE + CIMD (#720). ────────────────────────
 agent_oauth_auth_requests	COVERED	agent_oauth21.pg	agent_oauth_auth_requests: Bob''s row is invisible to Alice under setjoin_app	V308 (#720): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/INSERT denied, empty GUC and divergent mailbox_id GUC return 0 rows.
 agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_tokens: Bob''s row is invisible to Alice under setjoin_app	V308 (#720): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/INSERT denied, empty GUC and divergent mailbox_id GUC return 0 rows.
+
+# ── V309 Agent Access PendingAgentAction confirmation (#724). ────────────────
+agent_pending_actions	COVERED	agent_pending_actions.pg	agent_pending_actions: Bob''s row is invisible to Alice under setjoin_app	V309 (#724): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/UPDATE/INSERT denied and empty GUC / divergent mailbox_id GUC return 0 rows.

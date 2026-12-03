@@ -107,6 +107,15 @@ BEGIN
      AND user_id = p_user_id
    RETURNING * INTO STRICT v_grant;
 
+  UPDATE public.agent_pending_actions
+     SET status = 'cancelled',
+         decided_at = COALESCE(decided_at, now()),
+         error_detail = COALESCE(error_detail, 'grant_scope_narrowed')
+   WHERE agent_grant_id = v_grant.id
+     AND user_id = p_user_id
+     AND status = 'pending'
+     AND NOT (required_scope = ANY(v_grant.scopes));
+
   INSERT INTO public.agent_audit_log (
     user_id, agent_grant_id, client_id, surface, tool_or_action,
     target_type, target_ids, outcome, metadata, client_ip

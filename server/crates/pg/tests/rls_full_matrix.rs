@@ -1950,6 +1950,15 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO agent_audit_log (id, occurred_at, user_id, tool_or_action, outcome) VALUES (939417, now(), 910001, 'tools/list', 'ok')",
     },
     TableProbe {
+        table: "agent_pending_actions",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_pending_actions (id, user_id, agent_grant_id, tool_name, required_scope, summary, payload, payload_sha256, status, expires_at) VALUES ('91000100-0000-4000-8000-00000000e001'::uuid, 910001, '91000100-0000-4000-8000-00000000a001'::uuid, 'mail_trash', 'mail:act', 'Trash 1 message', '{\"mailbox_id\":920001,\"message_ids\":[1]}'::jsonb, repeat('1', 64), 'pending', now() + interval '15 minutes')",
+        where_a: "id = '91000100-0000-4000-8000-00000000e001'::uuid",
+        update_set: "summary = summary",
+        insert_a_sql: "INSERT INTO agent_pending_actions (id, user_id, agent_grant_id, tool_name, required_scope, summary, payload, payload_sha256, status, expires_at) VALUES ('91000100-0000-4000-8000-00000000e002'::uuid, 910001, '91000100-0000-4000-8000-00000000a001'::uuid, 'mail_trash', 'mail:act', 'Trash 1 message', '{\"mailbox_id\":920001,\"message_ids\":[2]}'::jsonb, repeat('2', 64), 'pending', now() + interval '15 minutes')",
+    },
+    TableProbe {
         table: "totp_counter_claims",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -3262,7 +3271,7 @@ async fn run_live_187_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 193, "must verify all 193 scoped tables");
+    assert_eq!(verified_count, 194, "must verify all 194 scoped tables");
 
     // Verify `app_unset` still has truly NULL GUCs after all 187 table probes.
     let still_unset: bool = app_unset

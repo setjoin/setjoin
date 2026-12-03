@@ -206,3 +206,6 @@ agent_audit_log	COVERED	agent_access_foundation.pg	agent_audit_record inserts me
 # ── V308 Agent Access OAuth 2.1 + PKCE + CIMD (#720). ────────────────────────
 agent_oauth_auth_requests	COVERED	agent_oauth21.pg	agent_oauth_authorize_issue succeeds as setjoin_app under FORCE RLS	V308 (#720): agent_oauth_authorize_issue and agent_oauth_code_exchange read/write agent_oauth_auth_requests as setjoin_app under user_scoped FORCE RLS.
 agent_oauth_refresh_tokens	COVERED	agent_oauth21.pg	agent_oauth_refresh_rotate succeeds as setjoin_app under FORCE RLS	V308 (#720): agent_oauth_code_exchange and agent_oauth_refresh_rotate create/rotate/revoke refresh tokens as setjoin_app under user_scoped FORCE RLS.
+
+# ── V309 Agent Access PendingAgentAction confirmation (#724). ────────────────
+agent_pending_actions	COVERED	agent_pending_actions.pg	Alice has 10 open pending actions after staging 9 more	V309 (#724): agent_pending_action_stage, agent_pending_action_get, agent_pending_action_reject, and agent_pending_action_claim_and_execute operate as setjoin_app under user_scoped FORCE RLS.
