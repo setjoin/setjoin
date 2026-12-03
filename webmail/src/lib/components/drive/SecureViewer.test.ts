@@ -375,7 +375,7 @@ describe('SecureViewer', () => {
 			source: { kind: 'online' },
 			onclose,
 		});
-		rerender({
+		await rerender({
 			version: version({ versionId: 2, classification: 'regular', name: 'other.png' }),
 			source: { kind: 'online' },
 			onclose,
@@ -426,7 +426,7 @@ describe('SecureViewer', () => {
 		onCreate = () => {
 			const dance = () => {
 				flushSync(() => {
-					rerender({
+					void rerender({
 						version: version({ versionId: 43, name: 'takeover.mp4', contentType: 'video/mp4', size: 536870913 }),
 						source: { kind: 'vault', manifest: { contentSha256: 'x', size: 536870913, chunks: [] } },
 						onclose,

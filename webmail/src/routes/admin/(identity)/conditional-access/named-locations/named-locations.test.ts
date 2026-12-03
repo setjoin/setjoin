@@ -3,7 +3,7 @@
  * TDD: RED first (pages absent), then GREEN.
  */
 import { render, screen, fireEvent, waitFor } from '@testing-library/svelte';
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
 import de from '$lib/i18n/de';

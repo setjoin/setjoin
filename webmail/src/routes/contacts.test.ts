@@ -218,17 +218,17 @@ describe('Contacts Page - Loading States', () => {
 		});
 
 		const newBtn = screen.getByRole('button', { name: 'New contact' })!;
-		fireEvent.click(newBtn);
+		await fireEvent.click(newBtn);
 
 		await waitFor(() => {
 			expect(document.querySelector('.sj-dialog__title')?.textContent).toContain('New contact');
 		});
 
 		const displayNameInput = document.getElementById('contact-displayName') as HTMLInputElement;
-		fireEvent.input(displayNameInput, { target: { value: 'Jane Smith' } });
+		await fireEvent.input(displayNameInput, { target: { value: 'Jane Smith' } });
 
 		const createBtn = screen.getByText('Create').closest('button')!;
-		fireEvent.click(createBtn);
+		await fireEvent.click(createBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Saving...')).toBeTruthy();
@@ -250,23 +250,23 @@ describe('Contacts Page - Loading States', () => {
 		});
 
 		const newBtn = screen.getByRole('button', { name: 'New contact' })!;
-		fireEvent.click(newBtn);
+		await fireEvent.click(newBtn);
 
 		await waitFor(() => {
 			expect(document.querySelector('.sj-dialog__title')?.textContent).toContain('New contact');
 		});
 
 		const displayNameInput = document.getElementById('contact-displayName') as HTMLInputElement;
-		fireEvent.input(displayNameInput, { target: { value: 'Jane Smith' } });
+		await fireEvent.input(displayNameInput, { target: { value: 'Jane Smith' } });
 
 		const createBtn = screen.getByText('Create').closest('button')!;
-		fireEvent.click(createBtn);
+		await fireEvent.click(createBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Saving...')).toBeTruthy();
 		});
 
-		fireEvent.click(createBtn);
+		await fireEvent.click(createBtn);
 
 		fetcher.resolveContactSet();
 
@@ -284,14 +284,14 @@ describe('Contacts Page - Loading States', () => {
 		});
 
 		const contactCard = screen.getByText('John Doe').closest('.contact-card') as HTMLElement;
-		fireEvent.click(contactCard);
+		await fireEvent.click(contactCard);
 
 		await waitFor(() => {
 			expect(screen.getByText('Delete')).toBeTruthy();
 		});
 
 		const deleteBtn = screen.getByText('Delete').closest('button')!;
-		fireEvent.click(deleteBtn);
+		await fireEvent.click(deleteBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Deleting...')).toBeTruthy();
@@ -317,14 +317,14 @@ describe('Contacts Page - Loading States', () => {
 		});
 
 		const contactCard = screen.getByText('John Doe').closest('.contact-card') as HTMLElement;
-		fireEvent.click(contactCard);
+		await fireEvent.click(contactCard);
 
 		await waitFor(() => {
 			expect(screen.getByText('Add to Contacts')).toBeTruthy();
 		});
 
 		const importBtn = screen.getByText('Add to Contacts').closest('button')!;
-		fireEvent.click(importBtn);
+		await fireEvent.click(importBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Importing...')).toBeTruthy();

@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminTraceSearch, adminTraceExport, adminTraceTimeline, type TraceRecord, type TraceResponse, type TraceTimeline } from '$lib/admin/client';
-	import { Card, Badge, Button, Input, Select, EmptyState, Spinner, Pagination } from '$lib/components/ui';
+	import { Card, Badge, Button, Input, EmptyState, Spinner, Pagination } from '$lib/components/ui';
 	import DeliveryTimelineDetail from './DeliveryTimelineDetail.svelte';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
 
@@ -84,7 +84,7 @@
 				<Input placeholder="From" value={filters.from} oninput={(e) => filters.from = (e.target as HTMLInputElement).value} />
 				<Input placeholder="To" value={filters.to} oninput={(e) => filters.to = (e.target as HTMLInputElement).value} />
 				<Input placeholder="Subject" value={filters.subject} oninput={(e) => filters.subject = (e.target as HTMLInputElement).value} />
-				<select class="sj-select" bind:value={filters.event}>
+				<select class="sj-select" aria-label="Filter by event" bind:value={filters.event}>
 					{#each eventOptions as opt}<option value={opt}>{opt || 'All events'}</option>{/each}
 				</select>
 				<input class="sj-dt" type="datetime-local" bind:value={filters.dateFrom} />
@@ -104,7 +104,7 @@
 			<table class="sj-table">
 				<thead><tr><th>Time</th><th>Event</th><th>From</th><th>To</th><th>Message ID</th><th>Details</th></tr></thead>
 				<tbody>
-					{#each records as r}
+					{#each records as r, i (`${r.messageId}-${r.occurredAt}-${r.event}-${i}`)}
 						<tr class:sj-row-expanded={expandedMessageId === r.messageId}>
 							<td>{fmtDate(r.occurredAt)}</td>
 							<td><Badge variant={eventBadgeVariant(r.event)} label={r.event} /></td>
@@ -140,11 +140,9 @@
 					{/each}
 				</tbody>
 			</table>
-			{#snippet footer()}
-				<Pagination page={page} pageSize={limit} total={total}
-					onPageChange={(p) => { offset = (p - 1) * limit; search(); }}
-					onPageSizeChange={(s) => { limit = s; offset = 0; search(); }} />
-			{/snippet}
+			<Pagination page={page} pageSize={limit} total={total}
+				onPageChange={(p) => { offset = (p - 1) * limit; search(); }}
+				onPageSizeChange={(s) => { limit = s; offset = 0; search(); }} />
 		{/if}
 	</Card>
 	</div>

@@ -529,8 +529,8 @@ describe('MeetApp', () => {
 		// Two synchronous dispatches, NOT individually awaited — doStopRecording
 		// sets stopBusy=true before its first await, so the second dispatch
 		// (still within the same tick) must see the guard and no-op.
-		fireEvent.click(stopBtn);
-		fireEvent.click(stopBtn);
+		void fireEvent.click(stopBtn);
+		void fireEvent.click(stopBtn);
 
 		await vi.waitFor(() => expect(stopRecording).toHaveBeenCalledTimes(1));
 	});
@@ -773,8 +773,8 @@ describe('MeetApp — captions (Meet B3 Task 15)', () => {
 		await vi.waitFor(() => expect(screen.getByLabelText('Turn off live captions')).toBeTruthy());
 
 		const btn = screen.getByLabelText('Turn off live captions');
-		fireEvent.click(btn);
-		fireEvent.click(btn);
+		void fireEvent.click(btn);
+		void fireEvent.click(btn);
 		await vi.waitFor(() => expect(stopCaptions).toHaveBeenCalledTimes(1));
 	});
 
@@ -1422,7 +1422,7 @@ describe('MeetApp — LobbyPanel toggle (whole-pipeline review UX #9)', () => {
 
 		// the toast's action opens the panel directly (no page nav — the
 		// caller is already in this exact room)
-		toasts[0]?.onAction?.();
+		await toasts[0]?.onAction?.();
 		await vi.waitFor(() => expect(document.querySelector('.lobby-panel')).toBeTruthy());
 		expect(screen.getByText('Bob')).toBeTruthy(); // refreshed meeting flowed into the panel
 	});

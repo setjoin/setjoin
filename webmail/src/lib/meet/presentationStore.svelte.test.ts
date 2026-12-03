@@ -136,18 +136,19 @@ function fakeRoom() {
 }
 
 type Room = ReturnType<typeof fakeRoom>;
-type Api = Record<string, ReturnType<typeof vi.fn>>;
+type Api = Record<string, ReturnType<typeof vi.fn<(...args: any[]) => Promise<any>>>>;
 
 function fakeApi(): Api {
+	const asyncMock = () => vi.fn<(...args: any[]) => Promise<any>>();
 	return {
-		prepare: vi.fn(),
-		start: vi.fn(),
-		getCheckpoint: vi.fn(),
-		getManifest: vi.fn(),
-		changePage: vi.fn(),
-		grantPresenter: vi.fn(),
-		end: vi.fn(),
-		fetchText: vi.fn(),
+		prepare: asyncMock(),
+		start: asyncMock(),
+		getCheckpoint: asyncMock(),
+		getManifest: asyncMock(),
+		changePage: asyncMock(),
+		grantPresenter: asyncMock(),
+		end: asyncMock(),
+		fetchText: asyncMock(),
 	};
 }
 
@@ -355,7 +356,7 @@ describe('prepare / preview / present', () => {
 		api.getCheckpoint.mockResolvedValueOnce(checkpoint({ status: 'READY' })).mockResolvedValue(checkpoint({ status: 'READY' }));
 		api.getManifest.mockResolvedValue(manifest());
 		api.start.mockResolvedValue(fact({}));
-		const { store, room } = build(api);
+		const { store } = build(api);
 		await store.sync();
 		await store.present();
 		expect(api.start).toHaveBeenCalledWith(42, 1, 3);

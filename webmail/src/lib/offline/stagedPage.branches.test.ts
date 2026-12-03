@@ -233,7 +233,7 @@ describe('rollback structural guards', () => {
 		const underlying = createMemoryOfflineStore();
 		await underlying.upsertMessage(seed('1', { subject: 'prior' }));
 		const staged = createStagedStore(underlying);
-		staged.deleteMessage('1');
+		await staged.deleteMessage('1');
 		await staged.flushAllOrNothing();
 		expect(await underlying.getMessage('1')).toBeNull();
 		// Vacant slot: the prior row returns.
@@ -243,7 +243,7 @@ describe('rollback structural guards', () => {
 		// Same page, but a concurrent writer recreated the row: the rollback
 		// must leave that row alone.
 		const staged2 = createStagedStore(underlying);
-		staged2.deleteMessage('1');
+		await staged2.deleteMessage('1');
 		await staged2.flushAllOrNothing();
 		await underlying.upsertMessage(seed('1', { subject: 'recreated' }));
 		await staged2.rollbackAppliedPage();

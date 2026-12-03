@@ -7,7 +7,7 @@
 	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { downloadBlob } from '$lib/utils/downloadBlob';
-	import { Card, Button, Badge, Table, Spinner, EmptyState, Input, Select, Dialog, showToast } from '$lib/components/ui';
+	import { Card, Button, Badge, Table, EmptyState, Input, Select, Dialog, showToast } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
@@ -17,7 +17,6 @@
 	let backups = $state<any[]>([]);
 	let version = $state<any>({});
 	let schemaVersion = $state({ current: 0, expected: 0, up_to_date: true });
-	let loading = $state(false);
 	let unavailableError = $state<unknown>(null);
 	let backupRunning = $state(false);
 	let importResult = $state('');

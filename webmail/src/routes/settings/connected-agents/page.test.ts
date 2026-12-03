@@ -50,7 +50,19 @@ import { agentPendingStore } from '$lib/stores/agentPending.svelte';
 import ConnectedAgentsPage from './+page.svelte';
 
 const POLICY = {
-	maxScopes: ['mail:read', 'mail:act', 'calendar:read', 'calendar:act', 'contacts:read', 'tasks:read', 'tasks:act', 'drive:read'],
+	maxScopes: [
+		'mail:read',
+		'mail:write_local',
+		'mail:act',
+		'calendar:read',
+		'calendar:write_local',
+		'calendar:act',
+		'drive:read',
+		'drive:write_local',
+		'drive:act',
+		'chat:read',
+		'chat:act',
+	],
 	grantDefaultTtlSeconds: 2592000,
 	grantMaxTtlSeconds: 7776000,
 	grantIdleTtlSeconds: 1209600,
@@ -258,7 +270,7 @@ describe('Settings -> Connected Agents page', () => {
 		expect(postedBodies).toHaveLength(2);
 		expect(postedBodies[1]?.reauthToken).toBe('reauth_tok_726');
 		expect(postedBodies[1]?.allowDelegatedMailboxes).toBe(false);
-		expect(postedBodies[1]?.scopes).toEqual(['mail:read', 'calendar:read', 'contacts:read', 'tasks:read', 'drive:read']);
+		expect(postedBodies[1]?.scopes).toEqual(['mail:read', 'calendar:read', 'drive:read', 'chat:read']);
 
 		// Auth-generation fencing clears the one-time secret immediately on session rotation/logout.
 		mocks.authGeneration.set(2);
@@ -306,5 +318,87 @@ describe('Settings -> Connected Agents page', () => {
 			expect(screen.queryByTestId(`agent-grant-revoke-${ACTIVE_GRANT.id}`)).toBeNull();
 		});
 		expect(nativeConfirm).not.toHaveBeenCalled();
+	});
+
+	it('widens an active grant via PATCH and MfaReauthHandoff (agent.grant.widen)', async () => {
+		let widened = false;
+		const patchBodies: Array<Record<string, unknown>> = [];
+		mocks.httpRequest.mockImplementation(async (path: string, opts?: { method?: string; body?: string }) => {
+			if (path === `/api/v1/agent/grants/${ACTIVE_GRANT.id}` && opts?.method === 'PATCH') {
+				const parsed = JSON.parse(String(opts.body ?? '{}')) as Record<string, unknown>;
+				patchBodies.push(parsed);
+				if (!parsed.reauthToken) {
+					return jsonResponse(
+						{ type: 'reauth_required', status: 403, detail: 'Step-up required for widening' },
+						403,
+					);
+				}
+				widened = true;
+				return jsonResponse({
+					...ACTIVE_GRANT,
+					scopes: parsed.scopes,
+					allowDelegatedMailboxes: Boolean(parsed.allowDelegatedMailboxes),
+				});
+			}
+			if (path.startsWith('/api/v1/agent/grants')) {
+				return jsonResponse({
+					grants: [
+						widened
+							? {
+									...ACTIVE_GRANT,
+									scopes: ['mail:read', 'calendar:read', 'mail:act'],
+									allowDelegatedMailboxes: true,
+								}
+							: ACTIVE_GRANT,
+					],
+					policy: POLICY,
+				});
+			}
+			if (path.startsWith('/api/v1/agent/actions')) {
+				return jsonResponse({ actions: [], pendingCount: 0 });
+			}
+			if (path.startsWith('/api/v1/agent/audit')) {
+				return jsonResponse({ entries: [] });
+			}
+			return jsonResponse({}, 404);
+		});
+
+		mocks.possessionTOTPProof.mockResolvedValue({
+			reauthToken: 'reauth_widen_726',
+			expiresIn: 120,
+		});
+
+		render(ConnectedAgentsPage);
+
+		const editBtn = await screen.findByTestId(`agent-grant-edit-${ACTIVE_GRANT.id}`);
+		await fireEvent.click(editBtn);
+
+		const dialog = await screen.findByTestId('agent-grant-edit-dialog');
+		const actCb = within(dialog)
+			.getByTestId('agent-grant-edit-scope-mail:act')
+			.querySelector('input[type="checkbox"]') as HTMLInputElement;
+		await fireEvent.click(actCb);
+
+		const delCb = within(dialog)
+			.getByTestId('agent-grant-edit-delegated')
+			.querySelector('input[type="checkbox"]') as HTMLInputElement;
+		await fireEvent.click(delCb);
+
+		await fireEvent.click(screen.getByTestId('agent-grant-edit-save'));
+
+		const totpInput = await within(dialog).findByTestId('mfa-reauth-code');
+		await fireEvent.input(totpInput, { target: { value: '654321' } });
+		await fireEvent.click(within(dialog).getByTestId('mfa-reauth-confirm'));
+
+		await waitFor(() => {
+			expect(screen.queryByTestId('agent-grant-edit-dialog')).toBeNull();
+			expect(screen.getByTestId(`agent-grant-row-${ACTIVE_GRANT.id}`).textContent).toContain('mail:act');
+		});
+
+		expect(patchBodies).toHaveLength(2);
+		expect(patchBodies[1]?.reauthToken).toBe('reauth_widen_726');
+		expect(patchBodies[1]?.allowDelegatedMailboxes).toBe(true);
+		expect(patchBodies[1]?.scopes).toContain('mail:act');
+		expect(mocks.possessionTOTPProof).toHaveBeenCalledWith('agent.grant.widen', '654321');
 	});
 });

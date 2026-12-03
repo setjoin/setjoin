@@ -582,7 +582,6 @@
 						use:measureRow={item.key}
 					>
 						<div class="sj-msglist__cell" role="gridcell">
-							<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 							<div
 								class="sj-msglist__thread-header"
 								class:sj-msglist__thread-header--expanded={item.thread.expanded}

@@ -108,7 +108,7 @@ describe('Tasks Page - Loading States', () => {
 		await waitFor(() => {
 			expect(screen.getByText('New task')).toBeTruthy();
 		});
-		fireEvent.click(screen.getByText('New task').closest('button')!);
+		await fireEvent.click(screen.getByText('New task').closest('button')!);
 
 		// Save button starts enabled (validation happens on submit)
 		await waitFor(() => {
@@ -119,10 +119,10 @@ describe('Tasks Page - Loading States', () => {
 		// Set title so validation passes
 		const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
 		titleInput.value = 'Test Task';
-		fireEvent.input(titleInput);
+		await fireEvent.input(titleInput);
 
 		// Click Save — button should show 'Saving...' and become disabled
-		fireEvent.click(saveBtn);
+		await fireEvent.click(saveBtn);
 
 		// Should show 'Saving...' and be disabled during save
 		await waitFor(() => {
@@ -177,7 +177,7 @@ describe('Tasks Page - Loading States', () => {
 		expect(row.getAttribute('tabindex')).toBe('0');
 
 		// Space opens the detail modal (Enter-only is insufficient per WCAG 4.1.2).
-		fireEvent.keyDown(row, { key: ' ' });
+		await fireEvent.keyDown(row, { key: ' ' });
 		await waitFor(() => {
 			// Detail dialog renders the Edit action button.
 			expect(screen.getByText('Edit')).toBeTruthy();
@@ -203,7 +203,7 @@ describe('Tasks Page - Loading States', () => {
 		const deleteBtn = document.querySelector('button[aria-label="Delete task"]') as HTMLButtonElement;
 		expect(deleteBtn).toBeTruthy();
 
-		fireEvent.click(deleteBtn);
+		await fireEvent.click(deleteBtn);
 
 		// No confirm dialog — the delete request fires immediately.
 		expect(confirmMock).not.toHaveBeenCalled();
@@ -234,23 +234,23 @@ describe('Tasks Page - Loading States', () => {
 		await waitFor(() => {
 			expect(screen.getByText('New task')).toBeTruthy();
 		});
-		fireEvent.click(screen.getByText('New task').closest('button')!);
+		await fireEvent.click(screen.getByText('New task').closest('button')!);
 
 		await waitFor(() => {
 			expect(screen.getByText('Save')).toBeTruthy();
 		});
 		const titleInput = screen.getByLabelText('Title') as HTMLInputElement;
 		titleInput.value = 'Test';
-		fireEvent.input(titleInput);
+		await fireEvent.input(titleInput);
 
 		const saveBtn = screen.getByText('Save').closest('button')!;
 		await waitFor(() => {
 			expect(saveBtn.disabled).toBe(false);
 		});
 
-		fireEvent.click(saveBtn);
+		void fireEvent.click(saveBtn);
 		// The guard (saving=true) should prevent second click from starting a new request
-		fireEvent.click(saveBtn);
+		void fireEvent.click(saveBtn);
 
 		// saveCalls is incremented synchronously inside the fetch stub before the promise
 		await waitFor(() => {

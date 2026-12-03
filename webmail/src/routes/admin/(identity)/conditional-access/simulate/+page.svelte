@@ -6,10 +6,8 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { page } from '$app/stores';
 	import { adminFetch } from '$lib/admin/client';
-	import { t, formatNumber } from '$lib/i18n';
+	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
 	import { Card, Button, Input, Select, EmptyState, Spinner, showToast } from '$lib/components/ui';
 	import OutcomeLegend from '$lib/components/ca/OutcomeLegend.svelte';

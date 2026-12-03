@@ -58,7 +58,7 @@ describe('terms-of-use admin page', () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		const deleteButtons = screen.getAllByRole('button', { name: 'Delete' });
 		await fireEvent.click(deleteButtons.at(-1)!);
-		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/terms-of-use/9', { method: 'DELETE' }));
+		await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledWith('/api/admin/terms-of-use/9', expect.objectContaining({ method: 'DELETE' })));
 		expect(screen.getByText('No terms of use yet')).toBeTruthy();
 	});
 

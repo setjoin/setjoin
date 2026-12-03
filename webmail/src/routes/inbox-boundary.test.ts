@@ -143,7 +143,7 @@ afterEach(() => {
 describe('inbox/+page.svelte ReadingPane <svelte:boundary>', () => {
 	it('contains ReadingPane render crash, keeps list intact, and recovers on Retry or email switch', async () => {
 		readingCrashState.crashEmailId = 'e1';
-		renderAsUser(InboxPage);
+		await renderAsUser(InboxPage);
 
 		await waitFor(() => {
 			expect(screen.getByText('Healthy Message')).toBeInTheDocument();

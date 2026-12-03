@@ -15,6 +15,7 @@ CREATE OR REPLACE FUNCTION agent_calendar_propose_mutate(
   p_payload       JSONB DEFAULT '{}'::JSONB
 ) RETURNS JSONB AS $$
 DECLARE
+  v_agent_grant_id  TEXT := NULLIF(current_setting('app.current_agent_grant_id', TRUE), '');
   v_action          TEXT := lower(btrim(COALESCE(p_action, '')));
   v_actor_email     TEXT;
   v_cal_id          BIGINT;
@@ -113,6 +114,20 @@ BEGIN
       RETURN jsonb_build_object('status', 'rejected', 'error', v_not_created);
     END IF;
 
+    INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+    VALUES (
+      p_mailbox_id,
+      p_actor_user_id,
+      'calendar_event_write_local',
+      NULL,
+      jsonb_strip_nulls(jsonb_build_object(
+        'operation', 'agent_calendar_create',
+        'event_id', v_created_id,
+        'calendar_id', v_cal_id::TEXT,
+        'agent_grant_id', v_agent_grant_id
+      ))
+    );
+
     RETURN jsonb_build_object(
       'status', 'ok',
       'action', 'create',
@@ -164,6 +179,20 @@ BEGIN
   IF v_not_updated IS NOT NULL THEN
     RETURN jsonb_build_object('status', 'rejected', 'error', v_not_updated);
   END IF;
+
+  INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
+  VALUES (
+    p_mailbox_id,
+    p_actor_user_id,
+    'calendar_event_write_local',
+    NULL,
+    jsonb_strip_nulls(jsonb_build_object(
+      'operation', 'agent_calendar_update',
+      'event_id', p_event_id::TEXT,
+      'calendar_id', v_cal_id::TEXT,
+      'agent_grant_id', v_agent_grant_id
+    ))
+  );
 
   RETURN jsonb_build_object(
     'status', 'ok',

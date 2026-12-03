@@ -299,6 +299,9 @@ const CODE_CLASS: &[(&str, Class)] = &[
     ("BZ327", Conflict),
     ("BZ328", Conflict),
     ("BZ329", StateMismatch),
+    ("BZ330", Forbidden),
+    ("BZ331", InvalidArguments),
+    ("BZ332", NotFound),
     ("BZ011", CannotCalc),
     ("BZ008", Transient),
 ];

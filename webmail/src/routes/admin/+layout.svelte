@@ -8,7 +8,7 @@
 	import { t } from '$lib/i18n';
 	import { CONSOLES, navForConsoles, type ConsoleId } from '$lib/admin/consoles';
 	import { consoleForPath, allowedPath, firstConsolePath } from '$lib/admin/guard';
-	import { SidebarItem, IconButton, Spinner, Button } from '$lib/components/ui';
+	import { SidebarItem, IconButton, Spinner } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import AssistDrawer from '$lib/components/admin/AssistDrawer.svelte';
 
@@ -165,7 +165,7 @@
 		{/if}
 
 		<!-- ── Console sidebar (200px) — mobile drawer is a focus-trapped dialog ── -->
-		<!-- svelte-ignore a11y_no_static_element_interactions, a11y_no_noninteractive_tabindex -->
+		<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 		<aside
 			class="console-sidebar"
 			class:mobile-visible={mobileOpen}
@@ -196,7 +196,7 @@
 			</div>
 
 			<nav class="console-nav">
-				{#each sidebarItems as item}
+				{#each sidebarItems as item (item.path)}
 					{#snippet sideIcon()}<Icon name={item.icon} size={16} strokeWidth={1.75} />{/snippet}
 					<SidebarItem
 						label={t(item.label)}

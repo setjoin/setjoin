@@ -34,7 +34,7 @@ describe('SignInTrace pane', () => {
 	it('disables the Trace button + Input while loading', async () => {
 		render(SignInTrace);
 		await fireEvent.input(await screen.findByLabelText(/user id|correlation/i), { target: { value: '4711' } });
-		fireEvent.click(screen.getByRole('button', { name: /trace/i }));
+		void fireEvent.click(screen.getByRole('button', { name: /trace/i }));
 		expect((screen.getByRole('button', { name: /trace/i }) as HTMLButtonElement).disabled).toBe(true);
 	});
 	it('shows the calm no-rows EmptyState + IMAP/SMTP caveat when a search returns nothing', async () => {

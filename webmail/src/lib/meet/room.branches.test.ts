@@ -104,7 +104,7 @@ describe('MeetRoom roster and teardown edges', () => {
 	it('disconnect tears the room down without throwing', () => {
 		vi.useFakeTimers();
 		const mr = new MeetRoom('vp8');
-		mr.connect('tok');
+		void mr.connect('tok');
 		lastRoom!.emit('connected');
 		mr.sendReaction('🎉'); // arms a reaction-expiry timer
 		mr.disconnect();
@@ -150,7 +150,7 @@ describe('MeetRoom device toggles', () => {
 describe('MeetRoom raise hand', () => {
 	it('toggleRaiseHand flips the local flag and publishes the hand envelope', () => {
 		const mr = new MeetRoom('vp8');
-		mr.connect('tok');
+		void mr.connect('tok');
 		lastRoom!.emit('connected');
 		mr.toggleRaiseHand();
 		expect(mr.raisedHandSelf).toBe(true);

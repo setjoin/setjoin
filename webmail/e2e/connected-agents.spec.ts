@@ -4,7 +4,19 @@ const GRANT_ID = '91000100-0000-4000-8000-00000000a726';
 const ACTION_ID = '92000200-0000-4000-8000-00000000b726';
 
 const POLICY = {
-	maxScopes: ['mail:read', 'mail:act', 'calendar:read', 'calendar:act', 'contacts:read', 'tasks:read', 'tasks:act', 'drive:read'],
+	maxScopes: [
+		'mail:read',
+		'mail:write_local',
+		'mail:act',
+		'calendar:read',
+		'calendar:write_local',
+		'calendar:act',
+		'drive:read',
+		'drive:write_local',
+		'drive:act',
+		'chat:read',
+		'chat:act',
+	],
 	grantDefaultTtlSeconds: 2592000,
 	grantMaxTtlSeconds: 7776000,
 	grantIdleTtlSeconds: 1209600,
@@ -128,18 +140,27 @@ test.describe('Connected Agents Settings @user', () => {
 		expect(agentCalls).toEqual([]);
 	});
 
-	test('creates a grant via MfaReauthHandoff with one-time sja_ reveal, revokes it, and keeps audit log read-only', async ({
+	test('creates a grant via MfaReauthHandoff with one-time sja_ reveal, widens via agent.grant.widen, revokes it, and keeps audit log read-only', async ({
 		page,
 		allowExpectedErrors,
 	}) => {
-		allowExpectedErrors({
-			reason: 'Initial grant POST without step-up token returns 403 reauth_required to trigger MfaReauthHandoff',
-			http: { status: 403, method: 'POST', url: /\/api\/v1\/agent\/grants(?:\?|$)/ },
-			consoleError: /status of 403/,
-		});
+		allowExpectedErrors(
+			{
+				reason: 'Initial grant POST without step-up token returns 403 reauth_required to trigger MfaReauthHandoff',
+				http: { status: 403, method: 'POST', url: /\/api\/v1\/agent\/grants(?:\?|$)/ },
+				consoleError: /status of 403/,
+			},
+			{
+				reason: 'Initial grant PATCH without step-up token returns 403 reauth_required to trigger MfaReauthHandoff',
+				http: { status: 403, method: 'PATCH', url: /\/api\/v1\/agent\/grants\/[^/]+(?:\?|$)/ },
+				consoleError: /status of 403/,
+			},
+		);
 		let grantCreated = false;
+		let grantWidened = false;
 		let grantRevoked = false;
 		const postedPayloads: Array<Record<string, unknown>> = [];
+		const patchedPayloads: Array<Record<string, unknown>> = [];
 
 		await installShellMocks(page, { agentAccess: true });
 
@@ -152,6 +173,36 @@ test.describe('Connected Agents Settings @user', () => {
 		);
 
 		await page.route(/\/api\/v1\/agent\/grants\/[^/]+(?:\?|$)/, (route) => {
+			if (route.request().method() === 'PATCH') {
+				const body = JSON.parse(route.request().postData() ?? '{}') as Record<string, unknown>;
+				patchedPayloads.push(body);
+				if (!body.reauthToken) {
+					return route.fulfill({
+						status: 403,
+						contentType: 'application/problem+json',
+						body: JSON.stringify({ type: 'reauth_required', status: 403, detail: 'Step-up required' }),
+					});
+				}
+				grantWidened = true;
+				return route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						id: GRANT_ID,
+						name: String(body.name ?? 'Claude Mail Agent'),
+						clientId: 'personal_token',
+						tokenKind: 'personal_token',
+						tokenPrefix: 'sja_e2e1',
+						scopes: body.scopes ?? ['mail:read', 'calendar:read', 'drive:read', 'chat:read', 'mail:act'],
+						allowDelegatedMailboxes: Boolean(body.allowDelegatedMailboxes),
+						createdAt: new Date().toISOString(),
+						lastUsedAt: new Date().toISOString(),
+						expiresAt: futureIso(1440),
+						revokedAt: null,
+						revokedReason: null,
+					}),
+				});
+			}
 			if (route.request().method() === 'DELETE') {
 				grantRevoked = true;
 				return route.fulfill({
@@ -206,8 +257,10 @@ test.describe('Connected Agents Settings @user', () => {
 							clientId: 'personal_token',
 							tokenKind: 'personal_token',
 							tokenPrefix: 'sja_e2e1',
-							scopes: ['mail:read', 'calendar:read', 'contacts:read', 'tasks:read', 'drive:read'],
-							allowDelegatedMailboxes: false,
+							scopes: grantWidened
+								? ['mail:read', 'calendar:read', 'drive:read', 'chat:read', 'mail:act']
+								: ['mail:read', 'calendar:read', 'drive:read', 'chat:read'],
+							allowDelegatedMailboxes: grantWidened,
 							createdAt: new Date().toISOString(),
 							lastUsedAt: new Date().toISOString(),
 							expiresAt: futureIso(1440),
@@ -272,10 +325,24 @@ test.describe('Connected Agents Settings @user', () => {
 		expect(postedPayloads[1]?.scopes).toEqual([
 			'mail:read',
 			'calendar:read',
-			'contacts:read',
-			'tasks:read',
 			'drive:read',
+			'chat:read',
 		]);
+
+		// Widen grant via Edit Dialog + MfaReauthHandoff (agent.grant.widen).
+		await page.getByTestId(`agent-grant-edit-${GRANT_ID}`).click();
+		const editDialog = page.getByTestId('agent-grant-edit-dialog');
+		await expect(editDialog).toBeVisible();
+		await editDialog.getByTestId('agent-grant-edit-scope-mail:act').locator('label.sj-check').click();
+		await editDialog.getByTestId('agent-grant-edit-delegated').locator('label.sj-check').click();
+		await page.getByTestId('agent-grant-edit-save').click();
+		await expect(editDialog.getByTestId('mfa-reauth-code')).toBeVisible();
+		await editDialog.getByTestId('mfa-reauth-code').fill('654321');
+		await editDialog.getByTestId('mfa-reauth-confirm').click();
+		await expect(editDialog).toHaveCount(0);
+		await expect(page.getByTestId(`agent-grant-row-${GRANT_ID}`)).toContainText('mail:act');
+		expect(patchedPayloads[1]?.reauthToken).toBe('reauth_e2e_726');
+		expect(patchedPayloads[1]?.allowDelegatedMailboxes).toBe(true);
 
 		// Read-only audit viewer shows metadata row and has ZERO delete/purge controls.
 		await expect(page.getByTestId('agent-audit-row-901')).toBeVisible();

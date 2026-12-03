@@ -14,7 +14,9 @@ fn crate_dir() -> PathBuf {
 #[test]
 fn bundled_skill_md_meets_line_budget_and_reference_depth_and_required_sections() {
     let skill_path = crate_dir().join("SKILL.md");
-    let raw = std::fs::read_to_string(&skill_path).expect("SKILL.md must exist");
+    let raw = std::fs::read_to_string(&skill_path)
+        .expect("SKILL.md must exist")
+        .replace("\r\n", "\n");
     let line_count = raw.lines().count();
     assert!(
         line_count > 20 && line_count < 500,

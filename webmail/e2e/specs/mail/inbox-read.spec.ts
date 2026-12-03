@@ -6,7 +6,7 @@ import { loginAsUser, psql, reloadAfterServiceWorkerControl } from '../../helper
 // sleeps. The previous version was theater (a[href*=] nav, asserted "no messages"
 // which is now wrong, "/new email/" button that no longer exists).
 test.describe('Inbox reading @user', () => {
-  test.beforeEach(async ({ page }, testInfo) => {
+  test.beforeEach(async ({ page }, _testInfo) => {
     // The seeded messages belong to alice (the user project); admin's inbox is
     // empty, so this user-data journey only runs under the user project.
     await loginAsUser(page);

@@ -22,7 +22,7 @@ describe('ESLint Playwright rules (e2e/**/*.ts)', () => {
 	beforeAll(async () => {
 		// Warm up ESLint config/plugins once so the first test is not charged cold module-load time.
 		await lintE2eSnippet('export {};\n');
-	}, 15_000);
+	}, 60_000);
 	it('rejects waitForTimeout (playwright/no-wait-for-timeout)', async () => {
 		const msgs = await lintE2eSnippet(
 			`import { test } from '@playwright/test';\ntest('planted', async ({ page }) => { await page.waitForTimeout(100); });\n`

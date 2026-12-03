@@ -1123,20 +1123,6 @@ fn parse_intervals(raw: Option<&Value>) -> Vec<AgentCalendarBusyInterval> {
         .collect()
 }
 
-fn parse_positive_cal_id(raw: &str, field: &str) -> Result<i64, AgentError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AgentError::InvalidArgument(format!(
-            "{field} must be a positive integer"
-        )));
-    }
-    trimmed
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v > 0)
-        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
-}
-
 fn precheck_calendar_mutate_request(
     req: &AgentCalendarMutateRequest,
     own_mailbox_id: i64,
@@ -1291,7 +1277,10 @@ pub async fn calendar_propose_mutate(
         }
     };
     let mb_id = target_mb_id.mailbox().get();
-    let own_primary_mb = admission.primary_mailbox().map(MailboxId::get).unwrap_or(mb_id);
+    let own_primary_mb = admission
+        .primary_mailbox()
+        .map(MailboxId::get)
+        .unwrap_or(mb_id);
 
     let action = req.action.trim().to_ascii_lowercase();
     if !matches!(action.as_str(), "create" | "update" | "delete" | "cancel") {
@@ -1325,13 +1314,13 @@ pub async fn calendar_propose_mutate(
                         "eventId is required when action is '{action}'"
                     ))
                 })?;
-            Some(parse_positive_cal_id(raw, "eventId")?)
+            Some(crate::parse_positive_id_str(raw, "eventId")?)
         }
         _ => unreachable!(),
     };
 
     let cal_id_opt = match non_empty_opt(req.calendar_id.as_deref()) {
-        Some(raw) => Some(parse_positive_cal_id(&raw, "calendarId")?),
+        Some(raw) => Some(crate::parse_positive_id_str(&raw, "calendarId")?),
         None => None,
     };
 
@@ -1354,7 +1343,10 @@ pub async fn calendar_propose_mutate(
                     .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                 {
-                    let is_owner = wrapper.get("isOwner").and_then(Value::as_bool).unwrap_or(true);
+                    let is_owner = wrapper
+                        .get("isOwner")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     let org_email = wrapper
                         .pointer("/event/organizerEmail")
                         .and_then(Value::as_str)
@@ -1407,7 +1399,8 @@ pub async fn calendar_propose_mutate(
                 Err((e, _)) => e,
                 Ok(()) => AgentError::Forbidden("calendar:act scope required".into()),
             };
-            let target_ids: Vec<String> = event_id_opt.into_iter().map(|id| id.to_string()).collect();
+            let target_ids: Vec<String> =
+                event_id_opt.into_iter().map(|id| id.to_string()).collect();
             let _ = record_agent_audit(
                 tx,
                 agent,
@@ -1522,8 +1515,14 @@ pub async fn calendar_propose_mutate(
                 "Update calendar event #{} ({att_count} attendee(s))",
                 event_id_opt.unwrap_or_default()
             ),
-            "cancel" => format!("Cancel calendar event #{}", event_id_opt.unwrap_or_default()),
-            "delete" => format!("Delete calendar event #{}", event_id_opt.unwrap_or_default()),
+            "cancel" => format!(
+                "Cancel calendar event #{}",
+                event_id_opt.unwrap_or_default()
+            ),
+            "delete" => format!(
+                "Delete calendar event #{}",
+                event_id_opt.unwrap_or_default()
+            ),
             _ => format!("Calendar action {action}"),
         };
         let ticket = actions::stage_pending_action(

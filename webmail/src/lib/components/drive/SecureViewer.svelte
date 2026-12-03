@@ -278,9 +278,9 @@
 			{#if isAudio}
 				<audio class="sv__av" controls src={objectUrl ?? loopbackSrc}></audio>
 			{:else}
-				<!-- svelte-ignore a11y_media_has_caption -- arbitrary user-uploaded
-				     video has no caption track to attach; keyboard-reachable
-				     `controls` is the a11y floor for this content type. -->
+				<!-- Arbitrary user-uploaded video has no caption track to attach;
+				     keyboard-reachable `controls` is the a11y floor for this content type. -->
+				<!-- svelte-ignore a11y_media_has_caption -->
 				<video class="sv__av" controls src={objectUrl ?? loopbackSrc}></video>
 			{/if}
 		{:else}

@@ -6,7 +6,7 @@ import {
 	suggestRecipients,
 	removeRecipient
 } from './contactRanking';
-import { user, registerAuthSessionTeardown } from '$lib/stores/auth';
+import { user } from '$lib/stores/auth';
 
 // contactRanking only needs the identity seam. Keep this unit suite isolated from
 // auth.ts's import graph; auth's own tests cover registration and teardown

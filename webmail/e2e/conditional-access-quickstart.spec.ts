@@ -63,7 +63,6 @@ function mailctl(args: string): string {
 
 test.describe('§0 quickstart golden arc @user', () => {
 	test.describe.configure({ mode: 'serial' });
-	let policyId: number = 0;
 	let tmpPoliciesJson: string;
 
 	test.beforeAll(async ({}, testInfo) => {
@@ -126,7 +125,7 @@ test.describe('§0 quickstart golden arc @user', () => {
 		const initOut = mailctl(`ca init ${POLICY_SLUG}`);
 		// Parse the id from JSON output (the command emits JSON via doJSON).
 		const match = initOut.match(/"id"\s*:\s*(\d+)/);
-		if (match) policyId = parseInt(match[1], 10);
+		expect(match).not.toBeNull();
 
 		// Contract: born report_only.
 		expect(initOut).toMatch(/report_only/);
@@ -214,7 +213,6 @@ test.describe('§0 quickstart golden arc @user', () => {
 			10
 		);
 		expect(freshId, 'block-legacy-auth policy must exist (steps 2+4)').toBeGreaterThan(0);
-		policyId = freshId;
 
 		// CLI: promote. The --yes flag skips the would-block interactive confirmation.
 		// §7.11: shows the impact and enumerates who would be blocked.

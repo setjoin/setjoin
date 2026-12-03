@@ -176,7 +176,8 @@
 	{/if}
 	<div class="sj-table__toolbar-slot">
 		{#if hasSelection}
-			<!-- svelte-ignore a11y_no_noninteractive_element_interactions — Escape inside the batch toolbar clears selection and restores focus (DESIGN_PATTERNS.md §2.1) -->
+			<!-- Escape inside the batch toolbar clears selection and restores focus (DESIGN_PATTERNS.md §2.1). -->
+			<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 			<div
 				class="sj-table__batch-bar"
 				role="region"
@@ -232,7 +233,8 @@
 	</div>
 {/if}
 
-<!-- svelte-ignore a11y_no_noninteractive_tabindex — horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4) -->
+<!-- Horizontally scrollable table wrapper requires keyboard focusability (DESIGN_PATTERNS.md §2.4). -->
+<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <div
 	class="sj-table-scroll"
 	role="region"

@@ -440,6 +440,31 @@ pub enum ConfirmExecution {
     },
 }
 
+/// Derive the domain app name (`mail`, `calendar`, `drive`, `chat`) for
+/// `check_user_app_entitlement` re-evaluation from tool name / required scope.
+pub fn app_for_pending_action(tool_name: &str, required_scope: &str) -> Option<&'static str> {
+    if let Some((prefix, _)) = required_scope.split_once(':') {
+        match prefix {
+            "mail" => return Some("mail"),
+            "calendar" => return Some("calendar"),
+            "drive" => return Some("drive"),
+            "chat" => return Some("chat"),
+            _ => {}
+        }
+    }
+    if tool_name.starts_with("mail_") {
+        Some("mail")
+    } else if tool_name.starts_with("calendar_") {
+        Some("calendar")
+    } else if tool_name.starts_with("drive_") {
+        Some("drive")
+    } else if tool_name.starts_with("chat_") {
+        Some("chat")
+    } else {
+        None
+    }
+}
+
 /// Human-only decision (`POST /api/v1/agent/confirm/{actionId}`, `ProtocolSurface::Http` ONLY).
 ///
 /// For `mail_send`, local-recipient fan-out (`send()` -> `deliver()`) writes to recipient
@@ -561,14 +586,21 @@ pub async fn confirm_decide<K: KeySource + 'static>(
     }
 
     // Live PolicyGate re-evaluation at approval time (feature.agent_access, user enabled,
-    // non-guest, active non-expired non-idle grant, live required_scope within org max_scopes).
+    // non-guest, active non-expired non-idle grant, live required_scope within org max_scopes,
+    // and live user app entitlement).
+    let required_app = app_for_pending_action(&tool_name, &required_scope);
     match policy_gate
-        .revalidate_agent_grant(uid, &grant_id, &required_scope)
+        .revalidate_agent_grant(uid, &grant_id, &required_scope, required_app)
         .await
     {
         Ok(_) => {}
         Err(GateDenial::EntitlementDenied(ent)) if ent == "feature.agent_access" => {
             return Err(AgentError::FeatureDisabled);
+        }
+        Err(GateDenial::EntitlementDenied(ent)) if Some(ent.as_str()) == required_app => {
+            return Err(AgentError::Forbidden(format!(
+                "app entitlement denied: {ent}"
+            )));
         }
         Err(GateDenial::EntitlementDenied(_)) | Err(GateDenial::SessionRevoked) => {
             // Let reducer or explicit response record cancellation/rejection cleanly;
@@ -682,11 +714,15 @@ pub fn map_decide_reducer_result(res: &Value) -> Result<ConfirmDecisionOutcome, 
     let status = res.get("status").and_then(Value::as_str).unwrap_or("");
     match status {
         "not_found" => Err(AgentError::NotFound("pending action not found".into())),
-        "conflict" => {
-            let cur = res
-                .get("actionStatus")
-                .and_then(Value::as_str)
-                .unwrap_or("decided");
+        "conflict" | "expired" => {
+            let cur =
+                res.get("actionStatus")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if status == "expired" {
+                        "expired"
+                    } else {
+                        "decided"
+                    });
             Err(AgentError::Conflict(format!(
                 "pending action is already in '{cur}' state"
             )))
@@ -796,8 +832,44 @@ mod tests {
     #[test]
     fn validates_pending_action_list_status_filter() {
         assert_eq!(normalize_status_filter(None).unwrap(), "");
-        assert_eq!(normalize_status_filter(Some("  PENDING ")).unwrap(), "pending");
-        assert_eq!(normalize_status_filter(Some("executed")).unwrap(), "executed");
+        assert_eq!(
+            normalize_status_filter(Some("  PENDING ")).unwrap(),
+            "pending"
+        );
+        assert_eq!(
+            normalize_status_filter(Some("executed")).unwrap(),
+            "executed"
+        );
         assert!(normalize_status_filter(Some("bogus_status")).is_err());
+    }
+
+    #[test]
+    fn derives_app_for_pending_action_across_all_domains() {
+        assert_eq!(
+            app_for_pending_action("mail_send", "mail:act"),
+            Some("mail")
+        );
+        assert_eq!(
+            app_for_pending_action("calendar_propose_mutate", "calendar:act"),
+            Some("calendar")
+        );
+        assert_eq!(
+            app_for_pending_action("drive_share", "drive:act"),
+            Some("drive")
+        );
+        assert_eq!(
+            app_for_pending_action("chat_post_message", "chat:act"),
+            Some("chat")
+        );
+        assert_eq!(app_for_pending_action("mail_trash", ""), Some("mail"));
+    }
+
+    #[test]
+    fn map_decide_reducer_result_maps_expired_to_conflict() {
+        let res = json!({"status": "expired", "actionStatus": "expired"});
+        assert!(matches!(
+            map_decide_reducer_result(&res),
+            Err(AgentError::Conflict(ref msg)) if msg.contains("expired")
+        ));
     }
 }

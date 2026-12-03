@@ -8,8 +8,8 @@ use crate::{
         is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
         MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
-    mailbox_envelope, map_principal_error, parse_reducer_json_owned, record_agent_audit, sql,
-    unwrap_user_outcome, validate_rfc3339_arg, AgentError,
+    mailbox_envelope, map_principal_error, parse_positive_id_str, parse_reducer_json_owned,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
 };
 use serde_json::{json, Map, Value};
 use setjoin_authz::{
@@ -564,20 +564,6 @@ pub async fn mail_get_thread(
     .await;
 
     Ok(resp)
-}
-
-fn parse_positive_id_str(raw: &str, field: &str) -> Result<i64, AgentError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AgentError::InvalidArgument(format!(
-            "{field} must be a positive integer"
-        )));
-    }
-    trimmed
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v > 0)
-        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
 }
 
 fn encode_address_inputs(
@@ -1140,7 +1126,11 @@ pub async fn mail_send(
         }
 
         let rows = tx
-            .run_mailbox_read_contract(&read_cap, &sql::MAIL_DRAFT_SNAPSHOT, &[&uid, &mb_id, &draft_id])
+            .run_mailbox_read_contract(
+                &read_cap,
+                &sql::MAIL_DRAFT_SNAPSHOT,
+                &[&uid, &mb_id, &draft_id],
+            )
             .await
             .map_err(AgentError::from_failure)?;
         let snap = parse_reducer_json_owned(rows).map_err(AgentError::from_failure)?;
@@ -1186,15 +1176,28 @@ pub async fn mail_send(
             }
         }
 
-        let to_arr = snap.get("to").and_then(Value::as_array).cloned().unwrap_or_default();
-        let cc_arr = snap.get("cc").and_then(Value::as_array).cloned().unwrap_or_default();
-        let bcc_arr = snap.get("bcc").and_then(Value::as_array).cloned().unwrap_or_default();
+        let to_arr = snap
+            .get("to")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let cc_arr = snap
+            .get("cc")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let bcc_arr = snap
+            .get("bcc")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         if to_arr.is_empty() && cc_arr.is_empty() && bcc_arr.is_empty() {
             return Err(AgentError::InvalidArgument(
                 "draft must contain at least one recipient".into(),
             ));
         }
-        let subject = sanitize_plain_text(snap.get("subject").and_then(Value::as_str).unwrap_or(""));
+        let subject =
+            sanitize_plain_text(snap.get("subject").and_then(Value::as_str).unwrap_or(""));
         let mut all_rcpts = Vec::with_capacity(to_arr.len() + cc_arr.len() + bcc_arr.len());
         all_rcpts.extend(to_arr.iter().cloned());
         all_rcpts.extend(cc_arr.iter().cloned());
@@ -1255,8 +1258,7 @@ pub async fn mail_send(
         }
         let body_text = req.body_text.unwrap_or_default();
         if let Some(from_email) = non_empty_opt(req.from_email.as_deref()) {
-            if from_email.contains('\r') || from_email.contains('\n') || !from_email.contains('@')
-            {
+            if from_email.contains('\r') || from_email.contains('\n') || !from_email.contains('@') {
                 return Err(AgentError::InvalidArgument(
                     "fromEmail must be a valid email address".into(),
                 ));
@@ -1362,7 +1364,11 @@ pub async fn mail_trash(
     }
 
     let rows = tx
-        .run_mailbox_read_contract(&read_cap, &sql::MAIL_TRASH_PRECHECK, &[&uid, &mb_id, &msg_ids])
+        .run_mailbox_read_contract(
+            &read_cap,
+            &sql::MAIL_TRASH_PRECHECK,
+            &[&uid, &mb_id, &msg_ids],
+        )
         .await
         .map_err(AgentError::from_failure)?;
     let precheck = parse_reducer_json_owned(rows).map_err(AgentError::from_failure)?;
@@ -1397,7 +1403,9 @@ pub async fn mail_trash(
                 client_ip,
             )
             .await;
-            return Err(AgentError::NotFound("one or more messages not found".into()));
+            return Err(AgentError::NotFound(
+                "one or more messages not found".into(),
+            ));
         }
         other => {
             return Err(AgentError::InvalidArgument(

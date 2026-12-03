@@ -3,150 +3,31 @@ import playwright from 'eslint-plugin-playwright';
 import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import { diffMultisetOccurrences, setjoinRatchetPlugin } from './eslint-ratchets.mjs';
 
-// ── Route raw-fetch ratchet (WP5, decision 5A; fingerprint binding 2026-09-30
-// round 2) ──────────────────────────────────────────────────────────────────
+const UNUSED_VARS_RULE = [
+	'error',
+	{
+		argsIgnorePattern: '^_',
+		varsIgnorePattern: '^_',
+		caughtErrorsIgnorePattern: '^_',
+		ignoreRestSiblings: true,
+	},
+];
+
+// ── Route raw-fetch ratchet (WP5, decision 5A; retired to zero in #709) ─────
 //
-// Routes must load/save through the typed seams ($lib/http.ts, admin/client.ts,
-// jmap/client.ts, $lib/composables/settings-resource.svelte.ts) instead of
-// hand-rolling fetch + res.ok + login-redirect chains. The 2026-09-30 census
-// froze 20 route files / 71 raw fetch calls. The WP5 slice + its completion
-// round migrated all four named routes to zero raw fetches
-// (settings/signatures, settings/privacy, quarantine, settings/security).
+// Routes must load/save through the typed seams ($lib/http.ts, admin/transport.ts,
+// admin/client.ts, jmap/client.ts, $lib/composables/settings-resource.svelte.ts,
+// $lib/edge/client.ts) instead of hand-rolling fetch + res.ok + login-redirect
+// chains. The 2026-09-30 census froze 20 route files / 71 raw fetch calls; WP5
+// + #561 burned down 5 routes, and #709 retired all remaining 15 routes (40
+// calls), bringing ROUTE_RAW_FETCH_BASELINE to zero (0 files / 0 calls).
 //
-// The baseline below binds every REMAINING grandfathered exception to the
-// EXACT CALL FINGERPRINTS observed in the source — not per-file counts. A
-// fingerprint is `callee + METHOD + first-argument source text` (whitespace
-// collapsed), so:
-//
-//   - a NEW raw fetch anywhere in src/routes/** fails (unknown fingerprint);
-//   - REPLACING an old grandfathered call with a new one fails even though the
-//     per-file count stays equal — the new call's fingerprint is unknown and
-//     the removed call's fingerprint is reported stale;
-//   - removing a call without shrinking this baseline fails the entry as STALE
-//     (the reduction path stays: delete the entry when a file goes clean, and
-//     drop its fingerprints as calls migrate);
-//   - every entry carries a reason; a missing/empty reason throws at config
-//     load (unreasoned exceptions are rejected);
-//   - test files (*.test.ts / *.spec.ts) are exempt — fetch mocks stay allowed;
-//   - never silence this rule with in-file disables: shrink the baseline.
-const ROUTE_RAW_FETCH_BASELINE = {
-	'settings/migration/+page.svelte': {
-		calls: [
-			"fetch POST '/auth/me/migration/test-imap'",
-			"fetch POST '/auth/me/migration'",
-			"fetch POST `/auth/me/migration/upload?job_id=${jobId}`",
-			"fetch GET '/auth/me/migration'",
-			"fetch POST '/auth/me/migration/cancel'",
-			"fetch POST '/auth/me/migration/pause'",
-			"fetch POST '/auth/me/migration/resume'",
-		],
-		reason: 'IMAP migration wizard actions (test/connect/start/cancel/pause/resume/upload) — multipart and status-polling flows; follow-up migration.',
-	},
-	'admin/(mail)/migration/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/migration/jobs'",
-			"fetch POST '/api/admin/migration/test-connection'",
-			"fetch POST '/api/admin/migration/start'",
-			"fetch POST `/api/admin/migration/jobs/${id}/cancel`",
-			"fetch POST `/api/admin/migration/jobs/${id}/retry`",
-			"fetch POST `/api/admin/migration/jobs/${id}/cancel`",
-		],
-		reason: 'Admin migration job actions (list/test/start/cancel/retry) — admin client consolidation lands with the admin Fetch seam follow-up.',
-	},
-	'inbox/+page.svelte': {
-		calls: [
-			"fetch GET '/api/quarantine/count'",
-			"fetch GET '/api/user/notification-preferences'",
-			"fetch POST '/auth/me/read-receipt'",
-			"fetch POST `/api/messages/${bundle.latestEmailId}/unsubscribe`",
-			"fetch POST '/jmap'",
-		],
-		reason: 'Quarantine badge, read-receipt send, unsubscribe action, bundle action and /jmap probe — message-flow actions; follow-up migration.',
-	},
-	'settings/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/offline/caps'",
-			"fetch POST '/api/user/profile'",
-		],
-		reason: 'Offline caps probe + profile save — settings storage pattern, first in the follow-up order (PUT /api/settings/view migrated to $lib/edge/client in #561).',
-	},
-	'admin/(identity)/terms-of-use/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/terms-of-use'",
-			"fetch GET url",
-			"fetch DELETE `/api/admin/terms-of-use/${deleteTarget.id}`",
-		],
-		reason: 'ToU draft save/publish/delete admin actions — admin client consolidation follow-up.',
-	},
-	'+page.svelte': {
-		calls: [
-			"fetch GET `/api/discover?domain=${encodeURIComponent(domain)}`",
-			"fetch GET '/jmap/session'",
-			"fetch GET '/api/cert-hint'",
-		],
-		reason: 'Pre-login discover/cert-hint/jmap-session probes on the root (login) page — pre-auth flows keep their hand-rolled shape like stores/auth.ts; follow-up decision owed.',
-	},
-	'settings/notifications/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/notification-preferences'",
-			"fetch PUT '/api/user/notification-preferences'",
-		],
-		reason: 'Notification-preferences load/save — same settings pattern as privacy; follow-up migration.',
-	},
-	'settings/automatic-replies/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/automatic-replies'",
-			"fetch PUT '/api/user/automatic-replies'",
-		],
-		reason: 'Automatic-replies load/save — settings-resource pattern; follow-up migration.',
-	},
-	'settings/approval-delegation/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/approval-delegation'",
-			"fetch PUT '/api/user/approval-delegation'",
-		],
-		reason: 'Approval-delegation load/save — settings-resource pattern; follow-up migration.',
-	},
-	'blocked/+page.svelte': {
-		calls: [
-			"fetch POST '/api/device/self-enroll'",
-			"fetch GET '/.well-known/jmap'",
-		],
-		reason: 'Pre-auth device self-enroll POST and /.well-known/jmap read on the blocked-device page — pre-auth flows; follow-up decision owed.',
-	},
-	'admin/(access)/user-risk/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/user-risk'",
-			"fetch POST `/api/admin/user-risk/${id}/reset`",
-		],
-		reason: 'User-risk list + reset admin actions — admin client consolidation follow-up.',
-	},
-	'setup/+page.svelte': {
-		calls: [
-			"fetch GET '/setup/status'",
-		],
-		reason: 'Pre-auth /setup/status probe during first-run setup — pre-auth flow; follow-up decision owed.',
-	},
-	'settings/storage/+page.svelte': {
-		calls: [
-			"fetch GET '/api/user/offline/caps'",
-		],
-		reason: 'Offline caps read — settings storage pattern, first in the follow-up order.',
-	},
-	'recover/+page.svelte': {
-		calls: [
-			"fetch GET '/jmap/session'",
-		],
-		reason: 'Pre-auth /jmap/session read on the recovery page — pre-auth flow; follow-up decision owed.',
-	},
-	'admin/+page.svelte': {
-		calls: [
-			"fetch GET '/api/admin/monitor/live?sections=volume,threats,system'",
-		],
-		reason: 'Admin monitor live stream (readable stream response) — streaming body is outside typedFetch; follow-up decision owed.',
-	},
-};
+// Any raw fetch(), window.fetch(), or globalThis.fetch() under src/routes/**
+// (outside *.test.* / *.spec.* mocks) now fails lint immediately with noBaseline.
+// Never silence this rule with in-file disables or re-add baseline entries.
+const ROUTE_RAW_FETCH_BASELINE = {};
 
 // Baseline validation: stale or unreasoned entries are rejected outright.
 // Exported so the ratchet selftests pin the same rejection.
@@ -204,12 +85,6 @@ export function rawFetchCallFingerprint(context, node) {
 		}
 	}
 	return `${callee} ${method} ${arg0}`;
-}
-
-function countBy(fingerprints) {
-	const counts = new Map();
-	for (const fp of fingerprints) counts.set(fp, (counts.get(fp) ?? 0) + 1);
-	return counts;
 }
 
 // Named export: the ratchet's selftest drives this rule through RuleTester.
@@ -275,24 +150,21 @@ export const routeRawFetchRule = {
 				// REPLACEMENT at an unchanged count, and a DUPLICATE of a
 				// grandfathered call all report unknownCall, while a removed
 				// call leaves an unconsumed baseline fingerprint (stale below).
-				const expected = countBy(entry.calls);
-				const seen = new Map();
-				for (const node of calls) {
-					const fp = rawFetchCallFingerprint(context, node);
-					const occurrence = seen.get(fp) ?? 0;
-					seen.set(fp, occurrence + 1);
-					if (occurrence >= (expected.get(fp) ?? 0)) {
-						context.report({
-							node,
-							messageId: 'unknownCall',
-							data: { fingerprint: fp, calls: entry.calls.join(' | '), reason: entry.reason },
-						});
-					}
-				}
-				const missing = [];
-				for (const [fp, count] of expected) {
-					const present = seen.get(fp) ?? 0;
-					for (let i = present; i < count; i += 1) missing.push(fp);
+				const { unexpectedIndices, missing } = diffMultisetOccurrences(
+					calls.map((node) => rawFetchCallFingerprint(context, node)),
+					entry.calls,
+				);
+				for (const idx of unexpectedIndices) {
+					const node = calls[idx];
+					context.report({
+						node,
+						messageId: 'unknownCall',
+						data: {
+							fingerprint: rawFetchCallFingerprint(context, node),
+							calls: entry.calls.join(' | '),
+							reason: entry.reason,
+						},
+					});
 				}
 				if (missing.length > 0) {
 					context.report({
@@ -403,22 +275,25 @@ export default tseslint.config(
 			'no-redeclare': 'off',
 			'@typescript-eslint/no-explicit-any': 'off',
 			'@typescript-eslint/no-unused-expressions': 'off',
-			'@typescript-eslint/no-unused-vars': 'off'
+			'@typescript-eslint/no-unused-vars': UNUSED_VARS_RULE
 		}
 	},
 	{
 		files: ['**/*.svelte.{js,ts}'],
+		plugins: { 'setjoin-ratchet': setjoinRatchetPlugin },
 		languageOptions: {
 			parser: tseslint.parser
 		},
 		rules: {
 			'no-useless-assignment': 'off',
 			'svelte/no-navigation-without-resolve': 'off',
-			'svelte/prefer-svelte-reactivity': 'off'
+			'svelte/prefer-svelte-reactivity': 'off',
+			'setjoin-ratchet/prefer-svelte-reactivity': 'error'
 		}
 	},
 	{
 		files: ['**/*.svelte'],
+		plugins: { 'setjoin-ratchet': setjoinRatchetPlugin },
 		languageOptions: {
 			globals: globals.browser,
 			parserOptions: {
@@ -429,17 +304,46 @@ export default tseslint.config(
 			'no-undef': 'off',
 			'@typescript-eslint/no-explicit-any': 'off',
 			'@typescript-eslint/no-unused-expressions': 'off',
-			'@typescript-eslint/no-unused-vars': 'off',
+			'@typescript-eslint/no-unused-vars': UNUSED_VARS_RULE,
 			'no-useless-assignment': 'off',
-			// These migration-oriented Svelte rules are tracked separately from the
-			// correctness gate; enabling them would require broad UI rewrites.
+			// Tracked via #708 C1 ratchets / strict checks; remaining legacy migration
+			// rules stay tracked separately.
 			'svelte/no-navigation-without-resolve': 'off',
-			'svelte/no-unused-svelte-ignore': 'off',
+			'svelte/no-unused-svelte-ignore': 'error',
 			'svelte/no-useless-children-snippet': 'off',
 			'svelte/prefer-svelte-reactivity': 'off',
 			'svelte/prefer-writable-derived': 'off',
 			'svelte/require-each-key': 'off',
-			'svelte/valid-prop-names-in-kit-pages': 'off'
+			'svelte/valid-prop-names-in-kit-pages': 'off',
+			'setjoin-ratchet/require-each-key': 'error',
+			'setjoin-ratchet/prefer-svelte-reactivity': 'error'
+		}
+	},
+	{
+		// #708 C1: Type-aware promise safety across src/**/*.ts, e2e/**/*.ts, and rehearsal/**/*.ts.
+		// Lint-latency benchmark (Windows NTFS): 32839 ms pre-C1 vs 161148 ms cold /
+		// 84362 ms warm post-C1 (+51.5s warm, ~2.6x). Decision: keep .svelte templates
+		// out of projectService to preserve the lint latency budget unless widened later.
+		files: ['src/**/*.ts', 'e2e/**/*.ts', 'rehearsal/**/*.ts'],
+		languageOptions: {
+			parserOptions: {
+				projectService: {
+					allowDefaultProject: [
+						'e2e/planted.spec.ts',
+						'src/planted-type-aware.ts',
+						'src/lib/warmup.ts',
+						'src/lib/sample.ts',
+						'src/routes/sample.test.ts',
+						'src/lib/sample.spec.ts',
+						'src/lib/__tests__/helper.ts',
+					],
+				},
+				tsconfigRootDir: import.meta.dirname,
+			}
+		},
+		rules: {
+			'@typescript-eslint/no-floating-promises': 'error',
+			'@typescript-eslint/no-misused-promises': 'error'
 		}
 	},
 	{

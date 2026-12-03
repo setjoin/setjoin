@@ -136,4 +136,28 @@ describe('admin users workflows', () => {
 		await fireEvent.click(within(screen.getAllByRole('dialog').at(-1)!).getByRole('button', { name: 'Revoke' }));
 		await waitFor(() => expect(api.fetch).toHaveBeenCalledWith('/admin/users/5/app-passwords/11', { method: 'DELETE' }));
 	});
+
+	it('renders retained mailboxes and opens the reconnect/purge management dialog', async () => {
+		api.list.mockResolvedValue([
+			user,
+			{ ...user, id: 6, email: 'unassigned@example.test', displayName: 'Unassigned', mailboxId: null },
+		]);
+		api.retained.mockResolvedValue([
+			{
+				mailboxId: 88,
+				email: 'former@example.test',
+				displayName: 'Former User',
+				retentionUntil: '2027-01-01T00:00:00Z',
+				addresses: ['former@example.test'],
+			},
+		]);
+		await renderPage();
+		await waitFor(() => expect(screen.getByText('Former User')).toBeInTheDocument());
+		await fireEvent.click(screen.getByRole('button', { name: 'Manage' }));
+		const dialog = await screen.findByRole('dialog');
+		const reconnectSelect = within(dialog).getByLabelText('Verified local identity');
+		expect(within(reconnectSelect).getByText('Unassigned — unassigned@example.test')).toBeInTheDocument();
+		const approverSelect = within(dialog).getByLabelText('Independent purge approver');
+		expect(within(approverSelect).getByText('Alice — alice@example.test')).toBeInTheDocument();
+	});
 });

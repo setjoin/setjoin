@@ -49,7 +49,7 @@ describe('ActivateRoleDialog', () => {
 		expect(disabled.length).toBe(3);
 
 		// Focusing an over-max button reveals the keyboard-reachable reason tooltip.
-		fireEvent.focusIn(disabled[0]);
+		await fireEvent.focusIn(disabled[0]);
 		await new Promise((r) => setTimeout(r, 10));
 		const tip = container.querySelector('[role="tooltip"]');
 		expect(tip?.textContent ?? '').toMatch(/exceeds/i);

@@ -67,7 +67,7 @@ describe('ResolveDialog', () => {
 		resolveBranch.mockResolvedValue({ verb: 'keep_both', headVersionId: null, newNodeId: 88 });
 		render(ResolveDialog, { open: true, branch: branch({ ffEligible: false }), nodeId: 5, fileName: 'Report.xlsx', onClose: vi.fn() });
 		await fireEvent.click(screen.getByRole('button', { name: 'Keep both as separate files' }));
-		const input = await screen.findByDisplayValue('Report — budget-redo.xlsx');
+		await screen.findByDisplayValue('Report — budget-redo.xlsx');
 		await fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
 		expect(resolveBranch).toHaveBeenCalledWith(3, 'keep_both', 'Report — budget-redo.xlsx');
 	});

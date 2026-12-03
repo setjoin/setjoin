@@ -51,7 +51,7 @@ describe('Migration Settings Page', () => {
 	});
 
 	it('shows custom port input when Other is selected', async () => {
-		const { container } = render(Page);
+		render(Page);
 		const portSelect = screen.getByLabelText('Port') as HTMLSelectElement;
 
 		// Before selecting "other", no custom port input should exist
@@ -79,11 +79,9 @@ describe('Migration Page Error States', () => {
 
 	it('shows migration error when cancelMigration fails', async () => {
 		// Initial status poll succeeds
-		let failCancel = false;
-		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input.toString();
 			if (url.includes('/auth/me/migration/cancel')) {
-				failCancel = true;
 				throw new Error('Cancel failed');
 			}
 			return { ok: true, json: async () => ({ status: 'none' }), text: async () => '' };
@@ -99,7 +97,7 @@ describe('Migration Page Error States', () => {
 
 	it('uses parseError for testConnection non-Error objects', async () => {
 		// Simulate a response with an object in the error field (instead of string)
-		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input.toString();
 			if (url.includes('test-imap')) {
 				// Return an object as the error — this would expose [object Object] without parseError
@@ -134,8 +132,6 @@ describe('Migration Page Error States', () => {
 		// After the fix, the result should show a user-friendly message
 		// instead of [object Object]. We wait for the result to appear.
 		await vi.waitFor(() => {
-			// The test result div should exist and not contain [object Object]
-			const resultEl = screen.queryByText(/error/i);
 			// Just verify the page still renders something (the fix is about parseError)
 			expect(screen.getByText('Data migration')).toBeTruthy();
 		});

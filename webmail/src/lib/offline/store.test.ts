@@ -1,5 +1,4 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { isOfflineAvailable, getStore, type StoredMessage } from './store';
 
 // Stub fetch for profile.ts (fetchCryptoProfile). Tests that don't care about
 // the profile get 'standard' (AES default); the profile-open test overrides it.

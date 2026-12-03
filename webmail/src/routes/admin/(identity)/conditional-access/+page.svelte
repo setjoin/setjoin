@@ -31,7 +31,6 @@
 		saveErrorMessage,
 		needsTypedConfirm,
 		preflightImpact,
-		promoteMode,
 		type ErrorKey,
 	} from './state-helpers';
 
@@ -119,7 +118,6 @@
 
 	// Promote confirm dialog — now delegated to PromoteDialog component
 	let promoteDialogOpen = $state(false);
-	let promoting = $state(false);
 	// Set while a CREATE save is rerouting the enable through the promotion
 	// dialog (S19 hardening: no one-click enforcement, even on create).
 	let creatingForPromotion = $state(false);
@@ -146,13 +144,6 @@
 	// same source — reading `form.action` here goes stale the moment the grant
 	// editor changes the head grant type (S19 consistency hardening).
 	const effectiveAction = $derived(form.grants[0]?.type ?? form.action ?? 'block');
-
-	const currentPromoteMode = $derived(
-		promoteMode(
-			{ state: form.state, scope_type: form.scope_type, action: effectiveAction },
-			pfResult.remaining
-		)
-	);
 
 	// ── Table columns ──
 	const COLUMNS: TableColumn[] = [

@@ -512,15 +512,17 @@ export class ComposeStore {
 			return;
 		}
 		this.galShow = true;
-		this.#galTimer = setTimeout(async () => {
-			try {
-				this.galResults = await galSearch(q, 10);
-				this.galError = false;
-				this.galActive = -1;
-			} catch {
-				this.galError = true;
-			}
-			this.galShow = this.galResults.length > 0 || this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
+		this.#galTimer = setTimeout(() => {
+			void (async () => {
+				try {
+					this.galResults = await galSearch(q, 10);
+					this.galError = false;
+					this.galActive = -1;
+				} catch {
+					this.galError = true;
+				}
+				this.galShow = this.galResults.length > 0 || this.cacheSuggestions.length > 0 || this.groupSuggestions.length > 0;
+			})();
 		}, 200);
 	}
 
@@ -619,7 +621,7 @@ export class ComposeStore {
 			this.galActive = (this.galActive - 1 + total) % total;
 		} else if (e.key === 'Enter' && this.galActive >= 0) {
 			e.preventDefault();
-			this.pickAt(this.galActive);
+			void this.pickAt(this.galActive);
 		} else if (e.key === 'Escape') {
 			e.preventDefault();
 			this.galShow = false;
@@ -658,7 +660,9 @@ export class ComposeStore {
 
 	debounceMailTips() {
 		if (this.#mailtipsTimer) clearTimeout(this.#mailtipsTimer);
-		this.#mailtipsTimer = setTimeout(() => this.fetchMailTips(), 500);
+		this.#mailtipsTimer = setTimeout(() => {
+			void this.fetchMailTips();
+		}, 500);
 	}
 
 	// Compose-time DLP dry-run (Purview-style policy tip): dry-runs the SAME
@@ -695,7 +699,9 @@ export class ComposeStore {
 	// Body payload (vs mailtips' recipient-only GET) → a longer 1s debounce.
 	debounceDlpCheck() {
 		if (this.#dlpTimer) clearTimeout(this.#dlpTimer);
-		this.#dlpTimer = setTimeout(() => this.fetchDlpCheck(), 1000);
+		this.#dlpTimer = setTimeout(() => {
+			void this.fetchDlpCheck();
+		}, 1000);
 	}
 
 	// ── Attachment upload (slice 3, reworked WAVE-5 #3) ──────────────────────

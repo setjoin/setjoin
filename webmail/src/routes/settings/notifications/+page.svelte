@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
 	import { Card, Switch, Select, Input, Button, showToast, Toast } from '$lib/components/ui';
 	import { permissionState, enablePushNotifications, type PushPermissionState } from '$lib/push/subscribe';
@@ -52,24 +53,21 @@
 	onMount(async () => {
 		pushState = permissionState();
 		try {
-			const res = await fetch('/api/user/notification-preferences', { credentials: 'include' });
-			if (res.ok) {
-				const data = await res.json();
-				const global = (data.preferences ?? []).find((p: NotificationPrefs) => !p.device_fingerprint);
-				if (global) {
-					prefs = global;
-					edit = {
-						push_enabled: global.push_enabled,
-						push_sound: global.push_sound || 'default',
-						stop_push_when_desktop_online: global.stop_push_when_desktop_online,
-						dnd_start: global.dnd_start || '',
-						dnd_end: global.dnd_end || '',
-						dnd_days: global.dnd_days ?? 127,
-						mail_notifications: global.mail_notifications || 'all',
-						calendar_reminders: global.calendar_reminders ?? true,
-						task_reminders: global.task_reminders ?? true,
-					};
-				}
+			const data = await typedFetch<{ preferences?: NotificationPrefs[] }>('/api/user/notification-preferences');
+			const global = (data.preferences ?? []).find((p: NotificationPrefs) => !p.device_fingerprint);
+			if (global) {
+				prefs = global;
+				edit = {
+					push_enabled: global.push_enabled,
+					push_sound: global.push_sound || 'default',
+					stop_push_when_desktop_online: global.stop_push_when_desktop_online,
+					dnd_start: global.dnd_start || '',
+					dnd_end: global.dnd_end || '',
+					dnd_days: global.dnd_days ?? 127,
+					mail_notifications: global.mail_notifications || 'all',
+					calendar_reminders: global.calendar_reminders ?? true,
+					task_reminders: global.task_reminders ?? true,
+				};
 			}
 		} catch (e) {
 			error = parseError(e).message;
@@ -106,10 +104,9 @@
 	async function save() {
 		error = '';
 		try {
-			const res = await fetch('/api/user/notification-preferences', {
+			await httpRequest('/api/user/notification-preferences', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
 				body: JSON.stringify({
 					preferences: {
 						push_enabled: edit.push_enabled,
@@ -123,14 +120,13 @@
 						task_reminders: edit.task_reminders,
 					},
 				}),
+				onError: async (res) => {
+					const data = (await res.json().catch(() => ({ error: 'Unknown error' }))) as { error?: string };
+					return data.error || 'Failed to save notification preferences.';
+				},
 			});
-			if (res.ok) {
-				prefs = { ...edit, device_fingerprint: undefined };
-				showToast(t('settings.saved'));
-			} else {
-				const data = await res.json().catch(() => ({ error: 'Unknown error' }));
-				error = data.error || 'Failed to save notification preferences.';
-			}
+			prefs = { ...edit, device_fingerprint: undefined };
+			showToast(t('settings.saved'));
 		} catch (e) {
 			error = parseError(e).message;
 			logger.error('settings/notifications: failed to save', e);

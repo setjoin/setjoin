@@ -35,6 +35,7 @@
 		showToast,
 	} from '$lib/components/ui';
 	import { t } from '$lib/i18n';
+	import { validate, required, maxLength, normalize } from '$lib/validation';
 
 	type AgentGrantSummary = components['schemas']['Agent.AgentGrantSummary'];
 	type AgentPolicySummary = components['schemas']['Agent.AgentPolicySummary'];
@@ -42,13 +43,16 @@
 
 	const DEFAULT_AVAILABLE_SCOPES = [
 		'mail:read',
+		'mail:write_local',
 		'mail:act',
 		'calendar:read',
+		'calendar:write_local',
 		'calendar:act',
-		'contacts:read',
-		'tasks:read',
-		'tasks:act',
 		'drive:read',
+		'drive:write_local',
+		'drive:act',
+		'chat:read',
+		'chat:act',
 	] as const;
 
 	const TTL_PRESETS = [86400, 604800, 2592000, 7776000] as const;
@@ -70,6 +74,7 @@
 
 	// Grant creation form state (read-only defaults, allowDelegatedMailboxes opt-in false)
 	let grantName = $state('');
+	let grantNameError = $state<string | undefined>(undefined);
 	let selectedScopes = $state<string[]>(DEFAULT_AVAILABLE_SCOPES.filter((s) => s.endsWith(':read')));
 	let scopesTouched = $state(false);
 	let allowDelegatedMailboxes = $state(false);
@@ -82,6 +87,16 @@
 	let reauthOpen = $state(false);
 	let createdToken = $state<string | null>(null);
 	let createdGrantName = $state('');
+
+	// Non-native Edit / Widen Dialog state (step-up via agent.grant.widen)
+	let editTarget = $state<AgentGrantSummary | null>(null);
+	let editName = $state('');
+	let editNameError = $state<string | undefined>(undefined);
+	let editScopes = $state<string[]>([]);
+	let editAllowDelegated = $state(false);
+	let editSaving = $state(false);
+	let editError = $state<string | null>(null);
+	let editReauthOpen = $state(false);
 
 	// Non-native revoke confirmation Dialog state
 	let revokeTarget = $state<AgentGrantSummary | null>(null);
@@ -131,6 +146,9 @@
 		createdToken = null;
 		createdGrantName = '';
 		reauthOpen = false;
+		editTarget = null;
+		editError = null;
+		editReauthOpen = false;
 		revokeTarget = null;
 		revokeError = null;
 		return () => {
@@ -242,9 +260,20 @@
 	async function submitCreateGrant(reauthToken?: string): Promise<void> {
 		if (!enabled) return;
 		formError = null;
-		const trimmed = grantName.trim();
-		if (!trimmed) {
-			formError = t('agent.settings.create_name_required');
+		grantNameError = undefined;
+		const trimmed = normalize(grantName);
+		const check = validate(
+			{
+				grantName: [
+					required(t('agent.settings.create_name_required')),
+					maxLength(128, t('agent.settings.create_name_too_long')),
+				],
+			},
+			{ grantName: trimmed },
+		);
+		if (!check.valid) {
+			grantNameError = check.errors.grantName;
+			formError = check.errors.grantName ?? t('agent.settings.create_name_required');
 			return;
 		}
 		if (selectedScopes.length === 0) {
@@ -309,6 +338,106 @@
 	async function handleReauthProof(proof: { method: ReauthProofMethod; token: string }): Promise<void> {
 		reauthOpen = false;
 		await submitCreateGrant(proof.token);
+	}
+
+	function openEditGrant(grant: AgentGrantSummary): void {
+		editTarget = grant;
+		editName = grant.name;
+		editNameError = undefined;
+		editScopes = [...grant.scopes];
+		editAllowDelegated = grant.allowDelegatedMailboxes;
+		editError = null;
+		editReauthOpen = false;
+	}
+
+	function toggleEditScope(scope: string, checked: boolean): void {
+		if (checked) {
+			if (!editScopes.includes(scope)) {
+				editScopes = [...editScopes, scope];
+			}
+		} else {
+			editScopes = editScopes.filter((s) => s !== scope);
+		}
+	}
+
+	async function submitEditGrant(reauthToken?: string): Promise<void> {
+		const target = editTarget;
+		if (!target || !enabled) return;
+		editError = null;
+		editNameError = undefined;
+		const cleanName = normalize(editName);
+		const check = validate(
+			{
+				editName: [
+					required(t('agent.settings.create_name_required')),
+					maxLength(128, t('agent.settings.create_name_too_long')),
+				],
+			},
+			{ editName: cleanName },
+		);
+		if (!check.valid) {
+			editNameError = check.errors.editName;
+			editError = check.errors.editName ?? t('agent.settings.create_name_required');
+			return;
+		}
+		if (editScopes.length === 0) {
+			editError = t('agent.settings.create_scope_required');
+			return;
+		}
+
+		const gen = pageGeneration;
+		editSaving = true;
+		try {
+			const { error, response } = await edge.PATCH('/api/v1/agent/grants/{grantId}', {
+				params: { path: { grantId: target.id } },
+				headers: reauthToken ? { 'X-Reauth-Token': reauthToken } : undefined,
+				body: {
+					name: cleanName,
+					scopes: [...editScopes],
+					allowDelegatedMailboxes: editAllowDelegated,
+					...(reauthToken ? { reauthToken } : {}),
+				},
+			});
+			if (gen !== pageGeneration) return;
+
+			if (response.status === 403) {
+				const problem = toEdgeProblemError(error, response);
+				if (problem.type === 'reauth_required') {
+					editReauthOpen = true;
+					return;
+				}
+				if (problem.type === 'agent_access_disabled') {
+					serverDisabled = true;
+					editTarget = null;
+					return;
+				}
+				editError = problem.detail || t('agent.settings.edit_error');
+				return;
+			}
+
+			if (!response.ok) {
+				const problem = toEdgeProblemError(error, response);
+				editError = problem.detail || t('agent.settings.edit_error');
+				return;
+			}
+
+			editReauthOpen = false;
+			editTarget = null;
+			showToast(t('agent.settings.edit_success'));
+			await loadAll();
+		} catch (err) {
+			if (gen !== pageGeneration) return;
+			editError = err instanceof Error ? err.message : t('agent.settings.edit_error');
+		} finally {
+			if (gen === pageGeneration) {
+				editSaving = false;
+			}
+		}
+	}
+
+	async function handleEditReauthProof(proof: { method: ReauthProofMethod; token: string }): Promise<void> {
+		editReauthOpen = false;
+		await submitEditGrant(proof.token);
 	}
 
 	async function copyRevealedToken(): Promise<void> {
@@ -504,6 +633,9 @@
 						label={t('agent.settings.create_name')}
 						placeholder={t('agent.settings.create_name_placeholder')}
 						bind:value={grantName}
+						error={grantNameError}
+						required
+						maxlength={128}
 						data-testid="agent-grant-name-input"
 					/>
 
@@ -612,6 +744,14 @@
 								{#if !grant.revokedAt}
 									<div class="sj-agent-item__actions">
 										<Button
+											variant="secondary"
+											size="sm"
+											data-testid="agent-grant-edit-{grant.id}"
+											onclick={() => openEditGrant(grant)}
+										>
+											{t('agent.settings.grant_edit')}
+										</Button>
+										<Button
 											variant="danger"
 											size="sm"
 											data-testid="agent-grant-revoke-{grant.id}"
@@ -671,6 +811,101 @@
 		{/if}
 	</div>
 </div>
+
+<Dialog
+	open={editTarget !== null}
+	title={t('agent.settings.edit_dialog_title')}
+	onClose={() => {
+		if (!editSaving) {
+			editTarget = null;
+			editReauthOpen = false;
+		}
+	}}
+>
+	<form
+		id="agent-grant-edit-form"
+		class="sj-dialog-body"
+		data-testid="agent-grant-edit-dialog"
+		onsubmit={(e) => {
+			e.preventDefault();
+			void submitEditGrant();
+		}}
+	>
+		<Input
+			label={t('agent.settings.create_name')}
+			bind:value={editName}
+			error={editNameError}
+			required
+			maxlength={128}
+			disabled={editSaving}
+			data-testid="agent-grant-edit-name"
+		/>
+
+		<div class="sj-scope-group">
+			<span class="sj-field-label">{t('agent.settings.edit_scopes')}</span>
+			<div class="sj-scope-grid">
+				{#each availableScopes as scope (scope)}
+					<div data-testid="agent-grant-edit-scope-{scope}">
+						<Checkbox
+							label={scope}
+							checked={editScopes.includes(scope)}
+							disabled={editSaving}
+							onchange={(e) => toggleEditScope(scope, e.currentTarget.checked)}
+						/>
+					</div>
+				{/each}
+			</div>
+		</div>
+
+		<div data-testid="agent-grant-edit-delegated">
+			<Checkbox
+				id="agent-grant-edit-delegated-toggle"
+				label={t('agent.settings.create_delegated')}
+				bind:checked={editAllowDelegated}
+				disabled={editSaving}
+			/>
+		</div>
+
+		{#if editError}
+			<div class="sj-agents-alert sj-agents-alert--danger" role="alert">
+				<span>{editError}</span>
+			</div>
+		{/if}
+
+		{#if editReauthOpen}
+			<MfaReauthHandoff
+				operation="agent.grant.widen"
+				methods={reauthMethods}
+				onproof={handleEditReauthProof}
+				oncancel={() => {
+					editReauthOpen = false;
+				}}
+			/>
+		{/if}
+	</form>
+	{#snippet footer()}
+		<Button
+			variant="secondary"
+			size="sm"
+			disabled={editSaving}
+			onclick={() => {
+				editTarget = null;
+				editReauthOpen = false;
+			}}
+		>
+			{t('agent.settings.edit_cancel')}
+		</Button>
+		<Button
+			variant="primary"
+			size="sm"
+			disabled={editSaving}
+			data-testid="agent-grant-edit-save"
+			onclick={() => void submitEditGrant()}
+		>
+			{editSaving ? t('agent.settings.edit_saving') : t('agent.settings.edit_save')}
+		</Button>
+	{/snippet}
+</Dialog>
 
 <Dialog
 	open={revokeTarget !== null}
@@ -931,6 +1166,7 @@
 		flex: none;
 		display: flex;
 		align-items: center;
+		gap: var(--space-2);
 	}
 
 	.sj-review-link {

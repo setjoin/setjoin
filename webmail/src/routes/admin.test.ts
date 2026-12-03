@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { renderAsUser, resetStores, mockSessionLoad } from '$lib/test-utils';
 import { waitFor } from '@testing-library/svelte/svelte5';
 
@@ -161,7 +161,7 @@ describe('Admin Mailboxes Error States', () => {
 	});
 
 	it('shows error when user list fails to load', async () => {
-		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+		vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 			const url = typeof input === 'string' ? input : input.toString();
 
 			// Mailbox list succeeds

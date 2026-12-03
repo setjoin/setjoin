@@ -22,7 +22,6 @@
 
 	// ponytail: hardcoded factor list — never changes without a schema migration anyway.
 	const FACTORS = ['password', 'totp', 'push', 'webauthn', 'sms'] as const;
-	type Factor = typeof FACTORS[number];
 
 	function factorLabel(f: string): string {
 		const key = `admin.conditional_access.auth_strength.factor.${f}` as const;

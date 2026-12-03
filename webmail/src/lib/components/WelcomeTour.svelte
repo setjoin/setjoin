@@ -4,7 +4,7 @@
 	import { onMount, tick } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { Button, showToast } from '$lib/components/ui';
-	import { TOUR_STEPS, resolveVisibleSteps, resolveTarget } from '$lib/onboarding/steps';
+	import { resolveVisibleSteps, resolveTarget } from '$lib/onboarding/steps';
 	import {
 		createTourRun,
 		tourRequest,

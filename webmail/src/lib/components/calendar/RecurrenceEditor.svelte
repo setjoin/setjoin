@@ -96,7 +96,7 @@
 			<div class="rec-weekdays" role="group" aria-label={t('calendar.recurrence.repeat_on')}>
 				<span class="rec-label">{t('calendar.recurrence.repeat_on')}</span>
 				<div class="rec-day-buttons">
-					{#each WEEKDAYS as day}
+					{#each WEEKDAYS as day (day.token)}
 						<button
 							type="button"
 							class="rec-day"

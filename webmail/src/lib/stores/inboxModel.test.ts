@@ -7,7 +7,6 @@ import {
 	replyAllRecipients,
 } from './inboxModel';
 import type { Email, Mailbox } from '$lib/types/jmap';
-import type { ViewId } from '$lib/components/mail/MailSidebar.svelte';
 
 function makeMailbox(id: string, overrides: Partial<Mailbox> = {}): Mailbox {
 	return { id, name: id, ...overrides };

@@ -182,6 +182,7 @@ for (const [filename, lines] of changed) {
 	const hits = lineHits(record);
 	const executable = [...lines].filter((line) => hits.has(line));
 	const covered = executable.filter((line) => hits.get(line) > 0);
+	const missedLines = executable.filter((line) => hits.get(line) === 0);
 	executableLines += executable.length;
 	coveredLines += covered.length;
 	const critical = criticalPatterns.some((regex) => regex.test(filename));
@@ -189,7 +190,7 @@ for (const [filename, lines] of changed) {
 		criticalExecutableLines += executable.length;
 		criticalCoveredLines += covered.length;
 	}
-	fileResults.push({ file: filename, critical, changedLines: lines.size, executableLines: executable.length, coveredLines: covered.length });
+	fileResults.push({ file: filename, critical, changedLines: lines.size, executableLines: executable.length, coveredLines: covered.length, missedLines });
 }
 
 const percent = executableLines === 0 ? null : Number(((coveredLines / executableLines) * 100).toFixed(2));
@@ -220,6 +221,13 @@ const report = {
 writeReport(options.output, report);
 console.log(`changed-coverage: ${status.toUpperCase()} — ${coveredLines}/${executableLines} executable changed line(s) covered${percent === null ? '' : ` (${percent}%, target ${options.threshold}%)`}`);
 if (criticalPercent !== null) console.log(`changed-coverage: critical paths ${criticalCoveredLines}/${criticalExecutableLines} covered (${criticalPercent}%, target ${options.criticalThreshold}%)`);
+if (status === 'below-threshold' || status === 'critical-below-threshold') {
+	for (const entry of fileResults) {
+		if (entry.missedLines.length > 0) {
+			console.log(`changed-coverage: missed ${entry.file}${entry.critical ? ' [critical]' : ''} (${entry.coveredLines}/${entry.executableLines}, lines: ${entry.missedLines.join(', ')})`);
+		}
+	}
+}
 if (excludedFiles.length) console.log(`changed-coverage: excluded ${excludedFiles.length} mechanically classified file(s)`);
 if (unattributedFiles.length) console.log(`changed-coverage: unattributed source-map/file coverage: ${unattributedFiles.join(', ')}`);
 if (options.mode === 'enforce' && !['pass', 'no-executable-changes'].includes(status)) process.exit(1);

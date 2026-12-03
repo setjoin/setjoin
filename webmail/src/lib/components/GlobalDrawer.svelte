@@ -31,7 +31,7 @@
 		activeApp,
 		adminConsoles,
 		theme,
-		userName,
+		userName: _userName,
 		userEmail,
 		onNavigate,
 		onToggleTheme,
@@ -214,8 +214,8 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		font-weight: 700;
-		min-width: 18px;
-		height: 18px;
+		min-width: var(--space-5);
+		height: var(--space-5);
 		padding: 0 var(--space-1);
 		border-radius: var(--radius-full);
 		display: inline-flex;

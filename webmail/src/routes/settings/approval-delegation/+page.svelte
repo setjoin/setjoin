@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
 	import { loadSession } from '$lib/jmap/client';
 	import { directorySearch, setDirectoryAccountId } from '$lib/stores/directory';
@@ -51,16 +52,13 @@
 		try {
 			await loadSession();
 			setDirectoryAccountId('-1');
-			const res = await fetch('/api/user/approval-delegation', { credentials: 'include' });
-			if (res.ok) {
-				const data = (await res.json()) as DelegationWire;
-				enabled = !!data.enabled;
-				delegateId = data.delegate_user_id ?? 0;
-				delegateName = data.delegate_name ?? '';
-				delegateEmail = data.delegate_email ?? '';
-				startsAt = data.starts_at ?? '';
-				endsAt = data.ends_at ?? '';
-			}
+			const data = await typedFetch<DelegationWire>('/api/user/approval-delegation');
+			enabled = !!data.enabled;
+			delegateId = data.delegate_user_id ?? 0;
+			delegateName = data.delegate_name ?? '';
+			delegateEmail = data.delegate_email ?? '';
+			startsAt = data.starts_at ?? '';
+			endsAt = data.ends_at ?? '';
 		} catch (e) {
 			error = parseError(e).message;
 			logger.error('settings/approval-delegation: failed to load', e);
@@ -122,19 +120,17 @@
 			ends_at: enabled && endsAt ? endsAt : null
 		};
 		try {
-			const res = await fetch('/api/user/approval-delegation', {
+			await httpRequest('/api/user/approval-delegation', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				onError: async (res) => {
+					const data = (await res.json().catch(() => ({}))) as { detail?: string };
+					return data.detail || t('approvalDelegation.save_failed');
+				}
 			});
-			if (res.ok) {
-				savedSnapshot = snapshot();
-				showToast(t('approvalDelegation.saved'));
-			} else {
-				const data = (await res.json().catch(() => ({}))) as { detail?: string };
-				error = data.detail || t('approvalDelegation.save_failed');
-			}
+			savedSnapshot = snapshot();
+			showToast(t('approvalDelegation.saved'));
 		} catch (e) {
 			error = parseError(e).message;
 			logger.error('settings/approval-delegation: failed to save', e);

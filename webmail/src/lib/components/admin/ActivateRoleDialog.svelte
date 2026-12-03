@@ -91,7 +91,7 @@
 			<div class="jit-field">
 				<span class="jit-label" id="jit-window-label">{t('admin.jit.window_length')}</span>
 				<div class="jit-seg" role="group" aria-labelledby="jit-window-label">
-					{#each DURATION_PRESETS as minutes}
+					{#each DURATION_PRESETS as minutes (minutes)}
 						{@const overMax = minutes > max}
 						{#if overMax}
 							<Tooltip text={t('admin.jit.over_max_reason', { max: fmt(max) })}>

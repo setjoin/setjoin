@@ -17,7 +17,6 @@
 	import { stripBlobUrlsFromHtml } from '$lib/stores/draftRecovery';
 	import { validate, required, maxLength } from '$lib/validation';
 	import { formatBytes } from '$lib/utils/display';
-	import { removeRecipient } from '$lib/utils/contactRanking';
 	import { loadGroups } from '$lib/stores/contactGroups';
 	import { mentionsAttachment } from '$lib/utils/attachmentReminder';
 	import type { EmailAddress } from '$lib/types/jmap';
@@ -1074,7 +1073,7 @@
 				// mirroring the reply-context path.
 				editorRef.setContent(sanitizeHTML(content));
 			}
-		} catch (e) {
+		} catch {
 			showToast(t('compose.assistUnavailable'), { durationMs: 5000 });
 		} finally {
 			assistBusy = false;
@@ -1167,17 +1166,17 @@
 					<label class="cp-label" for={`${uid}-from`}>{t('compose.from_label')}</label>
 					<select id={`${uid}-from`} class="cp-input cp-input--select" bind:value={fromSelectValue} onchange={handleFromSelectChange}>
 						<option value="own">{userEmail}</option>
-						{#each delegates as d}
+						{#each delegates as d, i (`${d.email}-${i}`)}
 							<option value={'d:' + d.email}>{d.name ? `${d.name} <${d.email}>` : d.email}</option>
 						{/each}
-						{#each aliases as a}
+						{#each aliases as a, i (`${a.email}-${i}`)}
 							<option value={'a:' + a.email}>{a.email}</option>
 						{/each}
 						<!-- #13 shared-mailbox use-surface: send-as / on-behalf-of rows for
 						     every MAIL-delegated mailbox with a send grant. -->
 						{#each sendAsShared as acct (acct.id)}
 							<option value={'s:' + acct.id + ':as'}>{acct.name}</option>
-							{#each acct.sendAsAliases as alias}
+							{#each acct.sendAsAliases as alias, i (`${alias}-${i}`)}
 								<option value={sharedAliasToken(acct.id, alias)}>{alias}</option>
 							{/each}
 						{/each}
@@ -1193,7 +1192,7 @@
 					{#if compose.galShow && compose.galTarget === target}
 						<div class="gal-dropdown" id={`cmp-gal-${target}`} role="listbox">
 							<!-- Personal contact groups (flat index 0..G) -->
-							{#each compose.groupSuggestions as g, gi}
+							{#each compose.groupSuggestions as g, gi (g)}
 								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} onclick={() => compose.pickGroup(g)}>
 									<span class="gal-group-mark"><Icon name="Users" size={14} /></span>
 									<strong>{g.name}</strong>
@@ -1201,7 +1200,7 @@
 								</button>
 							{/each}
 							<!-- Cached past recipients (flat index G..G+C), each with a remove (X) -->
-							{#each compose.cacheSuggestions as s, ci}
+							{#each compose.cacheSuggestions as s, ci (s)}
 								{@const idx = compose.groupSuggestions.length + ci}
 								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx}>
 									<button type="button" class="gal-cache-pick" onclick={() => compose.pickCacheSuggestion(s)}>
@@ -1217,7 +1216,7 @@
 							{#if compose.galError}
 								<div class="gal-item gal-item-error">{t('compose.searchUnavailable')}</div>
 							{:else}
-								{#each compose.galResults as c, ri}
+								{#each compose.galResults as c, ri (c)}
 									{@const idx = compose.groupSuggestions.length + compose.cacheSuggestions.length + ri}
 									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} onclick={() => compose.pickContact(c)}>
 										<strong>{c.displayName || c.firstName + ' ' + c.lastName}</strong>
@@ -1266,7 +1265,7 @@
 
 				{#if otherWarnings.length > 0}
 					<div class="mailtips">
-						{#each otherWarnings as w}
+						{#each otherWarnings as w, i (`${w.type}-${i}`)}
 							<div class="mailtip-badge" class:mailtip-warn={w.type === 'large_audience'} class:mailtip-ext={w.type === 'external_recipient'} class:mailtip-err={w.type === 'no_send_as'}>
 								{#if w.type === 'large_audience'}{w.message}
 								{:else if w.type === 'external_recipient'}{t('compose.mailtip.external', { recipient: w.recipient })}
@@ -1291,7 +1290,7 @@
 						</IconButton>
 						{#if oooExpanded}
 							<ul class="ooo-advisory__list">
-								{#each oooWarnings as w}
+								{#each oooWarnings as w, i (`${w.recipient}-${i}`)}
 									<li>
 										{#if w.until}
 											{t('compose.ooo_person_until', { recipient: w.recipient, date: formatOooDate(w.until) })}
@@ -1563,7 +1562,7 @@
 	{#if compose.useVoting}
 		<div class="cp-voting">
 			<label class="cp-cat-label" for={`${uid}-vote-0`}>{t('compose.votingButtons')}</label>
-			{#each compose.voteOptions as opt, i}
+			{#each compose.voteOptions as opt, i (i)}
 				<div class="cp-vote-row">
 					<Input id={i === 0 ? `${uid}-vote-0` : undefined} aria-label={t('compose.votingOption', { n: String(i + 1) })} value={opt} onchange={(e) => updateVoteOption(i, (e.target as HTMLInputElement).value)} placeholder={t('compose.voting_option_placeholder', { n: String(i + 1) })} />
 					{#if compose.voteOptions.length > 1}
@@ -1592,7 +1591,7 @@
 						<div class="cp-categories">
 							<label class="cp-cat-label" for={`${uid}-categories`}>{t('compose.categories')}</label>
 							<div class="cp-cat-list">
-								{#each compose.categories as cat}
+								{#each compose.categories as cat (cat)}
 									<span class="cp-cat-pill">{cat} <button type="button" aria-label={t('compose.removeCategory', { cat })} onclick={() => removeCategory(cat)}>×</button></span>
 								{/each}
 								<input id={`${uid}-categories`} type="text" placeholder={t('compose.addCategory')} bind:value={compose.newCategory}

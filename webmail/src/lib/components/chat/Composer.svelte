@@ -848,7 +848,7 @@
 					<span>{t('chat.poll.question')}</span>
 					<input class="composer__poll-input" bind:value={pollQuestion} />
 				</label>
-				{#each pollOptions as _, i}
+				{#each pollOptions as _, i (i)}
 					<label class="composer__poll-field">
 						<span>{t('chat.poll.option', { n: String(i + 1) })}</span>
 						<input class="composer__poll-input" bind:value={pollOptions[i]} />

@@ -30,11 +30,14 @@ import { createSyncDeltaStep, markBoundedSyncStep, type DeltaChangesClient } fro
 
 const START_UTC = Date.parse('2026-09-17T00:00:00Z');
 
-function noopStep() {
-	return createSyncDeltaStep({
-		emailChanges: async () => ({ newState: '1', hasMoreChanges: false, created: [], updated: [], destroyed: [] }),
-		emailGet: async () => ({ list: [], state: '1' }),
-	});
+function noopStep(nowMonoMs: () => number = () => 0) {
+	return createSyncDeltaStep(
+		{
+			emailChanges: async () => ({ newState: '1', hasMoreChanges: false, created: [], updated: [], destroyed: [] }),
+			emailGet: async () => ({ list: [], state: '1' }),
+		},
+		{ nowMonoMs },
+	);
 }
 
 function baseJobRecord(overrides: Partial<OptionalJobRecord> = {}): OptionalJobRecord {
@@ -86,8 +89,8 @@ function buildCoordinator(overrides: {
 			readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, receivedMonoMs: clock.nowMonoMs(), epoch: 0 }),
 		},
 		store: createMemoryOfflineStore(),
-		deltaStep: overrides.deltaStep ?? noopStep(),
-		windowStep: (overrides.windowStep ?? noopStep()) as never,
+		deltaStep: overrides.deltaStep ?? noopStep(() => clock.nowMonoMs()),
+		windowStep: (overrides.windowStep ?? noopStep(() => clock.nowMonoMs())) as never,
 		jobs,
 		onEvent: (event) => events.push(event),
 	});
@@ -438,7 +441,7 @@ describe('coordinator account cancellation and disposal', () => {
 			},
 			emailGet: async () => ({ list: [], state: '1' }),
 		};
-		const { coordinator } = buildCoordinator({ deltaStep: createSyncDeltaStep(client) });
+		const { coordinator } = buildCoordinator({ deltaStep: createSyncDeltaStep(client, { nowMonoMs: () => 0 }) });
 		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
 		const cycle = coordinator.runDueWork();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));

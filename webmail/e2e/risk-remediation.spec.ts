@@ -30,7 +30,7 @@ test.describe('Risk remediation (require_risk_remediation) @user', () => {
 		      ON CONFLICT (user_id) DO UPDATE SET score = 80, level = 'high', signals = '["impossible_travel"]'::jsonb`);
 	});
 
-	test('403 remediation=risk → RiskRemediation interstitial mounts', async ({ page, allowExpectedErrors }, testInfo) => {
+	test('403 remediation=risk → RiskRemediation interstitial mounts', async ({ page, allowExpectedErrors }, _testInfo) => {
 		allowExpectedErrors({
 			reason: 'High-risk user gated traffic intentionally receives HTTP 403 remediation=risk',
 			http: { status: 403, url: /\/(jmap|api\/)/ },

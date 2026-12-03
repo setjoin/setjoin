@@ -8,7 +8,6 @@
 	import {
 		adminMAMGetDeviceEvents,
 		adminMAMSetPerDevicePolicy,
-		adminMAMUnsetPerDevicePolicy,
 		adminMAMListDevices,
 		adminMAMLockDevice,
 		adminMAMUnlockDevice,
@@ -83,15 +82,6 @@
 			actionError = parseError(e).message;
 		} finally {
 			policyLoading = false;
-		}
-	}
-
-	async function removePolicyOverride(key: string) {
-		actionError = '';
-		try {
-			await adminMAMUnsetPerDevicePolicy(deviceId, key);
-		} catch (e) {
-			actionError = parseError(e).message;
 		}
 	}
 

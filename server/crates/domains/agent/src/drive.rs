@@ -593,20 +593,6 @@ async fn stream_and_frame_drive_text(
     Ok(env)
 }
 
-fn parse_positive_drive_id(raw: &str, field: &str) -> Result<i64, AgentError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(AgentError::InvalidArgument(format!(
-            "{field} must be a positive integer"
-        )));
-    }
-    trimmed
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v > 0)
-        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
-}
-
 fn validate_drive_draft_input(
     req: &AgentDriveWriteDraftRequest,
 ) -> Result<(Option<i64>, Option<i64>, Option<String>, Option<String>), AgentError> {
@@ -628,7 +614,7 @@ fn validate_drive_draft_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(parse_positive_drive_id(raw, "nodeId")?),
+        Some(raw) => Some(crate::parse_positive_id_str(raw, "nodeId")?),
         None => None,
     };
     let base_version_opt = match req
@@ -637,7 +623,7 @@ fn validate_drive_draft_input(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => Some(parse_positive_drive_id(raw, "baseVersionId")?),
+        Some(raw) => Some(crate::parse_positive_id_str(raw, "baseVersionId")?),
         None => None,
     };
 
@@ -1011,7 +997,7 @@ fn validate_drive_share_input(
         ));
     }
     let folder_id_opt = match non_empty_opt(req.folder_node_id.as_deref()) {
-        Some(raw) => Some(parse_positive_drive_id(&raw, "folderNodeId")?),
+        Some(raw) => Some(crate::parse_positive_id_str(&raw, "folderNodeId")?),
         None => None,
     };
     let role = req.role.trim().to_ascii_lowercase();
@@ -1267,7 +1253,7 @@ fn validate_drive_delete_input(req: &AgentDriveDeleteRequest) -> Result<i64, Age
             ));
         }
     }
-    parse_positive_drive_id(&req.node_id, "nodeId")
+    crate::parse_positive_id_str(&req.node_id, "nodeId")
 }
 
 fn build_drive_delete_summary(

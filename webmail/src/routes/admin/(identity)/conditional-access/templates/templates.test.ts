@@ -43,11 +43,9 @@ function stubFetchForTemplates(
 	impact: unknown = makeImpact(),
 	policiesEmpty = true
 ) {
-	let callCount = 0;
 	vi.stubGlobal(
 		'fetch',
 		vi.fn((url: string) => {
-			callCount++;
 			if ((url as string).includes('template') && !(url as string).includes('impact')) {
 				return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(templates) });
 			}

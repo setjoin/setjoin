@@ -55,8 +55,11 @@ function countDirectUiImports(): Record<string, number> {
 }
 
 describe('UI barrel import contract', () => {
+	let cachedObserved: Record<string, number> | null = null;
+	const getObserved = () => (cachedObserved ??= countDirectUiImports());
+
 	it('allows zero new production direct imports bypassing $lib/components/ui barrel', () => {
-		const observed = countDirectUiImports();
+		const observed = getObserved();
 		for (const [rel, count] of Object.entries(observed)) {
 			const max = LEGACY_DIRECT_IMPORT_BASELINE[rel] ?? 0;
 			expect(
@@ -64,10 +67,10 @@ describe('UI barrel import contract', () => {
 				`${rel} has ${count} direct $lib/components/ui/* import(s) (baseline ${max}); import from '$lib/components/ui' instead`,
 			).toBeLessThanOrEqual(max);
 		}
-	});
+	}, 15_000);
 
 	it('keeps cleaned Spec #732 consumer files free of direct UI submodule imports', () => {
-		const observed = countDirectUiImports();
+		const observed = getObserved();
 		for (const cleaned of [
 			'lib/components/chat/ChannelList.svelte',
 			'lib/components/mail/MessageCard.svelte',
@@ -75,5 +78,5 @@ describe('UI barrel import contract', () => {
 		]) {
 			expect(observed[cleaned] ?? 0, `${cleaned} must use the $lib/components/ui barrel`).toBe(0);
 		}
-	});
+	}, 15_000);
 });

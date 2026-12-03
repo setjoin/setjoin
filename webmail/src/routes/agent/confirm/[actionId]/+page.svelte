@@ -8,6 +8,7 @@
 	import { authenticated, authInitializing } from '$lib/stores/auth';
 	import { Badge, Button, Card, EmptyState, Input, Spinner } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
+	import { validate, maxLength, normalize } from '$lib/validation';
 	import type { components } from '$lib/edge/schema';
 
 	const confirmEdge = createEdgeClient({
@@ -26,6 +27,7 @@
 	let preview = $state<PendingAction | null>(null);
 	let decisionResult = $state<ConfirmDecision | null>(null);
 	let rejectReason = $state('');
+	let rejectReasonError = $state('');
 	let deciding = $state<'approve' | 'reject' | null>(null);
 	let submitError = $state('');
 	let nowMs = $state(Date.now());
@@ -193,12 +195,24 @@
 
 	async function submitDecision(decision: 'approve' | 'reject') {
 		if (!preview || deciding !== null) return;
-		deciding = decision;
+		rejectReasonError = '';
 		submitError = '';
+		const cleanReason = normalize(rejectReason);
+		if (decision === 'reject') {
+			const check = validate(
+				{ reason: [maxLength(512)] },
+				{ reason: cleanReason }
+			);
+			if (!check.valid) {
+				rejectReasonError = check.errors.reason ?? '';
+				return;
+			}
+		}
+		deciding = decision;
 		try {
 			const body: { decision: 'approve' | 'reject'; reason?: string } = { decision };
-			if (decision === 'reject' && rejectReason.trim().length > 0) {
-				body.reason = rejectReason.trim();
+			if (decision === 'reject' && cleanReason.length > 0) {
+				body.reason = cleanReason;
 			}
 			const { data, error, response } = await confirmEdge.POST(
 				'/api/v1/agent/confirm/{actionId}',
@@ -571,6 +585,8 @@
 							label={t('agent.confirm.reason_label')}
 							placeholder={t('agent.confirm.reason_placeholder')}
 							bind:value={rejectReason}
+							error={rejectReasonError}
+							maxlength={512}
 							data-testid="agent-confirm-reason-input"
 							disabled={deciding !== null}
 						/>
@@ -606,7 +622,7 @@
 	.confirm-page {
 		min-height: 100%;
 		padding: var(--space-6) var(--space-4);
-		background: var(--surface-canvas);
+		background: var(--surface-page);
 	}
 	.confirm-shell {
 		max-width: 720px;
@@ -683,7 +699,7 @@
 		padding: var(--space-2) var(--space-3);
 		border-radius: var(--radius-sm);
 		border: 1px solid var(--border-subtle);
-		background: var(--surface-subtle);
+		background: var(--surface-sunken);
 		font-size: var(--text-xs);
 		color: var(--text-primary);
 	}
@@ -696,7 +712,7 @@
 		margin: 0;
 		padding: var(--space-3);
 		border-radius: var(--radius-sm);
-		background: var(--surface-subtle);
+		background: var(--surface-sunken);
 		border: 1px solid var(--border-subtle);
 		font-family: var(--font-mono);
 		font-size: var(--text-xs);
