@@ -19,7 +19,7 @@ use setjoin_authz::{
     },
     token::KeySource,
 };
-use setjoin_edge_contract::generated::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
+use setjoin_agent::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
 use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
@@ -163,12 +163,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 else {
                     return json_error(400, "invalid_json", "Invalid JSON payload", ctx.identity.proto);
                 };
-                let reauth = reauth_header.as_deref().or(payload.reauth_token.as_deref());
+                let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                 return match setjoin_agent::grants::create_grant(
                     &tx,
                     &user,
                     &session_claims,
-                    reauth,
+                    reauth.as_deref(),
                     &client_ip,
                     payload,
                 )
@@ -190,12 +190,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         else {
                             return json_error(400, "invalid_json", "Invalid JSON payload", ctx.identity.proto);
                         };
-                        let reauth = reauth_header.as_deref().or(payload.reauth_token.as_deref());
+                        let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                         return match setjoin_agent::grants::update_grant(
                             &tx,
                             &user,
                             &session_claims,
-                            reauth,
+                            reauth.as_deref(),
                             &client_ip,
                             &grant_id,
                             payload,

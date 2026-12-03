@@ -5,6 +5,7 @@ pub mod grants;
 pub mod mcp;
 pub mod sql;
 
+pub use setjoin_edge_contract::generated::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::{json, Value};

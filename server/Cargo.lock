@@ -5341,6 +5341,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "setjoin-agent"
+version = "0.0.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "setjoin-authz",
+ "setjoin-contracts",
+ "setjoin-db",
+ "setjoin-edge-contract",
+ "setjoin-pg",
+ "setjoin-sql-catalog",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "setjoin-approvals"
 version = "0.0.0"
 dependencies = [
@@ -5779,6 +5795,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "setjoin-admin-identity",
+ "setjoin-agent",
  "setjoin-approvals",
  "setjoin-authz",
  "setjoin-backup",
@@ -6280,6 +6297,7 @@ dependencies = [
  "serde",
  "serde_json",
  "setjoin-admin-identity",
+ "setjoin-agent",
  "setjoin-approvals",
  "setjoin-blobs",
  "setjoin-calendar",

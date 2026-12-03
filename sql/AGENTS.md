@@ -131,4 +131,5 @@ Owns reducer authority, schema/forward migrations, partitions, RLS and pgTAP. Re
 - [Rust shared unlink (#341)](DOX.md#rust-shared-identity-unlink-341) — owned detach/revocation and opaque receipt.
 - [Identity S/MIME](DOX.md#rust-identity-self-service-smime-494) (#494), [SMTP](DOX.md#rust-smtp-inbound-security-transaction-526) (#526).
 - WorkQueue/schedules (V290–V291, #548–#549); [Blob GC](DOX.md#blob-gc-v292-v293-550-551) (V292–V293, #550–#551); SyncWakeup (V294, #552); `chat_changes` (V295, #553); IMAP MODSEQ/journal (V296, #554).
+- Agent Access Door (`V307`, #719): [DOX](DOX.md#agent-access-door-foundation-v307-719).
 - Table manifest: `config/table-ownership-manifest.json` (#539).

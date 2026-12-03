@@ -97,7 +97,7 @@ pub const CREATE_GRANT: SqlContract = SqlContract {
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+    audit: SqlAuditPosture::Standard,
 };
 
 pub const WIDEN_GRANT: SqlContract = SqlContract {
@@ -117,7 +117,7 @@ pub const WIDEN_GRANT: SqlContract = SqlContract {
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+    audit: SqlAuditPosture::Standard,
 };
 
 pub const REVOKE_GRANT: SqlContract = SqlContract {
@@ -128,7 +128,7 @@ pub const REVOKE_GRANT: SqlContract = SqlContract {
     columns: &[ColumnSpec::unnamed(Type::TEXT)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+    audit: SqlAuditPosture::Standard,
 };
 
 pub const LIST_AUDIT: SqlContract = SqlContract {
@@ -173,7 +173,7 @@ pub const RECORD_AUDIT: SqlContract = SqlContract {
     columns: &[ColumnSpec::unnamed(Type::INT8)],
     scope: SqlScope::UserScoped,
     rls_check: RlsCheck::PrepareAndExplain,
-    audit: SqlAuditPosture::ReducerWritesCoreAudit,
+    audit: SqlAuditPosture::Standard,
 };
 
 pub const SQL_CONTRACTS: &[SqlContract] = &[

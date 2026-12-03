@@ -907,7 +907,7 @@ async fn build_with_keys<K: KeySource + 'static>(
                 None => svcs,
             }
         })),
-        exec,
+        exec: exec.clone(),
         keys: keys.clone(),
         issuer: issuer.clone(),
         denylist: denylist.clone(),

@@ -474,3 +474,16 @@ SM2 verification without `JWT_SECRET` or an SM2 private key.
   via `PolicyGate::with_tx_factory` and banned in `crates/domains/*`).
 - `GroupResolver::subscribe_listen_hub` subscribes to `group_membership_changed` over
   `#543a`'s single-backend `ListenHub` (subscribe-before-refresh + `ResyncRequired` invalidation).
+
+## Agent Access Door `ProtocolSurface::Agent` & `AgentPrincipal` (#719)
+
+- `ProtocolSurface` spans 12 exhaustive variants (`ProtocolSurface::ALL`), adding
+  `ProtocolSurface::Agent` (`allows_guest() == false`, `allows_step_up() == false`,
+  `allows_device_bound_session() == false`, `enforces_http_csrf_or_origin() == true`).
+- `GateCredential::AgentToken(&str)` (`sja_...` SHA-256 hashed) authenticates exclusively
+  on `ProtocolSurface::Agent`, enforcing Stage-0 strict `Origin` / `Sec-Fetch-Site: cross-site`
+  checks before DB work, failing closed on `feature.agent_access = FALSE`, rejecting disabled
+  or guest users and revoked/expired/14d-idle grants, and intersecting live
+  `user_permissions ∩ grant_scopes ∩ org_policy`.
+- `sja_...` tokens are refused on all 11 non-Agent surfaces; first-party JWTs are refused on
+  `ProtocolSurface::Agent`; `GateAdmission::mint_admin` is unreachable on `ProtocolSurface::Agent`.
