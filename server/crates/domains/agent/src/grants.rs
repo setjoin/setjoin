@@ -137,9 +137,9 @@ pub async fn create_grant(
         }
         Some("created") => {
             let grant_id = body
-                .get("grant_id")
+                .get("id")
                 .and_then(Value::as_str)
-                .ok_or_else(|| AgentError::Unavailable("missing grant_id".into()))?
+                .ok_or_else(|| AgentError::Unavailable("missing grant id".into()))?
                 .to_owned();
             let rows = tx
                 .run_user_read_contract(user, &sql::GET_GRANT, &[&uid, &grant_id])
