@@ -86,6 +86,7 @@ DELETE /settings/rules/{id}	requireAuth
 DELETE /settings/signatures/{id}	requireAuth
 DELETE /settings/trusted-senders/{sender}	requireAuth
 DELETE /user/sessions/{id}	requireAuth
+DELETE /v1/agent/grants/{grantId}	requireAuth
 GET /.well-known/autoconfig/mail/config-v1.1.xml	(none)
 GET /.well-known/caldav	(none)
 GET /.well-known/carddav	(none)
@@ -343,6 +344,7 @@ GET /jmap/ws	(none)
 GET /keys	(none)
 GET /link-protect	linkProtectLimit
 GET /mail-attachment/{sha256}	requireAuth
+GET /mcp	(none)
 GET /me/approvals	requireAuth
 GET /me/sharing	requireAuth
 GET /messages/{emailId}/download	requireAuth
@@ -385,6 +387,10 @@ GET /user/quota	requireAuth
 GET /user/security-score	requireAuth
 GET /user/sessions	requireAuth
 GET /user/vip-senders	requireAuth
+GET /v1/agent/audit	requireAuth
+GET /v1/agent/grants	requireAuth
+GET /v1/agent/me	(none)
+PATCH /v1/agent/grants/{grantId}	requireAuth
 POST /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
 POST /admin/access-reviews/{id}/close	adminLimit > requireAuth > requireRolesManage
 POST /admin/ad/conflicts/resolve-all	adminLimit > requireAuth > requireIdentityWrite
@@ -593,6 +599,7 @@ POST /calendar/subscriptions	requireAuth > requireCalendarSubCap
 POST /jmap	requireAuth
 POST /jmap/upload/{accountId}	requireAuth
 POST /mail/attachment-transfer-token	authLimit > requireAuth
+POST /mcp	(none)
 POST /me/approvals/hr	requireAuth
 POST /me/approvals/{id}/cancel	requireAuth
 POST /me/approvals/{id}/decide	requireAuth
@@ -627,6 +634,7 @@ POST /terms/accept	authLimit
 POST /user/profile	requireAuth
 POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
+POST /v1/agent/grants	requireAuth
 PUT /admin/access-reviews/{id}/items	adminLimit > requireAuth > requireRolesManage
 PUT /admin/access-reviews/{id}/items/{itemId}	adminLimit > requireAuth > requireRolesManage
 PUT /admin/ad/config	adminLimit > requireAuth > requireIdentityWrite

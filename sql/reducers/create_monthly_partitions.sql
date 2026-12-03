@@ -90,10 +90,10 @@ BEGIN
           END IF;
           EXECUTE format('CREATE TABLE %I PARTITION OF %I FOR VALUES FROM (%L) TO (%L)',
             v_name, v_tbl, v_start, v_end);
-          -- V287 defense-in-depth: revoke direct-leaf app grants on newly rolled
-          -- mailbox_audit_log partitions (via-parent access stays governed by
-          -- public.mailbox_audit_log's FORCE RLS policy).
-          IF v_tbl = 'mailbox_audit_log' THEN
+          -- V287/V307 defense-in-depth: revoke direct-leaf app grants on newly rolled
+          -- audit partitions (via-parent access stays governed by the parent's
+          -- FORCE RLS policy).
+          IF v_tbl IN ('mailbox_audit_log', 'agent_audit_log') THEN
             EXECUTE format('REVOKE ALL ON TABLE public.%I FROM setjoin_app', v_name);
           END IF;
           IF v_lock_timeout_ms = 0 OR v_lock_timeout_ms > 2000 THEN

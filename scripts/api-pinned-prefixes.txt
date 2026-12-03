@@ -34,3 +34,4 @@
 /keys	# OIDC Provider RS256 JWKS endpoint
 /end_session	# OIDC Provider RP-initiated logout endpoint
 /revoke	# OAuth token revocation endpoint
+/mcp	# Streamable HTTP MCP Agent Access protocol endpoint

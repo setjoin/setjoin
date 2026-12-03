@@ -1286,3 +1286,7 @@ chat_changes.sql	effective_journal_retention_days	READ_ONLY	-	pure read path (gu
 chat_changes.sql	prune_chat_changes	EXEMPT	-	worker-only retention pruner for chat_changes; operational maintenance
 chat_changes.sql	sync_tombstone_floor_at	READ_ONLY	-	pure read path (guard re-derives no DML)
 drive_maintenance_sweep.sql	prune_drive_changes	EXEMPT	-	worker-only retention pruner for drive_changes; operational maintenance
+agent_grant_create.sql	agent_grant_create	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
+agent_grant_widen.sql	agent_grant_widen	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
+agent_grant_revoke.sql	agent_grant_revoke	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
+agent_audit_record.sql	agent_audit_record	EXEMPT	-	metadata-only agent_audit_log append sink under user_scoped FORCE RLS (#719)

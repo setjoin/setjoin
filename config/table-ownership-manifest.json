@@ -372,6 +372,26 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "agent_audit_log": {
+      "owner": "agent",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "agent_grants": {
+      "owner": "agent",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "agent_org_policies": {
+      "owner": "agent",
+      "security_class": "org_global",
+      "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
     "aliases": {
       "owner": "mailboxes",
       "security_class": "mailbox_scoped",
@@ -1651,6 +1671,11 @@
       "security_class": "org_global",
       "rls_posture": "not_applicable",
       "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Runtime feature.agent_access toggle check."
+        },
         {
           "consumer": "approvals",
           "mode": "read_only",

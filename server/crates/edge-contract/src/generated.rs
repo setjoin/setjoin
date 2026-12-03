@@ -249,6 +249,118 @@ pub struct AdminRoleUpdateRequest {
     pub domain_scope: Option<Option<i64>>,
 }
 
+/// Metadata-only Agent Access audit entry (zero message/file body content).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuditEntry {
+    pub id: i64,
+    #[serde(rename = "occurredAt")]
+    pub occurred_at: String,
+    #[serde(
+        rename = "agentGrantId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub agent_grant_id: Option<String>,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    pub surface: String,
+    #[serde(rename = "toolOrAction")]
+    pub tool_or_action: String,
+    #[serde(
+        rename = "targetType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub target_type: Option<String>,
+    #[serde(rename = "targetIds")]
+    pub target_ids: Vec<String>,
+    pub outcome: String,
+    #[serde(
+        rename = "confirmationId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub confirmation_id: Option<String>,
+}
+
+/// List of recent metadata-only agent audit entries for the authenticated user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAuditListResponse {
+    pub entries: Vec<AgentAuditEntry>,
+}
+
+/// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGrantSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    #[serde(
+        rename = "tokenPrefix",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub token_prefix: Option<String>,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "lastUsedAt")]
+    pub last_used_at: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(
+        rename = "revokedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_at: Option<String>,
+    #[serde(
+        rename = "revokedReason",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub revoked_reason: Option<String>,
+}
+
+/// List of owned AgentGrants plus active org policy bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentGrantsListResponse {
+    pub grants: Vec<AgentGrantSummary>,
+    pub policy: AgentPolicySummary,
+}
+
+/// Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMeResponse {
+    #[serde(rename = "userId")]
+    pub user_id: i64,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "tokenKind")]
+    pub token_kind: String,
+    pub scopes: Vec<String>,
+    #[serde(rename = "allowDelegatedMailboxes")]
+    pub allow_delegated_mailboxes: bool,
+}
+
+/// Org-wide Agent Access policy bounds exposed to grant management.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPolicySummary {
+    #[serde(rename = "maxScopes")]
+    pub max_scopes: Vec<String>,
+    #[serde(rename = "grantDefaultTtlSeconds")]
+    pub grant_default_ttl_seconds: i32,
+    #[serde(rename = "grantMaxTtlSeconds")]
+    pub grant_max_ttl_seconds: i32,
+    #[serde(rename = "grantIdleTtlSeconds")]
+    pub grant_idle_ttl_seconds: i32,
+    #[serde(rename = "pendingActionDefaultTtlSeconds")]
+    pub pending_action_default_ttl_seconds: i32,
+    #[serde(rename = "pendingActionMaxTtlSeconds")]
+    pub pending_action_max_ttl_seconds: i32,
+}
+
 /// Execution status of a retroactive rule sweep job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApplyJobStatus {
@@ -452,6 +564,39 @@ pub struct ChangePasswordRequest {
     pub old_password: String,
     #[serde(rename = "newPassword")]
     pub new_password: String,
+}
+
+/// Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentGrantRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+    #[serde(
+        rename = "reauthToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reauth_token: Option<String>,
+}
+
+/// Created AgentGrant response returning the raw sja_... secret token exactly once.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateAgentGrantResponse {
+    pub grant: AgentGrantSummary,
+    pub token: String,
 }
 
 /// Identifier of a newly created rule.
@@ -2448,6 +2593,10 @@ pub enum MfaReauthOperation {
     DeviceRegisterNative,
     #[serde(rename = "bootstrap.totp.enroll")]
     BootstrapTotpEnroll,
+    #[serde(rename = "agent.grant.create")]
+    AgentGrantCreate,
+    #[serde(rename = "agent.grant.widen")]
+    AgentGrantWiden,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2800,6 +2949,14 @@ pub enum RetroWindowInput {
     All,
     #[serde(rename = "")]
     Empty,
+}
+
+/// Agent grant revocation confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeAgentGrantResponse {
+    pub revoked: bool,
+    #[serde(rename = "grantId")]
+    pub grant_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3172,6 +3329,27 @@ pub struct TraceHop {
     pub raw_line: Option<String>,
 }
 
+/// Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateAgentGrantRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+    #[serde(
+        rename = "reauthToken",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reauth_token: Option<String>,
+}
+
 /// A user-owned personal mail rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserRule {
@@ -3450,6 +3628,12 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/settings/view"),
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
+    ("GET", "/api/v1/agent/audit"),
+    ("GET", "/api/v1/agent/grants"),
+    ("POST", "/api/v1/agent/grants"),
+    ("DELETE", "/api/v1/agent/grants/{grantId}"),
+    ("PATCH", "/api/v1/agent/grants/{grantId}"),
+    ("GET", "/api/v1/agent/me"),
     ("POST", "/auth/admin/users/{id}/impersonate"),
     ("POST", "/auth/backup-codes/generate"),
     ("POST", "/auth/change-password"),

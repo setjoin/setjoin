@@ -104,6 +104,20 @@
 //!     AdminPermissionProof { }
 //! }
 //! ```
+//!
+//! ## Domain crates cannot forge `AgentPrincipal` or construct via `Default`
+//! ```compile_fail
+//! use setjoin_authz::principals::AgentPrincipal;
+//! fn forge_agent() -> AgentPrincipal {
+//!     AgentPrincipal { }
+//! }
+//! ```
+//! ```compile_fail
+//! use setjoin_authz::principals::AgentPrincipal;
+//! fn forge_agent_default() -> AgentPrincipal {
+//!     AgentPrincipal::default()
+//! }
+//! ```
 
 use crate::groups::{GroupMembership, GroupResolveError, GroupResolver};
 use setjoin_contracts::{
@@ -648,6 +662,115 @@ impl UserPrincipal {
 
     pub const fn impersonator(&self) -> Option<ActorId> {
         self.impersonator
+    }
+
+    pub fn audit_meta(&self) -> &AuditMeta {
+        &self.audit_meta
+    }
+
+    pub(crate) fn verified_user(&self) -> VerifiedUser {
+        setjoin_pg::mint::user(self.user, self.generation)
+    }
+}
+
+/// Verified personal or OAuth agent principal minted exclusively from [`GateAdmission`]
+/// on `ProtocolSurface::Agent`.
+///
+/// Security invariants:
+/// - Guests are always refused before minting.
+/// - `scopes` holds ONLY the live intersection `user_permissions ∩ grant_scopes ∩ org_policy`.
+/// - Cannot mint [`AdminPrincipal`], [`AdminPermissionProof`], `AdminReadTx`, or `AdminWriteTx`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentPrincipal {
+    user: ActorId,
+    grant_id: String,
+    client_id: String,
+    token_kind: String,
+    scopes: BTreeSet<String>,
+    allow_delegated_mailboxes: bool,
+    domain_id: Option<i64>,
+    groups: Arc<GroupMembership>,
+    entitlements: BTreeSet<String>,
+    generation: Generation,
+    audit_meta: AuditMeta,
+}
+
+impl AgentPrincipal {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        user: ActorId,
+        grant_id: String,
+        client_id: String,
+        token_kind: String,
+        scopes: BTreeSet<String>,
+        allow_delegated_mailboxes: bool,
+        domain_id: Option<i64>,
+        groups: Arc<GroupMembership>,
+        entitlements: BTreeSet<String>,
+        generation: Generation,
+        audit_meta: AuditMeta,
+    ) -> Self {
+        Self {
+            user,
+            grant_id,
+            client_id,
+            token_kind,
+            scopes,
+            allow_delegated_mailboxes,
+            domain_id,
+            groups,
+            entitlements,
+            generation,
+            audit_meta,
+        }
+    }
+
+    pub const fn user(&self) -> ActorId {
+        self.user
+    }
+
+    pub fn grant_id(&self) -> &str {
+        &self.grant_id
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
+    }
+
+    pub fn token_kind(&self) -> &str {
+        &self.token_kind
+    }
+
+    pub fn scopes(&self) -> &BTreeSet<String> {
+        &self.scopes
+    }
+
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.contains(scope)
+    }
+
+    pub const fn allow_delegated_mailboxes(&self) -> bool {
+        self.allow_delegated_mailboxes
+    }
+
+    pub const fn domain_id(&self) -> Option<i64> {
+        self.domain_id
+    }
+
+    pub fn groups(&self) -> &GroupMembership {
+        &self.groups
+    }
+
+    pub fn entitlements(&self) -> &BTreeSet<String> {
+        &self.entitlements
+    }
+
+    pub fn has_entitlement(&self, app: &str) -> bool {
+        self.entitlements.contains(app)
+    }
+
+    pub const fn generation(&self) -> Generation {
+        self.generation
     }
 
     pub fn audit_meta(&self) -> &AuditMeta {
@@ -1311,6 +1434,55 @@ impl TxFactory {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn mint_agent_principal(
+        &self,
+        actor: ActorId,
+        is_guest: bool,
+        grant_id: String,
+        client_id: String,
+        token_kind: String,
+        scopes: BTreeSet<String>,
+        allow_delegated_mailboxes: bool,
+        generation: Generation,
+        entitlements: BTreeSet<String>,
+        audit_meta: AuditMeta,
+    ) -> Result<AgentPrincipal, PrincipalError> {
+        if is_guest {
+            return Err(PrincipalError::GuestRefused);
+        }
+        let verified_user = setjoin_pg::mint::user(actor, generation);
+        let actor_id = actor.get();
+        let rows = self
+            .pool
+            .run_user_read_pipelined(
+                &verified_user,
+                "SELECT domain_id FROM users WHERE id = $1 AND enabled = TRUE",
+                &[(&actor_id, Type::INT8)],
+            )
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(PrincipalError::Forbidden(
+                "user account disabled or missing",
+            ));
+        };
+        let domain_id: Option<i64> = row.try_get::<_, Option<i64>>(0).ok().flatten();
+        let groups = self.groups.resolve(actor_id).await?;
+        Ok(AgentPrincipal::new(
+            actor,
+            grant_id,
+            client_id,
+            token_kind,
+            scopes,
+            allow_delegated_mailboxes,
+            domain_id,
+            groups,
+            entitlements,
+            generation,
+            audit_meta,
+        ))
+    }
+
     pub(crate) async fn mint_admin_principal(
         &self,
         actor: ActorId,
@@ -1929,6 +2101,53 @@ SELECT ra.role_group_id, \
     ) -> Result<Vec<Row>, StatementFailure> {
         self.pool
             .run_user_read_contract(&principal.verified_user(), contract, values)
+            .await
+    }
+
+    // ---- Scoped Agent transactions (user_scoped only, never admin) ----
+
+    pub async fn begin_agent_read(
+        &self,
+        principal: &AgentPrincipal,
+    ) -> Result<UserTx<ReadOnly>, StatementFailure> {
+        self.pool.begin_user_read(&principal.verified_user()).await
+    }
+
+    pub async fn run_agent_read_contract(
+        &self,
+        principal: &AgentPrincipal,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+    ) -> Result<Vec<Row>, StatementFailure> {
+        self.pool
+            .run_user_read_contract(&principal.verified_user(), contract, values)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_agent_write_contract_pipelined<C, T, P>(
+        &self,
+        principal: &AgentPrincipal,
+        envelope: &CommandEnvelope<C>,
+        deadline: Instant,
+        contract: &'static SqlContract,
+        values: &[&(dyn ToSql + Sync)],
+        receipt: Option<ReceiptCommand>,
+        project: P,
+    ) -> CommandOutcome<T, StatementFailure>
+    where
+        P: FnOnce(Vec<Row>) -> Result<T, StatementFailure>,
+    {
+        self.pool
+            .run_user_write_contract_pipelined(
+                envelope,
+                &principal.verified_user(),
+                deadline,
+                contract,
+                values,
+                receipt,
+                project,
+            )
             .await
     }
 

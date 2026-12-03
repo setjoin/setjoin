@@ -198,3 +198,7 @@ ws_subscriptions	COVERED	wave18c_force_rls.pg	ALLOW ws_subscriptions: setjoin_ap
 
 # ── V295 chat_changes monotonic journal (Wave 2.6, #553). ───────────────────
 chat_changes	COVERED	chat_changes_retention.pg	member chat_message_send writes and reads back chat_changes row as setjoin_app (ALLOW)	V295: chat_message_send() appends a chat_changes row as setjoin_app under the member GUC and reads it back under FORCE RLS.
+
+# ── V307 Agent Access foundation (#719). ──────────────────────────────────────
+agent_grants	COVERED	agent_access_foundation.pg	agent_grant_create succeeds as setjoin_app under FORCE RLS	V307 (#719): agent_grant_create/widen/revoke succeed as setjoin_app under user_scoped FORCE RLS.
+agent_audit_log	COVERED	agent_access_foundation.pg	agent_audit_record inserts metadata row as setjoin_app under FORCE RLS	V307 (#719): agent_audit_record() and agent_grant_* append metadata rows via parent table as setjoin_app under FORCE RLS.

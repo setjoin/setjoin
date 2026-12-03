@@ -14,6 +14,7 @@
 pub mod acme;
 pub mod activation;
 mod admission;
+pub mod agent;
 pub mod attachment;
 pub mod auth_admin;
 mod blob_content;

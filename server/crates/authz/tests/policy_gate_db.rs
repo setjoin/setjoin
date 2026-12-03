@@ -2425,3 +2425,249 @@ async fn phase546a_tx_factory_pool_separation_rbac_proof_effect_helpers_and_list
         fixture::remove(&owner, a).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn agent_access_policy_gate_surface_matrix() {
+    use setjoin_authz::principals::TxFactory;
+    use setjoin_pg::AdminWorkerPool;
+
+    let Some(db) = Db::for_case("agent_access_gate_719") else {
+        return;
+    };
+    let owner = db.connect().await.unwrap();
+    let app_dsn = db.app.as_deref().unwrap_or(&db.dsn);
+    let worker_dsn = std::env::var("DB_WORKER_DSN")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| db.dsn.clone());
+    let app_pool = AppPool::from_dsn(app_dsn, 4).unwrap();
+    let admin_pool = AdminWorkerPool::from_dsn(&worker_dsn, 2).unwrap();
+    let app_exec = ScopedExecutor::from_dsn(app_dsn, 4).unwrap();
+    let groups = Arc::new(GroupResolver::new(app_pool.clone()));
+    let factory = TxFactory::with_admin_pool(app_pool, admin_pool, groups);
+    let gate = PolicyGate::new(app_exec, Arc::new(StaticKeys::new()), ISSUER)
+        .with_tx_factory(factory.clone());
+
+    let alice = fixture::account(&owner, "ag719-alice").await.unwrap();
+    let guest = fixture::account(&owner, "ag719-guest").await.unwrap();
+    let dom_id: i64 = owner
+        .query_one("SELECT domain_id FROM users WHERE id = $1", &[&alice.user])
+        .await
+        .unwrap()
+        .get(0);
+    owner
+        .execute(
+            "INSERT INTO guest_accounts (user_id, invited_email, invited_by_email, status, expires_at, host_domain_id) \
+             VALUES ($1, $2, 'admin@ag719.test', 'active', now() + interval '7 days', $3)",
+            &[&guest.user, &format!("guest-{}@ag719.test", guest.user), &dom_id],
+        )
+        .await
+        .unwrap();
+
+    let raw_tok = format!("sja_live_test_token_{}", alice.user);
+    let tok_hash = format!("{:x}", Sha256::digest(raw_tok.as_bytes()));
+    let guest_tok = format!("sja_guest_test_token_{}", guest.user);
+    let guest_hash = format!("{:x}", Sha256::digest(guest_tok.as_bytes()));
+
+    let grant_id: String = owner
+        .query_one(
+            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at) \
+             VALUES ($1, 'Alice Agent', $2, 'sja_live', ARRAY['mail:read','drive:read']::text[], now() + interval '30 days') \
+             RETURNING id::text",
+            &[&alice.user, &tok_hash],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let guest_grant_id: String = owner
+        .query_one(
+            "INSERT INTO agent_grants (user_id, name, token_hash, token_prefix, scopes, expires_at) \
+             VALUES ($1, 'Guest Agent', $2, 'sja_gues', ARRAY['mail:read']::text[], now() + interval '30 days') \
+             RETURNING id::text",
+            &[&guest.user, &guest_hash],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("host"),
+        HeaderValue::from_static("mail.ag719.test"),
+    );
+    headers.insert(
+        HeaderName::from_static("origin"),
+        HeaderValue::from_static("https://mail.ag719.test"),
+    );
+    let req_for = |surface, tok, now_secs: Option<f64>| GateRequest {
+        surface,
+        credential: GateCredential::AgentToken(tok),
+        client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        user_agent: "agent-db-test",
+        scheme: "https",
+        method: "POST",
+        path: "/mcp",
+        headers: Some(&headers),
+        body: b"",
+        tls_active: true,
+        require_tls: true,
+        production: true,
+        allowed_origin_host: "",
+        required_app: None,
+        drive_path: false,
+        now_secs,
+    };
+
+    // 1. Dark-by-default: feature.agent_access OFF fails closed even with valid AgentGrant.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
+        Err(GateDenial::AgentAccessDisabled)
+    ));
+
+    // 2. Flip feature.agent_access ON -> valid grant admits and mints AgentPrincipal (and refuses mint_admin).
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let adm = gate
+        .admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+        .await
+        .unwrap();
+    assert_eq!(adm.agent_grant_id(), Some(grant_id.as_str()));
+    assert!(matches!(
+        adm.mint_admin(&factory).await,
+        Err(PrincipalError::Forbidden(_))
+    ));
+    let agent = adm.mint_agent(&factory).await.unwrap();
+    assert_eq!(agent.user().get(), alice.user);
+    assert!(agent.has_scope("mail:read"));
+    assert!(agent.has_scope("drive:read"));
+
+    // 3. sja_... rejected on all non-Agent surfaces even when feature.agent_access is ON.
+    for surface in ProtocolSurface::ALL {
+        if surface == ProtocolSurface::Agent {
+            continue;
+        }
+        assert!(matches!(
+            gate.admit(&req_for(surface, &raw_tok, None)).await,
+            Err(GateDenial::InvalidCredential)
+        ));
+    }
+
+    // 4. Org max_scopes AND user_permissions intersection shrinks scopes live.
+    owner
+        .execute(
+            "UPDATE agent_org_policies SET max_scopes = ARRAY['mail:read']::text[] WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+    let adm_shrunk = gate
+        .admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+        .await
+        .unwrap()
+        .mint_agent(&factory)
+        .await
+        .unwrap();
+    assert!(adm_shrunk.has_scope("mail:read"));
+    assert!(!adm_shrunk.has_scope("drive:read"));
+    owner
+        .execute(
+            "UPDATE agent_org_policies SET max_scopes = ARRAY['mail:read','mail:write_local','mail:act','calendar:read','calendar:write_local','calendar:act','drive:read','drive:write_local','drive:act','chat:read','chat:act']::text[] WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // 5. Guest account refused fail-closed on ProtocolSurface::Agent.
+    assert!(matches!(
+        gate.admit(&req_for(ProtocolSurface::Agent, &guest_tok, None))
+            .await,
+        Err(GateDenial::GuestRefused)
+    ));
+
+    // 6. 14-day idle expiry fails closed.
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(matches!(
+        gate.admit(&req_for(
+            ProtocolSurface::Agent,
+            &raw_tok,
+            Some(now_ts + 1_209_700.0)
+        ))
+        .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+
+    // 7. Disabled user immediately fails closed.
+    owner
+        .execute(
+            "UPDATE users SET enabled = FALSE WHERE id = $1",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
+        Err(GateDenial::InvalidCredential)
+    ));
+    owner
+        .execute(
+            "UPDATE users SET enabled = TRUE WHERE id = $1",
+            &[&alice.user],
+        )
+        .await
+        .unwrap();
+
+    // 8. Revoking grant immediately fails closed.
+    owner
+        .execute(
+            "UPDATE agent_grants SET revoked_at = now() WHERE id = $1::text::uuid",
+            &[&grant_id],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
+        Err(GateDenial::SessionRevoked)
+    ));
+
+    // Cleanup
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let _ = owner
+        .execute(
+            "DELETE FROM agent_grants WHERE id IN ($1::text::uuid, $2::text::uuid)",
+            &[&grant_id, &guest_grant_id],
+        )
+        .await;
+    let _ = owner
+        .execute(
+            "DELETE FROM guest_accounts WHERE user_id = $1",
+            &[&guest.user],
+        )
+        .await;
+    for a in [&alice, &guest] {
+        fixture::remove(&owner, a).await.unwrap();
+    }
+}

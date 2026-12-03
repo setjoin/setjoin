@@ -46,7 +46,8 @@ use crate::{
         store,
     },
     principals::{
-        AdminPrincipal, AuditMeta, MailboxPrincipal, PrincipalError, TxFactory, UserPrincipal,
+        AdminPrincipal, AgentPrincipal, AuditMeta, MailboxPrincipal, PrincipalError, TxFactory,
+        UserPrincipal,
     },
     runtime::Proof,
     token::{self, KeySource},
@@ -55,6 +56,7 @@ use hyper::HeaderMap;
 use serde_json::{Map, Value};
 use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
 use setjoin_pg::{PreAuthReadTx, Row, ScopedExecutor, SqlContract, StatementFailure, ToSql, Type};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fmt,
@@ -72,7 +74,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub const SENTINEL_NON_JWT_IAT: i64 = -62_135_596_800;
 
 // ---------------------------------------------------------------------------
-// Exhaustive 11-variant ProtocolSurface (no wildcards)
+// Exhaustive 12-variant ProtocolSurface (no wildcards)
 // ---------------------------------------------------------------------------
 
 /// Every user-facing protocol surface governed by [`PolicyGate`].
@@ -89,11 +91,12 @@ pub enum ProtocolSurface {
     Imap,
     SmtpSubmission,
     Ldap,
+    Agent,
 }
 
 impl ProtocolSurface {
-    /// Complete list of all 11 protocol surfaces for exhaustive matrix tests.
-    pub const ALL: [ProtocolSurface; 11] = [
+    /// Complete list of all 12 protocol surfaces for exhaustive matrix tests.
+    pub const ALL: [ProtocolSurface; 12] = [
         Self::Http,
         Self::Jmap,
         Self::CalDav,
@@ -105,6 +108,7 @@ impl ProtocolSurface {
         Self::Imap,
         Self::SmtpSubmission,
         Self::Ldap,
+        Self::Agent,
     ];
 
     /// Protocol label passed into Conditional Access and ThreatGate.
@@ -121,6 +125,7 @@ impl ProtocolSurface {
             Self::Imap => "imap",
             Self::SmtpSubmission => "smtp",
             Self::Ldap => "ldap",
+            Self::Agent => "agent",
         }
     }
 
@@ -138,6 +143,7 @@ impl ProtocolSurface {
             Self::Imap => Some("mail"),
             Self::SmtpSubmission => Some("mail"),
             Self::Ldap => None,
+            Self::Agent => None,
         }
     }
 
@@ -153,14 +159,20 @@ impl ProtocolSurface {
             | Self::WebSocket
             | Self::Imap
             | Self::SmtpSubmission
-            | Self::Ldap => false,
+            | Self::Ldap
+            | Self::Agent => false,
         }
     }
 
     /// Whether unsafe HTTP methods / browser handshakes enforce CSRF/Origin on this surface.
     pub const fn enforces_http_csrf_or_origin(self) -> bool {
         match self {
-            Self::Http | Self::Jmap | Self::DriveNativeToken | Self::WebSocket | Self::Sse => true,
+            Self::Http
+            | Self::Jmap
+            | Self::DriveNativeToken
+            | Self::WebSocket
+            | Self::Sse
+            | Self::Agent => true,
             Self::CalDav
             | Self::CardDav
             | Self::AttachmentTransfer
@@ -173,7 +185,7 @@ impl ProtocolSurface {
     /// Whether this surface enforces the in-memory edge rate limiter.
     pub const fn enforces_edge_limit(self) -> bool {
         match self {
-            Self::Http | Self::Jmap | Self::WebSocket | Self::Sse => true,
+            Self::Http | Self::Jmap | Self::WebSocket | Self::Sse | Self::Agent => true,
             Self::CalDav
             | Self::CardDav
             | Self::DriveNativeToken
@@ -194,7 +206,7 @@ impl ProtocolSurface {
             | Self::WebSocket
             | Self::Imap
             | Self::SmtpSubmission => true,
-            Self::Http | Self::DriveNativeToken | Self::Sse | Self::Ldap => false,
+            Self::Http | Self::DriveNativeToken | Self::Sse | Self::Ldap | Self::Agent => false,
         }
     }
 
@@ -209,14 +221,15 @@ impl ProtocolSurface {
             | Self::Sse
             | Self::Imap
             | Self::SmtpSubmission
-            | Self::Ldap => false,
+            | Self::Ldap
+            | Self::Agent => false,
         }
     }
 
     /// Whether a device-bound JWT (`device` claim present) is permitted on this surface.
     pub const fn allows_device_bound_session(self) -> bool {
         match self {
-            Self::DriveNativeToken => false,
+            Self::DriveNativeToken | Self::Agent => false,
             Self::Http
             | Self::Jmap
             | Self::CalDav
@@ -239,9 +252,12 @@ impl ProtocolSurface {
                 guest_app_passwords: GuestAppPasswords::Refuse,
                 totp_account_password: TotpAccountPassword::Refuse,
             }),
-            Self::Http | Self::Jmap | Self::AttachmentTransfer | Self::WebSocket | Self::Sse => {
-                None
-            }
+            Self::Http
+            | Self::Jmap
+            | Self::AttachmentTransfer
+            | Self::WebSocket
+            | Self::Sse
+            | Self::Agent => None,
         }
     }
 
@@ -258,7 +274,8 @@ impl ProtocolSurface {
             | Self::Sse
             | Self::Imap
             | Self::SmtpSubmission
-            | Self::Ldap => false,
+            | Self::Ldap
+            | Self::Agent => false,
         }
     }
 }
@@ -356,6 +373,8 @@ pub enum GateCredential<'a> {
     },
     /// HTTP `Authorization: Negotiate <spnego>` (CalDAV/CardDAV/DriveNativeToken).
     Negotiate { headers: &'a HeaderMap },
+    /// Opaque `sja_...` Agent Access personal token (exclusively `ProtocolSurface::Agent`).
+    AgentToken(&'a str),
 }
 
 /// Normalized request envelope presented to [`PolicyGate::admit`].
@@ -452,6 +471,8 @@ pub enum GateDenial {
     NoPrimaryMailbox,
     /// Stage 8: Primary mailbox blocked by `mailbox_lifecycle_access_allowed`.
     MailboxBlocked,
+    /// Agent surface is disabled (`feature.agent_access` is OFF or registry unready).
+    AgentAccessDisabled,
     /// Fail-closed database or dependency unavailability (`503`).
     Unavailable(String),
 }
@@ -472,6 +493,7 @@ pub enum AuthKind {
     AppPassword,
     AccountPassword,
     Kerberos,
+    AgentToken,
 }
 
 impl AuthKind {
@@ -480,8 +502,18 @@ impl AuthKind {
             Self::JwtBearer | Self::AttachmentToken => "jwt_bearer",
             Self::AppPassword | Self::AccountPassword => "basic_auth",
             Self::Kerberos => "kerberos",
+            Self::AgentToken => "agent_token",
         }
     }
+}
+
+#[derive(Clone, Debug)]
+struct AgentAdmissionMeta {
+    grant_id: String,
+    client_id: String,
+    token_kind: String,
+    scopes: BTreeSet<String>,
+    allow_delegated_mailboxes: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -510,6 +542,7 @@ pub struct GateAdmission {
     device_id: String,
     impersonator: Option<ActorId>,
     entitlements: BTreeSet<String>,
+    agent: Option<AgentAdmissionMeta>,
     audit_meta: AuditMeta,
     generation: Generation,
 }
@@ -575,6 +608,28 @@ impl GateAdmission {
         &self.audit_meta
     }
 
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent.as_ref().map(|a| a.grant_id.as_str())
+    }
+
+    pub fn agent_client_id(&self) -> Option<&str> {
+        self.agent.as_ref().map(|a| a.client_id.as_str())
+    }
+
+    pub fn agent_token_kind(&self) -> Option<&str> {
+        self.agent.as_ref().map(|a| a.token_kind.as_str())
+    }
+
+    pub fn agent_scopes(&self) -> Option<&BTreeSet<String>> {
+        self.agent.as_ref().map(|a| &a.scopes)
+    }
+
+    pub fn agent_allow_delegated_mailboxes(&self) -> bool {
+        self.agent
+            .as_ref()
+            .is_some_and(|a| a.allow_delegated_mailboxes)
+    }
+
     /// Mint a sealed mailbox-less [`UserPrincipal`].
     pub async fn mint_user(&self, factory: &TxFactory) -> Result<UserPrincipal, PrincipalError> {
         factory
@@ -583,6 +638,34 @@ impl GateAdmission {
                 self.is_guest,
                 self.generation,
                 self.impersonator,
+                self.entitlements.clone(),
+                self.audit_meta.clone(),
+            )
+            .await
+    }
+
+    /// Mint a sealed [`AgentPrincipal`] exclusively for `ProtocolSurface::Agent`.
+    pub async fn mint_agent(&self, factory: &TxFactory) -> Result<AgentPrincipal, PrincipalError> {
+        if self.surface != ProtocolSurface::Agent {
+            return Err(PrincipalError::Forbidden(
+                "AgentPrincipal requires ProtocolSurface::Agent",
+            ));
+        }
+        let Some(agent) = &self.agent else {
+            return Err(PrincipalError::Forbidden(
+                "missing verified AgentGrant metadata",
+            ));
+        };
+        factory
+            .mint_agent_principal(
+                self.actor,
+                self.is_guest,
+                agent.grant_id.clone(),
+                agent.client_id.clone(),
+                agent.token_kind.clone(),
+                agent.scopes.clone(),
+                agent.allow_delegated_mailboxes,
+                self.generation,
                 self.entitlements.clone(),
                 self.audit_meta.clone(),
             )
@@ -619,7 +702,14 @@ impl GateAdmission {
     }
 
     /// Mint a sealed [`AdminPrincipal`] via a live JIT/SoD-enforced DB query.
+    ///
+    /// Unreachable on `ProtocolSurface::Agent`.
     pub async fn mint_admin(&self, factory: &TxFactory) -> Result<AdminPrincipal, PrincipalError> {
+        if self.surface == ProtocolSurface::Agent {
+            return Err(PrincipalError::Forbidden(
+                "AdminPrincipal is unreachable on ProtocolSurface::Agent",
+            ));
+        }
         factory
             .mint_admin_principal(
                 self.actor,
@@ -643,6 +733,7 @@ struct RuntimeFlags {
     device_lockdown: bool,
     token_binding: bool,
     guest_accounts: bool,
+    agent_access: bool,
     registry_ready: bool,
 }
 
@@ -853,7 +944,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     return Err(GateDenial::AuthMethodDisabled("kerberos"));
                 }
             }
-            GateCredential::Jwt { .. } | GateCredential::AttachmentToken(_) => {}
+            GateCredential::Jwt { .. }
+            | GateCredential::AttachmentToken(_)
+            | GateCredential::AgentToken(_) => {}
         }
 
         // CSRF / Origin check BEFORE EdgeLimiter and DB (#491 CSRF-before-over-budget).
@@ -869,6 +962,15 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             }
         }
 
+        // Reject AgentToken on all 11 non-Agent surfaces and non-AgentToken credentials on Agent.
+        match (req.surface, &req.credential) {
+            (ProtocolSurface::Agent, GateCredential::AgentToken(_)) => {}
+            (ProtocolSurface::Agent, _) | (_, GateCredential::AgentToken(_)) => {
+                return Err(GateDenial::InvalidCredential);
+            }
+            _ => {}
+        }
+
         let now = match req.now_secs {
             Some(ts) => ts,
             None => SystemTime::now()
@@ -877,11 +979,19 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 .as_secs_f64(),
         };
 
-        // ── Stage 1 + Stage 2: Crypto / Claim Verification + ThreatGate / Proof ──
-        let verified = self.verify_credential(req, now).await?;
-
-        // ── Read runtime feature flags once ──────────────────────────────────
-        let flags = self.read_runtime_flags().await?;
+        // Fail closed before token lookup when ProtocolSurface::Agent is disabled.
+        let (flags, verified) = if req.surface == ProtocolSurface::Agent {
+            let flags = self.read_runtime_flags().await?;
+            if !flags.registry_ready || !flags.agent_access {
+                return Err(GateDenial::AgentAccessDisabled);
+            }
+            let verified = self.verify_credential(req, now).await?;
+            (flags, verified)
+        } else {
+            let verified = self.verify_credential(req, now).await?;
+            let flags = self.read_runtime_flags().await?;
+            (flags, verified)
+        };
 
         // ── Stage 3: Live Guest Belt ─────────────────────────────────────────
         let is_guest = self
@@ -914,6 +1024,31 @@ impl<K: KeySource + 'static> PolicyGate<K> {
 
         // ── Stage 8: App Entitlements & Mailbox Lifecycle ────────────────────
         let mut entitlements = BTreeSet::new();
+        let mut verified = verified;
+        if let Some(agent_meta) = verified.agent.as_mut() {
+            let mut checked_apps = std::collections::BTreeMap::<String, bool>::new();
+            let mut effective_scopes = BTreeSet::new();
+            for scope in &agent_meta.scopes {
+                let Some((app, _action)) = scope.split_once(':') else {
+                    continue;
+                };
+                let allowed = if let Some(&cached) = checked_apps.get(app) {
+                    cached
+                } else {
+                    let ok = check_app_entitlement(&self.exec, verified.user_id, app).await?;
+                    checked_apps.insert(app.to_owned(), ok);
+                    ok
+                };
+                if allowed {
+                    entitlements.insert(app.to_owned());
+                    effective_scopes.insert(scope.clone());
+                }
+            }
+            if effective_scopes.is_empty() {
+                return Err(GateDenial::EntitlementDenied("agent_scopes".into()));
+            }
+            agent_meta.scopes = effective_scopes;
+        }
         let app_to_check = req
             .required_app
             .or_else(|| req.surface.default_app_entitlement());
@@ -968,6 +1103,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             device_id: verified.device_id,
             impersonator: verified.impersonator,
             entitlements,
+            agent: verified.agent,
             audit_meta,
             generation: Generation(1),
         })
@@ -1065,6 +1201,14 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     }
                 }
             }
+            ProtocolSurface::Agent => {
+                let Some(headers) = req.headers else {
+                    return Err(GateDenial::CsrfOrOriginRejected);
+                };
+                if !agent_origin_allowed(headers, req.scheme) {
+                    return Err(GateDenial::CsrfOrOriginRejected);
+                }
+            }
             ProtocolSurface::CalDav
             | ProtocolSurface::CardDav
             | ProtocolSurface::AttachmentTransfer
@@ -1082,6 +1226,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
     ) -> Result<VerifiedStep<'a>, GateDenial> {
         match &req.credential {
             GateCredential::Jwt { token, from_cookie } => {
+                if token.starts_with("sja_") {
+                    return Err(GateDenial::InvalidCredential);
+                }
                 // WebSocket accepts cookie access_token ONLY (never Bearer header).
                 if req.surface == ProtocolSurface::WebSocket && !*from_cookie {
                     return Err(GateDenial::InvalidCredential);
@@ -1176,6 +1323,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     claims: Value::Object(claims),
                     raw_bearer: (!*from_cookie).then_some(*token),
                     device_bound_possible: true,
+                    agent: None,
                 })
             }
 
@@ -1203,6 +1351,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     claims,
                     raw_bearer: Some(*raw),
                     device_bound_possible: true,
+                    agent: None,
                 })
             }
 
@@ -1290,6 +1439,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     claims: Proof::basic(verified.user_id).claims().clone(),
                     raw_bearer: None,
                     device_bound_possible: false,
+                    agent: None,
                 })
             }
 
@@ -1462,9 +1612,147 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                     claims: Proof::kerberos(user.user_id).claims().clone(),
                     raw_bearer: None,
                     device_bound_possible: false,
+                    agent: None,
                 })
             }
+
+            GateCredential::AgentToken(raw) => self.verify_agent_token(raw, now).await,
         }
+    }
+
+    async fn verify_agent_token<'a>(
+        &self,
+        raw: &'a str,
+        now: f64,
+    ) -> Result<VerifiedStep<'a>, GateDenial> {
+        if !raw.starts_with("sja_")
+            || raw.len() < 12
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(GateDenial::InvalidCredential);
+        }
+        let token_hash = sha256_hex(raw.as_bytes());
+        const SQL: &str = "\
+            SELECT ag.id::text, ag.user_id, u.email, u.enabled, \
+                   ag.client_id, ag.token_kind, ag.scopes, ag.allow_delegated_mailboxes, \
+                   EXTRACT(EPOCH FROM ag.created_at)::bigint, \
+                   EXTRACT(EPOCH FROM ag.expires_at)::float8, \
+                   EXTRACT(EPOCH FROM ag.last_used_at)::float8, \
+                   ag.revoked_at IS NOT NULL, \
+                   p.max_scopes, \
+                   p.grant_idle_ttl_seconds \
+              FROM public.agent_grants ag \
+              JOIN public.users u ON u.id = ag.user_id \
+              CROSS JOIN public.agent_org_policies p \
+             WHERE p.id = 1 \
+               AND ag.token_hash = $1";
+        let pre_auth = self
+            .tx_factory
+            .as_ref()
+            .and_then(TxFactory::admin_worker_pool);
+        let rows = tokio::time::timeout(crate::precheck_timeout(), async {
+            match pre_auth {
+                Some(pool) => {
+                    pool.run_pre_auth_read_pipelined(SQL, &[(&token_hash, Type::TEXT)])
+                        .await
+                }
+                None => self.exec.read(SQL, &[(&token_hash, Type::TEXT)]).await,
+            }
+        })
+        .await
+        .map_err(|_| GateDenial::Unavailable("agent token lookup timed out".into()))?
+        .map_err(|e| GateDenial::Unavailable(e.message))?;
+
+        let Some(row) = rows.first() else {
+            return Err(GateDenial::InvalidCredential);
+        };
+        let grant_id: String = row
+            .try_get(0)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let user_id: i64 = row
+            .try_get(1)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let email: String = row
+            .try_get(2)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let user_enabled: bool = row
+            .try_get(3)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let client_id: String = row
+            .try_get(4)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let token_kind: String = row
+            .try_get(5)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let grant_scopes: Vec<String> = row
+            .try_get(6)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let allow_delegated_mailboxes: bool = row
+            .try_get(7)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let created_at: i64 = row
+            .try_get(8)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let expires_at: f64 = row
+            .try_get(9)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let last_used_at: f64 = row
+            .try_get(10)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let revoked: bool = row
+            .try_get(11)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let org_max_scopes: Vec<String> = row
+            .try_get(12)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let idle_ttl_secs: i32 = row
+            .try_get(13)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+
+        if !user_enabled {
+            return Err(GateDenial::InvalidCredential);
+        }
+        if revoked {
+            return Err(GateDenial::SessionRevoked);
+        }
+        if now >= expires_at || (now - last_used_at) >= f64::from(idle_ttl_secs) {
+            return Err(GateDenial::InvalidCredential);
+        }
+
+        let org_set: BTreeSet<&str> = org_max_scopes.iter().map(String::as_str).collect();
+        let candidate_scopes: BTreeSet<String> = grant_scopes
+            .into_iter()
+            .filter(|s| org_set.contains(s.as_str()))
+            .collect();
+        if candidate_scopes.is_empty() {
+            return Err(GateDenial::EntitlementDenied("agent_scopes".into()));
+        }
+
+        Ok(VerifiedStep {
+            user_id,
+            email,
+            auth_kind: AuthKind::AgentToken,
+            claimed_guest: false,
+            issued_at: created_at,
+            expires_at: Some(expires_at as i64),
+            jti: format!("agent:{grant_id}"),
+            family: String::new(),
+            device_id: String::new(),
+            impersonator: None,
+            auth_time: Some(created_at),
+            claims: Proof::basic(user_id).claims().clone(),
+            raw_bearer: None,
+            device_bound_possible: false,
+            agent: Some(AgentAdmissionMeta {
+                grant_id,
+                client_id,
+                token_kind,
+                scopes: candidate_scopes,
+                allow_delegated_mailboxes,
+            }),
+        })
     }
 
     async fn read_runtime_flags(&self) -> Result<RuntimeFlags, GateDenial> {
@@ -1475,6 +1763,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             "feature.device_lockdown",
             "feature.token_binding",
             "feature.guest_accounts",
+            "feature.agent_access",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1512,6 +1801,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             device_lockdown: on("feature.device_lockdown"),
             token_binding: on("feature.token_binding"),
             guest_accounts: on("feature.guest_accounts"),
+            agent_access: on("feature.agent_access"),
             registry_ready,
         })
     }
@@ -1675,7 +1965,7 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         verified: &VerifiedStep<'_>,
         flags: &RuntimeFlags,
     ) -> Result<(), GateDenial> {
-        if flags.device_trust_enforcement {
+        if flags.device_trust_enforcement && verified.auth_kind != AuthKind::AgentToken {
             let device = &verified.claims["device"];
             if device.is_null() {
                 return Err(GateDenial::DeviceComplianceFailed {
@@ -1810,6 +2100,7 @@ struct VerifiedStep<'a> {
     claims: Value,
     raw_bearer: Option<&'a str>,
     device_bound_possible: bool,
+    agent: Option<AgentAdmissionMeta>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2299,9 +2590,46 @@ pub(crate) fn mint_admission_for_claims(
             .to_owned(),
         impersonator,
         entitlements: BTreeSet::new(),
+        agent: None,
         audit_meta: AuditMeta::new(email, client_ip),
         generation: Generation(1),
     })
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn agent_origin_allowed(headers: &HeaderMap, scheme: &str) -> bool {
+    let mut fetch_sites = headers.get_all("sec-fetch-site").iter();
+    if fetch_sites.any(|v| {
+        v.to_str()
+            .ok()
+            .is_none_or(|s| s.trim().eq_ignore_ascii_case("cross-site"))
+    }) {
+        return false;
+    }
+
+    let origins: Vec<_> = headers.get_all("origin").iter().collect();
+    if origins.len() > 1 {
+        return false;
+    }
+    if let Some(raw_origin) = origins.first() {
+        let Ok(origin) = raw_origin.to_str() else {
+            return false;
+        };
+        let trimmed = origin.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+            return false;
+        }
+    }
+    csrf::allows(headers, scheme)
 }
 
 fn is_unsafe_http_method(method: &str) -> bool {
@@ -2368,7 +2696,7 @@ mod tests {
 
     #[test]
     fn protocol_surface_matrix_invariants() {
-        assert_eq!(ProtocolSurface::ALL.len(), 11);
+        assert_eq!(ProtocolSurface::ALL.len(), 12);
         for surface in ProtocolSurface::ALL {
             assert!(!surface.protocol_name().is_empty());
         }
@@ -2384,10 +2712,13 @@ mod tests {
             ProtocolSurface::Imap,
             ProtocolSurface::SmtpSubmission,
             ProtocolSurface::Ldap,
+            ProtocolSurface::Agent,
         ] {
             assert!(!s.allows_guest(), "{s:?} must refuse guests");
         }
         assert!(!ProtocolSurface::DriveNativeToken.allows_device_bound_session());
+        assert!(!ProtocolSurface::Agent.allows_device_bound_session());
+        assert!(ProtocolSurface::Agent.enforces_http_csrf_or_origin());
         assert!(ProtocolSurface::Http.allows_step_up());
         assert!(ProtocolSurface::Jmap.allows_step_up());
         assert!(ProtocolSurface::WebSocket.allows_step_up());
@@ -2400,6 +2731,7 @@ mod tests {
             ProtocolSurface::Imap,
             ProtocolSurface::SmtpSubmission,
             ProtocolSurface::Ldap,
+            ProtocolSurface::Agent,
         ] {
             assert!(!s.allows_step_up(), "{s:?} must reject step_up");
         }
@@ -2415,5 +2747,142 @@ mod tests {
             assert_eq!(p.guest_app_passwords, GuestAppPasswords::Refuse);
             assert_eq!(p.totp_account_password, TotpAccountPassword::Refuse);
         }
+    }
+
+    #[test]
+    fn agent_surface_strict_origin_and_sec_fetch_site() {
+        use hyper::header::{HeaderValue, HOST};
+
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_static("mail.example"));
+        assert!(agent_origin_allowed(&h, "https"));
+
+        h.insert("origin", HeaderValue::from_static("https://mail.example"));
+        assert!(agent_origin_allowed(&h, "https"));
+
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        assert!(agent_origin_allowed(&h, "https"));
+
+        // Even with matching Origin, cross-site Sec-Fetch-Site MUST be denied.
+        h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!agent_origin_allowed(&h, "https"));
+        h.remove("sec-fetch-site");
+
+        for bad_origin in [
+            "null",
+            "NULL",
+            "",
+            "   ",
+            "https://evil.example",
+            "http://mail.example",
+        ] {
+            h.insert("origin", HeaderValue::from_static(bad_origin));
+            assert!(
+                !agent_origin_allowed(&h, "https"),
+                "origin '{bad_origin}' must be denied on Agent surface"
+            );
+        }
+    }
+
+    struct DummyKeys;
+    impl KeySource for DummyKeys {
+        async fn key(&self, _kid: &str) -> Option<crate::token::VerifyingKey> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_token_isolated_to_agent_surface() {
+        use hyper::header::{HeaderValue, HOST};
+
+        let exec = ScopedExecutor::from_dsn("postgres://u:p@127.0.0.1:1/db", 1).unwrap();
+        let gate = PolicyGate::new(exec, Arc::new(DummyKeys), "https://auth.test");
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("mail.test"));
+        headers.insert("origin", HeaderValue::from_static("https://mail.test"));
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        // sja_... MUST be rejected on every non-Agent surface before any DB lookup.
+        for surface in ProtocolSurface::ALL {
+            if surface == ProtocolSurface::Agent {
+                continue;
+            }
+            let req = GateRequest {
+                surface,
+                credential: GateCredential::AgentToken("sja_test_secret_token_123456"),
+                client_ip: ip,
+                user_agent: "agent-test",
+                scheme: "https",
+                method: "POST",
+                path: "/api/test",
+                headers: Some(&headers),
+                body: b"",
+                tls_active: true,
+                require_tls: true,
+                production: true,
+                allowed_origin_host: "",
+                required_app: None,
+                drive_path: false,
+                now_secs: Some(1_700_000_000.0),
+            };
+            assert!(
+                matches!(gate.admit(&req).await, Err(GateDenial::InvalidCredential)),
+                "AgentToken must be rejected on non-Agent surface {surface:?}"
+            );
+        }
+
+        // First-party JWT and sja_-prefixed Jwt MUST be rejected on ProtocolSurface::Agent.
+        for tok in ["eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiIxIn0.sig", "sja_fake_jwt"] {
+            let req = GateRequest {
+                surface: ProtocolSurface::Agent,
+                credential: GateCredential::Jwt {
+                    token: tok,
+                    from_cookie: false,
+                },
+                client_ip: ip,
+                user_agent: "agent-test",
+                scheme: "https",
+                method: "POST",
+                path: "/mcp",
+                headers: Some(&headers),
+                body: b"",
+                tls_active: true,
+                require_tls: true,
+                production: true,
+                allowed_origin_host: "",
+                required_app: None,
+                drive_path: false,
+                now_secs: Some(1_700_000_000.0),
+            };
+            assert!(
+                matches!(gate.admit(&req).await, Err(GateDenial::InvalidCredential)),
+                "Jwt must be rejected on ProtocolSurface::Agent"
+            );
+        }
+
+        // Cross-site Origin on Agent surface fails at Stage 0 BEFORE DB.
+        headers.insert("origin", HeaderValue::from_static("null"));
+        let req = GateRequest {
+            surface: ProtocolSurface::Agent,
+            credential: GateCredential::AgentToken("sja_test_secret_token_123456"),
+            client_ip: ip,
+            user_agent: "agent-test",
+            scheme: "https",
+            method: "GET",
+            path: "/mcp",
+            headers: Some(&headers),
+            body: b"",
+            tls_active: true,
+            require_tls: true,
+            production: true,
+            allowed_origin_host: "",
+            required_app: None,
+            drive_path: false,
+            now_secs: Some(1_700_000_000.0),
+        };
+        assert!(matches!(
+            gate.admit(&req).await,
+            Err(GateDenial::CsrfOrOriginRejected)
+        ));
     }
 }

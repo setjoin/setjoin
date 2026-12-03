@@ -52,6 +52,7 @@ const ALL_CONTRACTS: &[&[SqlContract]] = &[
     setjoin_platform::SQL_CONTRACTS,
     setjoin_admin_identity::SQL_CONTRACTS,
     setjoin_identity::SQL_CONTRACTS,
+    setjoin_agent::SQL_CONTRACTS,
 ];
 
 const FIRST_CUSTOM_OID: u32 = 16384;

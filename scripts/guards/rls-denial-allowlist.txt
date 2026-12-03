@@ -347,3 +347,7 @@ rule_template_visibility	COVERED	rules_wave4c.pg	setjoin_app user cannot see ano
 
 # ── V306 TLS-RPT daily session aggregates (#244). ────────────────────────────
 tls_rpt_sessions	COVERED	V306__tls_rpt_sessions.pg	setjoin_app direct SELECT on tls_rpt_sessions is denied	V306 (#244): worker-only system_only table with ENABLE+FORCE RLS, zero policies, and REVOKE ALL FROM PUBLIC/setjoin_app; SET LOCAL ROLE setjoin_app SELECT/INSERT raise 42501 while setjoin_worker CRUD succeeds.
+
+# ── V307 Agent Access foundation (#719). ──────────────────────────────────────
+agent_grants	COVERED	agent_access_foundation.pg	agent_grants: Bob''s row is invisible to Alice under setjoin_app	V307 (#719): user_scoped ENABLE+FORCE RLS on app.current_user_id; SET LOCAL ROLE setjoin_app proves cross-tenant SELECT/INSERT denied, empty GUC and divergent mailbox_id GUC return 0 rows.
+agent_audit_log	COVERED	agent_access_foundation.pg	agent_audit_log: Bob''s row is invisible to Alice under setjoin_app	V307 (#719): user_scoped ENABLE+FORCE RLS (SELECT+INSERT only, no UPDATE/DELETE policy) + direct-leaf partition REVOKE + append-only trigger; SET LOCAL ROLE setjoin_app proves cross-tenant denial and direct-leaf 42501.
