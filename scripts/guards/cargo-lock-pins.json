@@ -1,8 +1,8 @@
 {
   "schemaVersion": 2,
-  "lock": "clients/Cargo.lock",
-  "config": "clients/.cargo/config.toml",
-  "deny": "clients/deny.toml",
+  "lock": "clients\\Cargo.lock",
+  "config": "clients\\.cargo\\config.toml",
+  "deny": "clients\\deny.toml",
   "registries": [
     "sparse+https://index.crates.io/",
     "https://github.com/rust-lang/crates.io-index"
@@ -33,8 +33,8 @@
       }
     ]
   },
-  "lockSha256": "dea26be3fb7fde28032471e8c8a903633e09240b1112b0aef1eadc462810c9b6",
-  "generated": "2026-09-17T00:14:49.923Z",
+  "lockSha256": "7ae9ca22d1d6396e4a7ffe75f04b57d3c9f5acd64e4f69d1af76965cd07c691b",
+  "generated": "2026-12-03T22:39:50.356Z",
   "packages": [
     {
       "name": "adler2",
