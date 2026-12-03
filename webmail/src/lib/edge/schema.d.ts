@@ -1574,6 +1574,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http ONLY) */
+        get: operations["AgentOperations_listAgentActions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/actions/{actionId}": {
         parameters: {
             query?: never;
@@ -3437,6 +3454,12 @@ export interface components {
             } | null;
             errorDetail: string | null;
             agentAccessEnabled?: boolean;
+        };
+        /** @description List of owned PendingAgentActions and live open pending count for the authenticated user. */
+        "Agent.AgentPendingActionsListResponse": {
+            actions: components["schemas"]["Agent.AgentPendingActionResponse"][];
+            /** Format: int32 */
+            pendingCount: number;
         };
         /** @description Org-wide Agent Access policy bounds exposed to grant management. */
         "Agent.AgentPolicySummary": {
@@ -13561,6 +13584,83 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Offline.MailboxQuota"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_listAgentActions: {
+        parameters: {
+            query?: {
+                status?: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentPendingActionsListResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
                 };
             };
             /** @description Access is unauthorized. */

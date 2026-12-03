@@ -788,6 +788,18 @@ model AgentPendingActionOkResponse {
   @body body: AgentPendingActionResponse;
 }
 
+@doc("List of owned PendingAgentActions and live open pending count for the authenticated user.")
+model AgentPendingActionsListResponse {
+  actions: AgentPendingActionResponse[];
+  pendingCount: int32;
+}
+
+model AgentPendingActionsListOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentPendingActionsListResponse;
+}
+
 @doc("Human confirmation decision on a PendingAgentAction (approve or reject).")
 model AgentConfirmDecisionRequest {
   decision: "approve" | "reject";
@@ -1168,6 +1180,21 @@ interface AgentOperations {
     | ForbiddenProblem
     | NotFoundProblem
     | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/actions")
+  @summary("List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http ONLY)")
+  listAgentActions(
+    @query status?: string,
+    @query limit?: int32,
+  ):
+    | AgentPendingActionsListOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;

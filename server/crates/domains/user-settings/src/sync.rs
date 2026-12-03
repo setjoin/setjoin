@@ -61,7 +61,7 @@ fn default_capabilities() -> Value {
         "features": {"assist": false, "bundles": false, "external_labels": false,
                      "guest_accounts": false, "guest_invite": false, "mail_search_builder": false,
                      "sender_control_center": false, "shared_mail_work": false,
-                     "shared_mail_comments": false},
+                     "shared_mail_comments": false, "agent_access": false},
         "offline": {"allowed": false, "approvalState": "pending", "maxOfflineDays": 0,
                     "wipeOnLogout": "admin_default", "requireApproval": true,
                     "biometricUnlock": false, "windowsSsoUnlock": false}

@@ -390,6 +390,7 @@ GET /user/quota	requireAuth
 GET /user/security-score	requireAuth
 GET /user/sessions	requireAuth
 GET /user/vip-senders	requireAuth
+GET /v1/agent/actions	requireAuth
 GET /v1/agent/actions/{actionId}	(none)
 GET /v1/agent/audit	requireAuth
 GET /v1/agent/calendar/events/{eventId}	(none)

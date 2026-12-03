@@ -21,6 +21,7 @@
 		onToggleTheme?: () => void;
 		onSignOut: () => void;
 		onClose: () => void;
+		settingsBadge?: number;
 		guest?: boolean;
 	}
 
@@ -36,6 +37,7 @@
 		onToggleTheme,
 		onSignOut,
 		onClose,
+		settingsBadge = 0,
 		guest = false,
 	}: Props = $props();
 
@@ -115,6 +117,11 @@
 			<button class="sj-drawer-row" onclick={() => handleRowClick('/settings')}>
 				<Icon name="Settings" size={17} strokeWidth={1.75} />
 				<span>{t('app.settings')}</span>
+				{#if settingsBadge > 0}
+					<span class="sj-drawer-badge" data-testid="settings-drawer-badge">
+						{settingsBadge > 99 ? '99+' : settingsBadge}
+					</span>
+				{/if}
 			</button>
 		{/if}
 
@@ -198,6 +205,22 @@
 	.sj-drawer-row.is-active {
 		background: var(--surface-selected);
 		color: var(--accent-fg-on-subtle);
+	}
+
+	.sj-drawer-badge {
+		margin-left: auto;
+		background: var(--accent);
+		color: var(--text-inverse);
+		font-family: var(--font-mono);
+		font-size: var(--text-2xs);
+		font-weight: 700;
+		min-width: 18px;
+		height: 18px;
+		padding: 0 var(--space-1);
+		border-radius: var(--radius-full);
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
 	}
 
 	.sj-drawer-divider {

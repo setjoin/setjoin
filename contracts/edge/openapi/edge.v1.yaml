@@ -6897,6 +6897,69 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Offline
+  /api/v1/agent/actions:
+    get:
+      operationId: AgentOperations_listAgentActions
+      summary: List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionsListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
   /api/v1/agent/actions/{actionId}:
     get:
       operationId: AgentOperations_getAgentActionStatus
@@ -12685,6 +12748,20 @@ components:
         agentAccessEnabled:
           type: boolean
       description: PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
+    Agent.AgentPendingActionsListResponse:
+      type: object
+      required:
+        - actions
+        - pendingCount
+      properties:
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        pendingCount:
+          type: integer
+          format: int32
+      description: List of owned PendingAgentActions and live open pending count for the authenticated user.
     Agent.AgentPolicySummary:
       type: object
       required:

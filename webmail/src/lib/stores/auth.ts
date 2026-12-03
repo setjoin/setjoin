@@ -727,7 +727,9 @@ export type MFAReauthOperation =
 	| 'webauthn.revoke'
 	| 'recovery.regenerate'
 	| 'device.register.native'
-	| 'bootstrap.totp.enroll';
+	| 'bootstrap.totp.enroll'
+	| 'agent.grant.create'
+	| 'agent.grant.widen';
 
 export const POSSESSION_TOTP_PATH = '/auth/mfa/possession/totp';
 export const POSSESSION_WEBAUTHN_BEGIN_PATH = '/auth/mfa/possession/webauthn/begin';

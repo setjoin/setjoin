@@ -10444,6 +10444,17 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/v1/agent/actions:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List PendingAgentActions owned by the authenticated user (ProtocolSurface::Http only)
+      responses:
+        "200": { description: PendingAgentAction list and open pending count, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   /api/v1/agent/actions/{actionId}:
     x-visibility: public
     parameters:

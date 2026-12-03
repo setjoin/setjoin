@@ -7238,6 +7238,14 @@
     },
     {
       "method": "GET",
+      "path": "/v1/agent/actions",
+      "pattern": "GET /v1/agent/actions",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
       "path": "/v1/agent/actions/{actionId}",
       "pattern": "GET /v1/agent/actions/{actionId}",
       "owner": "gateway",
