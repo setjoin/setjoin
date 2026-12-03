@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, fireEvent } from '@testing-library/svelte/svelte5';
+import { render, fireEvent, within } from '@testing-library/svelte/svelte5';
 import ReadingPane, { type ReadingPaneActions } from './ReadingPane.svelte';
 import type { Email, Mailbox } from '$lib/types/jmap';
 
@@ -509,14 +509,16 @@ describe('ReadingPane — A2 triage actions', () => {
 			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts(),
 		});
 		expect(noBtn.container.querySelector('[aria-label="Reply all"]')).toBeNull();
+		expect(noBtn.queryByRole('button', { name: 'More options' })).toBeNull();
 
 		const onReplyAll = vi.fn();
-		const { container } = render(ReadingPane, {
+		const { getByRole, findByRole } = render(ReadingPane, {
 			email: makeEmail(), mailboxes: [], currentRole: null, actions: acts({ onReplyAll }),
 		});
-		const btn = container.querySelector('[aria-label="Reply all"]') as HTMLButtonElement;
-		expect(btn).not.toBeNull();
-		await fireEvent.click(btn);
+		const trigger = getByRole('button', { name: 'More options' });
+		await fireEvent.click(trigger);
+		const replyAllItem = await findByRole('menuitem', { name: 'Reply all' });
+		await fireEvent.click(replyAllItem);
 		expect(onReplyAll).toHaveBeenCalledOnce();
 	});
 
@@ -1092,6 +1094,59 @@ describe('ReadingPane — Recall (Task 1)', () => {
 			await Promise.resolve();
 			await Promise.resolve();
 			expect(queryAllByRole('button', { name: /Use suggested reply/ })).toHaveLength(0);
+		});
+	});
+
+	describe('CommandBar roving toolbar & overflow (#739)', () => {
+		it('renders toolbar with role="toolbar", single Tab stop, and roving ArrowRight/ArrowLeft/Home/End navigation', async () => {
+			const { getByRole } = render(ReadingPane, {
+				email: makeEmail(),
+				mailboxes: [],
+				currentRole: null,
+				actions: acts({ onToggleRead: vi.fn(), onCreateTask: vi.fn(), onCreateRule: vi.fn() }),
+			});
+
+			const toolbar = getByRole('toolbar', { name: 'Message actions' });
+			expect(toolbar).toBeInTheDocument();
+
+			const buttons = Array.from(toolbar.querySelectorAll('button'));
+			const tabStops = buttons.filter((b) => b.getAttribute('tabindex') === '0');
+			expect(tabStops).toHaveLength(1);
+			expect(tabStops[0]).toHaveAccessibleName('Archive');
+
+			tabStops[0].focus();
+			await fireEvent.keyDown(tabStops[0], { key: 'ArrowRight' });
+			const snoozeBtn = getByRole('button', { name: 'Snooze' });
+			expect(snoozeBtn).toHaveFocus();
+			expect(snoozeBtn).toHaveAttribute('tabindex', '0');
+
+			await fireEvent.keyDown(snoozeBtn, { key: 'End' });
+			const starBtn = getByRole('button', { name: 'Star' });
+			expect(starBtn).toHaveFocus();
+
+			await fireEvent.keyDown(starBtn, { key: 'Home' });
+			expect(getByRole('button', { name: 'Archive' })).toHaveFocus();
+		});
+
+		it('collapses lower-priority actions into overflow Menu when toolbarMaxWidth is narrow', async () => {
+			const onCreateRule = vi.fn();
+			const { getByRole, findByRole } = render(ReadingPane, {
+				email: makeEmail(),
+				mailboxes: [],
+				currentRole: null,
+				toolbarMaxWidth: 160,
+				actions: acts({ onCreateRule, onMute: vi.fn(), onCreateTask: vi.fn() }),
+			});
+
+			const toolbar = getByRole('toolbar', { name: 'Message actions' });
+			expect(within(toolbar).getByRole('button', { name: 'Archive' })).toBeInTheDocument();
+			expect(within(toolbar).queryByRole('button', { name: 'Create rule' })).toBeNull();
+
+			const overflowTrigger = within(toolbar).getByRole('button', { name: 'More actions' });
+			await fireEvent.click(overflowTrigger);
+			const ruleItem = await findByRole('menuitem', { name: 'Create rule' });
+			await fireEvent.click(ruleItem);
+			expect(onCreateRule).toHaveBeenCalledTimes(1);
 		});
 	});
 });

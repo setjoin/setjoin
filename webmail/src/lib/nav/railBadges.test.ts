@@ -1,0 +1,183 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import {
+	countPendingApprovals,
+	scheduleIdle,
+	scheduleRailBadgeHydration,
+} from './railBadges';
+import type { ApprovalRequest } from '$lib/types/approvals';
+
+function makeApproval(overrides: Partial<ApprovalRequest> = {}): ApprovalRequest {
+	return {
+		id: 1,
+		consumerType: 'hr.leave',
+		requesterEmail: 'bob@example.com',
+		subject: 'Leave request',
+		status: 'pending',
+		approverKind: 'user',
+		approverRef: 1,
+		createdAt: '2026-12-01T00:00:00Z',
+		expiresAt: '2026-12-10T00:00:00Z',
+		...overrides,
+	};
+}
+
+describe('countPendingApprovals', () => {
+	it('excludes requests initiated by the signed-in user', () => {
+		const items = [
+			makeApproval({ id: 1, requesterEmail: 'alice@example.com' }),
+			makeApproval({ id: 2, requesterEmail: 'bob@example.com' }),
+			makeApproval({ id: 3, requesterEmail: undefined }),
+		];
+		expect(countPendingApprovals(items, 'alice@example.com')).toBe(2);
+	});
+});
+
+describe('scheduleIdle', () => {
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	});
+
+	it('uses requestIdleCallback when available and cancels with cancelIdleCallback', () => {
+		const cancelIdle = vi.fn();
+		const reqIdle = vi.fn().mockReturnValue(42);
+		vi.stubGlobal('requestIdleCallback', reqIdle);
+		vi.stubGlobal('cancelIdleCallback', cancelIdle);
+
+		const cb = vi.fn();
+		const cancel = scheduleIdle(cb);
+		expect(reqIdle).toHaveBeenCalledTimes(1);
+		expect(cb).not.toHaveBeenCalled();
+
+		const scheduledFn = reqIdle.mock.calls[0][0] as () => void;
+		scheduledFn();
+		expect(cb).toHaveBeenCalledTimes(1);
+
+		cancel();
+		expect(cancelIdle).toHaveBeenCalledWith(42);
+	});
+
+	it('falls back to setTimeout when requestIdleCallback is unavailable and clears on cancel', () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('requestIdleCallback', undefined);
+
+		const cb = vi.fn();
+		const cancel = scheduleIdle(cb, 150);
+		expect(cb).not.toHaveBeenCalled();
+
+		vi.advanceTimersByTime(149);
+		expect(cb).not.toHaveBeenCalled();
+		cancel();
+		vi.advanceTimersByTime(50);
+		expect(cb).not.toHaveBeenCalled();
+
+		const cb2 = vi.fn();
+		scheduleIdle(cb2, 150);
+		vi.advanceTimersByTime(150);
+		expect(cb2).toHaveBeenCalledTimes(1);
+	});
+});
+
+describe('scheduleRailBadgeHydration', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+		vi.stubGlobal('requestIdleCallback', undefined);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	});
+
+	it('does not schedule anything when neither approvals nor chat is enabled', () => {
+		const fetchApprovals = vi.fn();
+		const fetchChat = vi.fn();
+		const cleanup = scheduleRailBadgeHydration({
+			approvalsEnabled: false,
+			chatEnabled: false,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchApprovals,
+			fetchChat,
+		});
+		vi.runAllTimers();
+		expect(fetchApprovals).not.toHaveBeenCalled();
+		expect(fetchChat).not.toHaveBeenCalled();
+		cleanup();
+	});
+
+	it('never probes approvals in guest mode even if approvalsEnabled is passed true', async () => {
+		const fetchApprovals = vi.fn();
+		const fetchChat = vi.fn().mockResolvedValue(undefined);
+		scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: true,
+			guestSession: true,
+			userEmail: 'guest@partner.example',
+			fetchApprovals,
+			fetchChat,
+		});
+		await vi.runAllTimersAsync();
+		expect(fetchApprovals).not.toHaveBeenCalled();
+		expect(fetchChat).toHaveBeenCalledTimes(1);
+	});
+
+	it('hydrates only enabled apps after idle and silently swallows errors', async () => {
+		const onApprovalsCount = vi.fn();
+		const fetchApprovals = vi.fn().mockRejectedValue(new Error('503 service unavailable'));
+		const fetchChat = vi.fn().mockRejectedValue(new Error('network down'));
+
+		scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: true,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchApprovals,
+			fetchChat,
+			onApprovalsCount,
+		});
+
+		expect(fetchApprovals).not.toHaveBeenCalled();
+		expect(fetchChat).not.toHaveBeenCalled();
+
+		await vi.runAllTimersAsync();
+		expect(fetchApprovals).toHaveBeenCalledTimes(1);
+		expect(fetchChat).toHaveBeenCalledTimes(1);
+		expect(onApprovalsCount).not.toHaveBeenCalled();
+	});
+
+	it('cancels pending idle schedule and aborts in-flight probes on cleanup', async () => {
+		let capturedSignal: AbortSignal | undefined;
+		let resolveApprovals!: (value: { pendingForMe: ApprovalRequest[]; myRequests: ApprovalRequest[] }) => void;
+		const fetchApprovals = vi.fn((signal: AbortSignal) => {
+			capturedSignal = signal;
+			return new Promise<{ pendingForMe: ApprovalRequest[]; myRequests: ApprovalRequest[] }>((resolve) => {
+				resolveApprovals = resolve;
+			});
+		});
+		const onApprovalsCount = vi.fn();
+
+		const cleanup = scheduleRailBadgeHydration({
+			approvalsEnabled: true,
+			chatEnabled: false,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchApprovals,
+			onApprovalsCount,
+		});
+
+		await vi.advanceTimersByTimeAsync(200);
+		expect(fetchApprovals).toHaveBeenCalledTimes(1);
+		expect(capturedSignal?.aborted).toBe(false);
+
+		cleanup();
+		expect(capturedSignal?.aborted).toBe(true);
+
+		resolveApprovals({
+			pendingForMe: [makeApproval({ id: 9, requesterEmail: 'bob@example.com' })],
+			myRequests: [],
+		});
+		await Promise.resolve();
+		expect(onApprovalsCount).not.toHaveBeenCalled();
+	});
+});

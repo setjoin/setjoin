@@ -12,8 +12,9 @@
 	import { onDestroy } from 'svelte';
 	import type { Conversation } from '$lib/chat/api';
 	import * as chatApi from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import { createPresencePoller } from '$lib/chat/presencePoller';
-	import { Badge, IconButton, Input } from '$lib/components/ui';
+	import { Badge, IconButton, Input, LOCAL_PRESENCE_META, PresenceBadge, resolveLocalPresence, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 
@@ -40,6 +41,7 @@
 		// pre-Task-16 call site.
 		onSearch = () => {},
 		showMemberActions = true,
+		onPresenceChange,
 	}: {
 		conversations: Conversation[];
 		activeChannelId: number | null;
@@ -53,6 +55,7 @@
 		onSelectThreads?: () => void;
 		onSearch?: (query: string) => void;
 		showMemberActions?: boolean;
+		onPresenceChange?: (presenceByUserId: Record<number, LocalPresence>) => void;
 	} = $props();
 
 	let searchQuery = $state('');
@@ -116,17 +119,28 @@
 		}
 	}
 
+	function isFederatedOrExternal(c: Conversation): boolean {
+		return isFederatedConversation(c) || !!c.hasExternalMembers;
+	}
+
 	async function pollPresence() {
 		const ids = new Set<number>();
 		for (const c of conversations) {
 			if (c.kind === 'channel') continue;
+			if (isFederatedOrExternal(c)) continue;
 			for (const id of counterpartIds(c)) ids.add(id);
 		}
 		if (ids.size === 0) return;
 		const result = await chatApi.getPresence([...ids]);
 		const next: Record<number, boolean> = {};
-		for (const id of ids) next[id] = result[String(id)] ?? false;
+		const mapped: Record<number, LocalPresence> = {};
+		for (const id of ids) {
+			const online = result[String(id)] ?? false;
+			next[id] = online;
+			mapped[id] = online ? 'available' : 'offline';
+		}
 		presence = next;
+		onPresenceChange?.(mapped);
 	}
 
 	// #389: jittered steady-state poll (>=60s) + full-jitter exponential backoff on errors.
@@ -140,9 +154,22 @@
 		void loadThreadsUnread();
 	});
 
-	function isOnline(c: Conversation): boolean {
-		if (c.kind === 'channel') return false;
-		return counterpartIds(c).some((id) => presence[id]);
+	function conversationPresence(c: Conversation): LocalPresence | undefined {
+		if (c.kind === 'channel') return undefined;
+		const federated = isFederatedConversation(c);
+		const external = !!c.hasExternalMembers;
+		if (federated || external) {
+			return resolveLocalPresence({ presence: null, federated, external });
+		}
+		const ids = counterpartIds(c);
+		if (ids.length === 0) return undefined;
+		if (ids.some((id) => presence[id] === true)) {
+			return resolveLocalPresence({ presence: 'available', federated: false, external: false });
+		}
+		if (c.kind === 'dm' && ids.some((id) => presence[id] === false)) {
+			return resolveLocalPresence({ presence: 'offline', federated: false, external: false });
+		}
+		return undefined;
 	}
 
 	function unreadLabel(n: number): string {
@@ -218,6 +245,7 @@
 	</ul>
 	<ul class="cl__items">
 		{#each conversations as c (c.channelId)}
+			{@const rowPresence = conversationPresence(c)}
 			<li>
 				<button
 					type="button"
@@ -231,8 +259,8 @@
 						{:else}
 							<Icon name={c.kind === 'channel' ? 'MessageCircle' : 'Users'} size={16} />
 						{/if}
-						{#if isOnline(c)}
-							<span class="cl__presence" aria-label={t('chat.list.online')}></span>
+						{#if rowPresence}
+							<PresenceBadge presence={rowPresence} size="xs" />
 						{/if}
 					</span>
 					<span class="cl__body">
@@ -247,6 +275,9 @@
 							<span class="cl__preview">{previewSnippet(c)}</span>
 						{/if}
 					</span>
+					{#if rowPresence}
+						<span class="sr-only">{t(LOCAL_PRESENCE_META[rowPresence].i18nKey)}</span>
+					{/if}
 					{#if showBadge(c)}
 						<span class="cl__badge" class:cl__badge--mention={c.hasMention}>
 							{unreadLabel(c.unreadCount)}
@@ -361,16 +392,6 @@
 	   app already follows for status). */
 	.cl__icon--meeting {
 		color: var(--accent);
-	}
-	.cl__presence {
-		position: absolute;
-		bottom: -2px;
-		right: -2px;
-		width: 8px;
-		height: 8px;
-		border-radius: var(--radius-full);
-		background: var(--success-solid);
-		border: 2px solid var(--surface-card);
 	}
 	.cl__body {
 		flex: 1;

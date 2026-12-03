@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { CAPABILITIES } from '$lib/admin/capabilityCatalog';
 
@@ -44,13 +44,18 @@ function mockFetch(effective: Record<string, unknown>) {
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 describe('AccessPreview', () => {
+	let AccessPreview: typeof import('./AccessPreview.svelte').default;
+
+	beforeAll(async () => {
+		AccessPreview = (await import('./AccessPreview.svelte')).default;
+	}, 30_000);
+
 	beforeEach(() => vi.resetAllMocks());
 
 	it('initial: shows "Access preview" title, no capability rows', async () => {
 		// No userId prop → data stays null → initial empty state branch.
 		// The i18n key admin.access_preview.initial_title = 'Access preview'.
 		vi.stubGlobal('fetch', mockFetch({}));
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview);
 		await new Promise((r) => setTimeout(r, 0));
 		// EmptyState renders the title text; exact string from en.ts
@@ -71,7 +76,6 @@ describe('AccessPreview', () => {
 				sources: [{ roleGroupId: 4, roleName: 'Auditor', permissions: ['audit.read'] }]
 			})
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 
@@ -99,7 +103,6 @@ describe('AccessPreview', () => {
 				sources: [{ roleGroupId: 2, roleName: 'User Admin', permissions: ['users.create'] }]
 			})
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 
@@ -118,7 +121,6 @@ describe('AccessPreview', () => {
 			'fetch',
 			mockFetch({ permissions: [], domainScope: null, consoles: [], sources: [] })
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 
@@ -148,7 +150,6 @@ describe('AccessPreview', () => {
 				]
 			})
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 
@@ -171,7 +172,6 @@ describe('AccessPreview', () => {
 				sources: [{ roleGroupId: 1, roleName: 'Super Admin', permissions: allPerms }]
 			})
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 
@@ -199,7 +199,6 @@ describe('AccessPreview', () => {
 				return makeOkResponse(USER_LIST);
 			})
 		);
-		const { default: AccessPreview } = await import('./AccessPreview.svelte');
 		const { container } = render(AccessPreview, { props: { userId: 7 } });
 		await new Promise((r) => setTimeout(r, 10));
 

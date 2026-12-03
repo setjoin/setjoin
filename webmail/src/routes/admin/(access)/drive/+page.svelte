@@ -5,7 +5,7 @@
 	import * as api from '$lib/drive/api';
 	import { type DriveSpace, type DriveLockRow } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
-	import { Card, Table, Button, Badge, EmptyState, Spinner, Dialog, Tabs } from '$lib/components/ui';
+	import { Card, Table, Button, Badge, EmptyState, ListSkeleton, Dialog, Tabs } from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import CompliancePanel from '$lib/components/admin/drive/CompliancePanel.svelte';
@@ -13,6 +13,8 @@
 	import AdminAuditPanel from '$lib/components/admin/drive/AdminAuditPanel.svelte';
 	import { t } from '$lib/i18n';
 	import { driveErrorMessage } from '$lib/drive/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 
 	// P6 Task 15/16: a per-space tab strip below the space table — Locks &
 	// compliance (P4/P5, unchanged) / Trash (admin tier-2 bin) / Audit.
@@ -35,6 +37,7 @@
 	let locks = $state<DriveLockRow[]>([]);
 	let loading = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let breakTarget = $state<DriveLockRow | null>(null);
 
 	// listSpacesAdmin (?admin=1, drive.view-gated cross-tenant read) — every
@@ -43,6 +46,8 @@
 	// was the ponytail gap flagged here before P5, now closed since the
 	// compliance table needs every gxp space regardless of membership).
 	async function loadSpaces() {
+		unavailableError = null;
+		error = '';
 		try {
 			spaces = await api.listSpacesAdmin();
 			if (spaces.length > 0 && spaceId === null) {
@@ -50,7 +55,11 @@
 				await loadLocks();
 			}
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = driveErrorMessage(e);
+			}
 		}
 	}
 
@@ -60,12 +69,23 @@
 		try {
 			const res = await api.listLocks(spaceId);
 			locks = res.locks;
+			unavailableError = null;
 			error = '';
 		} catch (e) {
-			error = driveErrorMessage(e);
+			if (isUnavailableError(e)) {
+				unavailableError = e;
+			} else {
+				error = driveErrorMessage(e);
+			}
 		} finally {
 			loading = false;
 		}
+	}
+
+	function retryLoad() {
+		unavailableError = null;
+		error = '';
+		void loadSpaces();
 	}
 
 	function selectSpace(id: number) {
@@ -121,11 +141,14 @@
 	<div class="drive-admin">
 		<h1 class="drive-admin__title">{t('app.drive')}</h1>
 
-		{#if error}
-			<p class="drive-admin__error" role="alert">{error}</p>
-		{/if}
+		{#if unavailableError}
+			<AdminUnavailableState error={unavailableError} onRetry={retryLoad} />
+		{:else}
+			{#if error}
+				<p class="drive-admin__error" role="alert">{error}</p>
+			{/if}
 
-		<Card flush={true}>
+			<Card flush={true}>
 			{#if spaces.length === 0}
 				<EmptyState title={t('drive.compliance.spacesTable.empty')} />
 			{:else}
@@ -175,7 +198,7 @@
 				<Card flush={true}>
 					<h2 class="drive-admin__subtitle">{t('drive.admin.lockList.title')}</h2>
 					{#if loading}
-						<div class="drive-admin__loading"><Spinner /></div>
+						<div class="drive-admin__loading"><ListSkeleton rows={4} variant="table" label={t('loading.admin')} /></div>
 					{:else if locks.length === 0}
 						<EmptyState title={t('drive.admin.lockList.empty')} />
 					{:else}
@@ -209,6 +232,7 @@
 			{:else if activeTab === 'audit'}
 				<AdminAuditPanel spaceId={selectedSpace.id} {canManage} />
 			{/if}
+		{/if}
 		{/if}
 	</div>
 {/if}

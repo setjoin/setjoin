@@ -2,8 +2,7 @@
 
 <script lang="ts">
 	import { Badge, Button, Dialog, EmptyState, Pagination, Select, Spinner, Table, showToast } from '$lib/components/ui';
-	import type { TableColumn, SortDir } from '$lib/components/ui';
-	import { nextSort } from '$lib/components/ui';
+	import type { TableColumn, SortDir, SelectionScope } from '$lib/components/ui';
 	import { t, formatDate } from '$lib/i18n';
 
 	interface RiskRow { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string; }
@@ -17,7 +16,10 @@
 	let page = $state(1);
 	const PAGE = 25;
 
+	let selectedKeys = $state<Set<string>>(new Set());
+	let allMatchingSelected = $state(false);
 	let confirmRow = $state<RiskRow | null>(null);
+	let bulkConfirmOpen = $state(false);
 	let resetting = $state(false);
 	let announce = $state('');
 	// ponytail: firstLoad flag prevents load() from overwriting a reset announce
@@ -37,6 +39,12 @@
 			})
 	);
 	const paged = $derived(filtered.slice((page - 1) * PAGE, page * PAGE));
+	const bulkTargets = $derived(
+		allMatchingSelected
+			? filtered
+			: filtered.filter((r) => selectedKeys.has(String(r.user_id)))
+	);
+	const bulkCount = $derived(bulkTargets.length);
 
 	const COLUMNS: TableColumn[] = [
 		{ key: 'email',      label: t('risk.col_user'),    sortable: false },
@@ -64,17 +72,46 @@
 		} catch { view = 'error'; }
 	}
 
+	async function postUserRiskReset(id: number): Promise<boolean> {
+		const res = await fetch(`/api/admin/user-risk/${id}/reset`, { method: 'POST' });
+		return res.ok;
+	}
+
 	async function doReset() {
 		if (!confirmRow) return;
 		const email = confirmRow.email;
 		const id = confirmRow.user_id;
 		resetting = true;
 		try {
-			const res = await fetch(`/api/admin/user-risk/${id}/reset`, { method: 'POST' });
-			if (!res.ok) { showToast(t('risk.reset_failed'), { variant: 'danger' }); return; }
+			const ok = await postUserRiskReset(id);
+			if (!ok) { showToast(t('risk.reset_failed'), { variant: 'danger' }); return; }
 			showToast(t('risk.reset_done', { email }), { variant: 'success' });
 			announce = t('risk.reset_announce', { email });
 			confirmRow = null;
+			selectedKeys = new Set();
+			allMatchingSelected = false;
+			await load();
+		} finally { resetting = false; }
+	}
+
+	async function doBulkReset() {
+		if (bulkTargets.length === 0) return;
+		const targets = [...bulkTargets];
+		resetting = true;
+		try {
+			const results = await Promise.all(targets.map((r) => postUserRiskReset(r.user_id)));
+			const succeeded = results.filter(Boolean).length;
+			if (succeeded !== targets.length) {
+				showToast(t('risk.reset_failed'), { variant: 'danger' });
+				if (succeeded > 0) await load();
+				return;
+			}
+			const countStr = String(succeeded);
+			showToast(t('risk.bulk_reset_done', { count: countStr }), { variant: 'success' });
+			announce = t('risk.bulk_reset_announce', { count: countStr });
+			bulkConfirmOpen = false;
+			selectedKeys = new Set();
+			allMatchingSelected = false;
 			await load();
 		} finally { resetting = false; }
 	}
@@ -83,6 +120,11 @@
 		sortKey = key;
 		sortDir = dir;
 		page = 1;
+	}
+
+	function handleSelectionChange(keys: Set<string>, scope: SelectionScope) {
+		selectedKeys = keys;
+		allMatchingSelected = scope === 'all';
 	}
 
 	$effect(() => { load(); });
@@ -113,28 +155,54 @@
 			{/snippet}
 		</EmptyState>
 	{:else}
-		<div class="risk-toolbar">
-			<Select
-				label={t('risk.filter_label')}
-				value={levelFilter}
-				onchange={(e: Event) => { levelFilter = (e.target as HTMLSelectElement).value; page = 1; }}
-			>
-				{#snippet children()}
-					<option value="all">{t('risk.filter_all')}</option>
-					<option value="high">{t('risk.level_high')}</option>
-					<option value="medium">{t('risk.level_medium')}</option>
-					<option value="low">{t('risk.level_low')}</option>
-				{/snippet}
-			</Select>
-			<span class="risk-count">{t('risk.showing_of', { shown: String(paged.length), total: String(filtered.length) })}</span>
-		</div>
 		<Table
 			columns={COLUMNS}
 			rows={paged as unknown as Record<string, unknown>[]}
 			sortKey={sortKey}
 			sortDir={sortDir}
 			onSort={handleSort}
+			selectable
+			rowKey={(row) => String((row as unknown as RiskRow).user_id)}
+			rowLabel={(row) => (row as unknown as RiskRow).email}
+			{selectedKeys}
+			onSelectionChange={handleSelectionChange}
+			totalCount={filtered.length}
+			{allMatchingSelected}
+			onSelectAllMatching={() => (allMatchingSelected = true)}
+			scrollLabel={t('risk.table_label')}
 		>
+			{#snippet toolbar()}
+				<div class="risk-toolbar">
+					<label class="risk-filter-label" for="risk-level-filter">{t('risk.filter_label')}</label>
+					<Select
+						id="risk-level-filter"
+						value={levelFilter}
+						onchange={(e: Event) => {
+							levelFilter = (e.target as HTMLSelectElement).value;
+							page = 1;
+							selectedKeys = new Set();
+							allMatchingSelected = false;
+						}}
+					>
+						{#snippet children()}
+							<option value="all">{t('risk.filter_all')}</option>
+							<option value="high">{t('risk.level_high')}</option>
+							<option value="medium">{t('risk.level_medium')}</option>
+							<option value="low">{t('risk.level_low')}</option>
+						{/snippet}
+					</Select>
+					<span class="risk-count">{t('risk.showing_of', { shown: String(paged.length), total: String(filtered.length) })}</span>
+				</div>
+			{/snippet}
+			{#snippet batchActions()}
+				<Button
+					variant="danger"
+					size="sm"
+					onclick={() => (bulkConfirmOpen = true)}
+				>
+					{t('risk.bulk_reset_action')}
+				</Button>
+			{/snippet}
 			{#snippet cell(row, col)}
 				{@const r = row as unknown as RiskRow}
 				{#if col.key === 'email'}
@@ -161,7 +229,12 @@
 					page={page}
 					pageSize={PAGE}
 					total={filtered.length}
-					onPageChange={(p) => (page = p)}
+					onPageChange={(p) => {
+						page = p;
+						if (!allMatchingSelected) {
+							selectedKeys = new Set();
+						}
+					}}
 				/>
 			{/snippet}
 		</Table>
@@ -183,9 +256,32 @@
 	{/snippet}
 </Dialog>
 
+<!-- Dangerous action: bulk reset confirm stating exact affected scope -->
+<Dialog
+	open={bulkConfirmOpen}
+	title={allMatchingSelected
+		? t('risk.bulk_reset_all_title', { count: String(bulkCount) })
+		: t('risk.bulk_reset_page_title', { count: String(bulkCount) })}
+	onClose={() => (bulkConfirmOpen = false)}
+>
+	{#snippet children()}
+		<p>
+			{allMatchingSelected
+				? t('risk.bulk_reset_all_body', { count: String(bulkCount) })
+				: t('risk.bulk_reset_page_body', { count: String(bulkCount) })}
+		</p>
+	{/snippet}
+	{#snippet footer()}
+		<Button variant="ghost" onclick={() => (bulkConfirmOpen = false)} disabled={resetting}>{t('common.cancel')}</Button>
+		<Button variant="danger" onclick={doBulkReset} disabled={resetting}>
+			{t('risk.bulk_reset_confirm', { count: String(bulkCount) })}
+		</Button>
+	{/snippet}
+</Dialog>
+
 <style>
 	.risk-dash { padding: var(--space-4); color: var(--text-primary); }
-	.risk-note { color: var(--text-tertiary); font-size: var(--text-sm); max-width: 64ch; }
+	.risk-note { color: var(--text-caption); font-size: var(--text-sm); max-width: 64ch; margin-bottom: var(--space-3); }
 	.risk-center { display: flex; justify-content: center; padding: var(--space-8); }
 	.risk-error {
 		display: flex;
@@ -197,8 +293,9 @@
 		border-radius: var(--radius-md);
 	}
 	.risk-clean-sub { color: var(--text-tertiary); font-size: var(--text-sm); }
-	.risk-toolbar { display: flex; align-items: center; gap: var(--space-3); margin: var(--space-3) 0; }
-	.risk-count { color: var(--text-caption); font-size: var(--text-xs); }
+	.risk-toolbar { display: flex; align-items: center; gap: var(--space-3); height: 100%; }
+	.risk-filter-label { font-size: var(--text-sm); font-weight: var(--weight-medium); color: var(--text-primary); white-space: nowrap; }
+	.risk-count { color: var(--text-caption); font-size: var(--text-xs); white-space: nowrap; }
 	.risk-email { max-width: 22ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; }
 	.sr-only {
 		position: absolute;

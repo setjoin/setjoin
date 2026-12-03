@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
 import { render } from '@testing-library/svelte/svelte5';
 import { sodClassBadge, isCrossClass } from './sodClass';
 import { jmapSession } from '$lib/stores/session';
@@ -53,15 +53,19 @@ describe('sodClassBadge', () => {
 // ── B. RoleClassBadge component rendering ─────────────────────────────────────
 
 describe('RoleClassBadge', () => {
+	let RoleClassBadge: typeof import('./RoleClassBadge.svelte').default;
+
+	beforeAll(async () => {
+		RoleClassBadge = (await import('./RoleClassBadge.svelte')).default;
+	}, 30_000);
+
 	it('renders system-class tag for sodClass=system', async () => {
-		const { default: RoleClassBadge } = await import('./RoleClassBadge.svelte');
 		const { container } = render(RoleClassBadge, { props: { sodClass: 'system' } });
 		// The Tag component renders with the label text
 		expect(container.textContent).toContain('系统');
 	});
 
 	it('renders 未分类 badge for null sodClass', async () => {
-		const { default: RoleClassBadge } = await import('./RoleClassBadge.svelte');
 		const { container } = render(RoleClassBadge, { props: { sodClass: null } });
 		expect(container.textContent).toContain('未分类');
 	});
@@ -100,6 +104,12 @@ describe('isCrossClass', () => {
 // ── D. SodEnablementPanel states ──────────────────────────────────────────────
 
 describe('SodEnablementPanel', () => {
+	let SodEnablementPanel: typeof import('./SodEnablementPanel.svelte').default;
+
+	beforeAll(async () => {
+		SodEnablementPanel = (await import('./SodEnablementPanel.svelte')).default;
+	}, 30_000);
+
 	beforeEach(() => {
 		vi.resetAllMocks();
 		// The SoD enable/disable controls now gate on security.write (the perm the
@@ -116,7 +126,6 @@ describe('SodEnablementPanel', () => {
 		// Mock fetch to hang (never resolve) to keep loading state
 		vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		// The panel renders t('admin.sod.checking') = 'Checking for conflicts…' while fetch hangs
@@ -131,7 +140,6 @@ describe('SodEnablementPanel', () => {
 			json: async () => ({ enabled: false, violations: [] })
 		}));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		// Wait for onMount async to complete
@@ -158,7 +166,6 @@ describe('SodEnablementPanel', () => {
 			json: async () => ({ enabled: false, violations })
 		}));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		// Wait for onMount async
@@ -190,7 +197,6 @@ describe('SodEnablementPanel', () => {
 			json: async () => ({ enabled: false, violations })
 		}));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		await new Promise((r) => setTimeout(r, 50));
@@ -219,7 +225,6 @@ describe('SodEnablementPanel', () => {
 			json: async () => ({ enabled: false, violations })
 		}));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		await new Promise((r) => setTimeout(r, 50));
@@ -239,7 +244,6 @@ describe('SodEnablementPanel', () => {
 	it('error state: retry button visible', async () => {
 		vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network error')));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		await new Promise((r) => setTimeout(r, 50));
@@ -256,7 +260,6 @@ describe('SodEnablementPanel', () => {
 			json: async () => ({ enabled: true, violations: [] })
 		}));
 
-		const { default: SodEnablementPanel } = await import('./SodEnablementPanel.svelte');
 		const { container } = render(SodEnablementPanel);
 
 		await new Promise((r) => setTimeout(r, 50));

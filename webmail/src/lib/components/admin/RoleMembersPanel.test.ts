@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { tick } from 'svelte';
 import { render } from '@testing-library/svelte/svelte5';
 import { fireEvent, waitFor } from '@testing-library/svelte';
 import RoleMembersPanel from './RoleMembersPanel.svelte';
@@ -132,9 +133,15 @@ describe('RoleMembersPanel — admin-protection', () => {
 
 		const indicator = container.querySelector('.sj-protection-indicator[tabindex="0"]');
 		expect(indicator).not.toBeNull();
-		const describedById = indicator!.getAttribute('aria-describedby');
-		expect(describedById).toBeTruthy();
-		expect(describedById!.length).toBeGreaterThan(0);
+		expect(indicator!.hasAttribute('aria-describedby')).toBe(false);
+
+		await fireEvent.focusIn(indicator!);
+		await tick();
+
+		const tooltip = container.querySelector('[role="tooltip"]');
+		expect(tooltip).not.toBeNull();
+		expect(tooltip!.id).toBeTruthy();
+		expect(indicator!.getAttribute('aria-describedby')).toBe(tooltip!.id);
 	});
 
 	it('manageable member remove button is NOT present when canEdit=false', async () => {

@@ -48,4 +48,12 @@
 			animation: sj-pulse 1.6s ease-in-out infinite;
 		}
 	}
+
+	@media (forced-colors: active) {
+		.sj-spinner {
+			forced-color-adjust: none;
+			border-color: ButtonBorder;
+			border-top-color: Highlight;
+		}
+	}
 </style>

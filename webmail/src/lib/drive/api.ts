@@ -12,7 +12,14 @@ export type DriveError = ProblemError;
 
 const PROBLEM_STANDARD_FIELDS = new Set(['type', 'title', 'status', 'detail', 'instance', 'code']);
 
-function buildDriveProblemShape(payload: unknown, status: number): ProblemShape {
+function readDriveRequestId(res: Response): string | undefined {
+	const raw = res.headers?.get?.('x-request-id');
+	if (typeof raw !== 'string') return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function buildDriveProblemShape(payload: unknown, status: number, requestId?: string): ProblemShape {
 	const body = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
 	const extensions: Record<string, unknown> = {};
 	for (const [k, v] of Object.entries(body)) {
@@ -28,13 +35,14 @@ function buildDriveProblemShape(payload: unknown, status: number): ProblemShape 
 		status,
 		code: typeof body.code === 'string' ? body.code : '',
 		detail,
+		...(requestId ? { requestId } : {}),
 		extensions,
 	};
 }
 
 async function driveProblemOnError(res: Response): Promise<string> {
 	const body = await res.json().catch(() => ({}));
-	return JSON.stringify(buildDriveProblemShape(body, res.status));
+	return JSON.stringify(buildDriveProblemShape(body, res.status, readDriveRequestId(res)));
 }
 
 function decodeEncodedProblem(err: unknown): ProblemError | null {
@@ -42,7 +50,9 @@ function decodeEncodedProblem(err: unknown): ProblemError | null {
 	try {
 		const p = JSON.parse(err.message) as Partial<ProblemShape>;
 		if (typeof p.status === 'number' && typeof p.detail === 'string') {
-			return new ProblemError({ extensions: {}, ...p } as ProblemShape);
+			const fallbackReqId = (err as { requestId?: unknown }).requestId;
+			const requestId = p.requestId ?? (typeof fallbackReqId === 'string' && fallbackReqId.trim() ? fallbackReqId.trim() : undefined);
+			return new ProblemError({ extensions: {}, ...(requestId ? { requestId } : {}), ...p } as ProblemShape);
 		}
 	} catch {
 		/* not an encoded ProblemShape — network/timeout/auth error, pass through */
@@ -72,7 +82,7 @@ async function runDrive<T>(
 	}
 	const { data, error, response } = result;
 	if (!response.ok || error !== undefined || data === undefined) {
-		throw new ProblemError(buildDriveProblemShape(error, response.status));
+		throw new ProblemError(buildDriveProblemShape(error, response.status, readDriveRequestId(response)));
 	}
 	return data;
 }
@@ -90,7 +100,7 @@ async function runDriveVoid(
 	}
 	const { error, response } = result;
 	if (!response.ok || error !== undefined) {
-		throw new ProblemError(buildDriveProblemShape(error, response.status));
+		throw new ProblemError(buildDriveProblemShape(error, response.status, readDriveRequestId(response)));
 	}
 }
 

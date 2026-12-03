@@ -256,7 +256,8 @@
 	<div class="controls-bar__group">
 		<IconButton
 			label={room.localMuted ? t('meet.controls.micOff') : t('meet.controls.micOn')}
-			title={t('meet.controls.shortcutMute')}
+			tooltip={t('meet.controls.shortcutMute')}
+			shortcut="M"
 			active={!room.localMuted}
 			aria-pressed={!room.localMuted}
 			onclick={() => room.toggleMic()}
@@ -265,7 +266,8 @@
 		</IconButton>
 		<IconButton
 			label={room.localCameraOff ? t('meet.controls.camOff') : t('meet.controls.camOn')}
-			title={t('meet.controls.shortcutCamera')}
+			tooltip={t('meet.controls.shortcutCamera')}
+			shortcut="Ctrl/Cmd+E"
 			active={!room.localCameraOff}
 			aria-pressed={!room.localCameraOff}
 			onclick={() => room.toggleCamera()}

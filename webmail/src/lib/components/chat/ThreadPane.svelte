@@ -18,7 +18,9 @@
 	import { chatStore, type StoreMessage } from '$lib/chat/store.svelte';
 	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
+	import { isFederatedConversation } from '$lib/chat/federation';
 	import MessageRow, { sameGroup } from './MessageRow.svelte';
+	import type { LocalPresence } from '$lib/components/ui';
 	import Composer from './Composer.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
@@ -33,6 +35,7 @@
 		composerDisabled = false,
 		composerDisabledMessage,
 		noAttachments = false,
+		presenceByUserId = {},
 		onClose,
 	}: {
 		parentId: number;
@@ -46,6 +49,7 @@
 		 *  disabledMessage/noAttachments (see Composer.svelte). */
 		composerDisabledMessage?: string;
 		noAttachments?: boolean;
+		presenceByUserId?: Record<number, LocalPresence | null>;
 		onClose: () => void;
 	} = $props();
 
@@ -74,7 +78,9 @@
 	// Pillar C2 Task 7 — same signal MessageList derives, threaded to this
 	// pane's own MessageRow instances so a thread reply's edit/delete
 	// confirmations carry the divergence warning inside a federated room too.
-	let isFederatedRoom = $derived(chatStore.conversations.find((c) => c.channelId === channelId)?.federatedRoomId != null);
+	let activeConv = $derived(chatStore.conversations.find((c) => c.channelId === channelId));
+	let isFederatedRoom = $derived(activeConv?.federatedRoomId != null);
+	let conversationFederated = $derived(isFederatedConversation(activeConv));
 
 	let rows = $derived.by(() => {
 		const channelRows = chatStore.messagesByChannel[channelId] ?? [];
@@ -117,6 +123,10 @@
 							{canModerate}
 							{roster}
 							{isFederatedRoom}
+							{conversationFederated}
+							presence={!conversationFederated && !m.authorExternal && m.authorId != null
+								? (presenceByUserId[m.authorId] ?? null)
+								: null}
 						/>
 					</li>
 				{/each}

@@ -3,6 +3,7 @@
 <script lang="ts">
 	import type { Snippet } from 'svelte';
 	import { focusTrap } from '$lib/actions/focusTrap';
+	import { t } from '$lib/i18n';
 
 	let {
 		open = false,
@@ -47,7 +48,7 @@
 			<div class="sj-dialog__head">
 				<span class="sj-dialog__title" id={titleId} title={titleHtmlAttr}>{title}</span>
 				{#if onClose}
-					<button type="button" class="sj-dialog__close" aria-label="Close" onclick={() => onClose?.()}>
+					<button type="button" class="sj-dialog__close" aria-label={t('common.close')} onclick={() => onClose?.()}>
 						<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
 							<path d="M18 6 6 18M6 6l12 12" />
 						</svg>
@@ -183,6 +184,28 @@
 		.sj-dialog-backdrop,
 		.sj-dialog {
 			animation: none;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.sj-dialog {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-dialog:focus-visible,
+		.sj-dialog__close:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-dialog__footer {
+			border-top-color: ButtonBorder;
+			background: Canvas;
+		}
+		.sj-dialog__close {
+			border: 1px solid ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
 		}
 	}
 </style>

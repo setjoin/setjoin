@@ -1,0 +1,143 @@
+/* ── OS Forced-Colors / High-Contrast Mode Support (#734) ─────────────────
+   Preserves focus outlines, interactive container boundaries, selected/checked
+   states, and disabled controls when custom backgrounds and box-shadows are
+   stripped by the OS. */
+
+@media (forced-colors: active) {
+	:root,
+	[data-theme="dark"] {
+		--surface-page: Canvas;
+		--surface-card: Canvas;
+		--surface-raised: Canvas;
+		--surface-sunken: Canvas;
+		--surface-sidebar: Canvas;
+		--surface-disabled: Canvas;
+		--text-primary: CanvasText;
+		--text-secondary: CanvasText;
+		--text-tertiary: CanvasText;
+		--text-caption: CanvasText;
+		--text-disabled: GrayText;
+		--border-default: ButtonBorder;
+		--border-subtle: ButtonBorder;
+		--border-strong: ButtonBorder;
+		--border-disabled: GrayText;
+		--link: LinkText;
+		--link-visited: LinkText;
+	}
+
+	body {
+		background-color: Canvas;
+		color: CanvasText;
+	}
+
+	:focus-visible,
+	a:focus-visible,
+	button:focus-visible,
+	input:focus-visible,
+	select:focus-visible,
+	textarea:focus-visible,
+	[tabindex]:focus-visible,
+	.input:focus {
+		outline: 2px solid Highlight;
+		outline-offset: 2px;
+	}
+
+	a {
+		color: LinkText;
+	}
+
+	::selection {
+		background-color: Highlight;
+		color: HighlightText;
+	}
+
+	::placeholder {
+		color: GrayText;
+		opacity: 1;
+	}
+
+	input:not([type="checkbox"], [type="radio"], [type="range"]),
+	select,
+	textarea,
+	.input {
+		border: 1px solid ButtonBorder;
+		background-color: Canvas;
+		color: CanvasText;
+	}
+
+	button,
+	[role="button"],
+	.btn,
+	.btn-primary,
+	.btn-ghost,
+	.btn-ghost-danger,
+	.btn-danger {
+		border-color: ButtonBorder;
+		background-color: ButtonFace;
+		color: ButtonText;
+	}
+
+	[role="dialog"],
+	[role="menu"],
+	[role="listbox"],
+	[role="radiogroup"],
+	[role="toolbar"],
+	[role="tooltip"],
+	.sj-drawer,
+	.command-palette,
+	.modal-sheet,
+	.card,
+	.stat-card,
+	.alert,
+	.chip,
+	.badge,
+	kbd {
+		border: 1px solid ButtonBorder;
+		background-color: Canvas;
+		color: CanvasText;
+	}
+
+	table,
+	.data-table {
+		border: 1px solid ButtonBorder;
+	}
+
+	th,
+	td,
+	.data-table th,
+	.data-table td {
+		border-bottom: 1px solid ButtonBorder;
+	}
+
+	[aria-selected="true"],
+	[aria-current="page"],
+	[aria-current="true"],
+	[aria-pressed="true"],
+	button[aria-checked="true"],
+	[role="radio"][aria-checked="true"],
+	.sj-drawer-row.is-active {
+		forced-color-adjust: none;
+		background-color: Highlight;
+		color: HighlightText;
+		border-color: Highlight;
+	}
+
+	input[type="checkbox"]:checked,
+	input[type="radio"]:checked,
+	[aria-checked="true"] {
+		accent-color: Highlight;
+		border-color: Highlight;
+	}
+
+	:disabled,
+	[aria-disabled="true"] {
+		color: GrayText;
+		border-color: GrayText;
+		opacity: 1;
+	}
+
+	.dot {
+		forced-color-adjust: none;
+		border: 1px solid CanvasText;
+	}
+}

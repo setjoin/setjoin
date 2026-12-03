@@ -27,7 +27,7 @@
 	import { t, locale } from '$lib/i18n';
 	import {
 		Card, Table, Badge, Button, Input, Textarea, Checkbox, Select, Switch,
-		Dialog, EmptyState, Spinner, Progress,
+		Dialog, EmptyState, ListSkeleton, Spinner, Progress,
 		type TableColumn,
 	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
@@ -556,7 +556,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<div class="loading"><Spinner /> <span>{t('common.loading')}</span></div>
+			<ListSkeleton rows={5} variant="list" label={t('common.loading')} />
 		{:else if policies.length === 0}
 			<div class="empty-wrap">
 				<EmptyState title={t('admin.eap.no_policies')} watermark={true}>
@@ -838,8 +838,6 @@
 	}
 	.sj-page-head-left p { margin: 4px 0 0; font-size: var(--text-sm); color: var(--text-secondary); max-width: 60ch; }
 	.sj-page-head-right { display: flex; gap: 8px; align-items: center; }
-
-	.loading { display: flex; align-items: center; gap: 8px; padding: 32px; color: var(--text-secondary); font-size: var(--text-sm); }
 
 	.empty-wrap { padding: 8px 0 24px; }
 	.empty-body { display: flex; flex-direction: column; align-items: center; gap: 14px; }

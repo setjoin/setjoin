@@ -138,4 +138,41 @@
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
+
+	@media (forced-colors: active) {
+		.sj-dtp {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-dtp__input,
+		.sj-dtp__select {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-dtp__input:focus-visible,
+		.sj-dtp__select:focus-visible,
+		.sj-dtp__confirm:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-dtp__confirm {
+			border-color: ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-dtp__confirm:hover {
+			border-color: Highlight;
+		}
+		.sj-dtp__input:disabled,
+		.sj-dtp__select:disabled,
+		.sj-dtp__confirm:disabled {
+			border-color: GrayText;
+			color: GrayText;
+		}
+		.sj-dtp__error {
+			color: CanvasText;
+		}
+	}
 </style>

@@ -39,18 +39,20 @@ def audit(root):
 
     def size_of(relative):
         path = root / relative
+        rel_posix = relative.as_posix()
         try:
             if not path.is_file():
-                errors.append(f'missing or not a regular file: {str(relative)!r}')
+                errors.append(f'missing or not a regular file: {rel_posix!r}')
                 return None
             try:
                 path.resolve(strict=True).relative_to(root)
             except ValueError:
-                errors.append(f'instruction file escapes context root: {str(relative)!r}')
+                errors.append(f'instruction file escapes context root: {rel_posix!r}')
                 return None
-            return path.stat().st_size
+            # Measure canonical LF byte length so Windows CRLF checkouts match git/CI budgets.
+            return len(path.read_bytes().replace(b'\r\n', b'\n'))
         except OSError as error:
-            errors.append(f'cannot inspect {str(relative)!r}: {error}')
+            errors.append(f'cannot inspect {rel_posix!r}: {error}')
             return None
 
     sizes = {}
@@ -61,7 +63,7 @@ def audit(root):
         sizes[relative] = size
         limit = ROOT_LIMIT if relative == Path('AGENTS.md') else CHILD_LIMIT
         if size > limit:
-            errors.append(f'{str(relative)!r} is {size} bytes; limit is {limit}')
+            errors.append(f'{relative.as_posix()!r} is {size} bytes; limit is {limit}')
     largest = (0, 'AGENTS.md')
     for relative in sorted(sizes):
         directory = relative.parent
@@ -76,10 +78,10 @@ def audit(root):
         chain.reverse()
         total = sum(sizes[item] for item in chain)
         if total > largest[0]:
-            largest = (total, str(relative))
+            largest = (total, relative.as_posix())
         if total > CHAIN_LIMIT:
-            errors.append(f'ancestor chain ending at {str(relative)!r} is {total} bytes; '
-                          f'limit is {CHAIN_LIMIT}: ' + ' -> '.join(map(str, chain)))
+            errors.append(f'ancestor chain ending at {relative.as_posix()!r} is {total} bytes; '
+                          f'limit is {CHAIN_LIMIT}: ' + ' -> '.join(item.as_posix() for item in chain))
     return errors, len(sizes), largest
 
 
@@ -114,13 +116,25 @@ def self_test():
                                 ('new/AGENTS.md', CHILD_LIMIT)]:
             case('exact-file', {relative: limit})
             case('over-file', {relative: limit + 1}, expected=relative)
+        case(
+            'crlf-canonical-lf',
+            prepare=lambda root: (root / 'crlf/AGENTS.md').parent.mkdir(parents=True, exist_ok=True)
+            or (root / 'crlf/AGENTS.md').write_bytes(b'line\r\n' * 3200),  # 19,200 raw -> 16,000 LF
+        )
+        case(
+            'crlf-over-limit',
+            prepare=lambda root: (root / 'crlf/AGENTS.md').parent.mkdir(parents=True, exist_ok=True)
+            or (root / 'crlf/AGENTS.md').write_bytes((b'line\r\n' * 3200) + b'x'),
+            expected='limit is 16000',
+        )
         chain = {'AGENTS.md': ROOT_LIMIT, 'parent/AGENTS.md': CHILD_LIMIT,
                  'parent/gap/leaf/AGENTS.md': 6000}
         case('exact-chain', chain)
         case('over-chain', {**chain, 'parent/gap/leaf/AGENTS.md': 6001}, expected='ancestor chain')
         case('siblings', {'AGENTS.md': ROOT_LIMIT, 'left/AGENTS.md': CHILD_LIMIT,
                           'right/AGENTS.md': CHILD_LIMIT})
-        for name in ['.codex', 'not-in-git', 'space and\ttab']:
+        whitespace_name = 'space and dir' if os.name == 'nt' else 'space and\ttab'
+        for name in ['.codex', 'not-in-git', whitespace_name]:
             case('discovery', {f'{name}/AGENTS.md': CHILD_LIMIT + 1}, expected='limit is 16000')
         excluded = {f'nested/{name}/AGENTS.md': CHILD_LIMIT + 1 for name in EXCLUDED}
         excluded.update({f'{tree}/child/AGENTS.md': CHILD_LIMIT + 1 for tree in EXCLUDED_TREES})
@@ -128,22 +142,28 @@ def self_test():
         for relative in ['AGENTS.md', 'docs/AGENTS.md']:
             case('missing', missing=[relative], expected=relative)
 
-        def internal_alias(root):
-            target = root / 'shared-rail.txt'
-            target.write_bytes(b'x' * (CHILD_LIMIT + 1))
-            (root / 'alias').mkdir()
-            (root / 'alias/AGENTS.md').symlink_to(target)
+        try:
+            def internal_alias(root):
+                target = root / 'shared-rail.txt'
+                target.write_bytes(b'x' * (CHILD_LIMIT + 1))
+                (root / 'alias').mkdir()
+                (root / 'alias/AGENTS.md').symlink_to(target)
 
-        case('internal-alias', prepare=internal_alias, expected='alias/AGENTS.md')
-        outside = parent / 'external.txt'
-        outside.write_bytes(b'x')
+            case('internal-alias', prepare=internal_alias, expected='alias/AGENTS.md')
+            outside = parent / 'external.txt'
+            outside.write_bytes(b'x')
 
-        def external_alias(root):
-            (root / 'alias').mkdir()
-            (root / 'alias/AGENTS.md').symlink_to(outside)
+            def external_alias(root):
+                (root / 'alias').mkdir()
+                (root / 'alias/AGENTS.md').symlink_to(outside)
 
-        case('external-alias', prepare=external_alias, expected='escapes context root')
-        case('directory-alias', prepare=lambda root: (root / 'tool-alias').symlink_to(parent))
+            case('external-alias', prepare=external_alias, expected='escapes context root')
+            case('directory-alias', prepare=lambda root: (root / 'tool-alias').symlink_to(parent))
+        except OSError as error:
+            if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                print('agent-context-budget self-test: skipped symlink cases (Windows privilege 1314)')
+            else:
+                raise
     print(f'agent-context-budget self-test: PASS ({count} cases)')
 
 

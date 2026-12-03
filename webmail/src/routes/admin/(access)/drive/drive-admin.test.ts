@@ -2,9 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { renderAsUser, resetStores } from '$lib/test-utils';
 import { screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { jmapSession } from '$lib/stores/session';
-import { t } from '$lib/i18n';
+import { setLocale, t } from '$lib/i18n';
 import DriveAdminPage from './+page.svelte';
-import type { DriveSpace, DriveLockRow } from '$lib/drive/api';
+import { DriveError, type DriveSpace, type DriveLockRow } from '$lib/drive/api';
 
 const listSpacesAdmin = vi.fn();
 const listLocks = vi.fn();
@@ -66,6 +66,7 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 	});
 
 	afterEach(() => {
+		setLocale('en');
 		vi.restoreAllMocks();
 	});
 
@@ -132,5 +133,32 @@ describe('Admin Drive page — lock list (P4 Task 15)', () => {
 		const manageButtons = screen.getAllByRole('button', { name: t('drive.compliance.spacesTable.manage') });
 		await fireEvent.click(manageButtons[1]);
 		await waitFor(() => expect(listLocks).toHaveBeenCalledWith(2));
+	});
+
+	it('routes non-BZ 404/503 DriveError to AdminUnavailableState with status/requestId instead of An error occurred (EN & ZH)', async () => {
+		listSpacesAdmin.mockRejectedValueOnce(new DriveError({ status: 404, code: '', detail: 'not found', requestId: 'req-drv-admin-404' }));
+		const { unmount } = await renderWithPerms(['drive.view', 'system.config']);
+		await waitFor(() => expect(screen.getByText('Feature disabled')).toBeInTheDocument());
+		expect(screen.getByRole('link', { name: 'Open Feature Registry' })).toHaveAttribute('href', '/admin/features');
+		expect(screen.queryByText('An error occurred')).not.toBeInTheDocument();
+		unmount();
+
+		setLocale('zh');
+		listSpacesAdmin.mockRejectedValueOnce(new DriveError({ status: 503, code: '', detail: 'unavailable', requestId: 'req-drv-admin-503' }));
+		listSpacesAdmin.mockResolvedValueOnce(SPACES);
+		listLocks.mockResolvedValueOnce({ locks: [] });
+		await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(screen.getByText('服务暂时不可用')).toBeInTheDocument());
+		expect(screen.getByText('req-drv-admin-503')).toBeInTheDocument();
+		await fireEvent.click(screen.getByRole('button', { name: '重试' }));
+		await waitFor(() => expect(screen.getByText('My Drive')).toBeInTheDocument());
+	});
+
+	it('renders ListSkeleton while locks table loads', async () => {
+		listSpacesAdmin.mockResolvedValueOnce(SPACES);
+		listLocks.mockReturnValueOnce(new Promise(() => {}));
+		const { container } = await renderWithPerms(['drive.view']);
+		await waitFor(() => expect(container.querySelector('.sj-skeleton')).not.toBeNull());
+		expect(screen.getByRole('status', { name: 'Loading records…' }).getAttribute('aria-busy')).toBe('true');
 	});
 });

@@ -210,6 +210,6 @@
 		padding: 10px 10px 0;
 		font-size: var(--text-2xs);
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 	}
 </style>

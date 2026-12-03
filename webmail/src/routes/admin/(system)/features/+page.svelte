@@ -20,6 +20,7 @@
 		Dialog,
 		EmptyState,
 		Input,
+		ListSkeleton,
 		Spinner,
 		Switch,
 		showToast
@@ -440,7 +441,7 @@
 	</div>
 
 	{#if loading}
-		<Spinner label={t('admin.features.loading')} />
+		<ListSkeleton rows={6} variant="list" label={t('admin.features.loading')} />
 	{:else if toggles.length === 0}
 		<EmptyState title={t('admin.features.no_features')} />
 	{:else}

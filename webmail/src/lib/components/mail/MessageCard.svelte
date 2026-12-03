@@ -1,8 +1,17 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import { get } from 'svelte/store';
-	import { IconButton, Avatar, Badge, Menu, Dialog, showToast } from '$lib/components/ui';
-	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
+	import {
+		IconButton,
+		Avatar,
+		Badge,
+		Menu,
+		Dialog,
+		SplitButton,
+		showToast,
+		type MenuItem,
+		type SplitButtonItem
+	} from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import EmailAnnotations from '$lib/components/EmailAnnotations.svelte';
 	import DeliveryPanel from './delivery/DeliveryPanel.svelte';
@@ -308,6 +317,13 @@
 	function handleMoreMenuSelect(id: string) {
 		if (id === 'inspect-delivery') showDelivery = true;
 	}
+
+	const replySplitItems = $derived<SplitButtonItem[]>(
+		onReplyAll ? [{ id: 'reply-all', label: t('triage.reply_all') }] : [],
+	);
+	function handleReplySplitSelect(id: string) {
+		if (id === 'reply-all') onReplyAll?.();
+	}
 </script>
 
 <div class="sj-msg-card" class:sj-msg-card--expanded={expanded}>
@@ -316,7 +332,7 @@
 		     name/date area is the collapse toggle — siblings, never nested (a button
 		     can't contain a button). -->
 		<div class="sj-reading-body__sender">
-			<SenderCard name={senderName} email={senderEmail} />
+			<SenderCard name={senderName} email={senderEmail} external={email.isExternal === true} />
 			<button
 				class="sj-msg-card__sender-toggle"
 				onclick={onToggle}
@@ -363,26 +379,36 @@
 				</div>
 			</button>
 			<div class="sj-reading-body__sender-actions">
-				<IconButton
-					label={composeDisabled ? composeDisabledReason : 'Reply'}
-					size="sm"
-					disabled={composeDisabled}
-					onclick={onReply}
-				>
-					<Icon name="Reply" size={15} strokeWidth={1.75} />
-				</IconButton>
 				{#if onReplyAll}
+					<SplitButton
+						label={t('inbox.reply')}
+						tooltip={composeDisabled ? composeDisabledReason : t('inbox.reply')}
+						menuLabel={t('splitButton.moreOptions')}
+						items={replySplitItems}
+						variant="secondary"
+						size="sm"
+						iconOnly={true}
+						align="end"
+						disabled={composeDisabled}
+						onclick={onReply}
+						onSelect={handleReplySplitSelect}
+					>
+						{#snippet icon()}
+							<Icon name="Reply" size={15} strokeWidth={1.75} />
+						{/snippet}
+					</SplitButton>
+				{:else}
 					<IconButton
-						label={composeDisabled ? composeDisabledReason : t('triage.reply_all')}
+						label={composeDisabled ? composeDisabledReason : t('inbox.reply')}
 						size="sm"
 						disabled={composeDisabled}
-						onclick={onReplyAll}
+						onclick={onReply}
 					>
-						<Icon name="ReplyAll" size={15} strokeWidth={1.75} />
+						<Icon name="Reply" size={15} strokeWidth={1.75} />
 					</IconButton>
 				{/if}
 				<IconButton
-					label={composeDisabled ? composeDisabledReason : 'Forward'}
+					label={composeDisabled ? composeDisabledReason : t('inbox.forward')}
 					size="sm"
 					disabled={composeDisabled}
 					onclick={onForward}
@@ -627,7 +653,7 @@
 	{:else}
 		<!-- Collapsed: one-line summary header. -->
 		<button class="sj-msg-card__summary" onclick={onToggle} aria-expanded="false">
-			<Avatar name={senderName} size="sm" />
+			<Avatar name={senderName} size="sm" external={email.isExternal === true} />
 			<span class="sj-msg-card__summary-name">{senderName}</span>
 			{#if showExternalLabel}
 				<Badge variant="warning" label={t('mail.external_label')} />

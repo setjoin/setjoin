@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import {
 		Table, Card, Button, Input, Pagination,
-		EmptyState, Spinner, Tooltip, type TableColumn, type SortDir,
+		EmptyState, ListSkeleton, Spinner, Tooltip, type TableColumn, type SortDir,
 	} from '$lib/components/ui';
 	import {
 		fetchAuditLog, exportAuditCSV, verifyAuditChain,
@@ -17,6 +17,8 @@
 	import { t } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
 	import Dialog from '$lib/components/ui/Dialog.svelte';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 
 	// ── verify state ──────────────────────────────────────────────────────
 	type VerifyState = 'idle' | 'verifying' | 'intact' | 'tamper';
@@ -87,6 +89,8 @@
 			JSON.stringify([...draftAreas].sort()) !== JSON.stringify([...policy.reasonRequiredAreas].sort())
 		)
 	);
+
+	const unsavedGuard = useUnsavedGuard(() => policyDirty);
 
 	// "Lowering" = full→lean or removing a reason-required area
 	const isLowering = $derived(
@@ -316,10 +320,7 @@
 {/if}
 
 {#if loading}
-	<div class="audit-empty">
-		<Spinner size={28} />
-		<div>Loading audit log...</div>
-	</div>
+	<ListSkeleton rows={6} variant="table" label={t('loading.admin')} />
 {:else if error}
 	<div class="audit-error">
 		<Icon name="FileSearch" size={24} strokeWidth={1.75} />
@@ -540,6 +541,8 @@
 	{/snippet}
 </Dialog>
 
+<UnsavedGuardDialog guard={unsavedGuard} />
+
 <style>
 	.page-header {
 		display: flex;
@@ -685,17 +688,6 @@
 		font-family: var(--font-mono);
 		font-size: var(--text-2xs);
 		color: var(--text-tertiary);
-	}
-
-	.audit-empty {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 64px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
 	}
 
 	.audit-error {

@@ -1,9 +1,20 @@
 // MeetingRoom.test.ts — Meet B1 Task 16 named tests: gallery caps at 12 +
 // overflow tile; the live region announces join/leave.
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/svelte/svelte5';
-import MeetingRoom from './MeetingRoom.svelte';
 import type { Participant } from 'livekit-client';
+
+const getPresence = vi.fn<(...args: unknown[]) => Promise<Record<string, boolean>>>();
+
+vi.mock('$lib/chat/api', async () => {
+	const actual = await vi.importActual<typeof import('$lib/chat/api')>('$lib/chat/api');
+	return {
+		...actual,
+		getPresence: (...args: unknown[]) => getPresence(...args),
+	};
+});
+
+import MeetingRoom from './MeetingRoom.svelte';
 
 function fakeParticipant(identity: string): Participant {
 	return {
@@ -18,6 +29,11 @@ function fakeParticipant(identity: string): Participant {
 }
 
 const local = fakeParticipant('u:1');
+
+beforeEach(() => {
+	getPresence.mockReset();
+	getPresence.mockResolvedValue({});
+});
 
 describe('MeetingRoom gallery cap', () => {
 	it('caps the gallery at 12 visible tiles total (11 remotes + local) with a "+N more" overflow tile', () => {
@@ -156,5 +172,100 @@ describe('MeetingRoom — captions mount (B3 Task 15)', () => {
 		});
 		expect(screen.queryByText('visible?')).toBeNull();
 		expect(screen.getByText('Live captions on')).toBeTruthy();
+	});
+});
+
+describe('MeetingRoom — local presence wiring (#740)', () => {
+	it('passes presence="available" to intra-org tiles in gallery and speaker views while omitting presence for guests and external participants', () => {
+		const orgRemote = fakeParticipant('u:2');
+		orgRemote.name = 'Alice';
+		const guestRemote = fakeParticipant('g:42');
+		guestRemote.name = 'Guest Sam';
+		const extRemote = {
+			...fakeParticipant('u:99'),
+			name: 'External Bob',
+			attributes: { 'setjoin.external': 'true' },
+		} as unknown as Participant;
+
+		const { container, rerender } = render(MeetingRoom, {
+			localParticipant: local,
+			remoteParticipants: [orgRemote, guestRemote, extRemote],
+			view: 'gallery',
+		});
+
+		const localTile = container.querySelector('[data-testid="tile-u:1"]')!;
+		const orgTile = container.querySelector('[data-testid="tile-u:2"]')!;
+		const guestTile = container.querySelector('[data-testid="tile-g:42"]')!;
+		const extTile = container.querySelector('[data-testid="tile-u:99"]')!;
+
+		expect(localTile.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(orgTile.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(guestTile.querySelector('[data-presence]')).toBeNull();
+		expect(extTile.querySelector('[data-presence]')).toBeNull();
+
+		// Speaker view also wires presence="available" to stage & filmstrip tiles
+		rerender({
+			localParticipant: local,
+			remoteParticipants: [orgRemote, guestRemote],
+			view: 'speaker',
+			dominantSpeakerId: 'u:2',
+		});
+
+		const stage = container.querySelector('.meeting-room__stage')!;
+		const filmstrip = container.querySelector('[data-testid="filmstrip"]')!;
+		expect(stage.querySelector('[data-presence="available"]')).not.toBeNull();
+		expect(filmstrip.querySelector('[data-testid="tile-u:1"] [data-presence="available"]')).not.toBeNull();
+		expect(filmstrip.querySelector('[data-testid="tile-g:42"] [data-presence]')).toBeNull();
+	});
+
+	it('applies presenceByIdentity overrides, maps polled getPresence booleans, and skips getPresence for guests', async () => {
+		const orgRemote = fakeParticipant('u:2');
+		orgRemote.name = 'Alice';
+		const extRemote = {
+			...fakeParticipant('u:99'),
+			name: 'External Bob',
+			attributes: { 'setjoin.external': 'true' },
+		} as unknown as Participant;
+		const guestRemote = fakeParticipant('g:77');
+
+		getPresence.mockResolvedValue({ '1': true, '2': false });
+		const { container, rerender } = render(MeetingRoom, {
+			localParticipant: local,
+			remoteParticipants: [orgRemote, extRemote, guestRemote],
+			view: 'gallery',
+		});
+
+		await vi.waitFor(() => {
+			expect(getPresence).toHaveBeenCalledWith([1, 2]);
+		});
+		await vi.waitFor(() => {
+			expect(container.querySelector('[data-testid="tile-u:1"] [data-presence="available"]')).not.toBeNull();
+			expect(container.querySelector('[data-testid="tile-u:2"] [data-presence="offline"]')).not.toBeNull();
+		});
+		expect(container.querySelector('[data-testid="tile-u:99"] [data-presence]')).toBeNull();
+		expect(container.querySelector('[data-testid="tile-g:77"] [data-presence]')).toBeNull();
+
+		// Explicit presenceByIdentity takes precedence and skips polling
+		getPresence.mockClear();
+		await rerender({
+			localParticipant: local,
+			remoteParticipants: [orgRemote, extRemote],
+			presenceByIdentity: { 'u:1': 'dnd', 'u:2': 'busy', 'u:99': 'available' },
+			view: 'gallery',
+		});
+		expect(container.querySelector('[data-testid="tile-u:1"] [data-presence="dnd"]')).not.toBeNull();
+		expect(container.querySelector('[data-testid="tile-u:2"] [data-presence="busy"]')).not.toBeNull();
+		expect(container.querySelector('[data-testid="tile-u:99"] [data-presence]')).toBeNull();
+		expect(getPresence).not.toHaveBeenCalled();
+
+		// Guest local participant never polls getPresence
+		getPresence.mockClear();
+		render(MeetingRoom, {
+			localParticipant: fakeParticipant('g:9'),
+			remoteParticipants: [orgRemote],
+			view: 'gallery',
+		});
+		await Promise.resolve();
+		expect(getPresence).not.toHaveBeenCalled();
 	});
 });

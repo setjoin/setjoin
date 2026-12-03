@@ -1,5 +1,8 @@
 // webmail/src/lib/components/ui/Tabs.test.ts
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import Tabs from './Tabs.svelte';
 
@@ -55,5 +58,15 @@ describe('Tabs', () => {
 		render(Tabs, { items, active: 'rules' });
 		await fireEvent.click(screen.getByRole('tab', { name: /History/ }));
 		expect(screen.getByRole('tablist')).toBeInTheDocument();
+	});
+
+	it('wires semantic active/pressed tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Tabs.svelte'), 'utf-8');
+		expect(src).toMatch(/\.tab:active/);
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--surface-sunken)');
+		expect(src).toContain('var(--text-caption)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

@@ -25,6 +25,7 @@
   --shadow-md: 0 4px 12px rgb(20, 21, 29, 0.09), 0 1px 3px rgb(20, 21, 29, 0.05);
   --shadow-lg: 0 12px 32px rgb(20, 21, 29, 0.14), 0 2px 6px rgb(20, 21, 29, 0.06);
   --z-popover: 800;
+  --z-drawer: 900;
 
   /* Motion */
   --ease-out: cubic-bezier(0.2, 0, 0, 1); /* @kind other */
@@ -33,14 +34,23 @@
   --duration-slow: 260ms; /* @kind other */
 
   /* Layout constants */
-  --row-height: 36px;       /* list rows (mail, files, tables) */
-  --control-height: 32px;   /* default buttons, inputs */
+  --row-height: 36px;          /* list rows (mail, files, tables) */
+  --sidebar-item-height: 30px; /* desktop sidebar navigation items */
+  --table-cell-py: var(--space-1); /* table cell vertical padding */
+  --table-toolbar-height: 44px;    /* fixed toolbar height for zero-shift batch swap */
+  --list-item-py: var(--space-2);  /* list item vertical padding */
+  --list-row-gap: var(--space-1);  /* list row vertical rhythm gap */
+  --control-height: 32px;      /* default buttons, inputs */
   --control-height-sm: 26px;
   --control-height-lg: 40px;
   --switch-track-width: 32px;
   --switch-track-height: 18px;
   --switch-thumb-size: 14px;
   --switch-thumb-inset: 2px;
+  --presence-badge-sm: 10px;
+  --presence-badge-lg: 14px;
   --sidebar-width: 232px;
+  --drawer-width-compact: 360px;
+  --drawer-width-wide: 480px;
   --topbar-height: 52px;
 }

@@ -11,7 +11,7 @@
 	} from '$lib/drive/api';
 	import { uploadFile } from '$lib/drive/upload';
 	import { user } from '$lib/stores/auth';
-	import { Button, Dialog, Input, Select, Spinner, showToast } from '$lib/components/ui';
+	import { Button, Dialog, Input, Select, Spinner, ListSkeleton, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t, formatDateTime } from '$lib/i18n';
 	import { formatBytes } from '$lib/utils/display';
@@ -32,6 +32,7 @@
 	import SubscriptionsSheet from './SubscriptionsSheet.svelte';
 	import NodeAccessDrawer from './NodeAccessDrawer.svelte';
 	import DriveQuickView from './DriveQuickView.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { inAppRenderer } from '$lib/drive/opener.svelte';
 	import { DriveSearchStore } from '$lib/drive/search.svelte';
 	import { driveWatches } from '$lib/drive/watches.svelte';
@@ -68,10 +69,16 @@
 	let sinceSeq = $state(0);
 
 	let selectedFile = $state<DriveNode | null>(null);
+	let branchDrawerOpen = $state(false);
 	let accessNode = $state<DriveNode | null>(null);
 	let selectedCanModify = $derived(selectedFile?.capabilities?.includes('modify_content') ?? false);
 	let versions = $state<DriveVersion[]>([]);
 	let versionsLoading = $state(false);
+
+	$effect(() => {
+		void selectedFile?.id;
+		branchDrawerOpen = false;
+	});
 
 	let showSyncSheet = $state(false);
 	let showActivity = $state(false);
@@ -719,7 +726,7 @@
 	</div>
 
 	{#if spacesLoading}
-		<div class="drive-app__loading"><Spinner /></div>
+		<div class="drive-app__loading"><ListSkeleton rows={5} variant="list" label={t('loading.drive')} /></div>
 	{:else}
 		<div class="drive-app__body">
 			<SpaceList {spaces} selectedId={quickView ? null : selectedSpaceId} {quickView} {governanceEnabled} onSelect={selectSpace} onSelectQuickView={selectQuickView} onNewSpace={() => (showNewSpaceDialog = true)} />
@@ -849,7 +856,7 @@
 						{:else if asOfMode}
 							<div class="drive-app__asof-list">
 								{#if asOfLoading}
-									<div class="fl__loading"><Spinner /></div>
+									<div class="fl__loading"><ListSkeleton rows={5} variant="list" label={t('loading.drive')} /></div>
 								{:else}
 									<ul class="drive-app__search-list">
 										{#each asOfItems as item (item.id)}
@@ -895,17 +902,23 @@
 									loading={versionsLoading}
 									classification={selectedSpace.classification}
 									canWrite={selectedCanModify}
-									onClose={() => (selectedFile = null)}
+									onClose={() => {
+										selectedFile = null;
+										branchDrawerOpen = false;
+									}}
+									onOpenBranches={() => (branchDrawerOpen = true)}
 									onRestoreAsNew={handleRestoreAsNew}
 									onUploadNewVersion={(file) => versionSave.requestUploadNewVersion(file)}
 									onView={handleViewVersion}
 									onLabelsChanged={refreshSelectedFile}
 								/>
 								<BranchPanel
+									open={branchDrawerOpen}
 									nodeId={selectedFile.id}
 									fromVersionId={selectedFile.headVersionId ?? versions[0]?.id ?? 0}
 									canWrite={selectedCanModify}
 									fileName={selectedFile.name}
+									onClose={() => (branchDrawerOpen = false)}
 									onChanged={refreshSelectedFile}
 								/>
 							{/if}
@@ -992,11 +1005,24 @@
 {/if}
 
 {#if inAppRenderer.current}
-	<SecureViewer
-		version={inAppRenderer.current.version}
-		source={inAppRenderer.current.source}
-		onclose={() => inAppRenderer.close()}
-	/>
+	<svelte:boundary>
+		<SecureViewer
+			version={inAppRenderer.current.version}
+			source={inAppRenderer.current.source}
+			onclose={() => inAppRenderer.close()}
+		/>
+		{#snippet failed(error, reset)}
+			<Dialog open={true} title={inAppRenderer.current?.version.name ?? t('errors.viewer.title')} wide onClose={() => inAppRenderer.close()}>
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					onDismiss={() => inAppRenderer.close()}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			</Dialog>
+		{/snippet}
+	</svelte:boundary>
 {/if}
 
 <ChangeNoteDialog
@@ -1214,7 +1240,7 @@
 		flex-shrink: 0;
 	}
 
-	@media (max-width: 700px) {
+	@media (max-width: 767px) {
 		.drive-app__body {
 			flex-direction: column;
 			overflow: hidden;

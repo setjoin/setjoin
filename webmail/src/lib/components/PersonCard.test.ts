@@ -73,4 +73,40 @@ describe('PersonCard', () => {
 		await fireEvent.click(trigger);
 		expect(screen.queryByRole('dialog')).toBeNull();
 	});
+
+	it('renders local presence for a directory-matched intra-org member and omits it when external/federated or not in directory', async () => {
+		api.gal.mockResolvedValue([{ id: 'u/7', displayName: 'Ada Lovelace', email: 'ada@example.test' }]);
+		const { container, rerender } = render(PersonCard, {
+			email: 'ada@example.test',
+			name: 'Ada',
+			presence: 'away',
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Ada' }));
+		await screen.findByRole('dialog', { name: 'Ada Lovelace' });
+		expect(container.querySelector('[data-presence="away"]')).not.toBeNull();
+		expect(screen.getByRole('img', { name: 'Ada Lovelace, Away' })).toBeTruthy();
+
+		// External flag structurally omits presence even with a directory match
+		await rerender({ email: 'ada@example.test', name: 'Ada', presence: 'away', external: true });
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+
+		// Federated flag structurally omits presence
+		await rerender({ email: 'ada@example.test', name: 'Ada', presence: 'available', federated: true });
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
+
+	it('structurally omits presence when sender is not in the org directory', async () => {
+		api.gal.mockResolvedValue([]);
+		const { container } = render(PersonCard, {
+			email: 'outsider@external.test',
+			name: 'Outsider',
+			presence: 'available',
+		});
+		await fireEvent.click(screen.getByRole('button', { name: 'Outsider' }));
+		await screen.findByText('Not in directory');
+		expect(container.querySelector('[data-presence]')).toBeNull();
+		expect(container.querySelector('.avatar__presence')).toBeNull();
+	});
 });

@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render } from '@testing-library/svelte/svelte5';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { fireEvent, render, screen } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
 import ResponsiveComposeAction from './ResponsiveComposeAction.svelte';
 
 describe('ResponsiveComposeAction', () => {
@@ -23,17 +27,39 @@ describe('ResponsiveComposeAction', () => {
 		expect(onCompose).toHaveBeenCalledTimes(2);
 	});
 
-	it('applies the shared read-only disabled state and explanation to both variants', () => {
-		const { container } = render(ResponsiveComposeAction, {
-			onCompose: vi.fn(),
-			disabled: true,
-			disabledReason: 'Read-only mailbox',
-		});
-		const buttons = container.querySelectorAll<HTMLButtonElement>('button');
-		expect(buttons).toHaveLength(2);
-		for (const button of buttons) {
-			expect(button.disabled).toBe(true);
-			expect(button.title).toBe('Read-only mailbox');
+	it('applies the shared read-only disabled state and explanation to both variants', async () => {
+		vi.useFakeTimers();
+		try {
+			const { container } = render(ResponsiveComposeAction, {
+				onCompose: vi.fn(),
+				disabled: true,
+				disabledReason: 'Read-only mailbox',
+			});
+			const buttons = container.querySelectorAll<HTMLButtonElement>('button');
+			expect(buttons).toHaveLength(2);
+			for (const button of buttons) {
+				expect(button.disabled).toBe(true);
+				expect(button.hasAttribute('title')).toBe(false);
+				const root = button.closest('.tooltip-root')!;
+				await fireEvent.mouseEnter(root);
+				vi.advanceTimersByTime(500);
+				await tick();
+				expect(screen.getByRole('tooltip')).toHaveTextContent('Read-only mailbox');
+				await fireEvent.mouseLeave(root);
+				vi.advanceTimersByTime(200);
+				await tick();
+			}
+		} finally {
+			vi.useRealTimers();
 		}
+	});
+
+	it('shows tablet compose variant across the entire 768px-1279px medium tier', () => {
+		const src = readFileSync(
+			join(dirname(fileURLToPath(import.meta.url)), 'ResponsiveComposeAction.svelte'),
+			'utf-8',
+		);
+		expect(src).toMatch(/@media\s*\(min-width:\s*768px\)\s*and\s*\(max-width:\s*1279px\)/);
+		expect(src).not.toMatch(/max-width:\s*1023px/);
 	});
 });

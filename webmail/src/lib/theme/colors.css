@@ -36,9 +36,12 @@
   --warning-fg: #95620C;
   --warning-bg: #FBF1DC;
   --warning-solid: #D29B1D;
+  --warning-fg-on-solid: #14151D;
   --danger-fg: #C03A30;
   --danger-bg: #FCEBEA;
-  --danger-solid: #D4453B;
+  --danger-solid: #D03E34;
+  --danger-hover: #B83228;
+  --danger-active: #9E2920;
   --info-fg: #1D5BB8;
   --info-bg: #E8F0FC;
   --info-solid: #3B7DE0;
@@ -60,7 +63,12 @@
   --surface-raised: var(--gray-0);
   --surface-sidebar: var(--gray-25);
   --surface-hover: var(--gray-100);
+  --surface-pressed: var(--gray-200);
+  --surface-active: var(--surface-pressed);
   --surface-selected: var(--indigo-50);
+  --surface-selected-hover: var(--indigo-100);
+  --surface-selected-active: var(--indigo-200);
+  --surface-disabled: var(--gray-100);
   --surface-inverse: var(--gray-900);
 
   /* ——— Theme-preview swatches (fixed: always show dark/light regardless
@@ -90,14 +98,25 @@
   --border-subtle: var(--gray-100);
   --border-default: var(--gray-200);
   --border-strong: var(--gray-300);
+  --border-hover: var(--gray-500);
+  --border-active: var(--gray-600);
+  --border-disabled: var(--border-subtle);
   --border-accent: var(--indigo-300);
+
+  /* ——— Semantic aliases: control tracks ——— */
+  --control-track: var(--gray-500);
+  --control-track-hover: var(--gray-600);
+  --control-track-active: var(--gray-700);
 
   /* ——— Semantic aliases: accent ——— */
   --accent: var(--indigo-600);
   --accent-hover: var(--indigo-700);
   --accent-active: var(--indigo-800);
+  --accent-solid-hover: var(--indigo-700);
+  --accent-solid-active: var(--indigo-800);
   --accent-subtle: var(--indigo-50);
   --accent-subtle-hover: var(--indigo-100);
+  --accent-subtle-active: var(--indigo-200);
   --accent-fg-on-subtle: var(--indigo-700);
 
   /* ——— Per-app accents (workspace launcher, app icons) ——— */
@@ -142,8 +161,10 @@
 
   /* Status — darkened beds, lifted foregrounds */
   --success-fg: #6FC987;  --success-bg: #15301C;  --success-solid: #2B9C4C;
-  --warning-fg: #E0B25C;  --warning-bg: #332912;  --warning-solid: #D29B1D;
-  --danger-fg: #F08B83;   --danger-bg: #3A1A17;   --danger-solid: #D4453B;
+  --warning-fg: #E0B25C;  --warning-bg: #332912;  --warning-solid: #D29B1D;  --warning-fg-on-solid: #14151D;
+  --danger-fg: #F08B83;   --danger-bg: #3A1A17;   --danger-solid: #D03E34;
+  --danger-hover: #B83228;
+  --danger-active: #9E2920;
   --info-fg: #7FAEF0;     --info-bg: #1A2A45;     --info-solid: #3B7DE0;
 
   /* Tag palette — dots are lighter variants matching each light dot's intent,
@@ -166,7 +187,12 @@
   --surface-raised: #1F212D;
   --surface-sidebar: #181A24;
   --surface-hover: #262934;
+  --surface-pressed: #303442;
+  --surface-active: var(--surface-pressed);
   --surface-selected: #252849;
+  --surface-selected-hover: #2A2E55;
+  --surface-selected-active: #313666;
+  --surface-disabled: #20222E;
   --surface-inverse: #2F3240;
 
   /* Text */
@@ -183,20 +209,31 @@
 
   /* Links */
   --link: var(--indigo-300);
-  --link-visited: var(--indigo-300);
+  --link-visited: var(--tag-purple-fg); /* #BD9BEA => ≥4.5:1 on dark page+card; distinct from unvisited */
 
   /* Borders */
   --border-subtle: #232531;
   --border-default: #2D3040;
   --border-strong: #3D4150;
+  --border-hover: var(--gray-500);
+  --border-active: var(--gray-600);
+  --border-disabled: var(--border-subtle);
   --border-accent: var(--indigo-700);
+
+  /* Control tracks */
+  --control-track: var(--gray-500);
+  --control-track-hover: #6E7385;
+  --control-track-active: #64697B;
 
   /* Accent */
   --accent: var(--indigo-500);
   --accent-hover: var(--indigo-400);
   --accent-active: var(--indigo-300);
+  --accent-solid-hover: var(--indigo-600);
+  --accent-solid-active: var(--indigo-700);
   --accent-subtle: #232649;
   --accent-subtle-hover: #2A2E55;
+  --accent-subtle-active: #313666;
   --accent-fg-on-subtle: var(--indigo-300);
 
   /* Shadows — heavier on dark */

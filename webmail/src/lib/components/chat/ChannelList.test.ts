@@ -179,10 +179,10 @@ describe('ChannelList', () => {
 		expect(listMembers).toHaveBeenCalledWith(2);
 	});
 
-	it('shows a presence dot for an online DM counterpart', async () => {
+	it('shows an accessible 5-state presence badge for an online local DM counterpart and offline when absent', async () => {
 		listMembers.mockResolvedValue([member({ userId: 42, displayName: 'Me' }), member({ userId: 43, displayName: 'Bob' })]);
 		getPresence.mockResolvedValue({ '43': true });
-		render(ChannelList, {
+		const { container, rerender } = render(ChannelList, {
 			conversations: [conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] })],
 			activeChannelId: null,
 			selfUserId: 42,
@@ -191,7 +191,72 @@ describe('ChannelList', () => {
 			onNewDM: noop,
 			onBrowse: noop,
 		});
-		await waitFor(() => expect(screen.getByLabelText('Online')).toBeTruthy());
+		await waitFor(() => expect(container.querySelector('[data-presence="available"]')).not.toBeNull());
+		const availBadge = container.querySelector('[data-presence="available"]') as HTMLElement;
+		expect(availBadge.getAttribute('aria-hidden')).toBe('true');
+		expect(availBadge.querySelector('svg')).not.toBeNull();
+		expect(screen.getByRole('button', { name: /Bob.*Available/ })).toBeTruthy();
+
+		// Local 1:1 DM transitions to offline when presence[id] is false
+		getPresence.mockResolvedValue({ '43': false });
+		await rerender({
+			conversations: [conv({ channelId: 2, kind: 'dm', name: null, memberIds: [42, 43] })],
+			activeChannelId: null,
+			selfUserId: 42,
+			onSelect: noop,
+			onNewChannel: noop,
+			onNewDM: noop,
+			onBrowse: noop,
+		});
+		await waitFor(() => expect(container.querySelector('[data-presence="offline"]')).not.toBeNull());
+		expect(screen.getByRole('button', { name: /Bob.*Offline/ })).toBeTruthy();
+	});
+
+	it('structurally omits presence badges on Federated DMs, Federated rooms, and external conversations (never offline/unknown)', async () => {
+		getPresence.mockResolvedValue({ '43': true });
+		const { container } = render(ChannelList, {
+			conversations: [
+				// Federated DM (peer domain + remote id)
+				conv({
+					channelId: 11,
+					kind: 'dm',
+					name: null,
+					memberIds: [42, 43],
+					federatedPeerDomain: 'partner.example',
+					federatedRemoteId: 'alice@partner.example',
+				}),
+				// Federated room
+				conv({
+					channelId: 12,
+					kind: 'channel',
+					name: 'shared-room',
+					memberIds: [42, 43],
+					federatedRoomId: 'room1@hub.example',
+				}),
+				// Conversation with external guest members
+				conv({
+					channelId: 13,
+					kind: 'dm',
+					name: 'Guest DM',
+					memberIds: [42, 43],
+					hasExternalMembers: true,
+				}),
+			],
+			activeChannelId: null,
+			selfUserId: 42,
+			onSelect: noop,
+			onNewChannel: noop,
+			onNewDM: noop,
+			onBrowse: noop,
+		});
+
+		await Promise.resolve();
+		expect(getPresence).not.toHaveBeenCalled();
+		expect(container.querySelectorAll('[data-presence]')).toHaveLength(0);
+		expect(container.querySelectorAll('.avatar__presence')).toHaveLength(0);
+		expect(container.querySelectorAll('.cl__presence')).toHaveLength(0);
+		expect(screen.queryByText('Available')).toBeNull();
+		expect(screen.queryByText('Offline')).toBeNull();
 	});
 
 	it('calls onSelect with the channel id when a row is clicked', async () => {

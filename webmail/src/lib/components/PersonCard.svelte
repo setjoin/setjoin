@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 <script lang="ts">
 	import type { Snippet } from 'svelte';
-	import { Avatar, Button } from '$lib/components/ui';
+	import { Avatar, Button, type LocalPresence } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { galSearch } from '$lib/jmap/client';
 	import { composeStore } from '$lib/stores/compose';
@@ -22,10 +22,20 @@
 	interface Props {
 		email: string;
 		name?: string;
+		presence?: LocalPresence | null;
+		external?: boolean;
+		federated?: boolean;
 		/** Optional custom trigger content (e.g. an Avatar). Defaults to the name text. */
 		trigger?: Snippet;
 	}
-	let { email, name = '', trigger }: Props = $props();
+	let {
+		email,
+		name = '',
+		presence = null,
+		external = false,
+		federated = false,
+		trigger,
+	}: Props = $props();
 
 	let open = $state(false);
 	let looked = $state(false);
@@ -137,7 +147,14 @@
 			style="top: {pos.top}px; left: {pos.left}px;"
 		>
 			<div class="sj-person-card__head">
-				<Avatar name={displayName} src={avatarSrc} size="lg" />
+				<Avatar
+					name={displayName}
+					src={avatarSrc}
+					size="lg"
+					presence={card && !external && !federated ? presence : null}
+					external={external || !card}
+					{federated}
+				/>
 				<div class="sj-person-card__id">
 					<div class="sj-person-card__name">{displayName}</div>
 					<div class="sj-person-card__email">{email}</div>

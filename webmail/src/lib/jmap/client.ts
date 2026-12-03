@@ -178,7 +178,7 @@ export async function jmapCall(
   const res = await httpRequest(API_URL, {
     method: "POST",
     signal,
-    loginRedirect: "/",
+    loginRedirect: "/?reason=session_expired",
     headers,
     body: JSON.stringify({ using, methodCalls }),
     // ponytail: detect BZ095 (device lockdown) before surfacing a generic 403 —
@@ -721,7 +721,7 @@ export async function recoveryIncidentOffers(): Promise<
 > {
   const response = await httpRequest("/api/recovery/incidents", {
     credentials: "include",
-    loginRedirect: "/",
+    loginRedirect: "/?reason=session_expired",
   });
   const body = (await response.json()) as { list: RecoveryIncidentOffer[] };
   return body.list ?? [];
@@ -748,7 +748,7 @@ export async function recoveryUploadBegin(
     method: "POST",
     headers,
     body: JSON.stringify(payload),
-    loginRedirect: "/",
+    loginRedirect: "/?reason=session_expired",
   });
   return (await response.json()) as RecoveryUploadSession;
 }
@@ -771,7 +771,7 @@ export async function recoveryUploadChunk(
       method: "PUT",
       headers,
       body: new Uint8Array(chunk).buffer as ArrayBuffer,
-      loginRedirect: "/",
+      loginRedirect: "/?reason=session_expired",
     },
   );
 }
@@ -786,7 +786,7 @@ export async function recoveryUploadCommit(
       method: "POST",
       headers: new Headers({ "Content-Type": "application/json" }),
       body: "{}",
-      loginRedirect: "/",
+      loginRedirect: "/?reason=session_expired",
     },
   );
 }
@@ -800,7 +800,7 @@ export async function recoveryUploadFinalize(
       method: "POST",
       headers: new Headers({ "Content-Type": "application/json" }),
       body: "{}",
-      loginRedirect: "/",
+      loginRedirect: "/?reason=session_expired",
     },
   );
   return (await response.json()) as {
@@ -813,7 +813,7 @@ export async function recoveryUploadFinalize(
 export async function recoveryUploadAbort(sessionId: string): Promise<void> {
   await httpRequest(`/api/recovery/uploads/${encodeURIComponent(sessionId)}`, {
     method: "DELETE",
-    loginRedirect: "/",
+    loginRedirect: "/?reason=session_expired",
   });
 }
 

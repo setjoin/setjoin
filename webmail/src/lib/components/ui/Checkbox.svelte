@@ -120,7 +120,51 @@
 		background: var(--accent);
 		border-color: var(--accent);
 	}
+	.sj-check--on:hover:not(.sj-check--disabled) .sj-check__box {
+		background: var(--accent-solid-hover);
+		border-color: var(--accent-solid-hover);
+	}
+	.sj-check--on:active:not(.sj-check--disabled) .sj-check__box {
+		background: var(--accent-solid-active);
+		border-color: var(--accent-solid-active);
+	}
 	.sj-check:hover:not(.sj-check--disabled, .sj-check--on) .sj-check__box {
-		border-color: var(--gray-500);
+		border-color: var(--border-hover);
+	}
+	.sj-check:active:not(.sj-check--disabled, .sj-check--on) .sj-check__box {
+		border-color: var(--border-active);
+		background: var(--surface-pressed);
+	}
+	.sj-check--disabled .sj-check__box {
+		background: var(--surface-disabled);
+		border-color: var(--border-disabled);
+	}
+
+	@media (forced-colors: active) {
+		.sj-check__box {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.sj-check input:focus-visible + .sj-check__box {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-check--on .sj-check__box {
+			forced-color-adjust: none;
+			background: Highlight;
+			border-color: Highlight;
+			color: HighlightText;
+		}
+		.sj-check--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.sj-check--disabled .sj-check__box {
+			forced-color-adjust: none;
+			background: Canvas;
+			border-color: GrayText;
+			color: GrayText;
+		}
 	}
 </style>

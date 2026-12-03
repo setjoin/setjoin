@@ -5,8 +5,9 @@
 	import { adminDomainList, adminDomainCreate, adminDomainUpdate, adminDomainDelete, type Domain } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { parseError } from '$lib/errors';
-	import { Card, Table, Badge, Button, Input, Checkbox, Select, Dialog, EmptyState, Spinner } from '$lib/components/ui';
+	import { Card, Table, Badge, Button, Input, Checkbox, Select, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
+	import { t } from '$lib/i18n';
 
 	let domains = $state<Domain[]>([]);
 	let loading = $state(true);
@@ -126,7 +127,7 @@
 
 	<Card flush={true}>
 		{#if loading}
-			<EmptyState title="Loading…" />
+			<ListSkeleton rows={4} variant="table" label={t('loading.admin')} />
 		{:else if domains.length === 0}
 			<EmptyState title="No domains configured." />
 		{:else}

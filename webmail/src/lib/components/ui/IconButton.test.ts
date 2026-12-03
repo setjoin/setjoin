@@ -1,26 +1,39 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, fireEvent, screen } from '@testing-library/svelte/svelte5';
-import { createRawSnippet } from 'svelte';
+import { createRawSnippet, tick } from 'svelte';
 import IconButton from './IconButton.svelte';
 
 const icon = createRawSnippet(() => ({ render: () => `<svg data-icon="archive"></svg>` }));
 
 describe('IconButton', () => {
-	it('exposes label as accessible name and tooltip', () => {
+	it('exposes label as accessible name and shows accessible Tooltip instead of native title', async () => {
 		render(IconButton, { props: { label: 'Archive', children: icon } });
 		const btn = screen.getByRole('button', { name: 'Archive' });
 		expect(btn).toHaveAttribute('aria-label', 'Archive');
-		expect(btn).toHaveAttribute('title', 'Archive');
+		expect(btn).not.toHaveAttribute('title');
 		expect(btn).toHaveAttribute('type', 'button');
+
+		await fireEvent.focusIn(btn);
+		await tick();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Archive');
 	});
 
-	it('allows the tooltip to differ without changing the accessible name', () => {
+	it('allows the tooltip and optional shortcut badge to differ without changing the accessible name', async () => {
 		render(IconButton, {
-			props: { label: 'Compose', tooltip: 'Read-only mailbox', children: icon }
+			props: { label: 'Compose', tooltip: 'Read-only mailbox', shortcut: 'C', children: icon }
 		});
 		const btn = screen.getByRole('button', { name: 'Compose' });
 		expect(btn).toHaveAttribute('aria-label', 'Compose');
-		expect(btn).toHaveAttribute('title', 'Read-only mailbox');
+		expect(btn).not.toHaveAttribute('title');
+
+		await fireEvent.focusIn(btn);
+		await tick();
+		const tip = screen.getByRole('tooltip');
+		expect(tip).toHaveTextContent('Read-only mailbox');
+		expect(tip.querySelector('kbd')?.textContent).toBe('C');
 	});
 
 	it('defaults to ghost md', () => {
@@ -61,5 +74,16 @@ describe('IconButton', () => {
 		expect(btn).toBeDisabled();
 		await fireEvent.click(btn);
 		expect(onclickDisabled).not.toHaveBeenCalled();
+	});
+
+	it('wires semantic hover/pressed/selected tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'IconButton.svelte'), 'utf-8');
+		expect(src).toContain('var(--surface-hover)');
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--surface-selected-hover)');
+		expect(src).toContain('var(--surface-selected-active)');
+		expect(src).toContain('var(--border-hover)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

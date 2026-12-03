@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page } from './fixtures/test';
 
 const now = '2026-08-02T00:00:00Z';
 const status = {
@@ -27,6 +27,7 @@ const artifact = {
 
 async function installMocks(page: Page) {
 	await page.addInitScript(() => localStorage.setItem('sj-welcome-tour:admin@test.local', '1'));
+	await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
 	await page.route(/\/auth\/me(?:\?|$)/, (route) => route.fulfill({
 		status: 200, contentType: 'application/json',
 		body: JSON.stringify({
@@ -89,7 +90,11 @@ async function show(page: Page, locale: 'en' | 'zh', viewport: { width: number; 
 test.describe('Client-assisted recovery visual contract @admin', () => {
 	test.use({ storageState: { cookies: [], origins: [] }, timezoneId: 'UTC', reducedMotion: 'reduce', serviceWorkers: 'block' });
 
-	test('pins the English desktop evidence and quarantine state', async ({ page }) => {
+	test('pins the English desktop evidence and quarantine state', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'Mocked mail recovery visual contract returns 503 for /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
 		await page.addInitScript(() => localStorage.setItem('locale', 'en'));
 		await installMocks(page);
 		await show(page, 'en', { width: 1440, height: 900 });
@@ -101,7 +106,11 @@ test.describe('Client-assisted recovery visual contract @admin', () => {
 		});
 	});
 
-	test('pins the Chinese mobile evidence and quarantine state', async ({ page }) => {
+	test('pins the Chinese mobile evidence and quarantine state', async ({ page, allowExpectedErrors }) => {
+		allowExpectedErrors({
+			reason: 'Mocked mail recovery visual contract returns 503 for /jmap warm-up',
+			http: { status: 503, url: /\/jmap(?:\?|$)/ },
+		});
 		await page.addInitScript(() => localStorage.setItem('locale', 'zh'));
 		await installMocks(page);
 		await show(page, 'zh', { width: 375, height: 812 });

@@ -47,9 +47,9 @@ function countRawPx(css: string): number {
 	PROP.lastIndex = 0;
 	while ((m = PROP.exec(css)) !== null) {
 		const stripped = m[2].replace(/var\([^)]*\)/g, ''); // drop token refs
-		const pxNums = stripped.match(/-?\d*\.?\d+px/g) ?? [];
-		for (const p of pxNums) {
-			if (Math.abs(parseFloat(p)) === 1) continue; // 1px hairline allowed
+		const rawDims = stripped.match(/-?\d*\.?\d+(?:px|rem|em)\b/g) ?? [];
+		for (const dim of rawDims) {
+			if (dim.endsWith('px') && Math.abs(parseFloat(dim)) === 1) continue; // 1px hairline allowed
 			n++;
 		}
 	}
@@ -65,7 +65,7 @@ const BASELINE: Record<string, number> = {
 	'Checkbox.svelte': 3,
 	'DateTimePicker.svelte': 6,
 	'Dialog.svelte': 14,
-	'EmptyState.svelte': 5,
+	'EmptyState.svelte': 1,
 	'Input.svelte': 3,
 	'Menu.svelte': 9,
 	'Pagination.svelte': 4,
@@ -73,16 +73,16 @@ const BASELINE: Record<string, number> = {
 	'Radio.svelte': 5,
 	'Resizer.svelte': 1,
 	'Select.svelte': 5,
-	'SidebarItem.svelte': 6,
+	'SidebarItem.svelte': 5,
 	'Slider.svelte': 1, // 44px coarse-pointer touch target (platform constant, not a design variable)
 	'Spinner.svelte': 6,
 	'Switch.svelte': 0,
-	'Table.svelte': 3,
+	'Table.svelte': 0,
 	'Tabs.svelte': 6,
 	'Tag.svelte': 16,
 	'Textarea.svelte': 2,
-	'Toast.svelte': 13,
-	'Tooltip.svelte': 5
+	'Toast.svelte': 2,
+	'Tooltip.svelte': 1
 };
 
 const primitives = readdirSync(uiDir)

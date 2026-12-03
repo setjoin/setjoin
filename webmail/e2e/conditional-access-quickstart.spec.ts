@@ -23,7 +23,7 @@
  * loginAsAdmin from helpers.ts (the existing admin auth helper).
  */
 
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { execFileSync } from 'node:child_process';
 import { writeFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -69,7 +69,7 @@ test.describe('§0 quickstart golden arc @user', () => {
 	test.beforeAll(async ({}, testInfo) => {
 		if (!LIVE || testInfo.project.name !== RUN_PROJECT) return;
 		// Mint the admin Bearer the CLI + break-glass API authenticate with.
-		const { request } = await import('@playwright/test');
+		const { request } = await import('./fixtures/test');
 		const ctx = await request.newContext();
 		try {
 			ADMIN_TOKEN = await apiToken(ctx, 'admin@test.local', 'AdminPass123!');

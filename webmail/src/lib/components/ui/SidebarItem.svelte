@@ -61,7 +61,7 @@
 		align-items: center;
 		gap: 8px;
 		width: 100%;
-		height: 30px; /* fixed 30px row */
+		height: var(--sidebar-item-height);
 		padding: 0 8px;
 		border: none;
 		background: transparent;
@@ -79,6 +79,10 @@
 		background: var(--surface-hover);
 		color: var(--text-primary);
 	}
+	.sbitem:active {
+		background: var(--surface-pressed);
+		color: var(--text-primary);
+	}
 	.sbitem:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
@@ -89,7 +93,11 @@
 		font-weight: var(--weight-medium); /* 500 */
 	}
 	.sbitem--active:hover {
-		background: var(--accent-subtle-hover);
+		background: var(--surface-selected-hover);
+		color: var(--accent-fg-on-subtle);
+	}
+	.sbitem--active:active {
+		background: var(--surface-selected-active);
 		color: var(--accent-fg-on-subtle);
 	}
 	.sbitem__icon {
@@ -118,5 +126,38 @@
 		height: 8px;
 		border-radius: var(--radius-full); /* 999px */
 		flex: none;
+	}
+
+	@media (forced-colors: active) {
+		.sbitem {
+			color: CanvasText;
+			border: 1px solid transparent;
+		}
+		.sbitem:hover {
+			border-color: ButtonBorder;
+		}
+		.sbitem:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sbitem--active {
+			forced-color-adjust: none;
+			background: Highlight;
+			color: HighlightText;
+			border-color: Highlight;
+		}
+		.sbitem__count {
+			color: CanvasText;
+		}
+		.sbitem--active .sbitem__count {
+			color: HighlightText;
+		}
+		.sbitem__dot {
+			forced-color-adjust: none;
+			border: 1px solid CanvasText;
+		}
+		.sbitem--active .sbitem__dot {
+			border-color: HighlightText;
+		}
 	}
 </style>

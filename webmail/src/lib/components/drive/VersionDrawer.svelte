@@ -10,11 +10,12 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { formatDateTime } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Badge, Button, Dialog, IconButton, Spinner, Tabs } from '$lib/components/ui';
+	import { Badge, Button, Dialog, Drawer, IconButton, Spinner, Tabs, Tooltip, type DrawerMode } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { driveErrorMessage } from '$lib/drive/errors';
 	import CompareView from './CompareView.svelte';
 	import ExportRequestButton from './ExportRequestButton.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 	import { getNative, hasCapability } from '$lib/native';
 
 	let {
@@ -24,7 +25,10 @@
 		loading,
 		classification,
 		canWrite,
+		open = true,
+		mode = 'responsive',
 		onClose,
+		onOpenBranches,
 		onRestoreAsNew,
 		onUploadNewVersion,
 		onView,
@@ -36,7 +40,10 @@
 		loading: boolean;
 		classification: 'regular' | 'secure' | 'gxp';
 		canWrite: boolean;
+		open?: boolean;
+		mode?: DrawerMode;
 		onClose: () => void;
+		onOpenBranches?: () => void;
 		onRestoreAsNew: (version: DriveVersion) => void;
 		onUploadNewVersion: (file: File) => void;
 		/** Opens the in-app SecureViewer (P3) for a secure/gxp version — regular
@@ -419,37 +426,44 @@
 	}
 </script>
 
-<aside class="vd" aria-label={t('drive.version.timeline')}>
-	<div class="vd__head">
-		<span class="vd__title">{node.name}</span>
-		{#if node.lock}
-			<span class="vd__presence" aria-live="polite">
-				<Icon name="Lock" size={12} />
-				{t('drive.lock.editingSince', { name: node.lock.holderName, time: formatDateTime(node.lock.acquiredAt) })}
-			</span>
-		{/if}
-		<div class="vd__head-actions">
-			{#if canWrite}
-				{#if driveLocks.mode === 'hard'}
-					<Button variant="ghost" size="sm" onclick={() => driveLocks.close()}>{t('drive.lock.checkIn')}</Button>
-				{:else}
-					<Button variant="ghost" size="sm" onclick={() => driveLocks.checkOut()}>{t('drive.lock.checkOut')}</Button>
-				{/if}
+<Drawer
+	{open}
+	{mode}
+	title={node.name}
+	ariaLabel={t('drive.version.timeline')}
+	size="compact"
+	{onClose}
+>
+	{#snippet headerActions()}
+		{#if canWrite}
+			{#if driveLocks.mode === 'hard'}
+				<Button variant="ghost" size="sm" onclick={() => driveLocks.close()}>{t('drive.lock.checkIn')}</Button>
+			{:else}
+				<Button variant="ghost" size="sm" onclick={() => driveLocks.checkOut()}>{t('drive.lock.checkOut')}</Button>
 			{/if}
-			<IconButton
-				label={watching ? t('drive.watch.watching') : t('drive.watch.watch')}
-				size="sm"
-				active={watching}
-				aria-pressed={watching}
-				onclick={toggleWatch}
-			>
-				<Icon name={watching ? 'BellRing' : 'Bell'} size={16} />
+		{/if}
+		{#if onOpenBranches}
+			<IconButton label={t('drive.branch.panel')} size="sm" onclick={onOpenBranches}>
+				<Icon name="GitBranch" size={16} />
 			</IconButton>
-			<IconButton label={t('common.close')} onclick={onClose}>
-				<Icon name="X" size={16} />
-			</IconButton>
-		</div>
-	</div>
+		{/if}
+		<IconButton
+			label={watching ? t('drive.watch.watching') : t('drive.watch.watch')}
+			size="sm"
+			active={watching}
+			aria-pressed={watching}
+			onclick={toggleWatch}
+		>
+			<Icon name={watching ? 'BellRing' : 'Bell'} size={16} />
+		</IconButton>
+	{/snippet}
+
+	{#if node.lock}
+		<span class="vd__presence" aria-live="polite">
+			<Icon name="Lock" size={12} />
+			{t('drive.lock.editingSince', { name: node.lock.holderName, time: formatDateTime(node.lock.acquiredAt) })}
+		</span>
+	{/if}
 
 	{#if canWrite}
 		<div class="vd__upload">
@@ -657,6 +671,8 @@
 												onkeydown={(e) => {
 													if (e.key === 'Enter') submitLabel(version.id);
 													if (e.key === 'Escape') {
+														e.preventDefault();
+														e.stopPropagation();
 														addingLabelFor = null;
 														labelValue = '';
 													}
@@ -684,10 +700,12 @@
 										{t('drive.version.download')}
 									</a>
 								{:else}
-									<Button variant="ghost" size="sm" title={t('drive.version.viewerOnly')} onclick={() => onView(version)}>
-										<Icon name="Eye" size={14} />
-										{t('drive.version.view')}
-									</Button>
+									<Tooltip text={t('drive.version.viewerOnly')}>
+										<Button variant="ghost" size="sm" onclick={() => onView(version)}>
+											<Icon name="Eye" size={14} />
+											{t('drive.version.view')}
+										</Button>
+									</Tooltip>
 									<ExportRequestButton versionId={version.id} action="download" {classification} />
 									<ExportRequestButton versionId={version.id} action="print" {classification} />
 								{/if}
@@ -709,51 +727,33 @@
 		{/each}
 		{/if}
 	{/if}
-</aside>
+</Drawer>
 
 {#if compareTarget && currentVersion}
 	<Dialog open={true} title={t('drive.compare.title')} onClose={() => (compareTarget = null)} wide>
-		<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+		<svelte:boundary>
+			<CompareView left={compareTarget} right={currentVersion} fileName={node.name} />
+			{#snippet failed(error, reset)}
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			{/snippet}
+		</svelte:boundary>
 	</Dialog>
 {/if}
 
 <style>
-	.vd {
-		width: 320px;
-		flex-shrink: 0;
-		border-left: 1px solid var(--border-default);
-		display: flex;
-		flex-direction: column;
-		overflow-y: auto;
-	}
-	.vd__head {
-		display: flex;
-		align-items: center;
-		flex-wrap: wrap;
-		gap: var(--space-1) var(--space-2);
-		padding: var(--space-3);
-		border-bottom: 1px solid var(--border-subtle);
-	}
-	.vd__head-actions {
-		display: flex;
-		align-items: center;
-		gap: var(--space-1);
-		margin-left: auto;
-	}
 	.vd__presence {
 		display: inline-flex;
 		align-items: center;
-		gap: 4px;
+		gap: var(--space-1);
 		font-size: var(--text-xs);
 		color: var(--text-caption);
 		width: 100%;
-	}
-	.vd__title {
-		font-weight: 600;
-		font-size: var(--text-sm);
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
+		padding-bottom: var(--space-2);
 	}
 	.vd__upload {
 		padding: var(--space-2) var(--space-3);
@@ -945,7 +945,7 @@
 	}
 	.vd__label-input {
 		font-size: var(--text-xs);
-		border: 1px solid var(--border-focus, var(--indigo-600));
+		border: 1px solid var(--border-accent);
 		border-radius: var(--radius-xs);
 		padding: 1px 6px;
 		background: var(--surface-card);

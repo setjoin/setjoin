@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 // M9 CSP confirmation — live browser proof that the SvelteKit <meta> CSP locks
 // script-src to hashes WITHOUT breaking hydration.

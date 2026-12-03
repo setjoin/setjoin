@@ -69,7 +69,7 @@ const packageFonts = join(webmail, 'node_modules/@excalidraw/excalidraw/dist/pro
 function walkRelative(dir: string): string[] {
 	return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
 		if (!entry.isDirectory()) return [entry.name];
-		return walkRelative(join(dir, entry.name)).map((name) => join(entry.name, name));
+		return walkRelative(join(dir, entry.name)).map((name) => `${entry.name}/${name}`);
 	});
 }
 

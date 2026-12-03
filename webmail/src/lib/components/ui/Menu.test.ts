@@ -1,7 +1,11 @@
 // webmail/src/lib/components/ui/Menu.test.ts
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { tick } from 'svelte';
+import { focusTrap } from '$lib/actions/focusTrap';
 import Menu from './Menu.svelte';
 
 const items = [
@@ -108,5 +112,43 @@ describe('Menu', () => {
 		expect(screen.getByRole('menuitem', { name: 'Rename' }).className).not.toContain(
 			'menu__item--destructive'
 		);
+	});
+
+	it('consumes first Escape before an enclosing focusTrap and releases Escape after closing', async () => {
+		const host = document.createElement('div');
+		host.tabIndex = -1;
+		document.body.appendChild(host);
+		const onTrapEscape = vi.fn();
+		const trap = focusTrap(host, { onEscape: onTrapEscape });
+
+		try {
+			render(Menu, { target: host, props: { items, label: 'Actions' } });
+			const trigger = await openViaClick();
+			const firstItem = screen.getAllByRole('menuitem')[0];
+			expect(firstItem).toHaveFocus();
+
+			// First Escape closes only Menu and stops enclosing trap from closing
+			await fireEvent.keyDown(firstItem, { key: 'Escape' });
+			expect(screen.queryByRole('menu')).toBeNull();
+			expect(trigger).toHaveFocus();
+			expect(onTrapEscape).not.toHaveBeenCalled();
+
+			// Second Escape reaches enclosing focusTrap
+			await fireEvent.keyDown(trigger, { key: 'Escape' });
+			expect(onTrapEscape).toHaveBeenCalledTimes(1);
+		} finally {
+			trap.destroy();
+			host.remove();
+		}
+	});
+
+	it('wires semantic pressed and destructive state tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'Menu.svelte'), 'utf-8');
+		expect(src).toMatch(/\.menu-trigger:active/);
+		expect(src).toMatch(/\.menu__item:active/);
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--danger-bg)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
 	});
 });

@@ -18,13 +18,14 @@ Cartesian product.
 
 ## Canonical phases
 
-| Phase        | Authority exercised                               | Main contracts                                                                                     |
-| ------------ | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `main`       | Seeded gateway, authserver, PostgreSQL, SeaweedFS | User/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health        |
-| `ca`         | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
-| `csp`        | Production static build                           | Hash-only script CSP and bootability                                                               |
-| `onboarding` | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
-| `meet`       | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
+| Phase           | Authority exercised                               | Main contracts                                                                                     |
+| --------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `main`          | Seeded gateway, authserver, PostgreSQL, SeaweedFS | Serial user/admin CRUD, persistence, errors, authorization, a11y, responsive/visual states, health |
+| `user-parallel` | Seeded gateway, authserver, PostgreSQL (4 workers)| Worker-isolated (`e2e-w0`..`e2e-w3`) stateless/self-seeding user CRUD & network resilience         |
+| `ca`            | Live CA/device reducers + built mailctl           | OFF/report-only/enforced, proof/no-proof, cert, risk/terms remediation, sign-in evidence           |
+| `csp`           | Production static build                           | Hash-only script CSP and bootability                                                               |
+| `onboarding`    | Dedicated uninitialized DB and ports              | Read-only browser setup, public-mutation 404s, local CLI bootstrap, login, terminal initialized state |
+| `meet`          | Pinned real LiveKit SFU                           | Two members/media, lock/unlock, kick/BZ186, re-admit, guest lobby/kick/re-knock, end/terminal view |
 
 Run all phases and verify their cross-phase skip ledger:
 
@@ -33,6 +34,12 @@ bash scripts/verify-all.sh browser-complete
 ```
 
 Reports and logs live under `webmail/test-results/browser-complete/`.
+
+## CI tiers & graduation criteria
+
+- **PR gate (`.github/workflows/webmail.yml`):** static checks (`svelte-check`, ESLint, Stylelint, Vitest coverage ratchet) plus `test:e2e:csp`, `test:e2e:pr`, and `test:e2e:selftest` against the static build.
+- **Nightly / manual full-stack gate (`.github/workflows/browser-complete.yml`):** executes all 6 `browser-complete` phases against disposable PostgreSQL 17, SeaweedFS, Rust services, and LiveKit on GitHub-hosted `ubuntu-24.04` (`0 4 * * *` and `workflow_dispatch`; no `pull_request` or `merge_group`), publishing per-phase runtime/flake telemetry (`summarize-browser-complete.mjs`) and 14-day retained artifacts.
+- **Merge-queue graduation criteria (`#707`):** (1) `>= 7` consecutive green nightly runs on `main`, (2) zero retry-flakes across all 6 phases, (3) total wall-clock runtime `<= 35` minutes, and (4) explicit human repository-administrator approval and ruleset update (`#707`).
 
 ## Feature-option ownership
 
@@ -48,8 +55,9 @@ Reports and logs live under `webmail/test-results/browser-complete/`.
 | Drive/Office/guest | secure-original/export/office fallback; Office/History OFF and mixed-toggle states; web/electron choice projection; viewer denial; WOPI info/get/lock/conflict/save/idempotent replay/stale branch; signed history pagination/tamper rejection; provider ready/draining/removed fencing with Drive bytes/history preserved; guest exclusion, member grant/revoke, invite disclosure/lifecycle |
 | MAM admin         | real `device_registry` + `mdm_device_state` list wire (platform/name/compliance/last check-in), registry-only fallback, platform/compliance filters, detail projection                                                                                                                                                 |
 | Admin             | domain/user sad path, approval CRUD/decisions, policy apply job, LDAP network/redaction, identity/updater durable states                                                                                                                                                                                               |
-| Layout/a11y       | login structure, app routes, tour focus/Escape/replay, EN/ZH × light/dark × 360/768/1024/1440, narrow sheets                                                                                                                                                                                                           |
+| Layout/a11y       | login structure, app routes, tour focus/Escape/replay, EN/ZH × light/dark × 360/768/1024/1440, narrow sheets, `forced-colors: active` high-contrast axe checks (`a11y.spec.ts`), and mocked Design System pattern checks (`design-system-patterns.spec.ts`: compact density/44px touch floor, `forced-colors`, 3-tier collapse + `Drawer`/`Dialog` Escape stack, batch `Table`, `FilterBar`/`FilterDrawer`, `CommandBar`/`SplitButton`) |
 | Runtime           | cold/warm/compressed, CacheStorage boundary, `/health`, `/ready`, CSP, isolated cleanup/repeatability                                                                                                                                                                                                                  |
+| Network resilience | `network-resilience.spec.ts` (`@user-parallel`): mid-save `internetdisconnected` drop + input preservation + retry/reload persistence, slow-network deferred-Promise duplicate-submit locking (single POST), mid-compose `401` session expiration redirect + same-user `sj-401-draft-recovery` restore + cross-user purge |
 
 `admin-route-matrix.spec.ts` derives its cases from the canonical admin console
 catalog and opens every registered admin route (52 at the current catalog

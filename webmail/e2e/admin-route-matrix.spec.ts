@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures/test";
 import { CONSOLES } from "../src/lib/admin/consoles";
 
 interface ExpectedHTTPFailure {
@@ -14,7 +14,7 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
     {
       status: 503,
       url: /\/api\/admin\/storage\/status$/,
-      visible: /Request failed \(503\)/,
+      visible: /Service temporarily unavailable|服务暂时不可用/,
     },
   ],
   "/admin/migration": [
@@ -35,46 +35,50 @@ const EXPECTED_HTTP_FAILURES: Record<string, ExpectedHTTPFailure[]> = {
     {
       status: 404,
       url: /\/api\/admin\/system\/logs\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/recovery": [
     {
       status: 404,
       url: /\/api\/admin\/system\/recovery\/signals\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
     {
       status: 404,
       url: /\/api\/admin\/system\/recovery\/incidents\?/,
-      visible: /Request failed \(404\)/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/guests": [
-    { status: 404, url: /\/api\/admin\/guests$/, visible: /not found/i },
+    {
+      status: 404,
+      url: /\/api\/admin\/guests$/,
+      visible: /Feature disabled|功能已关闭/,
+    },
     {
       status: 404,
       url: /\/api\/admin\/guest-profiles$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
     {
       status: 404,
       url: /\/api\/admin\/guest-profile-domains$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/chat-compliance": [
     {
       status: 404,
       url: /\/api\/admin\/chat-compliance\/overview$/,
-      visible: /not found/i,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
   "/admin/drive": [
     {
       status: 404,
       url: /\/api\/drive\/spaces\?admin=1$/,
-      visible: /An error occurred/,
+      visible: /Feature disabled|功能已关闭/,
     },
   ],
 };
@@ -89,13 +93,22 @@ test.describe("Canonical admin route matrix @admin", () => {
   for (const item of CONSOLES.flatMap((console) => console.items)) {
     test(`${item.path} loads with its exact browser and API state`, async ({
       page,
+      allowExpectedErrors,
     }) => {
       const httpFailures: Array<{
         status: number;
         method: string;
         url: string;
       }> = [];
-      const consoleErrors: string[] = [];
+      const expectedFailures = EXPECTED_HTTP_FAILURES[item.path] ?? [];
+      if (expectedFailures.length > 0) {
+        allowExpectedErrors(
+          ...expectedFailures.map((expected) => ({
+            reason: `${item.path} expects default-stack HTTP ${expected.status} for ${expected.url}`,
+            http: { status: expected.status, url: expected.url },
+          })),
+        );
+      }
 
       await page.addInitScript(() => {
         const trackedWindow = window as typeof window & {
@@ -126,9 +139,6 @@ test.describe("Canonical admin route matrix @admin", () => {
           });
         }
       });
-      page.on("console", (message) => {
-        if (message.type() === "error") consoleErrors.push(message.text());
-      });
 
       const response = await page.goto(item.path, {
         waitUntil: "domcontentloaded",
@@ -152,7 +162,6 @@ test.describe("Canonical admin route matrix @admin", () => {
         return (trackedWindow.__setjoinPendingFetches ?? 0) === 0;
       });
 
-      const expectedFailures = EXPECTED_HTTP_FAILURES[item.path] ?? [];
       const unexpectedFailures = httpFailures.filter(
         (failure) =>
           !expectedFailures.some(
@@ -179,13 +188,6 @@ test.describe("Canonical admin route matrix @admin", () => {
         ).toBeVisible();
       }
 
-      const actionableConsoleErrors = consoleErrors.filter(
-        (message) =>
-          !/^Failed to load resource: the server responded with a status of (404|503)/.test(
-            message,
-          ),
-      );
-      expect(actionableConsoleErrors).toEqual([]);
       await expect(page).toHaveURL(
         new RegExp(
           `${item.path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:/|\\?|$)`,

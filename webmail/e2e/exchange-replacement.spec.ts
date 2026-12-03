@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from './fixtures/test';
 
 const permissions = ['read','run','decide','attest','audit','publish','delete'].map((name) => `exchange.assessment.${name}`);
 const registry = {
@@ -20,6 +20,7 @@ async function clickMutation(page:Page, button:Locator, path:string){
 }
 async function install(page:Page, granted=permissions, mutations:string[]=[]){
   await page.addInitScript(()=>localStorage.setItem('sj-welcome-tour:admin@test.local','1'));
+  await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
   await page.route(/^https?:\/\/[^/]+\/(auth|jmap|api)\b/,(route)=>json(route,{}));
   await page.route(/\/auth\/me(?:\?|$)/,(route)=>json(route,{email:'admin@test.local',display_name:'Admin',is_admin:true,has_mailbox:true,totp_enabled:true,delegates:[],impersonating:false}));
   await page.route(/(?:\.well-known\/jmap|\/jmap\/session)(?:\?|$)/,(route)=>json(route,{apiUrl:'/jmap',downloadUrl:'/blobs/{blobId}',uploadUrl:'/upload',eventSourceUrl:'/events',state:'1',username:'admin@test.local',accounts:{admin:{name:'admin',isPersonal:true,accountCapabilities:{}}},primaryAccounts:{'urn:ietf:params:jmap:mail':'admin'},capabilities:{'urn:setjoin:params:jmap:mail':{admin:{consoles:['mail'],permissions:granted}}}}));

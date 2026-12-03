@@ -1,0 +1,254 @@
+{
+	"unknownTokens": {
+		"lib/admin/offline/OfflinePolicyPreview.svelte": [
+			"--font-weight-semibold"
+		],
+		"lib/components/BiometricUnlock.svelte": [
+			"--overlay-scrim",
+			"--surface-app",
+			"--z-modal",
+			"--z-overlay"
+		],
+		"lib/components/CalendarApp.svelte": [
+			"--radius-pill"
+		],
+		"lib/components/MfaReauthHandoff.svelte": [
+			"--border"
+		],
+		"lib/components/WatermarkOverlay.svelte": [
+			"--z-overlay"
+		],
+		"lib/components/admin/AssistDrawer.svelte": [
+			"--danger-subtle"
+		],
+		"lib/components/admin/DepartmentTreePicker.svelte": [
+			"--accent-fg",
+			"--accent-muted",
+			"--depth"
+		],
+		"lib/components/admin/RoleMembersPanel.svelte": [
+			"--accent-fg",
+			"--border",
+			"--surface-2",
+			"--text-base"
+		],
+		"lib/components/admin/ScopeSetMemberControl.svelte": [
+			"--accent-fg",
+			"--surface-2",
+			"--warning"
+		],
+		"lib/components/admin/SignInTrace.svelte": [
+			"--weight-normal"
+		],
+		"lib/components/admin/SodEnablementPanel.svelte": [
+			"--text-base"
+		],
+		"lib/components/admin/drive/AdminAuditPanel.svelte": [
+			"--text-on-accent"
+		],
+		"lib/components/calendar/RecurrenceEditor.svelte": [
+			"--accent-default",
+			"--surface-default",
+			"--text-on-accent"
+		],
+		"lib/components/calendar/RoomFinder.svelte": [
+			"--font-weight-medium"
+		],
+		"lib/components/chat/FederationRosterSheet.svelte": [
+			"--text-danger"
+		],
+		"lib/components/drive/FileList.svelte": [
+			"--border-focus"
+		],
+		"lib/components/drive/NodeAccessDrawer.svelte": [
+			"--text-danger"
+		],
+		"lib/components/drive/VersionDrawer.svelte": [
+			"--danger-border",
+			"--warning-border"
+		],
+		"lib/components/mail/MailSidebar.svelte": [
+			"--sw"
+		],
+		"lib/components/mail/MailWorkRail.svelte": [
+			"--text-danger"
+		],
+		"lib/components/mail/MessageCard.svelte": [
+			"--font-weight-semibold"
+		],
+		"lib/components/mail/SearchIntentRail.svelte": [
+			"--border-focus",
+			"--surface-default",
+			"--text-danger"
+		],
+		"lib/components/mail/SenderControlPanel.svelte": [
+			"--text-danger"
+		],
+		"lib/components/meet/CaptionsOverlay.svelte": [
+			"--surface-base"
+		],
+		"lib/components/meet/MeetApp.svelte": [
+			"--surface-base"
+		],
+		"lib/components/meet/PresentationPicker.svelte": [
+			"--border-danger",
+			"--surface-base"
+		],
+		"lib/components/meet/PresentationRail.svelte": [
+			"--surface-base"
+		],
+		"lib/components/meet/PresentationStage.svelte": [
+			"--surface-base"
+		],
+		"lib/components/meet/SemanticReplayPanel.svelte": [
+			"--danger-text",
+			"--focus-ring-offset",
+			"--font-weight-semibold"
+		],
+		"lib/components/meet/WhiteboardPanel.svelte": [
+			"--surface-base"
+		],
+		"routes/admin/(access)/approvals/+page.svelte": [
+			"--green-50",
+			"--green-700",
+			"--red-50",
+			"--surface-subtle",
+			"--text-base",
+			"--text-danger"
+		],
+		"routes/admin/(access)/approvals/ApproverSpecPicker.svelte": [
+			"--surface-base",
+			"--text-base",
+			"--text-danger"
+		],
+		"routes/admin/(access)/approvals/PolicyEditor.svelte": [
+			"--surface-base",
+			"--text-danger"
+		],
+		"routes/admin/(access)/chat-compliance/+page.svelte": [
+			"--red-50",
+			"--text-base",
+			"--text-danger"
+		],
+		"routes/admin/(access)/chat-compliance/CaseHoldsPanel.svelte": [
+			"--text-danger"
+		],
+		"routes/admin/(access)/chat-compliance/ChannelComplianceSheet.svelte": [
+			"--text-danger"
+		],
+		"routes/admin/(access)/chat-compliance/EDiscoveryPanel.svelte": [
+			"--text-danger"
+		],
+		"routes/admin/(access)/chat-compliance/RetentionPolicyEditor.svelte": [
+			"--text-danger"
+		],
+		"routes/admin/(access)/federation/+page.svelte": [
+			"--red-50",
+			"--surface-primary",
+			"--text-base",
+			"--text-danger"
+		],
+		"routes/admin/(access)/guests/+page.svelte": [
+			"--text-base"
+		],
+		"routes/admin/(access)/roles/+page.svelte": [
+			"--color-danger",
+			"--color-success",
+			"--color-text-muted",
+			"--danger",
+			"--success",
+			"--surface-input"
+		],
+		"routes/admin/(access)/sharing/+page.svelte": [
+			"--text-base"
+		],
+		"routes/admin/(identity)/conditional-access/templates/TemplateWizard.svelte": [
+			"--overlay",
+			"--text-base"
+		],
+		"routes/admin/(logs)/audit/+page.svelte": [
+			"--text-on-accent"
+		],
+		"routes/admin/(mail)/exchange-replacement/+page.svelte": [
+			"--accent-primary",
+			"--status-danger",
+			"--status-success",
+			"--surface-muted",
+			"--text-on-accent"
+		],
+		"routes/admin/(mail)/smime-trust/+page.svelte": [
+			"--surface-input"
+		],
+		"routes/admin/(system)/apps/+page.svelte": [
+			"--space-7",
+			"--surface-primary"
+		],
+		"routes/admin/(system)/office/+page.svelte": [
+			"--space-7"
+		],
+		"routes/admin/(system)/recovery/+page.svelte": [
+			"--surface-danger-subtle",
+			"--text-danger"
+		],
+		"routes/admin/mam/devices/+page.svelte": [
+			"--font-size-sm"
+		],
+		"routes/admin/mam/devices/[id]/+page.svelte": [
+			"--font-size-base",
+			"--font-size-sm",
+			"--font-size-xs"
+		],
+		"routes/apps/+page.svelte": [
+			"--danger",
+			"--tile-accent"
+		],
+		"routes/book/[slug]/+page.svelte": [
+			"--surface-elevated"
+		],
+		"routes/inbox/+page.svelte": [
+			"--surface-danger-subtle",
+			"--text-danger"
+		],
+		"routes/settings/+page.svelte": [
+			"--font-weight-semibold"
+		],
+		"routes/settings/booking/+page.svelte": [
+			"--surface-elevated"
+		],
+		"routes/settings/rules/+page.svelte": [
+			"--surface-subtle"
+		],
+		"routes/settings/security/+page.svelte": [
+			"--accent-fg",
+			"--border"
+		],
+		"routes/setup/+page.svelte": [
+			"--font-display",
+			"--warn"
+		]
+	},
+	"literalFallbacks": {
+		"lib/components/BiometricUnlock.svelte": 4,
+		"lib/components/RichTextEditor.svelte": 1,
+		"lib/components/RiskRemediation.svelte": 9,
+		"lib/components/TasksApp.svelte": 5,
+		"lib/components/WatermarkOverlay.svelte": 1,
+		"lib/components/admin/AccessReviewCampaign.svelte": 1,
+		"lib/components/admin/AccessReviewsPanel.svelte": 1,
+		"lib/components/admin/DepartmentTreePicker.svelte": 2,
+		"lib/components/admin/RoleMembersPanel.svelte": 1,
+		"lib/components/admin/ScopeSetMemberControl.svelte": 2,
+		"lib/components/admin/SignInTrace.svelte": 5,
+		"lib/components/mail/MailRow.svelte": 2,
+		"lib/components/ui/Slider.svelte": 1,
+		"routes/admin/(access)/chat-compliance/RetentionPolicyEditor.svelte": 1,
+		"routes/admin/(access)/my-roles/+page.svelte": 1,
+		"routes/admin/(access)/scope-sets/+page.svelte": 1,
+		"routes/admin/(identity)/device-lockdown/+page.svelte": 1,
+		"routes/admin/(logs)/audit/+page.svelte": 5,
+		"routes/admin/(mail)/quarantine/+page.svelte": 1,
+		"routes/blocked/+page.svelte": 7,
+		"routes/security-event/+page.svelte": 2,
+		"routes/settings/storage/+page.svelte": 6
+	}
+}

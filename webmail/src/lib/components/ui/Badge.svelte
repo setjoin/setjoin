@@ -60,4 +60,22 @@
 		padding: 0 5px;
 		font-family: var(--font-mono);
 	}
+
+	@media (forced-colors: active) {
+		.badge {
+			border: 1px solid ButtonBorder;
+			color: CanvasText;
+		}
+		.badge__dot {
+			forced-color-adjust: none;
+			border: 1px solid CanvasText;
+			background: CanvasText;
+		}
+		.badge--count {
+			forced-color-adjust: none;
+			border: 1px solid Highlight;
+			background: Highlight;
+			color: HighlightText;
+		}
+	}
 </style>

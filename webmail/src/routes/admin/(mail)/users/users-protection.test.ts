@@ -6,8 +6,9 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { tick } from 'svelte';
 import { renderAsUser, resetStores } from '$lib/test-utils';
-import { waitFor } from '@testing-library/svelte/svelte5';
+import { fireEvent, waitFor } from '@testing-library/svelte/svelte5';
 import { switchLocale } from '$lib/i18n';
 import { jmapSession } from '$lib/stores/session';
 
@@ -104,14 +105,21 @@ describe('Admin Users — protection guard (Task 7)', () => {
 
 	it('protected row: the focusable tabindex=0 span is in tab order and carries aria-describedby', async () => {
 		const { container } = await renderUsers([baseUser({ manageable: false, isSelf: false })]);
-		await waitFor(() => {
-			const span = container.querySelector('.sj-protection-indicator[tabindex="0"]');
-			expect(span).not.toBeNull();
-			// Tooltip wires aria-describedby onto the first child of the tooltip root
-			const describedBy = span?.getAttribute('aria-describedby');
-			expect(describedBy).toBeTruthy();
-			expect(describedBy!.length).toBeGreaterThan(0);
+		const span = await waitFor(() => {
+			const el = container.querySelector('.sj-protection-indicator[tabindex="0"]');
+			expect(el).not.toBeNull();
+			return el!;
 		});
+		expect(span.hasAttribute('aria-describedby')).toBe(false);
+
+		await fireEvent.focusIn(span);
+		await tick();
+
+		const tooltip = container.querySelector('[role="tooltip"]');
+		expect(tooltip).not.toBeNull();
+		expect(tooltip!.id).toBeTruthy();
+		// Tooltip wires aria-describedby onto the first child of the tooltip root while open
+		expect(span.getAttribute('aria-describedby')).toBe(tooltip!.id);
 	});
 
 	it('protected row: Password button is disabled', async () => {
@@ -167,12 +175,20 @@ describe('Admin Users — protection guard (Task 7)', () => {
 
 	it('self row: the "You" indicator span has tabindex=0 and aria-describedby', async () => {
 		const { container } = await renderUsers([baseUser({ manageable: true, isSelf: true })]);
-		await waitFor(() => {
-			const span = container.querySelector('.sj-protection-indicator[tabindex="0"]');
-			expect(span).not.toBeNull();
-			const describedBy = span?.getAttribute('aria-describedby');
-			expect(describedBy).toBeTruthy();
+		const span = await waitFor(() => {
+			const el = container.querySelector('.sj-protection-indicator[tabindex="0"]');
+			expect(el).not.toBeNull();
+			return el!;
 		});
+		expect(span.hasAttribute('aria-describedby')).toBe(false);
+
+		await fireEvent.focusIn(span);
+		await tick();
+
+		const tooltip = container.querySelector('[role="tooltip"]');
+		expect(tooltip).not.toBeNull();
+		expect(tooltip!.id).toBeTruthy();
+		expect(span.getAttribute('aria-describedby')).toBe(tooltip!.id);
 	});
 
 	it('self row: Mailbox lifecycle button is disabled', async () => {

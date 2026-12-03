@@ -21,7 +21,7 @@
 	import * as chatApi from '$lib/chat/api';
 	import { COMMON_EMOJI } from './MessageRow.svelte';
 	import Icon from '$lib/components/Icon.svelte';
-	import { Progress, Dialog, Badge, showToast } from '$lib/components/ui';
+	import { Progress, Dialog, Badge, Tooltip, showToast } from '$lib/components/ui';
 	import { formatBytes } from '$lib/utils/display';
 	import { t } from '$lib/i18n';
 
@@ -741,27 +741,29 @@
 					onchange={handleFileInputChange}
 					data-testid="composer-file-input"
 				/>
-				<button
-					type="button"
-					class="composer__icon-btn"
-					aria-label={t('chat.attach.button')}
-					title={noAttachments ? t('chat.federation.attachDisabled') : undefined}
-					disabled={pending.length >= MAX_ATTACHMENTS || noAttachments}
-					onclick={pickFiles}
-				>
-					<Icon name="Paperclip" size={16} />
-				</button>
-				<button
-					type="button"
-					class="composer__icon-btn"
-					aria-label={recording ? t('chat.voice.stop') : t('chat.voice.record')}
-					aria-pressed={recording}
-					title={noAttachments ? t('chat.federation.attachDisabled') : undefined}
-					disabled={noAttachments}
-					onclick={() => void toggleRecording()}
-				>
-					<Icon name={recording ? 'Square' : 'Mic'} size={16} />
-				</button>
+				<Tooltip text={noAttachments ? t('chat.federation.attachDisabled') : ''}>
+					<button
+						type="button"
+						class="composer__icon-btn"
+						aria-label={t('chat.attach.button')}
+						disabled={pending.length >= MAX_ATTACHMENTS || noAttachments}
+						onclick={pickFiles}
+					>
+						<Icon name="Paperclip" size={16} />
+					</button>
+				</Tooltip>
+				<Tooltip text={noAttachments ? t('chat.federation.attachDisabled') : ''}>
+					<button
+						type="button"
+						class="composer__icon-btn"
+						aria-label={recording ? t('chat.voice.stop') : t('chat.voice.record')}
+						aria-pressed={recording}
+						disabled={noAttachments}
+						onclick={() => void toggleRecording()}
+					>
+						<Icon name={recording ? 'Square' : 'Mic'} size={16} />
+					</button>
+				</Tooltip>
 			{/if}
 			<div class="composer__plus-wrap">
 				<button
@@ -776,16 +778,17 @@
 				</button>
 				{#if plusOpen}
 					<div class="composer__plus-menu" role="menu">
-						<button
-							type="button"
-							class="composer__menu-item"
-							role="menuitem"
-							disabled={noAttachments}
-							title={noAttachments ? t('chat.federation.attachDisabled') : undefined}
-							onclick={openPollDialog}
-						>
-							{t('chat.poll.create')}
-						</button>
+						<Tooltip text={noAttachments ? t('chat.federation.attachDisabled') : ''}>
+							<button
+								type="button"
+								class="composer__menu-item"
+								role="menuitem"
+								disabled={noAttachments}
+								onclick={openPollDialog}
+							>
+								{t('chat.poll.create')}
+							</button>
+						</Tooltip>
 					</div>
 				{/if}
 			</div>

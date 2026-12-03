@@ -141,4 +141,50 @@ describe('DriveApp', () => {
 		expect(h.showToast).toHaveBeenCalledTimes(2);
 		expect(h.showToast.mock.calls[0][0]).not.toBe('Something changed in a watched location.');
 	});
+
+	it('renders ListSkeleton while spaces are loading', () => {
+		h.listSpaces.mockReturnValue(new Promise(() => {}));
+		const { container } = render(DriveApp);
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
+	});
+
+	it('on narrow viewports (<=1279px), opens VersionDrawer as overlay and opens BranchPanel on demand with stacked Escape', async () => {
+		vi.stubGlobal(
+			'matchMedia',
+			vi.fn((query: string) => ({
+				matches: query.includes('1279'),
+				media: query,
+				onchange: null,
+				addEventListener: () => {},
+				removeEventListener: () => {},
+				addListener: () => {},
+				removeListener: () => {},
+				dispatchEvent: () => true,
+			})),
+		);
+		try {
+			render(DriveApp);
+			await vi.waitFor(() => expect(screen.getByText('Roadmap.docx')).toBeTruthy());
+			await fireEvent.click(screen.getByText('Roadmap.docx'));
+
+			const versionDialog = await screen.findByRole('dialog', { name: 'Version history' });
+			expect(versionDialog).toBeTruthy();
+			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
+
+			await fireEvent.click(screen.getByRole('button', { name: 'Branches' }));
+			const branchDialog = await screen.findByRole('dialog', { name: 'Branches' });
+			expect(branchDialog).toBeTruthy();
+
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('dialog', { name: 'Branches' })).toBeNull();
+			expect(screen.getByRole('dialog', { name: 'Version history' })).toBeTruthy();
+
+			await fireEvent.keyDown(document, { key: 'Escape' });
+			expect(screen.queryByRole('dialog', { name: 'Version history' })).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
 });

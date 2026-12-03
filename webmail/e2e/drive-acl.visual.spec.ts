@@ -1,4 +1,4 @@
-import { expect,test,type Page } from '@playwright/test';
+import { expect,test,type Page } from './fixtures/test';
 import { randomUUID } from 'node:crypto';
 import { apiToken,loginAs,loginAsUser,psql,reloadAfterServiceWorkerControl,setFeature } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';

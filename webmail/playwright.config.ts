@@ -60,14 +60,15 @@ export default defineConfig({
       testMatch: /global\.teardown\.ts/,
     },
     // Project routing is declarative: specs tag their top-level describe with
-    // @user or @admin and run under exactly that project (untagged specs run
-    // under both — shared surfaces like smoke/a11y/csp/welcome-tour). This
-    // replaces per-file test.skip guards, whose beforeEach still EXECUTED under
-    // the skipped project — 80+ wasted logins/psql arranges per run and
-    // same-account concurrency (two alice sessions mutating shared fixtures).
+    // @user, @user-parallel, or @admin and run under exactly that project
+    // (untagged specs run under chromium + admin-chromium — shared surfaces
+    // like smoke/a11y/csp/welcome-tour). This replaces per-file test.skip
+    // guards, whose beforeEach still EXECUTED under the skipped project — 80+
+    // wasted logins/psql arranges per run and same-account concurrency (two
+    // alice sessions mutating shared fixtures).
     {
       name: 'chromium',
-      grepInvert: /@admin\b/,
+      grepInvert: /@(admin|user-parallel)\b/,
       // Feature journeys are isolated from first-install clients.claim(). The
       // real SW cold/warm navigation and cache audit run in the dedicated
       // webmail-performance context, which explicitly uses the browser default.
@@ -76,8 +77,15 @@ export default defineConfig({
     },
     {
       name: 'admin-chromium',
-      grepInvert: /@user\b/,
+      grepInvert: /@(user|user-parallel)\b/,
       use: { storageState: AUTH_ADMIN, serviceWorkers: 'block' },
+      dependencies: ['setup'],
+    },
+    {
+      name: 'user-parallel',
+      grep: /@user-parallel\b/,
+      fullyParallel: true,
+      use: { serviceWorkers: 'block' },
       dependencies: ['setup'],
     },
   ],

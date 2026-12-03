@@ -96,7 +96,7 @@
 		height: var(--switch-track-height);
 		flex: none;
 		border-radius: var(--radius-full);
-		background: var(--gray-300);
+		background: var(--control-track);
 		position: relative;
 		transition: background var(--duration-base) var(--ease-out);
 	}
@@ -107,12 +107,24 @@
 		width: var(--switch-thumb-size);
 		height: var(--switch-thumb-size);
 		border-radius: var(--radius-full);
-		background: var(--gray-0);
+		background: var(--text-inverse);
 		box-shadow: var(--shadow-xs);
 		transition: transform var(--duration-base) var(--ease-out);
 	}
+	.sj-switch:hover:not(.sj-switch--disabled, .sj-switch--on) .sj-switch__track {
+		background: var(--control-track-hover);
+	}
+	.sj-switch:active:not(.sj-switch--disabled, .sj-switch--on) .sj-switch__track {
+		background: var(--control-track-active);
+	}
 	.sj-switch--on .sj-switch__track {
 		background: var(--accent);
+	}
+	.sj-switch--on:hover:not(.sj-switch--disabled) .sj-switch__track {
+		background: var(--accent-solid-hover);
+	}
+	.sj-switch--on:active:not(.sj-switch--disabled) .sj-switch__track {
+		background: var(--accent-solid-active);
 	}
 	.sj-switch--on .sj-switch__thumb {
 		transform: translateX(var(--switch-thumb-size));
@@ -130,5 +142,42 @@
 	.sj-switch__desc {
 		color: var(--text-tertiary);
 		font-size: var(--text-xs);
+	}
+
+	@media (forced-colors: active) {
+		.sj-switch__track {
+			forced-color-adjust: none;
+			background: Canvas;
+			border: 1px solid ButtonBorder;
+		}
+		.sj-switch__thumb {
+			forced-color-adjust: none;
+			background: ButtonText;
+		}
+		.sj-switch--on .sj-switch__track {
+			background: Highlight;
+			border-color: Highlight;
+		}
+		.sj-switch--on .sj-switch__thumb {
+			background: HighlightText;
+		}
+		.sj-switch input:focus-visible + .sj-switch__track {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-switch--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.sj-switch--disabled .sj-switch__track {
+			background: Canvas;
+			border-color: GrayText;
+		}
+		.sj-switch--disabled .sj-switch__thumb {
+			background: GrayText;
+		}
+		.sj-switch__desc {
+			color: CanvasText;
+		}
 	}
 </style>

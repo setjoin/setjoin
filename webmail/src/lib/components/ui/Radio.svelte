@@ -78,6 +78,51 @@
 		background: var(--text-inverse);
 	}
 	.radio:hover:not(.radio--disabled) .radio__circle:not(.radio__circle--on) {
-		border-color: var(--gray-500);
+		border-color: var(--border-hover);
+	}
+	.radio:active:not(.radio--disabled) .radio__circle:not(.radio__circle--on) {
+		border-color: var(--border-active);
+		background: var(--surface-pressed);
+	}
+	.radio:hover:not(.radio--disabled) .radio__circle--on {
+		background: var(--accent-solid-hover);
+		border-color: var(--accent-solid-hover);
+	}
+	.radio:active:not(.radio--disabled) .radio__circle--on {
+		background: var(--accent-solid-active);
+		border-color: var(--accent-solid-active);
+	}
+	.radio--disabled .radio__circle {
+		background: var(--surface-disabled);
+		border-color: var(--border-disabled);
+	}
+
+	@media (forced-colors: active) {
+		.radio__circle {
+			border-color: ButtonBorder;
+			background: Canvas;
+		}
+		.radio input:focus-visible + .radio__circle {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.radio__circle--on {
+			forced-color-adjust: none;
+			background: Highlight;
+			border-color: Highlight;
+		}
+		.radio__circle--on::after {
+			forced-color-adjust: none;
+			background: HighlightText;
+		}
+		.radio--disabled {
+			opacity: 1;
+			color: GrayText;
+		}
+		.radio--disabled .radio__circle {
+			forced-color-adjust: none;
+			background: Canvas;
+			border-color: GrayText;
+		}
 	}
 </style>

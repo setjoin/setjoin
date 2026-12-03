@@ -1,6 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { fileURLToPath } from 'node:url';
-import { loginAsUser, psql } from './helpers';
+import { loginAs, psql } from './helpers';
 
 /**
  * WAVE-5 tail smoke specs (tasks + contacts). ONE cheap "surface renders /
@@ -14,12 +14,12 @@ import { loginAsUser, psql } from './helpers';
 // PNG for the file-upload path; not spec-owned data, just a shared fixture).
 const INLINE_PNG = fileURLToPath(new URL('./fixtures/inline-image.png', import.meta.url));
 
-test.describe('Tasks features smoke @user', () => {
-  test('start date: the field round-trips through the Edit dialog', async ({ page }) => {
+test.describe('Tasks features smoke @user-parallel', () => {
+  test('start date: the field round-trips through the Edit dialog', async ({ page, workerUser }) => {
     const title = `E2E start date ${Date.now()}`;
     const startAt = '2027-01-15T09:30';
 
-    await loginAsUser(page);
+    await loginAs(page, workerUser.email, workerUser.password);
     await page.goto('/tasks');
     await expect(page.getByRole('button', { name: 'New task' })).toBeVisible({ timeout: 15000 });
 
@@ -45,18 +45,18 @@ test.describe('Tasks features smoke @user', () => {
   });
 });
 
-test.describe('Contacts features smoke @user', () => {
-  // The seed provisions no addressbook for alice (same arrangement as
+test.describe('Contacts features smoke @user-parallel', () => {
+  // The seed provisions no addressbook for worker users (same arrangement as
   // contacts-vcard-import.spec.ts).
-  test.beforeEach(() => {
+  test.beforeEach(({ workerUser }) => {
     psql(`INSERT INTO addressbooks (mailbox_id, name, is_default)
           SELECT m.id, 'Contacts', TRUE FROM mailboxes m
-          WHERE m.email = 'alice@test.local'
+          WHERE m.email = '${workerUser.email}'
             AND NOT EXISTS (SELECT 1 FROM addressbooks ab WHERE ab.mailbox_id = m.id)`);
   });
 
-  test('photo: uploading an image renders the avatar preview', async ({ page }) => {
-    await loginAsUser(page);
+  test('photo: uploading an image renders the avatar preview', async ({ page, workerUser }) => {
+    await loginAs(page, workerUser.email, workerUser.password);
     // ContactsApp defaults to the Directory tab; "New contact" lives on the
     // personal Contacts tab (same flag contacts-vcard-import.spec.ts sets).
     await page.evaluate(() => localStorage.setItem('directoryMode', 'false'));

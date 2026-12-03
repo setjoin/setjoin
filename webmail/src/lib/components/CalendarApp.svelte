@@ -6,7 +6,7 @@
 
 	import { user } from '$lib/stores/auth';
 	import PimShell from '$lib/components/PimShell.svelte';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, ListSkeleton, EmptyState, Tooltip } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import RecurrenceEditor from '$lib/components/calendar/RecurrenceEditor.svelte';
 	import RoomFinder from '$lib/components/calendar/RoomFinder.svelte';
@@ -1011,13 +1011,26 @@
 		}
 	}
 
-	async function unsubscribeCalendar(subscriptionId: number, calendarName: string) {
-		if (typeof window !== 'undefined' && !window.confirm(t('calendar.subscribe.unsubscribe_confirm', { name: calendarName }))) return;
+	let pendingUnsubscribe = $state<{ id: number; name: string } | null>(null);
+	let unsubscribing = $state(false);
+
+	function unsubscribeCalendar(subscriptionId: number, calendarName: string) {
+		pendingUnsubscribe = { id: subscriptionId, name: calendarName };
+	}
+
+	async function confirmUnsubscribe() {
+		if (!pendingUnsubscribe || unsubscribing) return;
+		unsubscribing = true;
+		const target = pendingUnsubscribe;
 		try {
-			await calendarSubscriptions.unsubscribe(subscriptionId);
+			await calendarSubscriptions.unsubscribe(target.id);
+			pendingUnsubscribe = null;
 			await loadCalendars();
 		} catch (e) {
 			error = parseError(e).message;
+			pendingUnsubscribe = null;
+		} finally {
+			unsubscribing = false;
 		}
 	}
 
@@ -1223,20 +1236,28 @@
 							label={cal.name}
 						/>
 						{#if sub}
-							<span class="cal-sub-icon" title={t('calendar.subscribe.subscribed_title')}>
-								<Icon name="Globe" size={14} />
-							</span>
+							<Tooltip text={t('calendar.subscribe.subscribed_title')}>
+								<span class="cal-sub-icon">
+									<Icon name="Globe" size={14} />
+								</span>
+							</Tooltip>
 							{#if sub.lastStatus === 'error'}
-								<span class="cal-sub-dot cal-sub-dot--error" title={sub.lastError || t('calendar.subscribe.status_error')}></span>
+								<Tooltip text={sub.lastError || t('calendar.subscribe.status_error')}>
+									<span class="cal-sub-dot cal-sub-dot--error"></span>
+								</Tooltip>
 							{:else if sub.lastStatus === 'partial'}
-								<span class="cal-sub-dot cal-sub-dot--partial" title={sub.lastError || t('calendar.subscribe.status_partial')}></span>
+								<Tooltip text={sub.lastError || t('calendar.subscribe.status_partial')}>
+									<span class="cal-sub-dot cal-sub-dot--partial"></span>
+								</Tooltip>
 							{/if}
 							<span class="cal-sub-synced">{formatSyncedAgo(sub.lastFetchAt)}</span>
 							<IconButton label={t('calendar.subscribe.unsubscribe')} variant="ghost" size="sm" onclick={() => unsubscribeCalendar(sub.id, cal.name)}>
 								<Icon name="X" size={14} />
 							</IconButton>
 						{:else if cal.isShared || cal.isReadOnly}
-							<span class="cal-badge" title={t('calendar.open_shared.readonly')}>{t('calendar.open_shared.shared_badge')}</span>
+							<Tooltip text={t('calendar.open_shared.readonly')}>
+								<span class="cal-badge">{t('calendar.open_shared.shared_badge')}</span>
+							</Tooltip>
 						{:else}
 							<IconButton label={t('calendar.share.open')} variant="ghost" size="sm" onclick={() => openShareFor(cal.id, cal.name)}>
 								<Icon name="Users" size={14} />
@@ -1273,7 +1294,7 @@
 		<div class="calendar-app">
 			{#if eventsStore.loading}
 				<div class="cal-loading">
-					<Spinner size={20} label="Loading calendar" />
+					<ListSkeleton rows={6} variant="grid" label={t('loading.calendar')} />
 				</div>
 			{:else if $viewMode === 'month'}
 				<div class="month-grid">
@@ -1947,6 +1968,27 @@
 			size="md"
 			onclick={() => applyScope('series')}
 		>{t('calendar.scope.series')}</Button>
+	{/snippet}
+</Dialog>
+
+<!-- Unsubscribe external webcal/ICS subscription confirmation -->
+<Dialog
+	open={pendingUnsubscribe !== null}
+	title={t('calendar.subscribe.unsubscribe')}
+	onClose={() => { if (!unsubscribing) pendingUnsubscribe = null; }}
+>
+	{#snippet children()}
+		<p class="scope-prompt">
+			{pendingUnsubscribe ? t('calendar.subscribe.unsubscribe_confirm', { name: pendingUnsubscribe.name }) : ''}
+		</p>
+	{/snippet}
+	{#snippet footer()}
+		<Button type="button" variant="ghost" size="md" disabled={unsubscribing} onclick={() => (pendingUnsubscribe = null)}>
+			{t('common.cancel')}
+		</Button>
+		<Button type="button" variant="danger" size="md" disabled={unsubscribing} onclick={confirmUnsubscribe}>
+			{t('calendar.subscribe.unsubscribe')}
+		</Button>
 	{/snippet}
 </Dialog>
 

@@ -26,7 +26,7 @@ Object.defineProperty(globalThis, 'localStorage', {
 
 // Mock SvelteKit modules
 vi.mock('$app/environment', () => ({ dev: true, browser: true, building: false, version: 'test-build' }));
-vi.mock('$app/navigation', () => ({ goto: vi.fn(), invalidateAll: vi.fn() }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(), invalidateAll: vi.fn(), beforeNavigate: vi.fn() }));
 
 // Mock $app/state — provides the page object used by layouts and pages.
 // Tests can override pathname via vi.mocked(page).url.pathname.

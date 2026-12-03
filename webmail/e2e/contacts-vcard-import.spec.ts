@@ -1,6 +1,6 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { fileURLToPath } from 'node:url';
-import { loginAsUser, psql, reloadAfterServiceWorkerControl } from './helpers';
+import { loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
 // e2e/fixtures/sample.vcf: two cards — FN 'Alice Test' (EMAIL alice@test.local,
 // ORG Test Corp, TEL) and FN 'Bob Test' (EMAIL bob@test.local).
@@ -12,19 +12,19 @@ const VCF = fileURLToPath(new URL('./fixtures/sample.vcf', import.meta.url));
  * goes straight to the strategy step. The default 'skip existing' strategy makes
  * the run idempotent (a re-run imports 0 / skips 2 but the cards still render).
  */
-test.describe('Contacts vCard import @user', () => {
-  // The seed provisions no addressbook (contacts start EMPTY for alice) and the
+test.describe('Contacts vCard import @user-parallel', () => {
+  // The seed provisions no addressbook (contacts start EMPTY for worker users) and the
   // import endpoint requires an owned addressBookId, so arrange the default book
   // idempotently — exactly what first-run provisioning would have created.
-  test.beforeEach(() => {
+  test.beforeEach(({ workerUser }) => {
     psql(`INSERT INTO addressbooks (mailbox_id, name, is_default)
           SELECT m.id, 'Contacts', TRUE FROM mailboxes m
-          WHERE m.email = 'alice@test.local'
+          WHERE m.email = '${workerUser.email}'
             AND NOT EXISTS (SELECT 1 FROM addressbooks ab WHERE ab.mailbox_id = m.id)`);
   });
-  test('sample.vcf imports and the contacts persist across reload', async ({ page }, testInfo) => {
+  test('sample.vcf imports and the contacts persist across reload', async ({ page, workerUser }) => {
 
-    await loginAsUser(page);
+    await loginAs(page, workerUser.email, workerUser.password);
     // ContactsApp defaults to the Directory tab (localStorage 'directoryMode',
     // default true); Import CSV lives on the personal Contacts tab. Seed the
     // flag pre-navigation — the toggle button's AX exposure is viewport-dependent.

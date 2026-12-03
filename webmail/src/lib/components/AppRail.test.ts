@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
+import { tick } from 'svelte';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import AppRail from './AppRail.svelte';
 import type { AppId } from '$lib/types/jmap';
 import type { AdminConsoleId } from '$lib/nav/navConfig';
@@ -152,11 +156,27 @@ describe('AppRail', () => {
 		expect(avatarBtn).toBeTruthy();
 	});
 
-	it('avatar button has correct title with email and "— sign out"', () => {
-		const { container } = render(AppRail, { ...defaultProps, userEmail: 'user@example.com' });
-		const avatarBtn = container.querySelector('[aria-label="Sign out"]');
+	it('uses accessible Tooltip instead of native title on rail buttons and avatar sign-out', async () => {
+		const { container } = render(AppRail, {
+			...defaultProps,
+			onToggleTheme: vi.fn(),
+			userEmail: 'user@example.com'
+		});
+		for (const btn of container.querySelectorAll('button')) {
+			expect(btn.hasAttribute('title')).toBe(false);
+		}
+
+		const mailBtn = container.querySelector('[aria-label="Mail"]') as HTMLButtonElement;
+		await fireEvent.focusIn(mailBtn);
+		await tick();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('Mail');
+		await fireEvent.focusOut(mailBtn);
+
+		const avatarBtn = container.querySelector('[aria-label="Sign out"]') as HTMLButtonElement;
 		expect(avatarBtn).toBeTruthy();
-		expect(avatarBtn!.getAttribute('title')).toBe('user@example.com — sign out');
+		await fireEvent.focusIn(avatarBtn);
+		await tick();
+		expect(screen.getByRole('tooltip')).toHaveTextContent('user@example.com — sign out');
 	});
 
 	it('rail has CSS class that hides it below 768px (display:none in style)', () => {
@@ -173,5 +193,11 @@ describe('AppRail data-tour anchor', () => {
 	it('marks the nav with data-tour="apps"', () => {
 		const { container } = render(AppRail, defaultProps);
 		expect(container.querySelector('nav[data-tour="apps"]')).toBeTruthy();
+	});
+
+	it('enforces >=44px touch targets on coarse-pointer devices', () => {
+		const here = dirname(fileURLToPath(import.meta.url));
+		const src = readFileSync(join(here, 'AppRail.svelte'), 'utf-8');
+		expect(src).toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[^}]*\.sj-rail-btn[^{]*\{[^}]*min-height:\s*44px/s);
 	});
 });

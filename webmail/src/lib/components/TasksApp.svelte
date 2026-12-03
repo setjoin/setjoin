@@ -9,7 +9,7 @@
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { parseError } from '$lib/errors';
 	import { validate, required, maxLength, normalize } from '$lib/validation';
-	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, EmptyState, Menu, showToast } from '$lib/components/ui';
+	import { Dialog, Button, IconButton, Input, Select, Textarea, Checkbox, Spinner, ListSkeleton, EmptyState, Menu, showToast } from '$lib/components/ui';
 	import type { MenuItem } from '$lib/components/ui/Menu.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 	import PimShell from '$lib/components/PimShell.svelte';
@@ -387,15 +387,27 @@
 		}
 	}
 
-	async function confirmDeleteList(list: TaskList) {
-		// confirm()-gated (not act-then-undo): deleting a shared list removes
-		// every member's access and re-personalizes its tasks — the same
-		// destructive-not-cleanly-reversible bar /settings/rules' delete uses.
-		if (!confirm(t('tasks.lists.deleteConfirm', { name: list.name }))) return;
+	let pendingDeleteList = $state<TaskList | null>(null);
+	let deletingList = $state(false);
+
+	function confirmDeleteList(list: TaskList) {
+		// Dialog-gated (not act-then-undo): deleting a shared list removes
+		// every member's access and re-personalizes its tasks.
+		pendingDeleteList = list;
+	}
+
+	async function executeDeleteList() {
+		if (!pendingDeleteList || deletingList) return;
+		deletingList = true;
+		const target = pendingDeleteList;
 		try {
-			await deleteTaskList(list.id);
+			await deleteTaskList(target.id);
+			pendingDeleteList = null;
 		} catch (e) {
 			error = parseError(e).message;
+			pendingDeleteList = null;
+		} finally {
+			deletingList = false;
 		}
 	}
 
@@ -885,7 +897,7 @@
 				{/if}
 			{:else if loading && boardTasks.length === 0}
 				<div class="loading-wrap">
-					<Spinner size={20} label="Loading tasks" />
+					<ListSkeleton rows={5} variant="list" label={t('loading.tasks')} />
 				</div>
 			{:else if boardTasks.length === 0}
 				<EmptyState title="No tasks. Create your first task." />
@@ -1355,6 +1367,25 @@
 	{#if membersDialogList}
 		<TaskListMembersDialog list={membersDialogList} onClose={() => (membersDialogList = null)} />
 	{/if}
+
+	<!-- Shared task lists: irreversible delete confirmation -->
+	<Dialog
+		open={pendingDeleteList !== null}
+		title={t('common.confirm_delete_title')}
+		onClose={() => { if (!deletingList) pendingDeleteList = null; }}
+	>
+		{#snippet children()}
+			<p>{pendingDeleteList ? t('tasks.lists.deleteConfirm', { name: pendingDeleteList.name }) : ''}</p>
+		{/snippet}
+		{#snippet footer()}
+			<Button variant="ghost" disabled={deletingList} onclick={() => (pendingDeleteList = null)}>
+				{t('common.cancel')}
+			</Button>
+			<Button variant="danger" disabled={deletingList} onclick={executeDeleteList}>
+				{t('common.delete')}
+			</Button>
+		{/snippet}
+	</Dialog>
 
 <style>
 

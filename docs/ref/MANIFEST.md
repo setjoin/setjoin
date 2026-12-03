@@ -70,6 +70,10 @@ Loaded automatically every session:
 | `tls.md` | TLS, STARTTLS | 8446, 9325, 8996 |
 | `jmap.md` | JMAP | 8620, 8621, 8887 |
 
+## Design Systems
+
+Curated, license-attributed external reference specs (Primer, Fluent 2, Carbon) used strictly as informative references under [ADR DES-013](../adr/DES-013-setjoin-design-system-and-reference-authority.md): see [`design-systems/MANIFEST.md`](design-systems/MANIFEST.md).
+
 ---
 
-*Last updated: 2026-05-12*
+*Last updated: 2026-12-03*

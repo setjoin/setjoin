@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext } from '@playwright/test';
+import { expect, test, type APIRequestContext } from './fixtures/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { apiToken, loginAsAdmin, psql, setFeature } from './helpers';

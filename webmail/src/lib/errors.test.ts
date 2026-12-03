@@ -1,5 +1,15 @@
-import { describe, it, expect } from 'vitest';
-import { parseError } from './errors';
+import { describe, it, expect, afterEach } from 'vitest';
+import {
+	parseError,
+	problemDetail,
+	extractSafeErrorDetails,
+	formatSafeErrorDetails,
+} from './errors';
+import { setLocale } from '$lib/i18n';
+
+afterEach(() => {
+	setLocale('en');
+});
 
 describe('parseError', () => {
 	// 1. Network TypeError → user-friendly message, not raw "Failed to fetch"
@@ -87,5 +97,90 @@ describe('parseError', () => {
 	it('returns fallback for symbols', () => {
 		const result = parseError(Symbol('err'));
 		expect(result.message).toBe('Something went wrong');
+	});
+
+	// 14. Localization across EN/ZH/DE
+	it('localizes network, abort, generic, and problemDetail fallback messages in zh and de', async () => {
+		const nonJsonRes = { json: async () => { throw new SyntaxError('bad'); } } as unknown as Response;
+
+		setLocale('zh');
+		const zhNet = parseError(new TypeError('Failed to fetch')).message;
+		const zhAbort = parseError(new DOMException('Aborted', 'AbortError')).message;
+		const zhGeneric = parseError(null).message;
+		const zhProblem = await problemDetail(nonJsonRes);
+		expect(zhNet).not.toBe('Network error — please check your connection');
+		expect(zhNet).not.toContain('errors.');
+		expect(zhAbort).not.toBe('Request cancelled');
+		expect(zhGeneric).not.toBe('Something went wrong');
+		expect(zhProblem).not.toBe('Request failed');
+
+		setLocale('de');
+		const deNet = parseError(new TypeError('Failed to fetch')).message;
+		const deAbort = parseError(new DOMException('Aborted', 'AbortError')).message;
+		const deGeneric = parseError(null).message;
+		const deProblem = await problemDetail(nonJsonRes);
+		expect(deNet).not.toBe('Network error — please check your connection');
+		expect(deNet).not.toBe(zhNet);
+		expect(deAbort).not.toBe('Request cancelled');
+		expect(deGeneric).not.toBe('Something went wrong');
+		expect(deProblem).not.toBe('Request failed');
+	});
+});
+
+describe('extractSafeErrorDetails', () => {
+	it('includes only x-request-id on user surfaces (omits status, BZ code, stack, SQL, legal-hold)', () => {
+		const err = Object.assign(new Error('SELECT * FROM mail WHERE legal_hold = true\n    at foo (bar.ts:1:2)'), {
+			requestId: 'req-user-123',
+			status: 500,
+			code: 'BZ140',
+			extensions: { legalHold: true, holdId: 99 },
+		});
+
+		const details = extractSafeErrorDetails(err, { surface: 'user' });
+		expect(details).toEqual({ requestId: 'req-user-123' });
+
+		const formatted = formatSafeErrorDetails(details);
+		expect(formatted).toBe('x-request-id: req-user-123');
+		expect(formatted).not.toContain('500');
+		expect(formatted).not.toContain('BZ140');
+		expect(formatted).not.toContain('SELECT');
+		expect(formatted).not.toContain('legal_hold');
+		expect(formatted).not.toContain('bar.ts');
+	});
+
+	it('includes x-request-id, status, and BZ* code only when surface === "admin"', () => {
+		const err = Object.assign(new Error('Admin failure'), {
+			requestId: 'req-admin-456',
+			status: 503,
+			code: 'BZ080',
+			extensions: { legalHold: true, sql: 'DELETE FROM users' },
+		});
+
+		const details = extractSafeErrorDetails(err, { surface: 'admin' });
+		expect(details).toEqual({
+			requestId: 'req-admin-456',
+			status: 503,
+			code: 'BZ080',
+		});
+
+		const formatted = formatSafeErrorDetails(details);
+		expect(formatted).toContain('x-request-id: req-admin-456');
+		expect(formatted).toContain('status: 503');
+		expect(formatted).toContain('code: BZ080');
+		expect(formatted).not.toContain('legalHold');
+		expect(formatted).not.toContain('DELETE FROM');
+	});
+
+	it('ignores non-BZ error codes and strips multiline/unsafe characters from requestId', () => {
+		const err = Object.assign(new Error('Internal'), {
+			requestId: 'req-789\nSELECT * FROM secrets',
+			status: 500,
+			code: 'SQLSTATE_42P01',
+		});
+
+		const details = extractSafeErrorDetails(err, { surface: 'admin' });
+		expect(details.requestId).toBe('req-789');
+		expect(details.status).toBe(500);
+		expect(details.code).toBeUndefined();
 	});
 });

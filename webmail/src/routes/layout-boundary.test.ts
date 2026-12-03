@@ -1,0 +1,126 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createRawSnippet } from 'svelte';
+import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { authenticated, user, authInitializing, authResolution } from '$lib/stores/auth';
+import { jmapSession } from '$lib/stores/session';
+import { composeStore } from '$lib/stores/compose';
+import { page } from '$app/state';
+import { setLocale } from '$lib/i18n';
+
+const composeCrashState = vi.hoisted(() => ({
+	crashId: null as number | null,
+}));
+
+vi.mock('$lib/components/ComposeScreen.svelte', () => ({
+	default: (_anchor: unknown, props: { session?: { id: number; minimized?: boolean } }) => {
+		const id = props?.session?.id ?? -1;
+		if (composeCrashState.crashId === id) {
+			throw new Error(`Compose render crash for ${id}`);
+		}
+		const el = document.createElement('div');
+		el.setAttribute('data-testid', `mock-compose-${id}`);
+		el.textContent = `Compose ${id}`;
+		if (_anchor && (_anchor as Node).parentNode) {
+			(_anchor as Node).parentNode!.insertBefore(el, _anchor as Node);
+		}
+		return {};
+	},
+}));
+
+import Layout from './+layout.svelte';
+
+const mockPage = page as { url: { pathname: string; searchParams: URLSearchParams; hash: string } };
+
+beforeEach(() => {
+	setLocale('en');
+	composeCrashState.crashId = null;
+	mockPage.url.pathname = '/inbox';
+	mockPage.url.searchParams = new URLSearchParams();
+	mockPage.url.hash = '';
+	jmapSession.set(null);
+	composeStore.reset();
+	authenticated.set(true);
+	const nextUser = { email: 'alice@test.local', isAdmin: false, hasMailbox: true };
+	user.set(nextUser);
+	authInitializing.set(false);
+	authResolution.set({ state: 'authenticated', attempt: 1, user: nextUser });
+});
+
+afterEach(() => {
+	setLocale('en');
+	composeStore.reset();
+	composeCrashState.crashId = null;
+	vi.unstubAllGlobals();
+});
+
+describe('+layout.svelte <svelte:boundary>', () => {
+	it('contains a route render error inside main outlet, keeps shell intact, and recovers on Retry', async () => {
+		let shouldThrow = true;
+		const children = createRawSnippet(() => {
+			if (shouldThrow) {
+				throw Object.assign(new Error('SELECT * FROM secret\n    at route.ts:1:1'), {
+					requestId: 'req-layout-1',
+				});
+			}
+			return {
+				render: () => '<div data-testid="recovered-route">Recovered Route</div>',
+			};
+		});
+
+		const { container } = render(Layout, { children });
+
+		expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
+		expect(container.querySelector('.sj-rail')).not.toBeNull();
+		expect(container.querySelector('.sj-topbar')).not.toBeNull();
+		expect(container.textContent).not.toContain('SELECT * FROM');
+
+		shouldThrow = false;
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		expect(screen.getByTestId('recovered-route')).toBeInTheDocument();
+	});
+
+	it('contains an unauthenticated route render error and offers Back to sign in', async () => {
+		mockPage.url.pathname = '/recover';
+		authenticated.set(false);
+		user.set(null);
+		authInitializing.set(false);
+		authResolution.set({ state: 'anonymous', attempt: 1, status: 401 });
+
+		const children = createRawSnippet(() => {
+			throw new Error('Public route crash');
+		});
+
+		render(Layout, { children });
+
+		expect(screen.getByText('Something went wrong in this view')).toBeInTheDocument();
+		expect(screen.getByRole('link', { name: 'Back to sign in' })).toHaveAttribute('href', '/');
+	});
+
+	it('isolates a crashed ComposeScreen session while keeping shell and other compose sessions intact', async () => {
+		const id1 = composeStore.open({ subject: 'First draft', to: 'bob@test.local' })!;
+		const id2 = composeStore.open({ subject: 'Broken draft', to: '' })!;
+		composeCrashState.crashId = id2;
+
+		const children = createRawSnippet(() => ({
+			render: () => '<div data-testid="inbox-outlet">Inbox Outlet</div>',
+		}));
+
+		const { container } = render(Layout, { children });
+
+		await waitFor(() => {
+			expect(screen.getByText('Unable to display composer')).toBeInTheDocument();
+		});
+		// Outer shell and route outlet remain intact
+		expect(container.querySelector('.sj-rail')).not.toBeNull();
+		expect(screen.getByTestId('inbox-outlet')).toBeInTheDocument();
+		// Other open compose session remains intact
+		expect(screen.getByTestId(`mock-compose-${id1}`)).toBeInTheDocument();
+
+		// Retry recovers session id2
+		composeCrashState.crashId = null;
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await waitFor(() => {
+			expect(screen.getByTestId(`mock-compose-${id2}`)).toBeInTheDocument();
+		});
+	});
+});

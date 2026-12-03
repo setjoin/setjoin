@@ -8,6 +8,7 @@
 @import './typography.css';
 @import './spacing.css';
 @import './base.css';
+@import './forced-colors.css';
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -38,40 +39,73 @@ body {
 
 /* Density — persisted in localStorage['density'], applied as
    data-density on <html> by the app.html boot script and the
-   appearance settings page. Tightens list rows (kit "Compact rows"). */
+   appearance settings page. Tightens list rows, table cell padding,
+   and desktop sidebar items while keeping form controls at 32px. */
 [data-density="compact"] {
   --row-height: 30px;
+  --sidebar-item-height: 26px;
+  --table-cell-py: 0px;
+  --list-item-py: var(--space-1);
+  --list-row-gap: 2px;
 }
 
-/* ── App shell responsive utilities (M2) ────────────────────── */
+/* ── App shell responsive utilities (3-tier #736) ────────────── */
+/* Wide (>=1280px): burger hidden; Medium (768–1279px) & Compact (<=767px): burger visible */
 .sj-burger-lg { display: inline-flex; }
 
-@media (min-width: 1024px) { .sj-burger-lg { display: none !important; } }
+@media (min-width: 1280px) { .sj-burger-lg { display: none !important; } }
 
-.sj-hide-below-1024 { display: none; }
+.sj-hide-below-1280 { display: none; }
 
-@media (min-width: 1024px) { .sj-hide-below-1024 { display: inherit; } }
+@media (min-width: 1280px) { .sj-hide-below-1280 { display: inherit; } }
 
-/* 44px touch targets on mobile (per mail-kit-reference.md §10) */
+/* 44px touch targets on mobile (per mail-kit-reference.md §10),
+   overriding compact density so touch hit targets never drop below 44px. */
 @media (max-width: 767px) {
+  :root,
+  html[data-density="compact"],
+  [data-density="compact"] {
+    --row-height: 44px;
+    --sidebar-item-height: 44px;
+  }
   .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
   .sj-btn--md     { min-height: 44px; }
   .sj-btn--lg     { min-height: 48px; }
-  .sj-sbitem      { min-height: 44px; }
-  .sj-tab         { min-height: 44px; }
+  .sj-splitbtn--md .sj-splitbtn__primary,
+  .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }
+  .sj-splitbtn__menuitem { min-height: 44px; }
+  .sbitem         { min-height: 44px; }
+  .tab            { min-height: 44px; }
+  .menu__item     { min-height: 44px; }
+  .fl-row__main   { min-height: 44px; }
+  .sj-table__sort { min-height: 44px; }
   .sj-input,
   .sj-select      { min-height: 44px; }
 }
 
 /* 44px touch targets on any coarse-pointer device (touchscreens, tablets,
    touch laptops) regardless of viewport width — Apple/Material 44px floor.
-   These dense rows are 30px by design on the desktop (fine-pointer) density;
-   coarse pointers need the bigger hit area. Desktop density is untouched.
-   The selectors reach component-scoped classes because Svelte scopes only a
-   component's own style block, not external rules matching rendered classes. */
+   Desktop fine-pointer density is untouched. */
 @media (pointer: coarse) {
+  :root,
+  html[data-density="compact"],
+  [data-density="compact"] {
+    --row-height: 44px;
+    --sidebar-item-height: 44px;
+  }
+  .sj-iconbtn--md { min-width: 44px; min-height: 44px; }
+  .sj-btn--md     { min-height: 44px; }
+  .sj-btn--lg     { min-height: 48px; }
+  .sj-splitbtn--md .sj-splitbtn__primary,
+  .sj-splitbtn--md .sj-splitbtn__trigger { min-height: 44px; }
+  .sj-splitbtn__menuitem { min-height: 44px; }
   .sbitem,
-  .menu__item       { min-height: 44px; }
+  .tab,
+  .menu__item,
+  .fl-row__main,
+  .sj-table__sort { min-height: 44px; }
+  .sj-input,
+  .sj-select      { min-height: 44px; }
   .sj-day-chips .sj-chip { min-height: 44px; }
   .sj-sig-row       { min-height: 44px; }
 }

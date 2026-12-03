@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 
 const SETUP_URL = process.env.E2E_BASE_URL || 'https://localhost';
 const ADMIN_EMAIL = 'admin@onboarding-test.local';

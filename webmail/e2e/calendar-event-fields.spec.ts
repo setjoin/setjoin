@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { loginAsUser, psql, reloadAfterServiceWorkerControl } from './helpers';
+import { test, expect } from './fixtures/test';
+import { loginAs, psql, reloadAfterServiceWorkerControl } from './helpers';
 
 /**
  * Calendar event optional fields — guards the "optional field silently dropped on
@@ -7,21 +7,21 @@ import { loginAsUser, psql, reloadAfterServiceWorkerControl } from './helpers';
  * are set in the create editor, then re-read from a FRESH page load through the
  * detail → Edit path, so a reducer/client mapping that drops any of them fails here.
  */
-test.describe('Calendar event optional fields @user', () => {
-  // The seed provisions no calendar for alice (calendar starts EMPTY) and both the
+test.describe('Calendar event optional fields @user-parallel', () => {
+  // The seed provisions no calendar for worker users (calendar starts EMPTY) and both the
   // editor's Calendar select and the create reducer need one; arrange the default
   // calendar idempotently.
-  test.beforeEach(() => {
+  test.beforeEach(({ workerUser }) => {
     psql(`INSERT INTO calendars (mailbox_id, name, color, is_default)
           SELECT m.id, 'Calendar', '#3b82f6', TRUE FROM mailboxes m
-          WHERE m.email = 'alice@test.local'
+          WHERE m.email = '${workerUser.email}'
             AND NOT EXISTS (SELECT 1 FROM calendars c WHERE c.mailbox_id = m.id)`);
   });
-  test('color + show-as + private survive save and reopen after reload', async ({ page }, testInfo) => {
+  test('color + show-as + private survive save and reopen after reload', async ({ page, workerUser }) => {
 
     const title = `E2E event fields ${Date.now()}`;
 
-    await loginAsUser(page);
+    await loginAs(page, workerUser.email, workerUser.password);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Calendar' }).click();
     await expect(page).toHaveURL(/calendar/);
 

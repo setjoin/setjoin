@@ -7,11 +7,17 @@
  * 3. Plain 403 with forbiddenMessage throws that message; store is untouched.
  * 4. Plain 403 without forbiddenMessage falls through to onError / status error.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { get } from 'svelte/store';
 import { touRemediation } from '$lib/stores/touRemediation';
-import { httpRequest, HttpBodyTransportError } from '$lib/http';
-import { peekDpopKey, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
+import { httpRequest, typedFetch, problemFetch, ProblemError, HttpBodyTransportError, type TransportError } from '$lib/http';
+import { composeStore } from '$lib/stores/compose';
+import {
+	DRAFT_RECOVERY_STORAGE_KEY,
+	registerDraftRecoveryAuthContext
+} from '$lib/stores/draftRecovery';
+import { setLocale } from '$lib/i18n';
+import { peekDpopKey, peekDpopKeySync, accessTokenForProofs, recoverAccessTokenForProofs } from '$lib/auth/dpop';
 
 vi.mock('$lib/auth/dpop', () => ({
 	peekDpopKey: vi.fn(),
@@ -34,6 +40,10 @@ function mockFetch403(body: object) {
 
 beforeEach(() => {
 	touRemediation.set({ pending: false });
+});
+
+afterEach(() => {
+	setLocale('en');
 });
 
 describe('httpRequest expected status passthrough', () => {
@@ -583,7 +593,7 @@ describe('httpRequest admission body-read transport identity (r6)', () => {
 			expect((caught as Error).message).toBe('Session expired — please log in again');
 			// Non-admission: no recovery, no replay — the 401 redirect fires.
 			expect(recoverAccessTokenForProofs).not.toHaveBeenCalled();
-			expect(trap.redirects).toEqual(['/']);
+			expect(trap.redirects).toEqual(['/?reason=session_expired']);
 		} finally {
 			trap.restore();
 		}
@@ -623,5 +633,315 @@ describe('httpRequest abort identity', () => {
 			caught = e;
 		}
 		expect((caught as Error).name).not.toBe('AbortError');
+	});
+});
+
+describe('http.ts x-request-id extraction and localization', () => {
+	beforeEach(() => {
+		vi.mocked(peekDpopKeySync).mockReturnValue(null);
+	});
+
+	it('extracts x-request-id onto errors thrown by httpRequest (500, 401, 403)', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('Internal error', { status: 500, headers: { 'x-request-id': 'req-http-500' } })
+			)
+		);
+		let caught500: unknown;
+		try {
+			await httpRequest('/api/test');
+		} catch (e) {
+			caught500 = e;
+		}
+		expect((caught500 as TransportError).requestId).toBe('req-http-500');
+		expect((caught500 as TransportError).status).toBe(500);
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('Unauthorized', { status: 401, headers: { 'x-request-id': 'req-http-401' } })
+			)
+		);
+		let caught401: unknown;
+		try {
+			await httpRequest('/api/test', { loginRedirect: null });
+		} catch (e) {
+			caught401 = e;
+		}
+		expect((caught401 as TransportError).requestId).toBe('req-http-401');
+
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response(JSON.stringify({ remediation: 'terms' }), {
+					status: 403,
+					headers: { 'x-request-id': 'req-http-403', 'content-type': 'application/json' },
+				})
+			)
+		);
+		let caught403: unknown;
+		try {
+			await httpRequest('/api/test');
+		} catch (e) {
+			caught403 = e;
+		}
+		expect((caught403 as TransportError).requestId).toBe('req-http-403');
+	});
+
+	it('extracts x-request-id onto errors thrown by typedFetch on invalid JSON', async () => {
+		vi.stubGlobal(
+			'fetch',
+			vi.fn().mockResolvedValue(
+				new Response('not-json', { status: 200, headers: { 'x-request-id': 'req-typed-200' } })
+			)
+		);
+		let caught: unknown;
+		try {
+			await typedFetch('/api/test');
+		} catch (e) {
+			caught = e;
+		}
+		expect((caught as TransportError).requestId).toBe('req-typed-200');
+	});
+
+	it('extracts x-request-id onto ProblemError across problemFetch fetch/fetchVoid/fetchResponse', async () => {
+		const api = problemFetch('/api/chat');
+		const problemRes = () =>
+			new Response(
+				JSON.stringify({ status: 422, code: 'BZ168', detail: 'Too long', holderId: 7 }),
+				{ status: 422, headers: { 'x-request-id': 'req-prob-422', 'content-type': 'application/problem+json' } }
+			);
+
+		vi.stubGlobal('fetch', vi.fn().mockImplementation(() => Promise.resolve(problemRes())));
+
+		for (const call of [
+			() => api.fetch('/send'),
+			() => api.fetchVoid('/send'),
+			() => api.fetchResponse('/send'),
+		]) {
+			let caught: unknown;
+			try {
+				await call();
+			} catch (e) {
+				caught = e;
+			}
+			expect(caught).toBeInstanceOf(ProblemError);
+			const pe = caught as ProblemError;
+			expect(pe.status).toBe(422);
+			expect(pe.code).toBe('BZ168');
+			expect(pe.detail).toBe('Too long');
+			expect(pe.extensions).toEqual({ holderId: 7 });
+			expect(pe.requestId).toBe('req-prob-422');
+		}
+	});
+
+	it('localizes default transport errors in zh and de', async () => {
+		setLocale('zh');
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
+		await expect(httpRequest('/api/test')).rejects.toThrow('请求失败 (503)');
+
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+		await expect(httpRequest('/api/test', { loginRedirect: null })).rejects.toThrow('会话已过期');
+
+		expect(new HttpBodyTransportError('timeout').message).not.toBe('Request timed out');
+		expect(new HttpBodyTransportError('unavailable').message).not.toBe('Request failed — connection lost');
+
+		setLocale('de');
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 503 })));
+		await expect(httpRequest('/api/test')).rejects.toThrow('Anfrage fehlgeschlagen (503)');
+
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+		await expect(httpRequest('/api/test', { loginRedirect: null })).rejects.toThrow('Sitzung abgelaufen');
+	});
+
+	it('preserves synchronous sendOnce fast-path when peekDpopKeySync returns null', () => {
+		vi.mocked(peekDpopKeySync).mockReturnValue(null);
+		let resolved = false;
+		const fetchSpy = vi.fn().mockImplementation(() => {
+			resolved = true;
+			return Promise.resolve({ ok: true, status: 200 });
+		});
+		vi.stubGlobal('fetch', fetchSpy);
+
+		const p = httpRequest('/api/fast');
+		// fetch must be invoked synchronously before the first microtask yields
+		expect(fetchSpy).toHaveBeenCalledTimes(1);
+		expect(resolved).toBe(true);
+		return expect(p).resolves.toMatchObject({ status: 200 });
+	});
+});
+
+describe('httpRequest 401 draft recovery & session_expired redirect (A5 #697)', () => {
+	beforeEach(() => {
+		sessionStorage.clear();
+		composeStore.reset();
+		vi.mocked(peekDpopKey).mockResolvedValue(null);
+		vi.mocked(peekDpopKeySync).mockReturnValue(null);
+		vi.mocked(recoverAccessTokenForProofs).mockReset();
+		vi.mocked(accessTokenForProofs).mockReturnValue(null);
+		registerDraftRecoveryAuthContext(() => ({
+			authenticated: true,
+			user: { email: 'alice@example.com', hasMailbox: true, accountType: 'member' },
+			ownerIdentity: 'email:alice@example.com',
+			impersonating: false,
+			isGuestSession: false
+		}));
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+		composeStore.reset();
+		sessionStorage.clear();
+	});
+
+	it('terminal 401 snapshots live non-empty drafts and redirects to /?reason=session_expired', async () => {
+		const id = composeStore.open({ subject: 'initial' })!;
+		const unreg = composeStore.registerSnapshotReader(id, () => ({
+			to: 'bob@example.com',
+			cc: '',
+			bcc: '',
+			from: 'alice@example.com',
+			accountId: null,
+			replyToAddr: '',
+			subject: 'Live edited subject',
+			body: '<p>Unsaved body</p>',
+			priority: 'normal',
+			sensitivity: 'normal',
+			categories: [],
+			scheduledAt: '',
+			readReceipt: false,
+			useVoting: false,
+			voteOptions: [''],
+			voteResponse: '',
+			editingDraftId: null
+		}));
+		const trap = trapLoginRedirect();
+		try {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('Unauthorized', { status: 401 })));
+			await expect(httpRequest('/api/test')).rejects.toThrow('Session expired');
+			expect(trap.redirects).toEqual(['/?reason=session_expired']);
+			const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+			expect(stored.ownerIdentity).toBe('email:alice@example.com');
+			expect(stored.drafts).toHaveLength(1);
+			expect(stored.drafts[0].subject).toBe('Live edited subject');
+		} finally {
+			unreg();
+			trap.restore();
+		}
+	});
+
+	it('does NOT snapshot or redirect on loginRedirect: null, allowStatuses: [401], or successful dpop_admission recovery', async () => {
+		const id = composeStore.open()!;
+		const unreg = composeStore.registerSnapshotReader(id, () => ({
+			to: 'bob@example.com',
+			cc: '',
+			bcc: '',
+			from: 'alice@example.com',
+			accountId: null,
+			replyToAddr: '',
+			subject: 'Active draft',
+			body: '<p>Keep me</p>',
+			priority: 'normal',
+			sensitivity: 'normal',
+			categories: [],
+			scheduledAt: '',
+			readReceipt: false,
+			useVoting: false,
+			voteOptions: [''],
+			voteResponse: '',
+			editingDraftId: null
+		}));
+		const trap = trapLoginRedirect();
+		try {
+			// 1. loginRedirect: null
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+			await expect(httpRequest('/api/test', { loginRedirect: null })).rejects.toThrow('Session expired');
+			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+			expect(trap.redirects).toEqual([]);
+
+			// 2. allowStatuses: [401]
+			await expect(httpRequest('/api/test', { allowStatuses: [401] })).resolves.toMatchObject({ status: 401 });
+			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+			expect(trap.redirects).toEqual([]);
+
+			// 3. Successful dpop_admission recovery
+			const sign = vi.fn().mockResolvedValue('proof');
+			vi.mocked(peekDpopKeySync).mockReturnValue({ jwk: { kty: 'EC' } as JsonWebKey, sign } as never);
+			vi.mocked(recoverAccessTokenForProofs).mockResolvedValue('fresh-token');
+			vi.stubGlobal(
+				'fetch',
+				vi
+					.fn()
+					.mockResolvedValueOnce(
+						new Response(JSON.stringify({ code: 'dpop_admission' }), { status: 401 })
+					)
+					.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true }), { status: 200 }))
+			);
+			const res = await httpRequest('/api/test');
+			expect(res.status).toBe(200);
+			expect(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)).toBeNull();
+			expect(trap.redirects).toEqual([]);
+		} finally {
+			unreg();
+			trap.restore();
+		}
+	});
+
+	it('still redirects to /?reason=session_expired when sessionStorage throws QuotaExceededError', async () => {
+		const id = composeStore.open()!;
+		const unreg = composeStore.registerSnapshotReader(id, () => ({
+			to: 'bob@example.com',
+			cc: '',
+			bcc: '',
+			from: 'alice@example.com',
+			accountId: null,
+			replyToAddr: '',
+			subject: 'Active draft',
+			body: '<p>Hello</p>',
+			priority: 'normal',
+			sensitivity: 'normal',
+			categories: [],
+			scheduledAt: '',
+			readReceipt: false,
+			useVoting: false,
+			voteOptions: [''],
+			voteResponse: '',
+			editingDraftId: null
+		}));
+		vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+			throw new DOMException('Quota exceeded', 'QuotaExceededError');
+		});
+		const trap = trapLoginRedirect();
+		try {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+			await expect(httpRequest('/api/test')).rejects.toThrow('Session expired');
+			expect(trap.redirects).toEqual(['/?reason=session_expired']);
+		} finally {
+			unreg();
+			trap.restore();
+		}
+	});
+
+	it('parallel 401s do not wipe existing valid snapshot when a later 401 has no live drafts', async () => {
+		sessionStorage.setItem(
+			DRAFT_RECOVERY_STORAGE_KEY,
+			JSON.stringify({
+				version: 1,
+				ownerIdentity: 'email:alice@example.com',
+				expiresAt: Date.now() + 60_000,
+				drafts: [{ subject: 'Already captured', body: '<p>Keep</p>' }]
+			})
+		);
+		const trap = trapLoginRedirect();
+		try {
+			vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
+			await expect(httpRequest('/api/parallel')).rejects.toThrow('Session expired');
+			expect(trap.redirects).toEqual(['/?reason=session_expired']);
+			const stored = JSON.parse(sessionStorage.getItem(DRAFT_RECOVERY_STORAGE_KEY)!);
+			expect(stored.drafts[0].subject).toBe('Already captured');
+		} finally {
+			trap.restore();
+		}
 	});
 });

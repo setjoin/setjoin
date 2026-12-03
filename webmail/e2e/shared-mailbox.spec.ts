@@ -1,4 +1,4 @@
-import { test, expect, type Page, type APIRequestContext } from '@playwright/test';
+import { test, expect, type Page, type APIRequestContext } from './fixtures/test';
 import { loginAsUser, loginAs, apiToken } from './helpers';
 import { TEST_USERS } from './fixtures/test-data';
 

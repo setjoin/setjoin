@@ -15,6 +15,8 @@
 		Card, Button, IconButton, Input, Select, Switch, Checkbox,
 		EmptyState, Spinner, showToast
 	} from '$lib/components/ui';
+	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
+	import UnsavedGuardDialog from '$lib/composables/UnsavedGuardDialog.svelte';
 	import Icon from '$lib/components/Icon.svelte';
 
 	// ── Rule-engine vocab (mirrors eval_condition + apply_action in rule_engine.sql) ──
@@ -60,7 +62,13 @@
 	let loading = $state(true);
 	let error = $state('');
 	let form = $state<FormModel | null>(null);
+	let formSnapshot = $state<string | null>(null);
 	let saving = $state(false);
+
+	const isDirty = $derived(
+		form !== null && formSnapshot !== null && JSON.stringify(form) !== formSnapshot
+	);
+	const unsavedGuard = useUnsavedGuard(() => isDirty);
 
 	onMount(async () => {
 		await load();
@@ -112,12 +120,14 @@
 	}
 
 	function startNew() {
-		form = blankForm();
+		const next = blankForm();
+		form = next;
+		formSnapshot = JSON.stringify(next);
 		error = '';
 	}
 
 	function startEdit(r: UserRule) {
-		form = {
+		const next: FormModel = {
 			id: r.id,
 			name: r.name,
 			enabled: r.enabled,
@@ -134,11 +144,14 @@
 				return { type: a.type, param: k ? (a.params?.[k] ?? '') : '' };
 			})
 		};
+		form = next;
+		formSnapshot = JSON.stringify(next);
 		error = '';
 	}
 
 	function cancel() {
 		form = null;
+		formSnapshot = null;
 		error = '';
 	}
 
@@ -187,6 +200,7 @@
 				showToast(t('rules.updated'));
 			}
 			form = null;
+			formSnapshot = null;
 			await load();
 		} catch (e) {
 			error = parseError(e).message;
@@ -213,11 +227,30 @@
 	}
 
 	async function remove(r: UserRule) {
-		if (typeof window !== 'undefined' && !window.confirm(t('rules.deleteConfirm'))) return;
+		const snapshot: RuleInput = {
+			name: r.name,
+			enabled: r.enabled,
+			priority: r.priority,
+			runOn: r.runOn,
+			conditions: JSON.parse(JSON.stringify(r.conditions)),
+			actions: JSON.parse(JSON.stringify(r.actions)),
+			stopProcessing: r.stopProcessing,
+		};
 		try {
 			await deleteRule(r.id);
-			showToast(t('rules.deleted'));
 			await load();
+			showToast(t('rules.deleted'), {
+				actionLabel: t('common.undo'),
+				onAction: async () => {
+					try {
+						await createRule(snapshot);
+						await load();
+						showToast(t('rules.restored'));
+					} catch (e) {
+						error = parseError(e).message;
+					}
+				},
+			});
 		} catch (e) {
 			error = parseError(e).message;
 		}
@@ -420,6 +453,8 @@
 		</div>
 	{/if}
 </div>
+
+<UnsavedGuardDialog guard={unsavedGuard} />
 
 <style>
 	.sj-rules-page {

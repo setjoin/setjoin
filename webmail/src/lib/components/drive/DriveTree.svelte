@@ -189,7 +189,7 @@
 		box-shadow: var(--focus-ring);
 	}
 
-	@media (max-width: 700px) {
+	@media (max-width: 767px) {
 		.drive-tree {
 			width: 100%;
 			max-height: 116px;

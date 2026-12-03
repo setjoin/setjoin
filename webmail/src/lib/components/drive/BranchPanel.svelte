@@ -4,7 +4,7 @@
 	import * as api from '$lib/drive/api';
 	import { type DriveBranch } from '$lib/drive/api';
 	import { formatDateTime } from '$lib/i18n';
-	import { Badge, Button, IconButton, Input, Spinner, Switch } from '$lib/components/ui';
+	import { Badge, Button, Drawer, IconButton, Input, Spinner, Switch, type DrawerMode } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
 	import { driveErrorMessage } from '$lib/drive/errors';
@@ -15,6 +15,9 @@
 		fromVersionId,
 		canWrite,
 		fileName,
+		open = true,
+		mode = 'responsive',
+		onClose,
 		onChanged,
 	}: {
 		nodeId: number;
@@ -23,6 +26,9 @@
 		canWrite: boolean;
 		/** The file's current name — ResolveDialog's keep_both default naming. */
 		fileName: string;
+		open?: boolean;
+		mode?: DrawerMode;
+		onClose?: () => void;
 		/** Fired after any mutation so the parent can refresh badges/lanes. */
 		onChanged?: () => void;
 	} = $props();
@@ -58,6 +64,7 @@
 	}
 
 	$effect(() => {
+		if (!open) return;
 		void load();
 	});
 
@@ -111,11 +118,18 @@
 	}
 </script>
 
-<div class="bp">
-	<div class="bp__head">
-		<span class="bp__title">{t('drive.branch.panel')}</span>
+<Drawer
+	{open}
+	{mode}
+	title={t('drive.branch.panel')}
+	size="compact"
+	{onClose}
+>
+	{#snippet headerActions()}
 		<Switch checked={showClosed} onchange={toggleShowClosed} label={t('drive.branch.showClosed')} />
-	</div>
+	{/snippet}
+
+	<div class="bp">
 
 	{#if error}
 		<p class="bp__error" role="alert">{error}</p>
@@ -154,7 +168,11 @@
 								onblur={() => commitRename(b)}
 								onkeydown={(e) => {
 									if (e.key === 'Enter') commitRename(b);
-									if (e.key === 'Escape') renamingId = null;
+									if (e.key === 'Escape') {
+										e.preventDefault();
+										e.stopPropagation();
+										renamingId = null;
+									}
 								}}
 							/>
 						{:else}
@@ -186,7 +204,8 @@
 			{/each}
 		</ul>
 	{/if}
-</div>
+	</div>
+</Drawer>
 
 {#if resolvingBranch}
 	<ResolveDialog
@@ -205,23 +224,9 @@
 
 <style>
 	.bp {
-		width: 280px;
-		flex-shrink: 0;
 		display: flex;
 		flex-direction: column;
 		gap: var(--space-2);
-		padding: var(--space-3);
-		border-left: 1px solid var(--border-default);
-		overflow-y: auto;
-	}
-	.bp__head {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-	}
-	.bp__title {
-		font-weight: 600;
-		font-size: var(--text-sm);
 	}
 	.bp__error {
 		font-size: var(--text-sm);
@@ -275,7 +280,7 @@
 	.bp__rename {
 		flex: 1;
 		font-size: var(--text-sm);
-		border: 1px solid var(--border-focus, var(--indigo-600));
+		border: 1px solid var(--border-accent);
 		border-radius: var(--radius-xs);
 		padding: 2px 6px;
 		background: var(--surface-card);

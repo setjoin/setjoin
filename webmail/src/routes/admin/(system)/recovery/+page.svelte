@@ -16,11 +16,14 @@
 	} from '$lib/admin/client';
 	import { Badge, Button, Card, EmptyState, Input, Spinner, Switch } from '$lib/components/ui';
 	import { parseError } from '$lib/errors';
+	import { isUnavailableError } from '$lib/admin/unavailable';
+	import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
 	import { t } from '$lib/i18n';
 
 	let loading = $state(true);
 	let busy = $state(false);
 	let error = $state('');
+	let unavailableError = $state<unknown>(null);
 	let status = $state<MailRecoveryStatus | null>(null);
 	let incidents = $state<MailRecoveryIncident[]>([]);
 	let artifacts = $state<MailRecoveryArtifact[]>([]);
@@ -45,13 +48,18 @@
 	async function load() {
 		loading = true;
 		error = '';
+		unavailableError = null;
 		try {
 			[status, incidents] = await Promise.all([
 				adminMailRecoveryStatus(),
 				adminMailRecoveryIncidents(),
 			]);
 		} catch (caught) {
-			error = parseError(caught).message;
+			if (isUnavailableError(caught)) {
+				unavailableError = caught;
+			} else {
+				error = parseError(caught).message;
+			}
 		} finally {
 			loading = false;
 		}
@@ -155,10 +163,14 @@
 		<Button variant="secondary" onclick={load} disabled={loading || busy}>{t('admin.recovery.refresh')}</Button>
 	</header>
 
-	{#if error}<div class="error" role="alert">{error}</div>{/if}
+	{#if unavailableError}
+		<AdminUnavailableState error={unavailableError} onRetry={load} />
+	{:else if error}
+		<div class="error" role="alert">{error}</div>
+	{/if}
 	{#if loading}
 		<Spinner label={t('admin.recovery.loading')} />
-	{:else if status}
+	{:else if !unavailableError && status}
 		<div class="grid">
 			<Card title={t('admin.recovery.evidence_title')}>
 				<p class="muted">{t('admin.recovery.local_timeline')} <strong>{status.localTimelineGeneration}</strong> · {t('admin.recovery.installation')} <code>{status.installationId}</code></p>

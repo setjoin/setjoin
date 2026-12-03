@@ -8,10 +8,14 @@
 	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
+	import { httpRequest } from '$lib/http';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 
 	// D-I.3: show a flash when redirected here after secure-account
 	const securedFlash = $derived(page.url.searchParams.get('secured') === '1' ? t('security.secured_relogin') : '');
+	const sessionExpiredNotice = $derived(
+		page.url.searchParams.get('reason') === 'session_expired' ? t('login.session_expired_notice') : ''
+	);
 	const oidcOPContinuation = $derived(
 		parseOIDCOPContinuation(page.url.searchParams.get('continue'))
 	);
@@ -96,7 +100,7 @@
 
 		// #331: discover configured OIDC providers so each SSO button targets ?provider=<name>.
 		try {
-			const pr = await fetch('/auth/oidc/providers');
+			const pr = await httpRequest('/auth/oidc/providers', { loginRedirect: null });
 			if (pr.ok) {
 				const pd = await pr.json() as { providers?: Array<{ name?: unknown }> };
 				if (Array.isArray(pd.providers)) {
@@ -371,6 +375,10 @@
 				<div class="sj-secured-flash" role="status" aria-live="polite">{securedFlash}</div>
 			{/if}
 
+			{#if sessionExpiredNotice}
+				<div class="sj-session-expired-banner" role="status" aria-live="polite">{sessionExpiredNotice}</div>
+			{/if}
+
 			<!-- CA-3b: failed-cert info banner (non-blocking; shown when the browser
 			     presented a client cert that the gateway couldn't verify). -->
 			{#if certStatus}
@@ -412,6 +420,7 @@
 						<Input
 							size="lg"
 							mono
+							aria-label={t('mfa.totp_placeholder')}
 							inputmode="numeric"
 							placeholder={t('mfa.totp_placeholder')}
 							bind:value={totpCode}
@@ -441,6 +450,7 @@
 					<Input
 						size="lg"
 						mono
+						aria-label={t('mfa.totp_placeholder')}
 						inputmode="numeric"
 						placeholder={t('mfa.totp_placeholder')}
 						bind:value={totpCode}
@@ -724,7 +734,7 @@
 		display: flex;
 		align-items: center;
 		text-align: center;
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		font-size: var(--text-sm);
 	}
 
@@ -777,7 +787,7 @@
 	/* ── Footer ── */
 	.sj-login-footer {
 		font-size: var(--text-xs);
-		color: var(--text-tertiary);
+		color: var(--text-caption);
 		text-align: center;
 		line-height: 1.5;
 		margin: 0;
@@ -796,7 +806,8 @@
 	}
 
 	/* CA-3b: failed-cert login banner — informational, non-blocking */
-	.sj-cert-banner {
+	.sj-cert-banner,
+	.sj-session-expired-banner {
 		background: var(--info-bg);
 		border: 1px solid var(--info-solid, var(--info-fg));
 		border-radius: var(--radius-sm);

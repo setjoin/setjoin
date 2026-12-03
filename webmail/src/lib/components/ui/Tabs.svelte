@@ -69,12 +69,24 @@
 		color: var(--text-primary);
 		background: var(--surface-hover);
 	}
+	.tab:active {
+		color: var(--text-primary);
+		background: var(--surface-pressed);
+	}
 	.tab:focus-visible {
 		outline: none;
 		box-shadow: var(--focus-ring);
 	}
 	.tab--active {
 		color: var(--text-accent);
+	}
+	.tab--active:hover {
+		color: var(--accent-fg-on-subtle);
+		background: var(--surface-selected-hover);
+	}
+	.tab--active:active {
+		color: var(--accent-fg-on-subtle);
+		background: var(--surface-selected-active);
 	}
 	.tab--active::after {
 		content: '';
@@ -88,13 +100,45 @@
 	.tab__count {
 		font-size: var(--text-2xs); /* 11px */
 		font-family: var(--font-mono);
-		color: var(--text-tertiary);
-		background: var(--gray-100);
+		color: var(--text-caption);
+		background: var(--surface-sunken);
 		border-radius: var(--radius-full); /* 999px */
 		padding: 1px 6px;
 	}
 	.tab--active .tab__count {
 		color: var(--accent-fg-on-subtle);
 		background: var(--accent-subtle);
+	}
+
+	@media (forced-colors: active) {
+		.tabs {
+			border-bottom-color: ButtonBorder;
+		}
+		.tab {
+			color: CanvasText;
+		}
+		.tab:hover {
+			color: Highlight;
+		}
+		.tab:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.tab--active {
+			color: Highlight;
+		}
+		.tab--active::after {
+			forced-color-adjust: none;
+			background: Highlight;
+		}
+		.tab__count {
+			border: 1px solid ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.tab--active .tab__count {
+			border-color: Highlight;
+			color: Highlight;
+		}
 	}
 </style>

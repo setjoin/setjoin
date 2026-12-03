@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { loginAsUser } from './helpers';
 
 // The user-facing data-migration page lives at /settings/migration. Navigate to

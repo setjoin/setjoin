@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { loginAsAdmin } from './helpers';
 
 // Admin approval-policy console (approval engine, Task 13 — spec §11).

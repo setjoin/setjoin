@@ -45,6 +45,7 @@ export function installServiceWorkerGenerationCoordinator(
 	let registration: ServiceWorkerRegistration | null = null;
 
 	const acknowledgeMounted = () => {
+		if (disposed || !('serviceWorker' in navigator)) return;
 		navigator.serviceWorker.controller?.postMessage({
 			type: 'SETJOIN_SHELL_MOUNTED',
 			protocolVersion: SHELL_PROTOCOL_VERSION,

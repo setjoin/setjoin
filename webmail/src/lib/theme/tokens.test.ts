@@ -17,6 +17,7 @@ const typographyCss = read('typography.css');
 const globalCss = read('global.css');
 const baseCss = read('base.css');
 const spacingCss = read('spacing.css');
+const forcedColorsCss = read('forced-colors.css');
 const appCss = read('../../app.css');
 const appHtml = read('../../app.html');
 
@@ -28,6 +29,7 @@ const themeCssFiles: Record<string, string> = {
 	'global.css': globalCss,
 	'base.css': baseCss,
 	'spacing.css': spacingCss,
+	'forced-colors.css': forcedColorsCss,
 };
 
 describe('setjoin theme tokens', () => {
@@ -60,12 +62,13 @@ describe('setjoin theme tokens', () => {
 		expect(colorsCss).toMatch(/--indigo-600:\s*#4A50D0/);
 	});
 
-	it('no backdrop-filter or blur() anywhere in theme css', () => {
+	it('no backdrop-filter, blur(), or press-scale transforms anywhere in theme css', () => {
 		const entries = Object.entries(themeCssFiles);
 		expect(entries.length).toBeGreaterThanOrEqual(6);
 		for (const [f, css] of entries) {
 			expect(css, `${f} must not use backdrop-filter`).not.toMatch(/backdrop-filter/);
 			expect(css, `${f} must not use blur(`).not.toMatch(/blur\(/);
+			expect(css, `${f} must not use transform: scale`).not.toMatch(/transform:\s*scale/);
 		}
 	});
 
@@ -96,14 +99,90 @@ describe('setjoin theme tokens', () => {
 		expect(stack.indexOf('"Noto Sans CJK SC"')).toBeLessThan(stack.indexOf('"Setjoin Noto SC Fallback"'));
 	});
 
-	it('global.css imports the five theme files and keeps a11y rules', () => {
-		for (const f of ['fonts.css', 'fonts-cjk.generated.css', 'colors.css', 'typography.css', 'spacing.css', 'base.css']) {
+	it('global.css imports the theme files and keeps a11y rules', () => {
+		for (const f of ['fonts.css', 'fonts-cjk.generated.css', 'colors.css', 'typography.css', 'spacing.css', 'base.css', 'forced-colors.css']) {
 			expect(globalCss, `global.css must import ${f}`).toContain(`@import './${f}'`);
 		}
 		expect(globalCss).toContain('.sr-only');
 		expect(globalCss).toMatch(/prefers-reduced-motion/);
 		expect(globalCss).not.toMatch(/aurora/);
 		expect(globalCss).toMatch(/\[data-density="compact"\]\s*\{[^}]*--row-height:\s*30px/);
+	});
+
+	it('spacing.css defines default density layout tokens while keeping control heights fixed', () => {
+		const spacingDecls = parseDecls(rootBlock(spacingCss));
+		expect(spacingDecls['--row-height']).toBe('36px');
+		expect(spacingDecls['--sidebar-item-height']).toBe('30px');
+		expect(spacingDecls['--table-cell-py']).toBe('var(--space-1)');
+		expect(spacingDecls['--list-item-py']).toBe('var(--space-2)');
+		expect(spacingDecls['--list-row-gap']).toBe('var(--space-1)');
+		expect(spacingDecls['--control-height']).toBe('32px');
+		expect(spacingDecls['--control-height-sm']).toBe('26px');
+		expect(spacingDecls['--control-height-lg']).toBe('40px');
+		expect(spacingDecls['--drawer-width-compact']).toBe('360px');
+		expect(spacingDecls['--drawer-width-wide']).toBe('480px');
+		expect(spacingDecls['--z-drawer']).toBe('900');
+	});
+
+	it('global.css standardizes 3-tier responsive shell breakpoints (Wide >=1280px, Medium 768-1279px, Compact <=767px)', () => {
+		expect(globalCss).toMatch(/\.sj-burger-lg\s*\{\s*display:\s*inline-flex;\s*\}/);
+		expect(globalCss).toMatch(/@media\s*\(min-width:\s*1280px\)\s*\{\s*\.sj-burger-lg\s*\{\s*display:\s*none\s*!important;\s*\}\s*\}/);
+		expect(globalCss).not.toMatch(/@media\s*\(min-width:\s*1024px\)\s*\{\s*\.sj-burger-lg/);
+		expect(globalCss).toMatch(/\.sj-hide-below-1280\s*\{\s*display:\s*none;\s*\}/);
+		expect(globalCss).toMatch(/@media\s*\(min-width:\s*1280px\)\s*\{\s*\.sj-hide-below-1280\s*\{\s*display:\s*inherit;\s*\}\s*\}/);
+	});
+
+	it('global.css [data-density="compact"] tightens rows, sidebar items, and padding without altering control heights', () => {
+		const compactMatch = globalCss.match(/\[data-density="compact"\]\s*\{([^}]*)\}/);
+		expect(compactMatch).not.toBeNull();
+		const compactDecls = parseDecls(compactMatch?.[1] ?? '');
+		expect(compactDecls['--row-height']).toBe('30px');
+		expect(compactDecls['--sidebar-item-height']).toBe('26px');
+		expect(compactDecls['--table-cell-py']).toBe('0px');
+		expect(compactDecls['--list-item-py']).toBe('var(--space-1)');
+		expect(compactDecls['--list-row-gap']).toBe('2px');
+		expect(compactDecls['--control-height']).toBeUndefined();
+		expect(compactDecls['--control-height-sm']).toBeUndefined();
+		expect(compactDecls['--control-height-lg']).toBeUndefined();
+	});
+
+	it('global.css enforces 44px touch floor on max-width: 767px and pointer: coarse even under compact density', () => {
+		const extractMedia = (query: string): string => {
+			const idx = globalCss.indexOf(query);
+			expect(idx, `missing ${query}`).toBeGreaterThan(-1);
+			const open = globalCss.indexOf('{', idx);
+			let depth = 0;
+			for (let j = open; j < globalCss.length; j++) {
+				if (globalCss[j] === '{') depth++;
+				else if (globalCss[j] === '}' && --depth === 0) return globalCss.slice(open + 1, j);
+			}
+			return '';
+		};
+
+		for (const query of ['@media (max-width: 767px)', '@media (pointer: coarse)']) {
+			const block = extractMedia(query);
+			// No stale .sj-sbitem / .sj-tab typos
+			expect(block).not.toMatch(/\.sj-sbitem\b/);
+			expect(block).not.toMatch(/\.sj-tab\b/);
+			// Overrides compact density variables on html[data-density="compact"]
+			expect(block).toMatch(/html\[data-density="compact"\]/);
+			expect(block).toMatch(/--row-height:\s*44px/);
+			expect(block).toMatch(/--sidebar-item-height:\s*44px/);
+			// Covers all required interactive selectors at >= 44px
+			for (const selector of [
+				'.sbitem',
+				'.tab',
+				'.sj-btn--md',
+				'.sj-iconbtn--md',
+				'.sj-input',
+				'.sj-select',
+				'.menu__item',
+				'.fl-row__main',
+				'.sj-table__sort',
+			]) {
+				expect(block, `${query} must include ${selector}`).toContain(selector);
+			}
+		}
 	});
 
 	it('app.html applies the persisted theme before first paint', () => {
@@ -247,6 +326,28 @@ describe('setjoin token a11y contrast (WCAG AA, dark theme)', () => {
 			expect(contrast(resolve(token, darkDecls), card)).toBeGreaterThanOrEqual(4.5);
 		});
 	}
+
+	it('--link-visited is distinct from --link and stays >= 4.5:1 on dark page and card', () => {
+		const link = resolve('--link', darkDecls);
+		const visited = resolve('--link-visited', darkDecls);
+		expect(visited.toUpperCase()).not.toBe(link.toUpperCase());
+		expect(contrast(visited, page)).toBeGreaterThanOrEqual(4.5);
+		expect(contrast(visited, card)).toBeGreaterThanOrEqual(4.5);
+	});
+});
+
+describe('--warning-fg-on-solid contrast guard (WCAG AA 4.5:1 in both themes)', () => {
+	it('light: --warning-fg-on-solid vs --warning-solid is >= 4.5:1', () => {
+		const fg = resolve('--warning-fg-on-solid', lightDecls);
+		const bg = resolve('--warning-solid', lightDecls);
+		expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+	});
+
+	it('dark: --warning-fg-on-solid vs --warning-solid is >= 4.5:1', () => {
+		const fg = resolve('--warning-fg-on-solid', darkDecls);
+		const bg = resolve('--warning-solid', darkDecls);
+		expect(contrast(fg, bg)).toBeGreaterThanOrEqual(4.5);
+	});
 });
 
 describe('--success-fg contrast guard (verified icon, WCAG non-text 3:1 floor)', () => {
@@ -291,4 +392,127 @@ describe('tag palette is complete in BOTH themes', () => {
 			);
 		}
 	});
+});
+
+const INTERACTIVE_STATE_TOKENS = [
+	'--surface-hover',
+	'--surface-pressed',
+	'--surface-active',
+	'--surface-selected',
+	'--surface-selected-hover',
+	'--surface-selected-active',
+	'--surface-disabled',
+	'--border-default',
+	'--border-strong',
+	'--border-hover',
+	'--border-active',
+	'--border-disabled',
+	'--border-accent',
+	'--accent',
+	'--accent-hover',
+	'--accent-active',
+	'--accent-solid-hover',
+	'--accent-solid-active',
+	'--accent-subtle',
+	'--accent-subtle-hover',
+	'--accent-subtle-active',
+	'--accent-fg-on-subtle',
+	'--danger-solid',
+	'--danger-hover',
+	'--danger-active',
+	'--control-track',
+	'--control-track-hover',
+	'--control-track-active'
+] as const;
+
+describe('semantic interactive state tokens (light + dark)', () => {
+	for (const token of INTERACTIVE_STATE_TOKENS) {
+		it(`light & dark resolve ${token} to a valid hex color`, () => {
+			expect(resolve(token, lightDecls)).toMatch(/^#[0-9a-fA-F]{6}$/);
+			expect(resolve(token, darkDecls)).toMatch(/^#[0-9a-fA-F]{6}$/);
+		});
+	}
+
+	for (const [themeName, decls] of [
+		['light', lightDecls],
+		['dark', darkDecls]
+	] as const) {
+		describe(`${themeName} theme WCAG AA interactive contrast`, () => {
+			const page = resolve('--surface-page', decls);
+			const card = resolve('--surface-card', decls);
+
+			// 1. Text/foreground on neutral interactive beds >= 4.5:1
+			for (const fgToken of ['--text-primary', '--text-secondary']) {
+				for (const bgToken of ['--surface-hover', '--surface-pressed', '--surface-active']) {
+					it(`${fgToken} on ${bgToken} is >= 4.5:1`, () => {
+						expect(contrast(resolve(fgToken, decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+					});
+				}
+			}
+
+			// 2. Accent foreground on selected & subtle interactive beds >= 4.5:1
+			for (const bgToken of [
+				'--surface-selected',
+				'--surface-selected-hover',
+				'--surface-selected-active',
+				'--accent-subtle',
+				'--accent-subtle-hover',
+				'--accent-subtle-active'
+			]) {
+				it(`--accent-fg-on-subtle on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--accent-fg-on-subtle', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 3. Accent text/links on page & card >= 4.5:1
+			for (const fgToken of ['--text-accent', '--accent-hover', '--accent-active']) {
+				it(`${fgToken} on --surface-page and --surface-card is >= 4.5:1`, () => {
+					expect(contrast(resolve(fgToken, decls), page)).toBeGreaterThanOrEqual(4.5);
+					expect(contrast(resolve(fgToken, decls), card)).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 4. Inverse text on solid accent & danger interactive beds >= 4.5:1
+			for (const bgToken of [
+				'--accent',
+				'--accent-solid-hover',
+				'--accent-solid-active',
+				'--danger-solid',
+				'--danger-hover',
+				'--danger-active'
+			]) {
+				it(`--text-inverse on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--text-inverse', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 5. Danger text on danger subtle & neutral hover beds >= 4.5:1
+			for (const bgToken of ['--danger-bg', '--surface-hover']) {
+				it(`--danger-fg on ${bgToken} is >= 4.5:1`, () => {
+					expect(contrast(resolve('--danger-fg', decls), resolve(bgToken, decls))).toBeGreaterThanOrEqual(4.5);
+				});
+			}
+
+			// 6. Non-text UI borders & control tracks >= 3.0:1 (WCAG 1.4.11)
+			for (const uiToken of [
+				'--border-hover',
+				'--border-active',
+				'--control-track',
+				'--control-track-hover',
+				'--control-track-active'
+			]) {
+				it(`${uiToken} vs --surface-card and --surface-page is >= 3.0:1`, () => {
+					expect(contrast(resolve(uiToken, decls), card)).toBeGreaterThanOrEqual(3.0);
+					expect(contrast(resolve(uiToken, decls), page)).toBeGreaterThanOrEqual(3.0);
+				});
+			}
+
+			// 7. Switch thumb (--text-inverse) vs off control tracks >= 3.0:1
+			for (const trackToken of ['--control-track', '--control-track-hover', '--control-track-active']) {
+				it(`--text-inverse thumb on ${trackToken} is >= 3.0:1`, () => {
+					expect(contrast(resolve('--text-inverse', decls), resolve(trackToken, decls))).toBeGreaterThanOrEqual(3.0);
+				});
+			}
+		});
+	}
 });

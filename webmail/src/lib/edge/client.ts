@@ -67,9 +67,10 @@ export class EdgeProblemError extends Error {
 	readonly detail: string;
 	readonly code?: string;
 	readonly instance?: string;
+	readonly requestId?: string;
 	readonly problem: EdgeProblemDetails;
 
-	constructor(problem: EdgeProblemDetails, fallbackMessage?: string) {
+	constructor(problem: EdgeProblemDetails, fallbackMessage?: string, requestId?: string) {
 		const message =
 			problem.detail ||
 			problem.title ||
@@ -83,6 +84,7 @@ export class EdgeProblemError extends Error {
 		this.detail = problem.detail ?? message;
 		this.code = problem.code;
 		this.instance = problem.instance;
+		this.requestId = requestId;
 		this.problem = problem;
 	}
 }
@@ -99,6 +101,13 @@ export function isProblemDetails(value: unknown): value is EdgeProblemDetails {
 	);
 }
 
+function readEdgeRequestId(response: Response): string | undefined {
+	const raw = response.headers?.get?.('x-request-id');
+	if (typeof raw !== 'string') return undefined;
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /**
  * Normalize an openapi-fetch `error` payload + `Response` into a typed
  * {@link EdgeProblemError} carrying RFC 9457 fields.
@@ -108,6 +117,7 @@ export function toEdgeProblemError(
 	response: Response,
 	fallbackMessage?: string
 ): EdgeProblemError {
+	const requestId = readEdgeRequestId(response);
 	if (isProblemDetails(error)) {
 		const candidate = error as Partial<EdgeProblemDetails>;
 		return new EdgeProblemError(
@@ -126,7 +136,8 @@ export function toEdgeProblemError(
 				retryable: typeof candidate.retryable === 'boolean' ? candidate.retryable : undefined,
 				holderId: typeof candidate.holderId === 'number' ? candidate.holderId : undefined
 			},
-			fallbackMessage
+			fallbackMessage,
+			requestId
 		);
 	}
 	return new EdgeProblemError(
@@ -135,7 +146,8 @@ export function toEdgeProblemError(
 			status: response.status,
 			detail: fallbackMessage ?? `Request failed (${response.status})`
 		},
-		fallbackMessage
+		fallbackMessage,
+		requestId
 	);
 }
 

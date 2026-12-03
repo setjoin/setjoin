@@ -1,5 +1,5 @@
-import { test, expect } from '@playwright/test';
-import { loginAsUser, reloadAfterServiceWorkerControl } from './helpers';
+import { test, expect } from './fixtures/test';
+import { loginAs, reloadAfterServiceWorkerControl } from './helpers';
 
 /**
  * User mail-filter rules manager (/settings/rules, WAVE5). Create a rule with
@@ -10,9 +10,9 @@ import { loginAsUser, reloadAfterServiceWorkerControl } from './helpers';
  * "<field> <op> <value> · <action> → <param>".
  */
 
-test.describe('Filter rules @user', () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsUser(page);
+test.describe('Filter rules @user-parallel', () => {
+  test.beforeEach(async ({ page, workerUser }) => {
+    await loginAs(page, workerUser.email, workerUser.password);
     await page.goto('/settings/rules');
     await expect(page.getByRole('heading', { name: 'Rules' })).toBeVisible({ timeout: 15000 });
   });

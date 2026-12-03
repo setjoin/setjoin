@@ -1,4 +1,4 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type Page } from './fixtures/test';
 
 // E2E for the SP1 S/MIME web functions, fully mocked (no live gateway/DB/S3).
 // Drives the REAL Svelte components in a real Chromium browser against page.route
@@ -69,6 +69,7 @@ async function installMocks(page: Page, state: MockState) {
   // Catch-all for stray API paths (contacts/calendar/tasks/quickstep/etc.) so NO
   // request hangs on vite preview's dead proxy → no socket-hang-up/ERR_ABORTED
   // cascade. Registered FIRST = lowest precedence; the specific routes below win.
+  await page.routeWebSocket(/\/jmap\/ws(?:\?|$)/, () => {});
   await page.route(/^https?:\/\/[^/]+\/(jmap|auth|blobs|upload|contacts|calendar|tasks|api)\b/, (r) =>
     r.fulfill({ status: 200, contentType: 'application/json', body: '{}' }));
 

@@ -4,7 +4,7 @@
 	import { onMount } from 'svelte';
 	import {
 		Card, Badge, Button,
-		EmptyState, Spinner, showToast,
+		EmptyState, ListSkeleton, showToast,
 	} from '$lib/components/ui';
 	import { adminAlertList, adminAlertAck, adminAlertUnsuppress, type AlertStatus } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -76,10 +76,7 @@
 </header>
 
 {#if loading}
-	<div class="alerts-empty">
-		<Spinner size={28} />
-		<div>Loading alerts...</div>
-	</div>
+	<ListSkeleton rows={5} variant="list" label={t('loading.admin')} />
 {:else if error}
 	<div class="alerts-error">
 		<Icon name="BellRing" size={24} strokeWidth={1.75} />
@@ -178,17 +175,6 @@
 		font-family: var(--font-sans);
 		font-size: var(--text-xs);
 		color: var(--text-tertiary);
-	}
-
-	.alerts-empty {
-		display: flex;
-		flex-direction: column;
-		align-items: center;
-		gap: 16px;
-		padding: 64px 16px;
-		color: var(--text-secondary);
-		font-family: var(--font-sans);
-		font-size: var(--text-sm);
 	}
 
 	.alerts-error {

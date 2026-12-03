@@ -123,4 +123,32 @@
 		border-color: var(--danger-solid);
 		box-shadow: var(--focus-ring);
 	}
+
+	@media (forced-colors: active) {
+		.textarea {
+			border-color: ButtonBorder;
+			background: Canvas;
+			color: CanvasText;
+		}
+		.textarea::placeholder {
+			color: GrayText;
+		}
+		.textarea:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+			border-color: Highlight;
+		}
+		.textarea:disabled {
+			background: Canvas;
+			color: GrayText;
+			border-color: GrayText;
+		}
+		.textarea--error {
+			border-color: Highlight;
+		}
+		.sj-field__hint,
+		.sj-field__error {
+			color: CanvasText;
+		}
+	}
 </style>

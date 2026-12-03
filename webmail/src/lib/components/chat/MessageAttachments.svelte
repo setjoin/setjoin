@@ -59,6 +59,7 @@
 	import type { VersionMeta } from '$lib/drive/opener.svelte';
 	import { formatBytes } from '$lib/utils/display';
 	import SecureViewer from '$lib/components/drive/SecureViewer.svelte';
+	import ErrorFallback from '$lib/components/ErrorFallback.svelte';
 
 	const OFFICE_TYPES = new Set([
 		'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -287,7 +288,20 @@
 {/if}
 
 {#if previewVersion}
-	<SecureViewer version={previewVersion} source={{ kind: 'online' }} onclose={() => (previewAttachmentId = null)} />
+	<svelte:boundary>
+		<SecureViewer version={previewVersion} source={{ kind: 'online' }} onclose={() => (previewAttachmentId = null)} />
+		{#snippet failed(error, reset)}
+			<Dialog open={true} title={previewVersion?.name ?? t('errors.viewer.title')} wide onClose={() => (previewAttachmentId = null)}>
+				<ErrorFallback
+					{error}
+					onRetry={reset}
+					onDismiss={() => (previewAttachmentId = null)}
+					title={t('errors.viewer.title')}
+					description={t('errors.viewer.body')}
+				/>
+			</Dialog>
+		{/snippet}
+	</svelte:boundary>
 {/if}
 
 {#if lightboxAttachment}

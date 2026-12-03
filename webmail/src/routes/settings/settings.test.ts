@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { beforeNavigate, goto } from '$app/navigation';
 
 describe('Settings Page — Task 6 four-card layout', () => {
 	let SettingsPage: any;
@@ -26,9 +27,11 @@ describe('Settings Page — Task 6 four-card layout', () => {
 			removeItem: vi.fn()
 		});
 
-		// Dynamic import so mocks are in place before module loads
-		SettingsPage = (await import('./+page.svelte')).default;
-	});
+		// Dynamic import once mocks are in place (cached after first test; warm-up can exceed default 10s)
+		if (!SettingsPage) {
+			SettingsPage = (await import('./+page.svelte')).default;
+		}
+	}, 30_000);
 
 	afterEach(() => {
 		vi.unstubAllGlobals();
@@ -120,5 +123,40 @@ describe('Settings Page — profile save error handling', () => {
 			const alert = screen.getByRole('alert');
 			expect(alert.textContent).toContain('Server is unavailable');
 		});
+	});
+
+	it('guards dirty profile display name edits with useUnsavedGuard Dialog', async () => {
+		vi.clearAllMocks();
+		vi.stubGlobal('fetch', vi.fn(async () => ({
+			ok: true,
+			status: 200,
+			json: async () => ({}),
+			text: async () => '',
+		})));
+		Object.defineProperty(window, 'location', { value: { hostname: 'mail.acme.com', origin: 'http://localhost' }, writable: true });
+		vi.stubGlobal('localStorage', {
+			getItem: vi.fn().mockReturnValue(null),
+			setItem: vi.fn(),
+			removeItem: vi.fn(),
+		});
+
+		SettingsPage = (await import('./+page.svelte')).default;
+		render(SettingsPage);
+
+		const nameInput = screen.getByLabelText('Display name');
+		await fireEvent.input(nameInput, { target: { value: 'Edited Name' } });
+
+		const navCb = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0] as
+			| ((nav: { cancel: () => void; to: { url: URL } | null; type: string }) => void)
+			| undefined;
+		expect(navCb).toBeTypeOf('function');
+
+		const cancel = vi.fn();
+		navCb!({ cancel, to: { url: new URL('/inbox', window.location.origin) }, type: 'link' });
+		expect(cancel).toHaveBeenCalledTimes(1);
+
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Discard changes' }));
+		await waitFor(() => expect(goto).toHaveBeenCalledWith('/inbox'));
 	});
 });

@@ -312,7 +312,7 @@
 					</IconButton>
 					<IconButton
 						label={t('meet.presentation.rail.notes')}
-						title={t('meet.presentation.rail.notesPrivate')}
+						tooltip={t('meet.presentation.rail.notesPrivate')}
 						active={presentation.railOpen && presentation.railMode === 'notes'}
 						disabled={controlsDisabled}
 						onclick={() => (presentation.railOpen && presentation.railMode === 'notes' ? presentation.closeRail() : presentation.openRail('notes'))}

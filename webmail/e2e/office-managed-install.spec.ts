@@ -3,7 +3,7 @@ import {
   expect,
   type Page,
   type APIRequestContext,
-} from "@playwright/test";
+} from "./fixtures/test";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -90,8 +90,24 @@ function discoveryEditorURL(xml: string): string {
 async function openEditor(
   page: Page,
   launch: { editorUrl: string; accessToken: string },
-) {
+): Promise<{ syncFrameCount: () => number }> {
   page.setDefaultTimeout(10_000);
+  let syncFrames = 0;
+  page.on("websocket", (ws) => {
+    ws.on("framereceived", (frame) => {
+      const text =
+        typeof frame.payload === "string"
+          ? frame.payload
+          : frame.payload.toString("utf8");
+      if (
+        text.startsWith("tile:") ||
+        text.startsWith("invalidatetiles:") ||
+        text.startsWith("statechanged:")
+      ) {
+        syncFrames += 1;
+      }
+    });
+  });
   await page.goto("about:blank");
   await page.evaluate(({ editorUrl, accessToken }) => {
     const form = document.createElement("form");
@@ -123,7 +139,11 @@ async function openEditor(
     .locator(".ui-dialog-titlebar-close, .lokdialog_container .close-button")
     .first();
   if (await welcomeClose.isVisible().catch(() => false)) {
-    await welcomeClose.click({ force: true });
+    await expect(welcomeClose).toBeVisible();
+    await expect(welcomeClose).toBeEnabled();
+    await welcomeClose.click().catch(async () => {
+      await page.keyboard.press("Escape");
+    });
   }
   const welcomeText = page.getByText(
     "Enjoy the latest developments in online productivity",
@@ -151,6 +171,7 @@ async function openEditor(
     await page.mouse.click(modalBox.x + modalBox.width - 28, modalBox.y + 28);
     await expect(welcomeText).toBeHidden();
   }
+  return { syncFrameCount: () => syncFrames };
 }
 
 async function editDocument(page: Page, marker: string) {
@@ -513,12 +534,18 @@ test.describe("Managed Collabora install continuity @admin", () => {
 
     const aliceEditor = await page.context().newPage();
     const bobEditor = await page.context().newPage();
-    await Promise.all([
+    const [, bobSession] = await Promise.all([
       openEditor(aliceEditor, aliceLaunch),
       openEditor(bobEditor, bobLaunch),
     ]);
+    const framesBeforeAliceEdit = bobSession.syncFrameCount();
     await editDocument(aliceEditor, "ALICE-LIVE-CODE");
-    await aliceEditor.waitForTimeout(1500);
+    await expect
+      .poll(() => bobSession.syncFrameCount(), {
+        timeout: 15_000,
+        intervals: [100, 250, 500],
+      })
+      .toBeGreaterThan(framesBeforeAliceEdit);
     await editDocument(bobEditor, "BOB-LIVE-CODE");
     await bobEditor.keyboard.press("Control+s");
     await bobEditor.mouse.click(54, 18);
@@ -561,7 +588,22 @@ test.describe("Managed Collabora install continuity @admin", () => {
     expect(documentXML).toContain("ALICE-LIVE-CODE");
     expect(documentXML).toContain("BOB-LIVE-CODE");
     await Promise.all([aliceEditor.close(), bobEditor.close()]);
-    await page.waitForTimeout(2000);
+    await expect
+      .poll(
+        () => {
+          const locks = Number(
+            psql(
+              `SELECT count(*) FROM office_wopi_locks WHERE session_id='${aliceLaunch.sessionId}'`,
+            ),
+          );
+          const status = psql(
+            `SELECT status FROM office_editor_sessions WHERE id='${aliceLaunch.sessionId}'`,
+          );
+          return locks === 0 && status !== "saving";
+        },
+        { timeout: 30_000, intervals: [250, 500, 1000] },
+      )
+      .toBe(true);
 
     const staleSave = await request.post(
       `/api/office/wopi/files/${fileId}/contents?access_token=${encodeURIComponent(staleLaunch.accessToken)}`,

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
+import { setLocale } from '$lib/i18n';
 import Dialog from './Dialog.svelte';
 
 const body = createRawSnippet(() => ({ render: () => '<p>Body text</p>' }));
@@ -90,5 +91,20 @@ describe('Dialog', () => {
 	it('applies the wide variant class', () => {
 		const { container } = render(Dialog, { open: true, title: 'T', wide: true, children: body });
 		expect(container.querySelector('.sj-dialog--wide')).toBeTruthy();
+	});
+
+	it('localizes the close button aria-label for zh and de', async () => {
+		try {
+			await setLocale('zh');
+			const first = render(Dialog, { open: true, title: 'T', onClose: vi.fn(), children: body });
+			expect(screen.getByLabelText('关闭')).toBeTruthy();
+			first.unmount();
+
+			await setLocale('de');
+			render(Dialog, { open: true, title: 'T', onClose: vi.fn(), children: body });
+			expect(screen.getByLabelText('Schließen')).toBeTruthy();
+		} finally {
+			await setLocale('en');
+		}
 	});
 });

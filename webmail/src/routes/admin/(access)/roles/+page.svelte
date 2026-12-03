@@ -11,6 +11,7 @@
 		Badge,
 		Dialog,
 		EmptyState,
+		ListSkeleton,
 		showToast
 	} from '$lib/components/ui';
 	import type { TableColumn, TabItem } from '$lib/components/ui';
@@ -192,7 +193,7 @@
 		/>
 		<Card flush={true}>
 			{#if loading}
-				<EmptyState title={t('common.loading')} />
+				<ListSkeleton rows={5} variant="table" label={t('common.loading')} />
 			{:else if filtered.length === 0}
 				<EmptyState title={t('admin.roles.none')} />
 			{:else}

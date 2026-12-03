@@ -1,7 +1,7 @@
 // Chat A1 client transport — typed fetch wrappers over every /api/chat/*
 // route (Tasks 9-11, locked shapes). Reuses $lib/http's timeout/auth/DPoP
 // machinery (httpRequest/typedFetch) rather than re-implementing it.
-import { problemFetch, ProblemError } from '$lib/http';
+import { problemFetch, ProblemError, type HttpOptions } from '$lib/http';
 
 const BASE = '/api/chat';
 
@@ -262,8 +262,8 @@ export interface ChatWireEvent {
 
 /** GET /chat/conversations returns an envelope (T5): the list plus the
  *  attachmentsEnabled capability (feature.chat && feature.drive). */
-export const listConversations = () =>
-	chatFetch<{ conversations: Conversation[]; attachmentsEnabled: boolean }>('/conversations');
+export const listConversations = (opts?: HttpOptions) =>
+	chatFetch<{ conversations: Conversation[]; attachmentsEnabled: boolean }>('/conversations', opts);
 
 export const createChannel = (body: { name: string; topic?: string; visibility?: 'public' | 'private' }) =>
 	chatFetch<{ channelId: number }>('/channels', {

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './fixtures/test';
 import { loginAsAdmin, psql } from './helpers';
 
 // Standalone Approvals app — split-view decide (the "DD1" detail panel).

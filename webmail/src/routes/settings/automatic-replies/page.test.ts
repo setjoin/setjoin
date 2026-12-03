@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/svelte/svelte5';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/svelte/svelte5';
+import { beforeNavigate, goto } from '$app/navigation';
 import AutoRepliesPage from './+page.svelte';
 
 interface AutoReplyWire {
@@ -159,5 +160,31 @@ describe('Automatic replies settings page (A5)', () => {
 		await waitFor(() => expect(putBodies.length).toBe(1));
 		expect(putBodies[0].start_date).toBeNull();
 		expect(putBodies[0].end_date).toBeNull();
+	});
+
+	it('guards dirty edits with useUnsavedGuard and clears dirty state on save', async () => {
+		vi.clearAllMocks();
+		vi.stubGlobal('fetch', mockFetch({ enabled: false, subject: 'Initial' }));
+		render(AutoRepliesPage);
+		const subject = (await screen.findByLabelText('Subject')) as HTMLInputElement;
+		const navCb = vi.mocked(beforeNavigate).mock.calls.at(-1)?.[0] as
+			| ((nav: { cancel: () => void; to: { url: URL } | null; type: string }) => void)
+			| undefined;
+		expect(navCb).toBeTypeOf('function');
+
+		// Dirty after edit -> cancels navigation and shows Dialog
+		await fireEvent.input(subject, { target: { value: 'Edited subject' } });
+		const cancel1 = vi.fn();
+		navCb!({ cancel: cancel1, to: { url: new URL('/settings', window.location.origin) }, type: 'link' });
+		expect(cancel1).toHaveBeenCalledTimes(1);
+		const dialog = await screen.findByRole('dialog');
+		await fireEvent.click(within(dialog).getByRole('button', { name: 'Stay on page' }));
+
+		// Saving clears dirty state -> subsequent navigation is not cancelled
+		await fireEvent.click(screen.getByTestId('ar-save'));
+		await waitFor(() => expect(putBodies.length).toBe(1));
+		const cancel2 = vi.fn();
+		navCb!({ cancel: cancel2, to: { url: new URL('/settings', window.location.origin) }, type: 'link' });
+		expect(cancel2).not.toHaveBeenCalled();
 	});
 });

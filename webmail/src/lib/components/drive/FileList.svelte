@@ -5,7 +5,7 @@
 	import { formatBytes } from '$lib/utils/display';
 	import { formatDateTime } from '$lib/i18n';
 	import Icon from '$lib/components/Icon.svelte';
-	import { IconButton, Spinner, EmptyState } from '$lib/components/ui';
+	import { IconButton, ListSkeleton, EmptyState } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
 	let {
@@ -60,7 +60,7 @@
 
 <div class="fl">
 	{#if loading}
-		<div class="fl__loading"><Spinner /></div>
+		<div class="fl__loading"><ListSkeleton rows={6} variant="table" label={t('loading.drive')} /></div>
 	{:else if nodes.length === 0}
 		<EmptyState title={deletedView ? t('drive.tree.emptyTrash') : t('drive.tree.emptyFolder')} />
 	{:else}
@@ -157,12 +157,16 @@
 		list-style: none;
 		margin: 0;
 		padding: var(--space-2);
+		display: flex;
+		flex-direction: column;
+		gap: var(--list-row-gap);
 	}
 	.fl-row {
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
-		padding: var(--space-1) var(--space-2);
+		min-height: var(--row-height);
+		padding: 0 var(--space-2);
 		border-radius: var(--radius-sm);
 	}
 	.fl-row:hover {
@@ -175,13 +179,14 @@
 	.fl-row__main {
 		flex: 1;
 		min-width: 0;
+		min-height: var(--row-height);
 		display: flex;
 		align-items: center;
 		gap: var(--space-2);
 		border: none;
 		background: none;
 		cursor: pointer;
-		padding: var(--space-1) 0;
+		padding: var(--list-item-py) 0;
 		text-align: left;
 		font-size: var(--text-sm);
 		color: var(--text-primary);

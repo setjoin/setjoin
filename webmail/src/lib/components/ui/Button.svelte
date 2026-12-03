@@ -96,10 +96,10 @@
 		color: var(--text-inverse);
 	}
 	.sj-btn--primary:hover:not(:disabled) {
-		background: var(--accent-hover);
+		background: var(--accent-solid-hover);
 	}
 	.sj-btn--primary:active:not(:disabled) {
-		background: var(--accent-active);
+		background: var(--accent-solid-active);
 	}
 	.sj-btn--secondary {
 		background: var(--surface-card);
@@ -108,11 +108,12 @@
 		box-shadow: var(--shadow-xs);
 	}
 	.sj-btn--secondary:hover:not(:disabled) {
-		background: var(--gray-50);
-		border-color: var(--border-strong);
+		background: var(--surface-hover);
+		border-color: var(--border-hover);
 	}
 	.sj-btn--secondary:active:not(:disabled) {
-		background: var(--gray-100);
+		background: var(--surface-active);
+		border-color: var(--border-active);
 	}
 	.sj-btn--ghost {
 		background: transparent;
@@ -123,14 +124,18 @@
 		color: var(--text-primary);
 	}
 	.sj-btn--ghost:active:not(:disabled) {
-		background: var(--gray-200);
+		background: var(--surface-pressed);
+		color: var(--text-primary);
 	}
 	.sj-btn--danger {
 		background: var(--danger-solid);
 		color: var(--text-inverse);
 	}
 	.sj-btn--danger:hover:not(:disabled) {
-		background: var(--danger-fg);
+		background: var(--danger-hover);
+	}
+	.sj-btn--danger:active:not(:disabled) {
+		background: var(--danger-active);
 	}
 	.sj-btn__icon {
 		display: inline-flex;
@@ -140,6 +145,33 @@
 	@media (prefers-reduced-motion: reduce) {
 		.sj-btn {
 			transition: none;
+		}
+	}
+
+	@media (forced-colors: active) {
+		.sj-btn {
+			border-color: ButtonBorder;
+			background: ButtonFace;
+			color: ButtonText;
+		}
+		.sj-btn:hover:not(:disabled) {
+			border-color: Highlight;
+		}
+		.sj-btn--primary:not(:disabled) {
+			forced-color-adjust: none;
+			background: Highlight;
+			color: HighlightText;
+			border-color: Highlight;
+		}
+		.sj-btn:focus-visible {
+			outline: 2px solid Highlight;
+			outline-offset: 2px;
+		}
+		.sj-btn:disabled {
+			opacity: 1;
+			background: ButtonFace;
+			color: GrayText;
+			border-color: GrayText;
 		}
 	}
 </style>

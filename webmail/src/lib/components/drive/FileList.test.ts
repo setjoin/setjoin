@@ -1,7 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen } from '@testing-library/svelte/svelte5';
 import FileList from './FileList.svelte';
 import type { DriveNode } from '$lib/drive/api';
+
+const driveDir = dirname(fileURLToPath(import.meta.url));
 
 function node(overrides: Partial<DriveNode> = {}): DriveNode {
 	return {
@@ -161,5 +166,30 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		// Readable properties remain inspectable; mutations inside the drawer
 		// independently require canManage/writesEnabled from the server.
 		expect(screen.getByRole('button', { name: 'Properties and permissions' })).toBeTruthy();
+	});
+
+	it('renders ListSkeleton instead of a centered spinner while loading', () => {
+		const { container } = render(FileList, {
+			nodes: [],
+			loading: true,
+			deletedView: false,
+			onOpenFolder: noop,
+			onSelectFile: noop,
+			onRename: noop,
+			onTrash: noop,
+			onRestore: noop,
+			onDestroy: noop,
+		});
+		expect(container.querySelector('.sj-skeleton')).not.toBeNull();
+		expect(container.querySelector('.sj-spinner')).toBeNull();
+		expect(screen.getByRole('status', { name: 'Loading files…' }).getAttribute('aria-busy')).toBe('true');
+	});
+
+	it('wires density rhythm tokens (--row-height, --list-row-gap, --list-item-py) into .fl__rows/.fl-row/.fl-row__main', () => {
+		const src = readFileSync(join(driveDir, 'FileList.svelte'), 'utf-8');
+		expect(src).toMatch(/\.fl__rows\s*\{[^}]*gap:\s*var\(--list-row-gap\)/);
+		expect(src).toMatch(/\.fl-row\s*\{[^}]*min-height:\s*var\(--row-height\)/);
+		expect(src).toMatch(/\.fl-row__main\s*\{[^}]*min-height:\s*var\(--row-height\)/);
+		expect(src).toMatch(/\.fl-row__main\s*\{[^}]*padding:\s*var\(--list-item-py\)\s+0/);
 	});
 });

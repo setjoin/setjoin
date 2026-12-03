@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page, type TestInfo } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type TestInfo } from './fixtures/test';
 
 import { AUTH_FILE_USER } from './fixtures/test-data';
 

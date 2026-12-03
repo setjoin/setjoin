@@ -1,0 +1,185 @@
+# browser-complete.yml — Scheduled nightly and manual full-stack Playwright E2E gate.
+#
+# Runs the 6-phase source-bound matrix (`scripts/dev/e2e-browser-complete.sh`):
+#   main, user-parallel, ca, csp, onboarding, and meet (live LiveKit SFU)
+# against a disposable PostgreSQL 17, SeaweedFS, authserver, and gateway stack
+# on a supported GitHub-hosted Ubuntu 24.04 runner (no self-hosted runners).
+#
+# Pull requests continue to run only the fast static/mocked gate in webmail.yml.
+# This workflow has NO pull_request and NO merge_group triggers until promoted.
+#
+# Explicit Merge-Queue Graduation Criteria (#707 / B7):
+#   1. >= 7 consecutive green nightly runs on `main`;
+#   2. Zero retry-flakes across all 6 phases (check-complete-browser-evidence.mjs);
+#   3. Total wall-clock runtime within GitHub-hosted runner budget (<= 35 minutes);
+#   4. Explicit human repository-administrator approval and GitHub ruleset update (#707).
+
+name: Browser Complete E2E
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: browser-complete-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: '5'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+
+jobs:
+  browser-complete:
+    name: Full-stack browser-complete (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/share/powershell \
+            /usr/local/share/chromium /usr/local/lib/node_modules
+          docker image prune -af >/dev/null 2>&1 || true
+          df -h / | tail -1 | sed 's/^/disk after cleanup: /'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+          cache: 'npm'
+          cache-dependency-path: webmail/package-lock.json
+
+      - name: Install webmail dependencies
+        working-directory: webmail
+        run: npm ci
+
+      - name: Resolve Playwright version
+        id: playwright-version
+        working-directory: webmail
+        run: |
+          version="$(node -e "const lock = require('./package-lock.json'); console.log(lock.packages['node_modules/@playwright/test'].version)")"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium
+        working-directory: webmail
+        run: npx playwright install --with-deps chromium
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+
+      - name: Cache Rust server build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: server -> target
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Pre-build E2E Rust binaries
+        working-directory: server
+        run: |
+          rustc --version
+          cargo --version
+          cargo build --locked -p setjoin-auth -p setjoin-gateway -p setjoin-mailctl
+
+      - name: Install PostgreSQL client and jq
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client jq
+
+      - name: Start disposable PostgreSQL 17 and bootstrap E2E DB guard
+        env:
+          PGPASSWORD: mail
+          E2E_PGHOST: 127.0.0.1
+          E2E_PGPORT: '5432'
+          E2E_PGUSER: mail
+        run: |
+          set -euo pipefail
+          docker run -d --name setjoin-e2e-pg17 \
+            -e POSTGRES_USER=mail \
+            -e POSTGRES_PASSWORD=mail \
+            -e POSTGRES_DB=postgres \
+            -p 127.0.0.1:5432:5432 \
+            postgres:17 \
+            -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+          for _ in $(seq 1 60); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U mail >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          pg_isready -h 127.0.0.1 -p 5432 -U mail
+          bash scripts/ci/e2e-test-db-guard.sh --bootstrap
+
+      - name: Install pinned SeaweedFS (weed)
+        run: |
+          set -euo pipefail
+          WEED_TMP="$(mktemp -d)"
+          trap 'rm -rf "$WEED_TMP"' EXIT
+          curl -fsSL --retry 3 https://github.com/seaweedfs/seaweedfs/releases/download/4.56/linux_amd64.tar.gz -o "$WEED_TMP/linux_amd64.tar.gz"
+          echo "a8e88eddf8d3d11bcc1ed9da13f005a62f30d2c960d0f33e1ad1c34642223a77  $WEED_TMP/linux_amd64.tar.gz" | sha256sum -c -
+          tar -xz -C "$WEED_TMP" -f "$WEED_TMP/linux_amd64.tar.gz"
+          sudo install -m 0755 "$WEED_TMP/weed" /usr/local/bin/weed
+          weed version
+
+      - name: Pre-pull LiveKit SFU image
+        run: docker pull -q livekit/livekit-server:v1.13.5
+
+      - name: Run full-stack browser-complete matrix
+        env:
+          E2E_SKIP_RUST_BUILD: '1'
+          E2E_PGHOST: 127.0.0.1
+          E2E_PGPORT: '5432'
+          E2E_PGUSER: mail
+          E2E_PGPASSWORD: mail
+          PGPASSWORD: mail
+        run: |
+          set -euo pipefail
+          RESULTS_DIR="webmail/test-results/browser-complete"
+          mkdir -p "$RESULTS_DIR"
+          START_EPOCH="$(date +%s)"
+          write_timing() {
+            local end_epoch wall_seconds
+            end_epoch="$(date +%s)"
+            wall_seconds=$((end_epoch - START_EPOCH))
+            printf '{"wallClockSeconds": %d}\n' "$wall_seconds" > "$RESULTS_DIR/timing.json"
+          }
+          trap write_timing EXIT
+          bash scripts/dev/e2e-browser-complete.sh
+
+      - name: Publish browser-complete step summary
+        if: always()
+        run: node webmail/e2e/scripts/summarize-browser-complete.mjs --require-verdict webmail/test-results/browser-complete
+
+      - name: Upload browser-complete evidence and artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: browser-complete-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            webmail/test-results/browser-complete
+            webmail/test-results/playwright-artifacts
+            webmail/test-results/playwright-csp-artifacts
+            webmail/test-results/playwright-onboarding-artifacts
+
+      - name: Clean up disposable PostgreSQL container
+        if: always()
+        run: docker rm -f setjoin-e2e-pg17 >/dev/null 2>&1 || true

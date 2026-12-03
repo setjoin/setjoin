@@ -1,8 +1,13 @@
 // webmail/src/lib/components/ui/SidebarItem.test.ts
 import { describe, it, expect, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { render, screen, fireEvent } from '@testing-library/svelte/svelte5';
 import { createRawSnippet } from 'svelte';
 import SidebarItem from './SidebarItem.svelte';
+
+const uiDir = dirname(fileURLToPath(import.meta.url));
 
 describe('SidebarItem', () => {
 	it('renders a button row with the label', () => {
@@ -67,5 +72,21 @@ describe('SidebarItem', () => {
 		render(SidebarItem, { label: 'Inbox', onclick });
 		await fireEvent.click(screen.getByRole('button'));
 		expect(onclick).toHaveBeenCalledTimes(1);
+	});
+
+	it('wires semantic hover/pressed/selected tokens with zero base-palette reads or press-scale', () => {
+		const src = readFileSync(join(uiDir, 'SidebarItem.svelte'), 'utf-8');
+		expect(src).toMatch(/\.sbitem:active/);
+		expect(src).toContain('var(--surface-pressed)');
+		expect(src).toContain('var(--surface-selected-hover)');
+		expect(src).toContain('var(--surface-selected-active)');
+		expect(src).not.toMatch(/var\(--(gray|indigo)-/);
+		expect(src).not.toMatch(/transform:\s*scale/);
+	});
+
+	it('consumes --sidebar-item-height token instead of hardcoded 30px height', () => {
+		const src = readFileSync(join(uiDir, 'SidebarItem.svelte'), 'utf-8');
+		expect(src).toMatch(/height:\s*var\(--sidebar-item-height\)/);
+		expect(src).not.toMatch(/height:\s*30px/);
 	});
 });

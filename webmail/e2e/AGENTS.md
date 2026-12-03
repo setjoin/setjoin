@@ -1,16 +1,18 @@
 # e2e — Playwright suite (DOX rail)
 
-Owns Playwright specs/fixtures/helpers. New specs read admin-crud.spec.ts, routing, seeded fixtures and deterministic rules. Use describe-level @user/@admin tags, not body skips; workers:1 until real fixture isolation. Capture mutation ACK before action and await before reload; no networkidle/timed-sleep synchronization. Destructive arrangements use dedicated identities, run/project names and captured IDs. Restore through strict product API; SQL arrange/assert must not bypass deletion/audit. Shared Alice is not disposable. Install first-document state before navigation; preserve SW fencing and dedicated real lifecycle tests. Never relax errors/skips/snapshot tolerance/retries to fabricate pass. Read selected stack/runtime/lane and COVERAGE.md; preserve source-bound cases and resource ownership. Onboarding only uses disposable uninitialized DB front door.
+Owns Playwright specs/fixtures/helpers. New specs import `test`/`expect` from `./fixtures/test` (fail-closed `pageerror`/5xx/asset-404/`console.error` guard; narrow `allowExpectedErrors` only for intentional faults) and obey `eslint-plugin-playwright` (no `waitForTimeout`, `force: true`, `networkidle`, or `elementHandle`). Read `admin-crud.spec.ts`, routing, seeded fixtures and deterministic rules. Use describe-level `@user`/`@user-parallel`/`@admin` tags, not body skips: `@user-parallel` uses `workerUser` (`e2e-w0`..`e2e-w3`) for stateless/self-seeding parallel specs; serial `workers: 1` remains default for shared Alice/global-toggle/visual-snapshot specs. Capture mutation ACK before action and await before reload; no `networkidle`/timed-sleep synchronization. Destructive arrangements use dedicated identities, run/project names and captured IDs. Restore through strict product API; SQL arrange/assert must not bypass deletion/audit. Shared Alice is not disposable. Install first-document state before navigation; preserve SW fencing and dedicated real lifecycle tests. Never relax errors/skips/snapshot tolerance/retries to fabricate pass. Read selected stack/runtime/lane and COVERAGE.md; preserve source-bound cases and resource ownership. Onboarding only uses disposable uninitialized DB front door.
 
 ## DOX sections
 
 - [Stack](DOX.md#stack)
+- [CI posture & graduation criteria](DOX.md#ci-posture--graduation-criteria)
 - [Project routing — tags, not skips](DOX.md#project-routing--tags-not-skips)
 - [Seeded fixtures (fixtures/seed.sql)](DOX.md#seeded-fixtures-fixturesseedsql)
 - [The rules that keep the suite deterministic](DOX.md#the-rules-that-keep-the-suite-deterministic)
 - [Helpers (helpers.ts)](DOX.md#helpers-helpersts)
 - [Live-stack gated specs](DOX.md#live-stack-gated-specs)
 - [Local repeat-runs](DOX.md#local-repeat-runs)
+- **Windows PR functional gate**: run `npm run test:e2e:pr:functional` for platform-independent `@admin`/a11y browser checks (avoids Ubuntu-font screenshot diffs in `@visual` snapshots on Windows).
 # First-boot onboarding
 
 [Details](DOX.md#first-boot-onboarding)

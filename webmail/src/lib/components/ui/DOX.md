@@ -5,7 +5,7 @@ scope; historical status is not permission to implement or enable flags.
 
 # M1 UI Primitive Library — Agent Guide
 
-> `webmail/src/lib/components/ui/` — 28 Svelte 5 runes-mode primitives, plain-module helpers, and a barrel export. Built TDD (311 tests, 0 failures). This is the single source of truth for all setjoin UI building blocks.
+> `webmail/src/lib/components/ui/` — Svelte 5 runes-mode primitives, plain-module helpers, and a barrel export. This is the single source of truth for all setjoin UI building blocks.
 
 ---
 
@@ -61,14 +61,19 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 | File | Role |
 |---|---|
-| `index.ts` | Barrel — single import point for all 28 primitives and helpers |
-| `types.ts` | Shared type vocabulary: `ButtonVariant`, `ButtonSize`, `IconButtonVariant`, `IconButtonSize`, `FieldSize`, `SelectOption`, `normalizeOptions()` |
+| `index.ts` | Barrel — single import point for all UI primitives and helpers |
+| `types.ts` | Shared type vocabulary: `ButtonVariant`, `ButtonSize`, `IconButtonVariant`, `IconButtonSize`, `FieldSize`, `DrawerSize`, `DrawerMode`, `SelectOption`, `normalizeOptions()` |
 | `tag.ts` | `TAG_COLORS` constant (8 hues), `TagColor` type, `splitTagPath()` |
+| `presence.ts` | `LocalPresence`, `LocalPresenceGlyph`, `LocalPresenceMeta`, `LOCAL_PRESENCE_META`, `isFederatedIdentity()`, `resolveLocalPresence()` |
+| `menuNav.ts` | `MenuOption`, `enabledMenuIndices()`, `nextEnabledMenuIndex()` — shared menu option contract & disabled-skipping arrow/Home/End navigation |
 | `avatarHash.ts` | `avatarHash()`, `avatarHue()`, `avatarInitials()` — cross-client stable algorithm |
 | `datetime.ts` | `buildTimeSlots()`, `combineDateTime()`, `isFuture()`, `toDateStr()`, `toTimeSlot()` |
 | `pagination.ts` | `pageCount()`, `formatRange()` |
 | `splitMath.ts` | `resolveSplit()`, `paneLimits()`, `dragSize()`, `stepSize()`, `ratioFor()`, `clamp()`, constants |
-| `table.ts` | `TableColumn`, `SortDir`, `nextSort()`, `ariaSort()` |
+| `commandBar.ts` | `CommandBarItem`, `CommandBarItemKind`, `CommandBarMenuOption`, `partitionCommandItems()`, `nextToolbarIndex()` |
+| `filterBar.ts` | `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()` |
+| `table.ts` | `TableColumn`, `SortDir`, `SelectionScope`, `SelectAllState`, `nextSort()`, `ariaSort()`, `computeSelectAllState()`, `toggleRowSelection()`, `togglePageSelection()` |
+| `tooltipPosition.ts` | Pure fixed viewport-clamped tooltip geometry (`computeTooltipPosition`) |
 | `toasts.svelte.ts` | `toasts` reactive array, `showToast()`, `dismissToast()`, `pauseToast()`, `resumeToast()`, `clearToasts()` |
 
 ---
@@ -79,7 +84,9 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **Button** (`Button.svelte`) — action control. Props: `variant` (primary / secondary / ghost / danger), `size` (sm=26px / md=32px / lg=40px), `icon` (leading Snippet), `children` (label Snippet), `disabled`, `type`, `class`, plus all `HTMLButtonAttributes`. Variant `primary` uses `--accent` fill; `secondary` has border + card bg + shadow; `ghost` is transparent with hover; `danger` uses `--danger-solid`. CSS class: `.sj-btn`. Disabled-click guard applied.
 
-- **IconButton** (`IconButton.svelte`) — square icon-only button for toolbars and row actions. Props: `label` (required — becomes `aria-label` and `title`), `variant` (ghost / outline), `size` (sm=26px / md=32px), `active` (indigo selected tint for toggled state). `outline` variant adds border + card background for standalone use. CSS class: `.sj-iconbtn`. Disabled-click guard applied.
+- **IconButton** (`IconButton.svelte`) — square icon-only button for toolbars and row actions. Props: `label` (required — becomes `aria-label` and default `Tooltip`), `tooltip` (optional override), `shortcut` (optional keyboard badge), `variant` (ghost / outline), `size` (sm=26px / md=32px), `active` (indigo selected tint for toggled state). Wraps `<Tooltip>` instead of native `title`. `outline` variant adds border + card background for standalone use. CSS class: `.sj-iconbtn`. Disabled-click guard applied.
+
+- **SplitButton** (`SplitButton.svelte`) — paired primary action button + attached chevron dropdown menu trigger sharing `--control-height*` (`sm`/`md`/`lg`), 1px divider, independent `--focus-ring`, disabled-handler guards, and `aria-expanded`/`aria-haspopup="menu"` keyboard navigation (`ArrowDown`/`ArrowUp`/`Home`/`End`/`Escape`). CSS class: `.sj-splitbtn`.
 
 ### Forms
 
@@ -101,7 +108,9 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **Badge** (`Badge.svelte`) — status pill. Two modes: (1) semantic label — props `variant` (neutral / success / warning / danger / info / accent), `dot` (6px status dot), `label`; colors from token triples per variant; (2) count pill — prop `count` (number); renders in mono font on `--accent` background; values >99 display as `99+`. Height 20px, full-radius. CSS class: `.badge`.
 
-- **Avatar** (`Avatar.svelte` + `avatarHash.ts`) — round avatar. Props: `name` (display name), `src` (photo URL), `size` (sm=24px / md=32px / lg=40px / xl=64px). Without `src`: shows 1–2-letter initials from `avatarInitials(name)` on a deterministic background hue from `avatarHue(name)`. Algorithm: Java-style 31× hash with `| 0` signed 32-bit overflow, modulo 8 hues. The hash algorithm is cross-client stable — do not change it. Font size is 38% of avatar diameter. CSS class: `.avatar`.
+- **PresenceBadge** (`PresenceBadge.svelte` + `presence.ts`) — non-focusable `aria-hidden` five-state intra-org presence badge (`available` / `busy` / `dnd` / `away` / `offline`) rendering distinct geometric SVG glyphs via semantic tokens and `@media (forced-colors: active)` high-contrast rules. Exported from the barrel for `Avatar` and list rows (`ChannelList`).
+
+- **Avatar** (`Avatar.svelte` + `avatarHash.ts` + `presence.ts` + `PresenceBadge.svelte`) — round avatar. Props: `name` (display name), `src` (photo URL), `size` (sm=24px / md=32px / lg=40px / xl=64px), `presence` (optional 5-state intra-org `LocalPresence`), `federated` (boolean, fail-closed omission), `external` (boolean, fail-closed omission). Without `src`: shows 1–2-letter initials from `avatarInitials(name)` on a deterministic background hue from `avatarHue(name)`. Algorithm: Java-style 31× hash with `| 0` signed 32-bit overflow, modulo 8 hues. The hash algorithm is cross-client stable — do not change it. Font size is 38% of avatar diameter. When `resolveLocalPresence({ presence, federated, external })` returns a valid state, renders an `aria-hidden` non-focusable `PresenceBadge` with a distinct geometric SVG glyph per state plus localized accessible label on `.avatar`, using semantic tokens and `@media (forced-colors: active)` rules; structurally omits presence badge DOM when `federated` or `external` is true. CSS class: `.avatar`, `.avatar__presence`.
 
 - **Card** (`Card.svelte`) — content container. Props: `title` (header text), `flush` (removes body padding), `actions` (Snippet for header right-side controls), `children` (required body Snippet). Renders header only when `title` or `actions` is provided. CSS class: `.card`.
 
@@ -109,9 +118,11 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **SidebarItem** (`SidebarItem.svelte`) — 30px sidebar navigation row. Exports `TagHue` type. Props: `label`, `icon` (16px Snippet, option A), `dotColor` (8px hue dot, option B; wins over icon when both set), `count` (right-aligned mono unread count; hidden when 0 or null), `active` (indigo selected background + accent text), `depth` (nesting: left-padding = 8 + depth×16 px), `onclick`. `aria-current` set when active. CSS class: `.sbitem`.
 
-- **Menu** (`Menu.svelte`) — accessible dropdown menu. Exports `MenuItem` interface (`{id, label, destructive?}`). Props: `items`, `onSelect(id)`, `label`, `align` (start / end — popover horizontal alignment), `children` (custom trigger Snippet). Full keyboard navigation: ArrowDown/ArrowUp move focus through items; Home/End jump to first/last; Escape closes and returns focus to trigger; Tab closes without refocus. Outside-click via `pointerdown` on document. Destructive items rendered in `--danger-fg`. WAI-ARIA: `aria-haspopup="menu"`, `aria-expanded`, `role="menu"`, `role="menuitem"`. CSS class: `.menu`.
+- **Menu** (`Menu.svelte`) — accessible dropdown menu. Exports `MenuItem` interface (`{id, label, destructive?, disabled?}`). Props: `items`, `onSelect(id)`, `label`, `align` (start / end — popover horizontal alignment), `triggerTabIndex`, `triggerClass`, `disabled`, `children` (custom trigger Snippet). Full keyboard navigation: ArrowDown/ArrowUp move focus through items; Home/End jump to first/last; Escape closes and returns focus to trigger; Tab closes without refocus. Outside-click via `pointerdown` on document. Destructive items rendered in `--danger-fg`. WAI-ARIA: `aria-haspopup="menu"`, `aria-expanded`, `role="menu"`, `role="menuitem"`. CSS class: `.menu`.
 
-- **Tooltip** (`Tooltip.svelte`) — text tooltip wrapping any trigger. Props: `text` (tooltip string), `children` (required Snippet — the wrapped trigger). Show with 500ms delay on mouseenter; immediate on focusin. Hides on mouseleave, focusout, Escape. Auto-places above the trigger (6px gap) or flips below when there is not enough room above. Wires `aria-describedby` to the tooltip via `$effect` on the trigger's first child. Timer always cleared on component destroy. CSS class: `.tooltip`. Z-index 60. Max-width 240px.
+- **CommandBar** (`CommandBar.svelte` + `commandBar.ts`) — single-Tab-stop `role="toolbar"` with roving `ArrowLeft`/`ArrowRight`/`Home`/`End` navigation (`nextToolbarIndex()`) and deterministic priority-based overflow into `Menu` (`partitionCommandItems()`, enforcing at most one visible `variant="primary"` item). CSS class: `.sj-cmdbar`.
+
+- **Tooltip** (`Tooltip.svelte` + `tooltipPosition.ts`) — WCAG 1.4.13 hoverable text tooltip wrapping any trigger. Props: `text` (tooltip string; blank suppresses display), `shortcut` (optional `<kbd>` badge), `class`, `children` (required Snippet). Show with 500ms delay on mouseenter; immediate on focusin. Uses a 150ms close grace timer cancelled when hovering `.tooltip`; hides immediately on blur or Escape. Uses `position: fixed` (`z-index: 1200`) clamped to the viewport via `computeTooltipPosition()`, escaping `overflow: hidden` containers and rail edges. Attaches `aria-describedby` only while open, preserving pre-existing IDs. Timers cleared on destroy. CSS class: `.tooltip`. Max-width 240px.
 
 - **Resizer** (`Resizer.svelte`) — vertical drag handle. Props: `label` (accessible name), `valueNow/valueMin/valueMax` (ARIA separator values), `onStep(delta)` (ArrowLeft/Right ±16px), `onDragStart/onDrag(dx)/onDragEnd` (pointer lifecycle), `onReset` (double-click). WAI-ARIA `role="separator"` with `aria-orientation="vertical"`. `setPointerCapture` on pointer down (best-effort; jsdom raises on untrusted events). 6px hit area centered on 1px hairline. Highlights `--accent` on hover, drag, and focus. Touch-action none. Used exclusively by `SplitPane`.
 
@@ -119,23 +130,31 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ### Feedback & Data Display
 
-- **Dialog** (`Dialog.svelte`) — modal overlay. Props: `open`, `title` (required; wired to `aria-labelledby`), `wide` (max-width 640px instead of 440px), `onClose`, `children` (body Snippet), `footer` (Snippet; right-aligned, hairline separated). The shared stacked focus trap cycles Tab/Shift+Tab, contains focus, restores prior focus on close, and ensures only the topmost nested dialog handles Escape. Backdrop mousedown on the scrim (not dialog itself) calls `onClose`. Backdrop fade-in + dialog scale-in animations; `prefers-reduced-motion` disables them. `tabindex="-1"` on dialog div receives initial focus. The body wraps long identifiers; the close control expands to the 44px coarse-pointer floor without changing its desktop visual size. Z-index 1000. CSS class: `.sj-dialog`.
+- **Drawer** (`Drawer.svelte`) — shared right-anchored contextual drawer (`compact` 360px / `wide` 480px; full-sheet `100vw` at `<= 767px`). Supports `inline` (Wide push `<aside>`), `overlay` (scrim/light-dismiss `role="dialog"` integrated with shared `focusTrap` Escape stack), and `responsive` (inline `>= 1280px`, overlay `<= 1279px`) modes. CSS class: `.sj-drawer`.
 
-- **ConfirmDestructive** (`ConfirmDestructive.svelte`, Chat A4a Task 12) — typed-confirm dialog for irreversible actions, wrapping `Dialog`. Props: `open`, `title`, `message` (consequences paragraph — plain text, caller does its own i18n interpolation), `confirmWord` (the exact string that must be typed — a channel/resource name, or a literal word like `"DESTROY"`), `confirmLabel` (danger-button text), `busy`, `error`, `onConfirm`, `onCancel`. The confirm button stays `disabled` until the typed `Input` exactly matches `confirmWord`; the typed value resets on every `open` transition. Label text is `common.type_to_confirm` (`'Type {value} to confirm'`). Generalizes the remote-wipe type-to-confirm shape first built ad hoc in `admin/offline/DeviceApprovalQueue.svelte` — new destructive-confirm UI should use this primitive, not a sixth hand-rolled copy. Its own unit test lives here (`ConfirmDestructive.test.ts`); an additional in-context render lives in `routes/admin/(access)/chat-compliance/chat-compliance.test.ts` (the first consumer).
+- **FilterBar** (`FilterBar.svelte` + `filterBar.ts`) — structured inline filter bar using dismissible `Tag` chips (`key: value`), `Clear all` control, deterministic `tick()` focus recovery (`nextFocusAfterChipRemoval()`), filter drawer trigger with active-count `Badge`, and polite `role="status"` result-count live region. CSS class: `.sj-filterbar`.
 
-- **Toast** (`Toast.svelte` + `toasts.svelte.ts`) — bottom-left toast stack. `Toast.svelte` renders `toasts` array from the module store; consumers call `showToast()`. The store (`toasts.svelte.ts`) exports: `showToast(message, options)` → `ToastHandle`; `dismissToast(id)`; `pauseToast(id)`; `resumeToast(id)`; `clearToasts()`; `toasts` (reactive `$state` array). `ToastOptions`: `actionLabel`, async-capable `onAction`, `durationMs` (default 6000ms; `0` disables automatic dismissal even after hover/focus resumes), and `variant`. When `onAction` is provided, any existing actionable toast is replaced (single action slot). Hover **and keyboard focus** pause expiry. An async action pauses expiry, disables itself against duplicate activation, and dismisses only after success; rejection leaves the action available so the caller's announced error path is not replaced by fake success. Danger toasts use `role=alert`; other variants use `role=status`. Action and dismiss controls expand to the 44px coarse-pointer floor without changing desktop layout. Toast slides in from bottom; `prefers-reduced-motion` disables animation. Z-index 1100 (above Dialog). CSS class: `.sj-toast-stack` / `.sj-toast`.
+- **FilterDrawer** (`FilterDrawer.svelte`) — batch-filter right-anchored drawer built on `Drawer` with staged draft controls and `Apply filters` / `Reset` footer actions. CSS class: `.sj-filter-drawer`.
+
+- **Dialog** (`Dialog.svelte`) — modal overlay. Props: `open`, `title` (required; wired to `aria-labelledby`), `wide` (max-width 640px instead of 440px), `onClose`, `children` (body Snippet), `footer` (Snippet; right-aligned, hairline separated). Close button uses localized `t('common.close')`. The shared stacked focus trap cycles Tab/Shift+Tab, contains focus, restores prior focus on close, and ensures only the topmost nested dialog handles Escape. Backdrop mousedown on the scrim (not dialog itself) calls `onClose`. Backdrop fade-in + dialog scale-in animations; `prefers-reduced-motion` disables them. `tabindex="-1"` on dialog div receives initial focus. The body wraps long identifiers; the close control expands to the 44px coarse-pointer floor without changing its desktop visual size. Z-index 1000. CSS class: `.sj-dialog`.
+
+- **ConfirmDestructive** (`ConfirmDestructive.svelte`, Chat A4a Task 12) — typed-confirm dialog for irreversible actions, wrapping `Dialog`. Props: `open`, `title`, `message` (consequences paragraph — plain text, caller does its own i18n interpolation), `confirmWord` (the exact string that must be typed — a channel/resource name, or a literal word like `"DESTROY"`), `confirmLabel` (danger-button text), `busy`, `error`, `onConfirm`, `onCancel`. The confirm button stays `disabled` until the typed `Input` exactly matches `confirmWord`; Enter in the input submits when `typed === confirmWord && !busy`; the typed value resets on every `open` transition. Error text renders at `--text-sm` in `--danger-fg`. Label text is `common.type_to_confirm` (`'Type {value} to confirm'`). Generalizes the remote-wipe type-to-confirm shape first built ad hoc in `admin/offline/DeviceApprovalQueue.svelte` — new destructive-confirm UI should use this primitive, not a sixth hand-rolled copy. Its own unit test lives here (`ConfirmDestructive.test.ts`); an additional in-context render lives in `routes/admin/(access)/chat-compliance/chat-compliance.test.ts` (the first consumer).
+
+- **Toast** (`Toast.svelte` + `toasts.svelte.ts`) — bottom-left toast stack (mounted at root `+layout.svelte`, serving both authenticated and public routes, with layout-scoped `--sj-toast-left-inset` clearing the desktop rail and 360px mobile width clamping). `Toast.svelte` renders `toasts` inside persistent `aria-live="polite"` (default/success) and `aria-live="assertive"` (danger) containers; consumers call `showToast()`. The store (`toasts.svelte.ts`) exports: `showToast(message, options)` → `ToastHandle`; `dismissToast(id)`; `pauseToast(id)`; `resumeToast(id)`; `clearToasts()`; `toasts` (reactive `$state` array). `ToastOptions`: `actionLabel`, async-capable `onAction`, `durationMs` (default 6000ms; `0` disables automatic dismissal even after hover/focus resumes), and `variant`. When `onAction` is provided, any existing actionable toast is replaced (single action slot). Hover **and keyboard focus** pause expiry. An async action pauses expiry, disables itself against duplicate activation, and dismisses only after success; rejection leaves the action available and surfaces a fallback `danger` error toast. Dismiss button uses localized `t('common.dismiss')`; default/success/danger action and close buttons meet WCAG AA contrast in light and dark themes. Danger toasts use `role=alert`; other variants use `role=status`. Action and dismiss controls expand to the 44px coarse-pointer floor without changing desktop layout. Toast slides in from bottom; `prefers-reduced-motion` disables animation. Z-index 1100 (above Dialog). CSS class: `.sj-toast-stack` / `.sj-toast`.
 
 - **Spinner** (`Spinner.svelte`) — indeterminate loading indicator. Props: `size` (16 / 20 / 28 — only these three values), `label` (aria-label, default `"Loading"`). CSS border-spin at 0.8s linear; `prefers-reduced-motion` switches to opacity pulse. Role `status`. CSS class: `.sj-spinner`.
 
+- **ListSkeleton** (`ListSkeleton.svelte`, #700) — structured placeholder for initial list/table/grid loads (zero raw-px spacing). Props: `rows` (default `5`), `variant` (`'list' | 'table' | 'grid'`, default `'list'`), `compact` (boolean), `label` (defaults to `t('loading.list')`). Renders `role="status"`, `aria-busy="true"`, visually hidden localized status text, and token-only pulse bars disabled under `prefers-reduced-motion: reduce`. CSS class: `.sj-skeleton`.
+
 - **Progress** (`Progress.svelte`) — determinate horizontal bar. Props: `value` (required), `max` (default 100), `label` (required aria-label). 4px height, full-radius, `--accent` fill. `aria-progressbar` with valuenow/min/max. Width animates on change via `duration-base`. CSS class: `.sj-progress`.
 
-- **EmptyState** (`EmptyState.svelte`) — centered empty-list placeholder. Props: `title` (required message), `watermark` (show 35%-opacity brand logo mark), `action` (Snippet for a CTA button). CSS class: `.sj-empty`.
+- **EmptyState** (`EmptyState.svelte`) — centered empty-list placeholder. Props: `title` (required message, `--text-primary` AA contrast), `description` (optional secondary guidance, `--text-caption` AA contrast), `icon` (optional `IconName` or `Snippet`, decorative `aria-hidden`), `watermark` (show 35%-opacity brand logo mark), `action` (Snippet for a CTA button). CSS class: `.sj-empty`.
 
 - **Pagination** (`Pagination.svelte` + `pagination.ts`) — row navigator. Props: `page` (1-based), `pageSize`, `total`, `pageSizeOptions` (default `[25,50,100]`), `onPageChange(page)`, `onPageSizeChange(size)`. Shows range label (`"1–50 of 1,283"` — en-dash, en-US comma grouping) via `formatRange()`. Prev/next `<button>` with SVG chevrons; disabled when at boundary. Rows-per-page `<select>`. `pageCount()` helper: `ceil(total/pageSize)`, min 1. CSS class: `.sj-pagination`.
 
 - **DateTimePicker** (`DateTimePicker.svelte` + `datetime.ts`) — inline date+time picker popover panel. Props: `value` (optional seed `Date`), `confirmLabel` (default `"Confirm"`), `onConfirm(date: Date)`. Renders a native `<input type="date">` and a `<select>` of 48 half-hour slots (00:00–23:30) built by `buildTimeSlots()`. On confirm: `combineDateTime()` parses and validates the pair, then `isFuture()` checks it; shows inline error if invalid or past. Seeded once at construction from `value ?? new Date()`; no controlled re-sync after mount. Mono font for date/time inputs. CSS class: `.sj-dtp`.
 
-- **Table** (`Table.svelte` + `table.ts`) — data table with caller-side sorting. Generic over `T extends Record<string, unknown>`. Props: `columns` (`TableColumn[]`), `rows` (`T[]`), `sortKey`, `sortDir` (asc/desc), `onSort(key, dir)`, `cell` (optional Snippet`<[T, TableColumn]>` for custom cell rendering; default renders `String(row[col.key])`), `footer` (Snippet, typically `<Pagination />`). Column definition: `{ key, label, sortable?, mono?, width? }`. Sort headers are `<button>` elements emitting `onSort`; the component never reorders rows. `nextSort()`: new column → asc; same column → flip direction. `ariaSort()`: returns `ascending/descending/none/undefined` for header `aria-sort`. Mono column renders `--font-mono` in cells. Horizontal scroll wrapper. CSS class: `.sj-table`.
+- **Table** (`Table.svelte` + `table.ts`) — enterprise data table with caller-side sorting, optional row multi-selection, zero-shift contextual batch-action toolbar, and strict page-scoped select-all with opt-in cross-page banner. Generic over `T extends Record<string, unknown>`. Props: `columns` (`TableColumn[]`), `rows` (`T[]`), `sortKey`, `sortDir` (asc/desc), `onSort(key, dir)`, `cell` (optional Snippet`<[T, TableColumn]>`), `footer` (Snippet, typically `<Pagination />`), `selectable`, `rowKey`, `rowLabel`, `selectedKeys`, `onSelectionChange`, `totalCount`, `allMatchingSelected`, `onSelectAllMatching`, `toolbar`, `batchActions`, `scrollLabel`. Sort headers are `<button>` elements emitting `onSort`; horizontal scroll region is keyboard-focusable (`tabindex="0"`, `role="region"`). CSS class: `.sj-table`.
 
 ### Controls
 
@@ -147,13 +166,23 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 - **`avatarHash.ts`** — `AVATAR_HUES` (8 CSS var references), `avatarHash(s)` (Java-style 31× hash, `| 0` signed overflow), `avatarHue(name)`, `avatarInitials(name)`. Algorithm is cross-client stable; do not change.
 
+- **`presence.ts`** — `LocalPresence` (`available|busy|dnd|away|offline`), `LOCAL_PRESENCE_META` (i18n keys, CSS modifier classes, and glyph identifiers), and `resolveLocalPresence()` fail-closed federation/external omission guard.
+
 - **`datetime.ts`** — `TimeSlot` interface, `buildTimeSlots()` (48 half-hour slots), `combineDateTime(dateStr, timeStr)` (returns `Date | null`; validates calendar rollover), `isFuture(d, now?)`, `toDateStr(d)` (`"YYYY-MM-DD"`), `toTimeSlot(d)` (nearest half-hour at or before).
 
 - **`pagination.ts`** — `pageCount(total, pageSize)`, `formatRange(page, pageSize, total)` (en-US locale, en-dash).
 
 - **`splitMath.ts`** — `PaneConstraints`, `SplitInput`, `PaneLimits`, `SplitResult` interfaces; `KEYBOARD_STEP_PX=16`, `DIVIDER_PX=1`; `paneLimits()`, `resolveSplit()`, `stepSize()`, `dragSize()`, `ratioFor()`, `clamp()`.
 
-- **`table.ts`** — `SortDir` type, `TableColumn` interface, `nextSort()`, `ariaSort()`.
+- **`table.ts`** — `SortDir`, `SelectionScope`, `SelectAllState`, `TableColumn`, `nextSort()`, `ariaSort()`, `computeSelectAllState()`, `toggleRowSelection()`, `togglePageSelection()`.
+
+- **`menuNav.ts`** — `MenuOption` interface, `enabledMenuIndices()`, `nextEnabledMenuIndex()` (shared by `Menu`, `SplitButton`, and `CommandBar`).
+
+- **`commandBar.ts`** — `CommandBarItem`, `CommandBarItemKind`, `CommandBarMenuOption`, `partitionCommandItems()`, `nextToolbarIndex()`.
+
+- **`filterBar.ts`** — `FilterChip`, `FilterFocusTarget`, `nextFocusAfterChipRemoval()`, `countActiveFilters()`.
+
+- **`presence.ts`** — `LocalPresence`, `LocalPresenceGlyph`, `LocalPresenceMeta`, `LOCAL_PRESENCE_META`, `isFederatedIdentity()`, `resolveLocalPresence()`.
 
 - **`tag.ts`** — `TAG_COLORS` tuple (8 hues in picker order), `TagColor` type, `splitTagPath(label)`.
 
@@ -179,11 +208,11 @@ Logic that does not need the DOM lives in `.ts` modules beside the component: `a
 
 ```bash
 # From webmail/
-npx vitest run src/lib/components/ui   # must be 311 passed, 0 failed
+npx vitest run src/lib/components/ui   # all primitive, helper, barrel, and spacing-lint tests must pass
 npm run check                          # must be 0 errors, 0 warnings
 ```
 
-The tests cover: all 28 component files (render, variant permutations, keyboard interaction, ARIA attributes, disabled guards) and all plain-module helpers (avatarHash, datetime, pagination, splitMath, table, tag, toasts, types, barrel completeness). After adding any new primitive, the test count will increase — update this number here.
+The tests cover: all UI primitive component files (render, variant permutations, keyboard interaction, ARIA attributes, disabled guards, spacing-lint ratchet) and all plain-module helpers (avatarHash, datetime, pagination, splitMath, table, tag, toasts, tooltipPosition, types, barrel completeness).
 
 ---
 
