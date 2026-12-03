@@ -32,7 +32,7 @@ import sys
 from typing import Any
 
 EXCLUDED_LISTENERS = frozenset({"control", "asrbot", "fedharness", "acme"})
-EXCLUDED_PROTOCOL_PREFIXES = ("/jmap", "/dav", "/caldav", "/carddav", "/.well-known")
+EXCLUDED_PROTOCOL_PREFIXES = ("/jmap", "/dav", "/caldav", "/carddav", "/.well-known", "/mcp")
 GATEWAY_LIVENESS_OPERATIONS = frozenset({"GET /healthz", "GET /_gateway/healthz"})
 HTTP_METHODS = ("get", "post", "put", "delete", "patch", "head", "options")
 

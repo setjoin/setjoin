@@ -48,6 +48,8 @@ tags:
     description: Approval engine — policy management and audit read (admin)
   - name: drive
     description: Setjoin Drive spaces, members, nodes, content, collaboration, and compliance
+  - name: agent
+    description: Agent Access Door — Streamable HTTP MCP endpoint and personal AgentGrant management
 
 security:
   - bearerAuth: []
@@ -10156,6 +10158,99 @@ paths:
       responses:
         "202": { description: Durable deletion request, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /mcp:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Streamable HTTP MCP probe/stream endpoint (ProtocolSurface::Agent)
+      responses:
+        "200": { description: MCP stream/health response, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Streamable HTTP MCP JSON-RPC endpoint (ProtocolSurface::Agent)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: MCP JSON-RPC or SSE response, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/grants:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List personal AgentGrants for the authenticated user
+      responses:
+        "200": { description: Owned AgentGrants, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Mint a personal AgentGrant (step-up gated, read-only default)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "201": { description: AgentGrant created (secret token shown once), content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/grants/{grantId}:
+    x-visibility: public
+    parameters:
+      - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      tags: [agent]
+      summary: Update or widen an owned AgentGrant (widening requires step-up)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Updated AgentGrant, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [agent]
+      summary: Revoke an owned AgentGrant immediately
+      responses:
+        "200": { description: Revoked AgentGrant, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/audit:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List metadata-only agent audit events for the authenticated user
+      responses:
+        "200": { description: Agent audit log entries, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/me:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Inspect authenticated AgentGrant identity and live intersected scopes
+      responses:
+        "200": { description: Agent identity and live scopes, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
 components:

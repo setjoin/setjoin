@@ -1574,6 +1574,76 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List metadata-only agent audit events for the authenticated user */
+        get: operations["AgentOperations_listAgentAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List AgentGrants owned by the authenticated user */
+        get: operations["AgentOperations_listAgentGrants"];
+        put?: never;
+        /** Mint a new personal AgentGrant (step-up gated, read-only default) */
+        post: operations["AgentOperations_createAgentGrant"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/grants/{grantId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke an owned AgentGrant immediately */
+        delete: operations["AgentOperations_revokeAgentGrant"];
+        options?: never;
+        head?: never;
+        /** Update or widen an owned AgentGrant (widening requires step-up) */
+        patch: operations["AgentOperations_updateAgentGrant"];
+        trace?: never;
+    };
+    "/api/v1/agent/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect the authenticated AgentGrant and live intersected scopes (ProtocolSurface::Agent) */
+        get: operations["AgentOperations_getAgentMe"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/auth/admin/users/{id}/impersonate": {
         parameters: {
             query?: never;
@@ -2391,6 +2461,94 @@ export interface components {
             subject: string;
             detail: string;
         };
+        /** @description Metadata-only Agent Access audit entry (zero message/file body content). */
+        "Agent.AgentAuditEntry": {
+            /** Format: int64 */
+            id: number;
+            occurredAt: string;
+            agentGrantId: string | null;
+            clientId: string;
+            surface: string;
+            toolOrAction: string;
+            targetType: string | null;
+            targetIds: string[];
+            outcome: string;
+            confirmationId: string | null;
+        };
+        /** @description List of recent metadata-only agent audit entries for the authenticated user. */
+        "Agent.AgentAuditListResponse": {
+            entries: components["schemas"]["Agent.AgentAuditEntry"][];
+        };
+        /** @description Summary of a personal or OAuth AgentGrant (token hash is never exposed). */
+        "Agent.AgentGrantSummary": {
+            id: string;
+            name: string;
+            clientId: string;
+            tokenKind: string;
+            tokenPrefix: string | null;
+            scopes: string[];
+            allowDelegatedMailboxes: boolean;
+            createdAt: string;
+            lastUsedAt: string;
+            expiresAt: string;
+            revokedAt: string | null;
+            revokedReason: string | null;
+        };
+        /** @description List of owned AgentGrants plus active org policy bounds. */
+        "Agent.AgentGrantsListResponse": {
+            grants: components["schemas"]["Agent.AgentGrantSummary"][];
+            policy: components["schemas"]["Agent.AgentPolicySummary"];
+        };
+        /** @description Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent. */
+        "Agent.AgentMeResponse": {
+            /** Format: int64 */
+            userId: number;
+            grantId: string;
+            clientId: string;
+            tokenKind: string;
+            scopes: string[];
+            allowDelegatedMailboxes: boolean;
+        };
+        /** @description Org-wide Agent Access policy bounds exposed to grant management. */
+        "Agent.AgentPolicySummary": {
+            maxScopes: string[];
+            /** Format: int32 */
+            grantDefaultTtlSeconds: number;
+            /** Format: int32 */
+            grantMaxTtlSeconds: number;
+            /** Format: int32 */
+            grantIdleTtlSeconds: number;
+            /** Format: int32 */
+            pendingActionDefaultTtlSeconds: number;
+            /** Format: int32 */
+            pendingActionMaxTtlSeconds: number;
+        };
+        /** @description Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up). */
+        "Agent.CreateAgentGrantRequest": {
+            name: string;
+            scopes?: string[];
+            allowDelegatedMailboxes?: boolean;
+            /** Format: int32 */
+            ttlSeconds?: number;
+            reauthToken?: string;
+        };
+        /** @description Created AgentGrant response returning the raw sja_... secret token exactly once. */
+        "Agent.CreateAgentGrantResponse": {
+            grant: components["schemas"]["Agent.AgentGrantSummary"];
+            token: string;
+        };
+        /** @description Agent grant revocation confirmation. */
+        "Agent.RevokeAgentGrantResponse": {
+            revoked: boolean;
+            grantId: string;
+        };
+        /** @description Request to update/widen an AgentGrant (widening scopes or enabling delegated mailboxes requires fresh step-up). */
+        "Agent.UpdateAgentGrantRequest": {
+            name?: string;
+            scopes?: string[];
+            allowDelegatedMailboxes?: boolean;
+            reauthToken?: string;
+        };
         /** @enum {string} */
         "Auth.AuthAccountType": "member" | "guest";
         "Auth.AuthAlias": {
@@ -2513,7 +2671,7 @@ export interface components {
             target_email: string;
         };
         /** @enum {string} */
-        "Auth.MfaReauthOperation": "totp.enroll" | "totp.replace" | "webauthn.register" | "webauthn.revoke" | "recovery.regenerate" | "device.register.native" | "bootstrap.totp.enroll";
+        "Auth.MfaReauthOperation": "totp.enroll" | "totp.replace" | "webauthn.register" | "webauthn.revoke" | "recovery.regenerate" | "device.register.native" | "bootstrap.totp.enroll" | "agent.grant.create" | "agent.grant.widen";
         "Auth.MfaReauthRequest": {
             password?: string;
             operation?: components["schemas"]["Auth.MfaReauthOperation"];
@@ -12467,6 +12625,450 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Offline.MailboxQuota"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_listAgentAudit: {
+        parameters: {
+            query?: {
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentAuditListResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_listAgentGrants: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentGrantsListResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_createAgentGrant: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Reauth-Token"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.CreateAgentGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded and a new resource has been created as a result. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.CreateAgentGrantResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_revokeAgentGrant: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.RevokeAgentGrantResponse"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_updateAgentGrant: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Reauth-Token"?: string;
+            };
+            path: {
+                grantId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.UpdateAgentGrantRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentGrantSummary"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_getAgentMe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentMeResponse"];
                 };
             };
             /** @description Access is unauthorized. */

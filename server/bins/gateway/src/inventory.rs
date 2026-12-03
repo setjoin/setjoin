@@ -289,6 +289,7 @@ impl Inventory {
                     && !route.path.starts_with("/scim/")
                     && !route.path.starts_with("/mail-attachment/")
                     && !route.path.starts_with("/approvals/email/")
+                    && route.path != "/mcp"
                     && (route.family == 1
                         || route.family == 2
                         // F03: every Conditional access console route mounts at /api.
