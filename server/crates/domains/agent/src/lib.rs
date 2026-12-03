@@ -1,0 +1,255 @@
+//! Agent Access Door domain crate (`#719`, ARCH-039).
+#![forbid(unsafe_code)]
+
+pub mod grants;
+pub mod mcp;
+pub mod sql;
+
+pub use sql::SQL_CONTRACTS;
+
+use serde_json::{json, Value};
+use setjoin_authz::principals::{AgentPrincipal, TxFactory, UserPrincipal};
+use setjoin_contracts::{
+    authority::{AuthorityKey, ResourceScope},
+    command::CommandEnvelope,
+    ids::{ActorId, Digest, Generation, OperationId},
+};
+use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
+use sha2::{Digest as _, Sha256};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentError {
+    FeatureDisabled,
+    StepUpRequired {
+        reason: String,
+        required_factors: Value,
+    },
+    InvalidArgument(String),
+    Forbidden(String),
+    NotFound(String),
+    Unavailable(String),
+}
+
+impl AgentError {
+    pub fn from_failure(failure: StatementFailure) -> Self {
+        match failure.sqlstate.as_deref() {
+            Some("BZ330") => Self::Forbidden("agent access disabled or forbidden".into()),
+            Some("BZ331") => {
+                let detail = failure
+                    .hint
+                    .as_deref()
+                    .and_then(|h| serde_json::from_str::<Value>(h).ok())
+                    .and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| "invalid argument".into());
+                Self::InvalidArgument(detail)
+            }
+            Some("BZ332") => Self::NotFound("agent grant not found".into()),
+            _ => Self::Unavailable(failure.message),
+        }
+    }
+
+    pub fn from_outcome_rejection(rej: Rejection<StatementFailure>) -> Self {
+        match rej {
+            Rejection::Statement(f) | Rejection::Body(f) => Self::from_failure(f),
+            Rejection::Unavailable => Self::Unavailable("database unavailable".into()),
+            Rejection::Authority(e) => Self::Unavailable(format!("authority error: {e:?}")),
+            Rejection::CommitRefused(code) => Self::Unavailable(format!("commit refused: {code}")),
+        }
+    }
+}
+
+pub fn generate_personal_token() -> Result<(String, String, String), AgentError> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut bytes = [0u8; 24];
+    rng.fill(&mut bytes)
+        .map_err(|_| AgentError::Unavailable("csprng unavailable".into()))?;
+    let hex = hex_encode(&bytes);
+    let raw = format!("sja_{hex}");
+    let prefix: String = raw.chars().take(12).collect();
+    let hash = sha256_hex(raw.as_bytes());
+    Ok((raw, hash, prefix))
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+pub(crate) fn user_envelope(
+    actor: ActorId,
+    op_salt: &str,
+    digest_input: &str,
+) -> CommandEnvelope<()> {
+    let op_digest: [u8; 32] = Sha256::digest(format!("agent-op:{op_salt}").as_bytes()).into();
+    let mut op = [0u8; 16];
+    op.copy_from_slice(&op_digest[..16]);
+    CommandEnvelope {
+        operation: OperationId(op),
+        authority: AuthorityKey {
+            actor,
+            scope: ResourceScope::User(actor),
+            generation: Generation(1),
+        },
+        binding: setjoin_db::lifecycle::accepted_contract(),
+        payload_digest: Digest(Sha256::digest(digest_input.as_bytes()).into()),
+        command: (),
+    }
+}
+
+pub(crate) fn deadline() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+pub async fn is_feature_enabled(tx: &TxFactory) -> Result<bool, AgentError> {
+    let rows = tx
+        .run_public_read_contract(&sql::AGENT_FEATURE_ENABLED, &[])
+        .await
+        .map_err(AgentError::from_failure)?;
+    Ok(rows
+        .first()
+        .and_then(|r| r.try_get::<_, bool>(0).ok())
+        .unwrap_or(false))
+}
+
+pub(crate) fn unwrap_user_outcome<T>(
+    outcome: CommandOutcome<T, StatementFailure>,
+) -> Result<T, AgentError> {
+    match outcome {
+        CommandOutcome::Committed(v) => Ok(v),
+        CommandOutcome::RolledBack(rej) => Err(AgentError::from_outcome_rejection(rej)),
+        CommandOutcome::Unknown { .. } => Err(AgentError::Unavailable(
+            "command outcome indeterminate".into(),
+        )),
+    }
+}
+
+pub(crate) fn parse_reducer_json(rows: &[setjoin_pg::Row]) -> Result<Value, StatementFailure> {
+    rows.first()
+        .and_then(|r| r.try_get::<_, String>(0).ok())
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .ok_or_else(|| StatementFailure {
+            sqlstate: None,
+            hint: None,
+            message: "missing agent reducer JSON result".into(),
+        })
+}
+
+pub fn step_up_problem_json(reason: &str, required_factors: &Value) -> String {
+    json!({
+        "type": "reauth_required",
+        "title": "Fresh interactive step-up verification required",
+        "status": 403,
+        "detail": reason,
+        "required_factors": required_factors,
+    })
+    .to_string()
+}
+
+pub async fn record_agent_audit(
+    tx: &TxFactory,
+    agent: &AgentPrincipal,
+    tool_or_action: &str,
+    target_type: Option<&str>,
+    target_ids: &[String],
+    outcome_label: &str,
+    metadata: &Value,
+    client_ip: &str,
+) -> Result<i64, AgentError> {
+    let uid = agent.user().get();
+    let grant_id = agent.grant_id().to_owned();
+    let client_id = agent.client_id().to_owned();
+    let meta_json = metadata.to_string();
+    let confirmation_id: Option<String> = None;
+    let env = user_envelope(agent.user(), &format!("audit:{grant_id}:{tool_or_action}"), &meta_json);
+    let outcome = tx
+        .run_agent_write_contract_pipelined(
+            agent,
+            &env,
+            deadline(),
+            &sql::RECORD_AUDIT,
+            &[
+                &uid,
+                &grant_id,
+                &client_id,
+                &"agent",
+                &tool_or_action,
+                &target_type,
+                &target_ids,
+                &outcome_label,
+                &confirmation_id,
+                &meta_json,
+                &client_ip,
+            ],
+            None,
+            |rows| {
+                rows.first()
+                    .and_then(|r| r.try_get::<_, i64>(0).ok())
+                    .ok_or_else(|| StatementFailure {
+                        sqlstate: None,
+                        hint: None,
+                        message: "missing agent audit row id".into(),
+                    })
+            },
+        )
+        .await;
+    unwrap_user_outcome(outcome)
+}
+
+#[allow(dead_code)]
+fn _require_user(_: &UserPrincipal) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_personal_token_has_sja_prefix_and_sha256_hex() {
+        let (raw1, hash1, prefix1) = generate_personal_token().unwrap();
+        let (raw2, hash2, _) = generate_personal_token().unwrap();
+        assert!(raw1.starts_with("sja_"));
+        assert_eq!(raw1.len(), 52);
+        assert_eq!(prefix1, &raw1[..12]);
+        assert_eq!(hash1.len(), 64);
+        assert_eq!(hash1, sha256_hex(raw1.as_bytes()));
+        assert_ne!(raw1, raw2);
+        assert_ne!(hash1, hash2);
+    }
+
+    #[test]
+    fn maps_bz_codes_to_domain_errors() {
+        assert!(matches!(
+            AgentError::from_failure(StatementFailure {
+                sqlstate: Some("BZ330".into()),
+                hint: None,
+                message: "disabled".into(),
+            }),
+            AgentError::Forbidden(_)
+        ));
+        assert!(matches!(
+            AgentError::from_failure(StatementFailure {
+                sqlstate: Some("BZ331".into()),
+                hint: Some(r#"{"type":"invalid_scope"}"#.into()),
+                message: "bad scope".into(),
+            }),
+            AgentError::InvalidArgument(ref s) if s == "invalid_scope"
+        ));
+        assert!(matches!(
+            AgentError::from_failure(StatementFailure {
+                sqlstate: Some("BZ332".into()),
+                hint: None,
+                message: "not found".into(),
+            }),
+            AgentError::NotFound(_)
+        ));
+    }
+}

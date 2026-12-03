@@ -36,6 +36,7 @@ html-escape = "=0.3.0"
 regex = "=1.13.1"
 quoted_printable = "=0.5.2"
 setjoin-identity = { path = "../../crates/domains/identity" }
+setjoin-agent = { path = "../../crates/domains/agent" }
 setjoin-smtp = { path = "../../crates/protocols/smtp" }
 setjoin-rules = { path = "../../crates/domains/rules" }
 setjoin-federation = { path = "../../crates/protocols/federation" }

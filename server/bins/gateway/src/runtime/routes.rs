@@ -936,6 +936,14 @@ async fn build_with_keys<K: KeySource + 'static>(
         commands: commands.clone(),
         registry: push.registry.clone(),
     };
+    let agent = crate::agent::AgentRoute {
+        exec: exec.clone(),
+        worker: compliance.worker.clone(),
+        keys: keys.clone(),
+        issuer: issuer.clone(),
+        production: push.production,
+        denylist: runtime.session_cache(),
+    };
     let mut table = table
         .with_admission(
             compliance.worker.clone(),
@@ -943,6 +951,7 @@ async fn build_with_keys<K: KeySource + 'static>(
             issuer.clone(),
             denylist,
         )
+        .with(agent)
         .with(event_source)
         .with(push)
         .with(presence)
