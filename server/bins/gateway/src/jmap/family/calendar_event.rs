@@ -1058,7 +1058,7 @@ fn send_invite_from_payload(cx: &Cx<'_>, payload: &str) {
 }
 
 pub(crate) fn spawn_invite_from_payload(
-    exec: crate::ScopedExecutor,
+    exec: setjoin_pg::ScopedExecutor,
     store: std::sync::Arc<crate::recovery_worker::S3Store>,
     actor: setjoin_contracts::ids::ActorId,
     user_id: i64,
