@@ -119,7 +119,7 @@
 			liveStatus = t('admin.offline.devices.approved_announce', { user: device.user_email ?? '' });
 			showToast(t('admin.offline.devices.approved'));
 			onChanged?.();
-		} catch (e) {
+		} catch {
 			// Restore the row and surface the failure
 			localDevices = [...localDevices, device];
 			liveAssertive = t('admin.offline.devices.action_failed');
@@ -227,7 +227,7 @@
 			liveStatus = t('admin.offline.wipe_requested');
 			showToast(t('admin.offline.wipe_requested'));
 			onChanged?.();
-		} catch (e) {
+		} catch {
 			// Keep dialog open; in-dialog role="alert" is the unmissable surface
 			wipeError = t('admin.offline.wipe_error');
 			liveAssertive = wipeError;

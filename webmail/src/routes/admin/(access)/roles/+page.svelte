@@ -214,7 +214,7 @@
 							{@const shown = cats.slice(0, 5)}
 							{@const extra = cats.length - shown.length}
 							<span class="sj-cat-chips">
-								{#each shown as cat}
+								{#each shown as cat (cat)}
 									<Badge variant="neutral" label={cat} />
 								{/each}
 								{#if extra > 0}

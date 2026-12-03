@@ -2,7 +2,6 @@
 
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { goto } from '$app/navigation';
 	import { parseError } from '$lib/errors';
 	import {
 		adminMAMListDevices,
@@ -10,7 +9,6 @@
 		adminMAMUnlockDevice,
 		type MAMDevice,
 	} from '$lib/admin/client';
-	import { t } from '$lib/i18n';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 import { Checkbox } from '$lib/components/ui';
 import Icon from '$lib/components/Icon.svelte';

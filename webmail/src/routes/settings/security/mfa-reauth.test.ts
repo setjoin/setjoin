@@ -69,7 +69,7 @@ function json(data: unknown, status = 200): Response {
 }
 
 function installFetch(opts: { totpEnabled?: boolean } = {}) {
-	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+	vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 		const url = String(input);
 		if (url.includes('/api/user/devices')) return json({ devices: [] });
 		if (url.includes('/api/user/security-score')) return json(null);

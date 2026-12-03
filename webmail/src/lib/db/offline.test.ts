@@ -79,7 +79,7 @@ function makeIDBStub() {
 								req.result = [...store.records.values()].filter((r) => r[meta.keyPath] === value);
 								req.fire();
 							};
-							if (getAllGate) getAllGate.then(finish);
+							if (getAllGate) void getAllGate.then(finish);
 							else finish();
 							return req;
 						},

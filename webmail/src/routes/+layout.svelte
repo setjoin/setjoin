@@ -29,7 +29,6 @@
   } from '$lib/stores/draftRecovery';
   import { t } from '$lib/i18n';
   import { Toast, Button } from '$lib/components/ui';
-  import Icon from '$lib/components/Icon.svelte';
   import AppRail from '$lib/components/AppRail.svelte';
   import AppTopbar from '$lib/components/AppTopbar.svelte';
   import GlobalDrawer from '$lib/components/GlobalDrawer.svelte';

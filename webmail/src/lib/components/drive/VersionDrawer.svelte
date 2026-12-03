@@ -352,7 +352,7 @@
 	}
 
 	$effect(() => {
-		const id = node.id;
+		void node.id;
 		historyTab = 'current';
 		void loadHistory(true);
 		return () => {

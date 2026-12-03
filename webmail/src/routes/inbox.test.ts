@@ -65,14 +65,12 @@ const defaultMailboxes = [
  */
 function setupInboxTest(emails: any[] = [testEmail()]) {
 	let emailSetResolve: ((v: Response) => void) | null = null;
-	let emailSetReject: ((e: Error) => void) | null = null;
 	let emailSetPromise: Promise<Response> | null = null;
 	const emailSetRequests: { body: any }[] = [];
 
 	function createEmailSetPromise() {
-		emailSetPromise = new Promise<Response>((resolve, reject) => {
+		emailSetPromise = new Promise<Response>((resolve) => {
 			emailSetResolve = resolve;
-			emailSetReject = reject;
 		});
 	}
 	createEmailSetPromise();

@@ -11,7 +11,7 @@ import { loginAsUser, reloadAfterServiceWorkerControl } from './helpers';
  * Unique name per run — saved searches accumulate harmlessly across runs.
  */
 test.describe('Search operators @user', () => {
-  test('from: filters the list and a saved search restores it after reload', async ({ page }, testInfo) => {
+  test('from: filters the list and a saved search restores it after reload', async ({ page }, _testInfo) => {
 
     const savedName = `E2E saved ${Date.now()}`;
 

@@ -6,7 +6,7 @@ import {
   type SyncIssue,
 } from "./store";
 import { fetchCryptoProfile } from "./profile";
-import { applyMailMigrations, detectMailSchemaVersion } from "./migrations";
+import { applyMailMigrations } from "./migrations";
 import { executeBatch } from "./nativeBatch";
 import { RestoreAtomicityUnavailableError } from "./storeErrors";
 import { createNativeMailPageCommit } from "./mailPagePersistence";

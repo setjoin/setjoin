@@ -155,7 +155,7 @@ describe('DepartmentTreePicker', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		const limitRadio = container.querySelector('input[value="ou"]') as HTMLInputElement;
-		fireEvent.click(limitRadio);
+		await fireEvent.click(limitRadio);
 		await new Promise((r) => setTimeout(r, 20));
 
 		expect(container.querySelector('[role="tree"]')).not.toBeNull();
@@ -170,7 +170,7 @@ describe('DepartmentTreePicker', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		const limitRadio = container.querySelector('input[value="ou"]') as HTMLInputElement;
-		fireEvent.click(limitRadio);
+		await fireEvent.click(limitRadio);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const treeitems = container.querySelectorAll('[role="treeitem"]');
@@ -186,7 +186,7 @@ describe('DepartmentTreePicker', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		const limitRadio = container.querySelector('input[value="ou"]') as HTMLInputElement;
-		fireEvent.click(limitRadio);
+		await fireEvent.click(limitRadio);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Engineering has children → should have aria-expanded
@@ -204,7 +204,7 @@ describe('DepartmentTreePicker', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		const limitRadio = container.querySelector('input[value="ou"]') as HTMLInputElement;
-		fireEvent.click(limitRadio);
+		await fireEvent.click(limitRadio);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// The items that have tabindex set
@@ -224,12 +224,12 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Click the first treeitem row
 		const firstRow = container.querySelector('.dtp-row') as HTMLElement;
-		fireEvent.click(firstRow);
+		await fireEvent.click(firstRow);
 		await new Promise((r) => setTimeout(r, 10));
 
 		const selected = container.querySelector('[aria-selected="true"]');
@@ -242,7 +242,7 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Find and click the Engineering row
@@ -250,7 +250,7 @@ describe('DepartmentTreePicker', () => {
 		// Engineering is the first row (first in list)
 		const engRow = [...rows].find((r) => r.textContent?.includes('Engineering'));
 		expect(engRow).not.toBeUndefined();
-		fireEvent.click(engRow as HTMLElement);
+		await fireEvent.click(engRow as HTMLElement);
 		await new Promise((r) => setTimeout(r, 10));
 
 		// Should show badge with sub-department count
@@ -265,13 +265,13 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const engRow = [...container.querySelectorAll('.dtp-row')].find((r) =>
 			r.textContent?.includes('Engineering')
 		);
-		fireEvent.click(engRow as HTMLElement);
+		await fireEvent.click(engRow as HTMLElement);
 		await new Promise((r) => setTimeout(r, 10));
 
 		// Confirmation chip renders with scope text
@@ -286,13 +286,13 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const engRow = [...container.querySelectorAll('.dtp-row')].find((r) =>
 			r.textContent?.includes('Engineering')
 		);
-		fireEvent.click(engRow as HTMLElement);
+		await fireEvent.click(engRow as HTMLElement);
 		await new Promise((r) => setTimeout(r, 10));
 
 		// Descendants should have the tint class
@@ -320,14 +320,14 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const tree = container.querySelector('[role="tree"]') as HTMLElement;
 		const items = container.querySelectorAll('[role="treeitem"]');
 		// Focus the tree's first item
 		(items[0] as HTMLElement).focus();
-		fireEvent.keyDown(tree, { key: 'ArrowDown' });
+		await fireEvent.keyDown(tree, { key: 'ArrowDown' });
 		await new Promise((r) => setTimeout(r, 10));
 
 		// After ArrowDown, second item should have tabindex=0
@@ -343,11 +343,11 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const tree = container.querySelector('[role="tree"]') as HTMLElement;
-		fireEvent.keyDown(tree, { key: 'Enter' });
+		await fireEvent.keyDown(tree, { key: 'Enter' });
 		await new Promise((r) => setTimeout(r, 10));
 
 		const selected = container.querySelector('[aria-selected="true"]');
@@ -371,7 +371,7 @@ describe('DepartmentTreePicker', () => {
 
 		const { container } = render(DepartmentTreePicker);
 		// Immediately reveal tree panel before fetch resolves
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		void fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		// No await — tree fetch is still pending
 		await new Promise((r) => setTimeout(r, 5));
 
@@ -389,7 +389,7 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		const txt = container.textContent ?? '';
@@ -406,7 +406,7 @@ describe('DepartmentTreePicker', () => {
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Switch to 'ou' — fetch (re)fires and fails
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Error card is visible in the tree panel
@@ -473,7 +473,7 @@ describe('DepartmentTreePicker', () => {
 		const { container } = render(DepartmentTreePicker);
 		await new Promise((r) => setTimeout(r, 20));
 
-		fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
+		await fireEvent.click(container.querySelector('input[value="ou"]') as HTMLInputElement);
 		await new Promise((r) => setTimeout(r, 20));
 
 		// Search box appears for deep trees
@@ -484,7 +484,7 @@ describe('DepartmentTreePicker', () => {
 		expect(anySearch).not.toBeNull();
 
 		// Type to filter
-		fireEvent.input(anySearch!, { target: { value: 'Dept0' } });
+		await fireEvent.input(anySearch!, { target: { value: 'Dept0' } });
 		await new Promise((r) => setTimeout(r, 20));
 
 		// After filtering, "Dept0" row visible

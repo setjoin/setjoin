@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import { DRIVE_MIRROR_VERSION } from '$lib/native/types';
 
 const typedFetch = vi.fn();

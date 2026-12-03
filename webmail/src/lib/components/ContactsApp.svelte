@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount, onDestroy } from 'svelte';
 
-	import { loadSession, uploadBlob, sha256Hex, putBlob } from '$lib/jmap/client';
+	import { loadSession, uploadBlob } from '$lib/jmap/client';
 	import { composeStore } from '$lib/stores/compose';
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
@@ -23,8 +23,8 @@
 		findDuplicates, merge
 	} from '$lib/stores/contacts';
 	import type { ContactCard } from '$lib/types/jmap';
-	import { directoryTree, directoryMembers, setDirectoryAccountId } from '$lib/stores/directory';
-	import type { DirectoryNode, DirectoryMember } from '$lib/stores/directory';
+	import { directoryTree, setDirectoryAccountId } from '$lib/stores/directory';
+	import type { DirectoryNode } from '$lib/stores/directory';
 	import DirectorySidebar from '$lib/components/DirectorySidebar.svelte';
 	import DirectoryMemberList from '$lib/components/DirectoryMemberList.svelte';
 	import ContactGroupModal from '$lib/components/ContactGroupModal.svelte';
@@ -577,7 +577,7 @@
 				<aside class="sidebar">
 					<h3>Address Books</h3>
 					<ul>
-						{#each $addressBooks as ab}
+						{#each $addressBooks as ab (ab.id)}
 							<li class:active={!$isGAL && $selectedAddressBookId === ab.id}>
 								<button onclick={() => selectAddressBook(ab)}>{ab.name}</button>
 							</li>
@@ -806,7 +806,7 @@
 						</IconButton>
 					</div>
 					{#if formErrors.emails}<span class="field-error">{formErrors.emails}</span>{/if}
-					{#each form.emails as email, i}
+					{#each form.emails as email, i (i)}
 						<div class="multi-row">
 							<Select bind:value={email.type} options={['home', 'work', 'other']} />
 							<Input type="email" bind:value={email.address} placeholder="email@example.com" />
@@ -826,7 +826,7 @@
 						</IconButton>
 					</div>
 					{#if formErrors.phones}<span class="field-error">{formErrors.phones}</span>{/if}
-					{#each form.phones as phone, i}
+					{#each form.phones as phone, i (i)}
 						<div class="multi-row">
 							<Select bind:value={phone.type} options={['home', 'work', 'mobile', 'other']} />
 							<Input type="tel" bind:value={phone.number} placeholder="+1-555-0100" />
@@ -904,7 +904,7 @@
 					<div class="detail-row">
 						<span class="label">{t('directory.address.emails')}</span>
 						<div class="multi">
-							{#each editingContact.emails as e}
+							{#each editingContact.emails as e, i (`${e.type}-${e.address}-${i}`)}
 								<div>{e.type}: {e.address}</div>
 							{/each}
 						</div>
@@ -914,7 +914,7 @@
 					<div class="detail-row">
 						<span class="label">Phones:</span>
 						<div class="multi">
-							{#each editingContact.phones as p}
+							{#each editingContact.phones as p, i (`${p.type}-${p.number}-${i}`)}
 								<div>{p.type}: {p.number}</div>
 							{/each}
 						</div>

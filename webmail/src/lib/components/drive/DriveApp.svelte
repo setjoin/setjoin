@@ -9,7 +9,6 @@
 		type PutVersionResult,
 		type DriveSearchItem,
 	} from '$lib/drive/api';
-	import { uploadFile } from '$lib/drive/upload';
 	import { user } from '$lib/stores/auth';
 	import { Button, Dialog, Input, Select, Spinner, ListSkeleton, showToast } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';

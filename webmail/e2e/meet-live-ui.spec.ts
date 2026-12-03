@@ -41,7 +41,6 @@ function note(line: string): void {
 }
 
 let browser: Browser;
-let ctxA: BrowserContext, ctxB: BrowserContext, ctxG: BrowserContext;
 let pageA: Page, pageB: Page, pageG: Page;
 let slug = '';
 let meetingId = 0;
@@ -136,9 +135,9 @@ test.describe.serial('B1 webmail-UI authority flow @user', () => {
         '--autoplay-policy=no-user-gesture-required',
       ],
     });
-    [ctxA, pageA] = await newCtx('A');
-    [ctxB, pageB] = await newCtx('B');
-    [ctxG, pageG] = await newCtx('G');
+    [, pageA] = await newCtx('A');
+    [, pageB] = await newCtx('B');
+    [, pageG] = await newCtx('G');
   });
 
   test.afterAll(async () => {

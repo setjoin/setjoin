@@ -429,7 +429,7 @@
 		{#if email.voteOptions && email.voteOptions.length > 0}
 			<div class="sj-reading-body__votes">
 				<span class="sj-reading-body__votes-label">Vote:</span>
-				{#each email.voteOptions as option}
+				{#each email.voteOptions as option, i (`${option}-${i}`)}
 					<button class="sj-reading-body__vote-btn" onclick={() => onVoteResponse?.(option)}>
 						{option}
 					</button>

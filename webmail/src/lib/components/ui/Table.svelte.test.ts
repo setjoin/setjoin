@@ -83,14 +83,14 @@ describe('Table', () => {
 		expect(src).toMatch(/\.sj-table td\s*\{[^}]*padding:\s*var\(--table-cell-py\)\s+var\(--space-3\)/);
 	});
 
-	it('renders a keyboard-scrollable region wrapper with custom or default scrollLabel', () => {
+	it('renders a keyboard-scrollable region wrapper with custom or default scrollLabel', async () => {
 		const { container, rerender } = render(Table, { columns, rows });
 		const scrollRegion = container.querySelector('.sj-table-scroll') as HTMLElement;
 		expect(scrollRegion.getAttribute('role')).toBe('region');
 		expect(scrollRegion.getAttribute('tabindex')).toBe('0');
 		expect(scrollRegion.getAttribute('aria-label')).toBe('Data table');
 
-		rerender({ columns, rows, scrollLabel: 'Risk accounts table' });
+		await rerender({ columns, rows, scrollLabel: 'Risk accounts table' });
 		expect(scrollRegion.getAttribute('aria-label')).toBe('Risk accounts table');
 	});
 

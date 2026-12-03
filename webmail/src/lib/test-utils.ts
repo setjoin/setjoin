@@ -1,4 +1,4 @@
-import { render, type RenderOptions } from '@testing-library/svelte/svelte5';
+import { render } from '@testing-library/svelte/svelte5';
 import { vi } from 'vitest';
 import {
 	authenticated,
@@ -152,13 +152,12 @@ export function mockSessionLoad() {
  */
 export function mockEmailLoad(emails: any[] = mockEmails()) {
 	vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
-		const url = typeof _input === 'string' ? _input : _input.toString();
 		const body = _init?.body ? JSON.parse(_init.body as string) : {};
 		const methodCalls = body.methodCalls || [];
 
 		const responses: any[] = [];
 		for (const mc of methodCalls) {
-			const [name, args, callId] = mc;
+			const [name, _args, callId] = mc;
 			switch (name) {
 				case 'Mailbox/get':
 					responses.push([name, { list: [{ id: 'mb1', name: 'Inbox' }], state: 's1' }, callId]);
@@ -183,13 +182,12 @@ export function mockEmailLoad(emails: any[] = mockEmails()) {
  */
 export function mockTaskLoad(tasks: any[] = []) {
 	vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
-		const url = typeof _input === 'string' ? _input : _input.toString();
 		const body = _init?.body ? JSON.parse(_init.body as string) : {};
 		const methodCalls = body.methodCalls || [];
 
 		const responses: any[] = [];
 		for (const mc of methodCalls) {
-			const [name, args, callId] = mc;
+			const [name, _args, callId] = mc;
 			switch (name) {
 				case 'Session':
 					responses.push([name, { accounts: { a1: { name: 'alice@test.local' } }, primaryAccounts: {}, capabilities: {} }, callId]);
@@ -214,13 +212,12 @@ export function mockTaskLoad(tasks: any[] = []) {
  */
 export function mockDeletedEmailLoad(deletedEmails: any[] = []) {
 	vi.stubGlobal('fetch', vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => {
-		const url = typeof _input === 'string' ? _input : _input.toString();
 		const body = _init?.body ? JSON.parse(_init.body as string) : {};
 		const methodCalls = body.methodCalls || [];
 
 		const responses: any[] = [];
 		for (const mc of methodCalls) {
-			const [name, args, callId] = mc;
+			const [name, _args, callId] = mc;
 			switch (name) {
 				case 'Session':
 					responses.push([name, { accounts: { a1: { name: 'alice@test.local' } }, primaryAccounts: { 'urn:ietf:params:jmap:mail': 'a1' }, capabilities: { 'urn:ietf:params:jmap:core': {} } }, callId]);

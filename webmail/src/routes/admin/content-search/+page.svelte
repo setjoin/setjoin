@@ -1,7 +1,7 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
-    import { Checkbox, Card, Badge, Button, Input, Dialog, EmptyState } from '$lib/components/ui';
+    import { Checkbox, Card, Button, Input, Dialog, EmptyState } from '$lib/components/ui';
     import { adminFetch } from '$lib/admin/client';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
 

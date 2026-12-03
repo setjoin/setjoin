@@ -60,7 +60,7 @@ describe('DirectorySidebar', () => {
 	});
 
 	it('leaf nodes with no children/members show no chevron button', () => {
-		const { container } = render(DirectorySidebar, { props: { nodes: NODES } });
+		render(DirectorySidebar, { props: { nodes: NODES } });
 		// Sales (id 3, memberCount 0, no children) -> placeholder, not a chevron button.
 		const salesRow = screen.getByText('Sales').closest('[role="treeitem"]') as HTMLElement;
 		expect(salesRow.querySelector('.chevron')).toBeNull();

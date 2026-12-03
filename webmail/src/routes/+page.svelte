@@ -61,9 +61,6 @@
 		}
 	}
 
-	let brandName = $state('SetJoin');
-	let brandLogoUrl = $state('');
-
 	// CA-3b: cert-hint for failed-cert login banner (non-blocking, fail-open).
 	let certStatus = $state<'' | 'expired' | 'untrusted' | 'no_match'>('');
 
@@ -81,11 +78,9 @@
 	onMount(async () => {
 		// Branding fetch only — wordmark theme sync is CSS-driven
 		try {
-			const session = await typedFetch<{ branding?: { name?: string; logoUrl?: string } }>('/jmap/session', {
+			await typedFetch<{ branding?: { name?: string; logoUrl?: string } }>('/jmap/session', {
 				loginRedirect: null
 			});
-			brandName = session.branding?.name || 'SetJoin';
-			brandLogoUrl = session.branding?.logoUrl || '';
 		} catch { /* use defaults */ }
 
 		// CA-3b: check if a client cert was presented but rejected; show a non-blocking

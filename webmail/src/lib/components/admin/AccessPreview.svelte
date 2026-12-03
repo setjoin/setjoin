@@ -121,7 +121,7 @@
 			</span>
 			<span class="sj-ap-roles">
 				<!-- Tag color: 'purple' is the closest to indigo in the 8-hue system -->
-				{#each data.sources as s}<Tag label={s.roleName} color="purple" />{/each}
+				{#each data.sources as s, i (`${s.roleName}-${i}`)}<Tag label={s.roleName} color="purple" />{/each}
 			</span>
 			<span class="sj-ap-counts">{t('admin.access_preview.counts', { consoles: String(consoleCount), caps: String(grantedCount), total: String(CAPABILITIES.length) })}</span>
 		</div>
@@ -129,7 +129,7 @@
 		<!-- Consoles (●/○ + label; neutral, not color-only) -->
 		<Card>
 			<div class="sj-ap-consoles">
-				{#each consoleRows as c}
+				{#each consoleRows as c (c.id)}
 					<span class="sj-ap-console" class:on={c.open}>
 						<span aria-hidden="true">{c.open ? '●' : '○'}</span>
 						<span class="sj-vh">{c.open ? t('admin.access_preview.console_on') : t('admin.access_preview.console_off')}</span>
@@ -140,10 +140,10 @@
 		</Card>
 
 		<!-- Capability grid grouped console → page (a list, not a card mosaic) -->
-		{#each capsByConsole as group}
+		{#each capsByConsole as group (group.id)}
 			<div class="sj-ap-group">
 				<h4 class="sj-ap-group-h">{group.label}</h4>
-				{#each group.caps as cap}
+				{#each group.caps as cap (cap.perm)}
 					<div class="sj-ap-row">
 						<!-- ✓/✗: glyph + aria-label (can/cannot) + visible text — never color-alone -->
 						<span
@@ -166,7 +166,7 @@
 		<!-- Raw permissions (collapsible, keyboard-native) -->
 		<details class="sj-ap-raw">
 			<summary>{t('admin.access_preview.raw', { n: String(data.permissions.length) })}</summary>
-			{#each data.permissions as p}
+			{#each data.permissions as p, i (`${p}-${i}`)}
 				<div class="sj-ap-rawrow">
 					<code>{p}</code>
 					<span class="sj-ap-via">{t('admin.access_preview.via', { role: sourceFor(data, p) })}</span>

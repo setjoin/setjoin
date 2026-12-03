@@ -146,7 +146,7 @@ describe('viewAttempt', () => {
 			() => (thunkPromise = Promise.resolve(blobUrlAdapter(new Blob(['x'])))),
 			(value) => writes.push(value),
 		);
-		thunkPromise.then(() => attempt.releaseAll());
+		void thunkPromise.then(() => attempt.releaseAll());
 		await caller;
 		expect(writes).toEqual([]); // the stale value never reaches caller state
 		expect(attempt.closed).toBe(true);

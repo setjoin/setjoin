@@ -33,7 +33,6 @@ export class BookingTokenInvalidError extends Error {}
 
 const NOT_FOUND = '__booking_not_found__';
 const SLOT_GONE = '__booking_slot_gone__';
-const TOKEN_INVALID = '__booking_token_invalid__';
 
 async function publicBookingError(r: Response): Promise<string> {
 	if (r.status === 404) return NOT_FOUND;

@@ -166,7 +166,6 @@
 		totpRemovePassword.length > 0 && totpRemoveCode.trim().length > 0 && totpRemoveConfirm === 'REMOVE'
 	);
 
-	let hostname = $derived(typeof window !== 'undefined' ? window.location.hostname : '');
 	let userEmail = $derived($user?.email ?? '');
 
 	// ── E5 requested-vs-effective preferences (gated; renders nothing while the
@@ -776,7 +775,7 @@
 		<Card title={t('settings.security_card')}>
 			<!-- Passkey credentials -->
 			{#if passkeyCreds.length > 0}
-				{#each passkeyCreds as cred}
+				{#each passkeyCreds as cred, i (`${cred.created_at}-${i}`)}
 					<div class="sj-security-row">
 						<Badge variant="success" dot />
 						<span>{t('settings.passkey_added', { date: formatDate(cred.created_at), device: cred.device_name })}</span>

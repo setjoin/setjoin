@@ -82,7 +82,6 @@ describe('OutcomeChip', () => {
 		const { container } = render(OutcomeChip, { props: { outcome: 'applied' } });
 		const chip = container.querySelector('[role="img"]') as HTMLElement | null;
 		expect(chip).not.toBeNull();
-		const style = getComputedStyle(chip!);
 		// In jsdom computed styles return '' for custom CSS; we check that no inline transition exists
 		expect(chip!.style.transition).toBe('');
 		expect(chip!.style.animation).toBe('');
@@ -100,7 +99,6 @@ describe('OutcomeChip', () => {
 
 	it('no literal hex in rendered inline styles (token-only)', () => {
 		const { container } = render(OutcomeChip, { props: { outcome: 'applied' } });
-		const chip = container.querySelector('[role="img"]') as HTMLElement | null;
 		// Gather all inline style attributes in the subtree
 		const allEls = container.querySelectorAll('*');
 		for (const el of Array.from(allEls)) {

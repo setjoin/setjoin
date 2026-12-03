@@ -197,7 +197,7 @@ describe('CompareView', () => {
 		await vi.waitFor(() => expect(createdUrls).toHaveLength(1));
 
 		// Flip image -> text: prop identity change re-runs the effect and closes attempt 1.
-		rerender({
+		await rerender({
 			left: version({ id: 1, contentType: 'text/csv' }),
 			right: version({ id: 2, contentType: 'text/csv' }),
 			fileName: 'data.csv',

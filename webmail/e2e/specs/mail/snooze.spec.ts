@@ -15,7 +15,7 @@ import { loginAsUser, psql } from '../../helpers';
 test.use({ viewport: { width: 1920, height: 1200 } });
 
 test.describe('Snooze @user', () => {
-  test('snoozing a message removes it from the Inbox and shows it in Snoozed', async ({ page }, testInfo) => {
+  test('snoozing a message removes it from the Inbox and shows it in Snoozed', async ({ page }, _testInfo) => {
 
     const stamp = Date.now();
     const subject = `Snooze me ${stamp}`;

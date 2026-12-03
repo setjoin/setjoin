@@ -91,7 +91,7 @@
 	{:else if members.length === 0}
 		<p class="empty-text">{t('directory.members.empty')}</p>
 	{:else}
-		{#each members as m}
+		{#each members as m (m.id)}
 			{@const addr = normalizeAddresses(m.addresses, m.email)}
 			<div class="member-card">
 				<Avatar

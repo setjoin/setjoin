@@ -868,8 +868,8 @@ describe('ChatStore attachments', () => {
 		headChunk.mockResolvedValue(true);
 		const store = new ChatStore();
 
-		store.addAttachments(10, null, [file('root.txt')]);
-		store.addAttachments(10, 77, [file('reply.txt')]);
+		void store.addAttachments(10, null, [file('root.txt')]);
+		void store.addAttachments(10, 77, [file('reply.txt')]);
 
 		expect(store.pendingAttachments['10:root']).toHaveLength(1);
 		expect(store.pendingAttachments['10:77']).toHaveLength(1);
@@ -881,7 +881,7 @@ describe('ChatStore attachments', () => {
 		sendMessage.mockResolvedValue({ messageId: 42, seq: 1 });
 		const store = new ChatStore();
 		store.activeChannelId = 10;
-		store.addAttachments(10, null, [file('brief.pdf', 'contents', 'application/pdf')]);
+		void store.addAttachments(10, null, [file('brief.pdf', 'contents', 'application/pdf')]);
 		// Not yet ready — send() must not resolve (or post) before the upload does.
 		let sent = false;
 		const p = store.send('see attached').then(() => {
@@ -1235,7 +1235,7 @@ describe('ChatStore A3 QoL Task 15 — sendVoice', () => {
 		sendMessage.mockRejectedValueOnce(new Error('boom')).mockResolvedValueOnce({ messageId: 8, seq: 1 });
 		const store = new ChatStore();
 		store.activeChannelId = 10;
-		store.addAttachments(10, null, [file('clip.webm', 'aa', 'audio/webm')]);
+		void store.addAttachments(10, null, [file('clip.webm', 'aa', 'audio/webm')]);
 		await expect(store.sendVoice(1000)).rejects.toThrow('boom');
 		const clientId = store.messagesByChannel[10][0].clientId!;
 

@@ -78,7 +78,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => {
 			expect(mockVerifyAuditChain).toHaveBeenCalledWith(5, 12); // min(id)=5, max(id)=12
@@ -94,7 +94,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => {
 			expect(screen.getByText(/verifying rows/i)).toBeInTheDocument();
@@ -116,7 +116,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => {
 			expect(screen.getByText(/chain intact/i)).toBeInTheDocument();
@@ -140,7 +140,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => {
 			expect(screen.getByText(/tamper detected/i)).toBeInTheDocument();
@@ -161,7 +161,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => screen.getByText(/tamper detected/i));
 
@@ -183,7 +183,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => {
 			expect(screen.getByRole('button', { name: /export evidence/i })).toBeInTheDocument();
@@ -203,7 +203,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => screen.getByText(/tamper detected/i));
 
@@ -220,7 +220,7 @@ describe('Audit page — verify integrity', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('button', { name: /verify integrity/i }));
 
-		fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /verify integrity/i }));
 
 		await waitFor(() => expect(mockVerifyAuditChain).toHaveBeenCalledWith(100, 300));
 	});
@@ -277,7 +277,7 @@ describe('Audit page — policy editor', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('radio', { name: /full/i }));
 
-		fireEvent.click(screen.getByRole('radio', { name: /full/i }));
+		await fireEvent.click(screen.getByRole('radio', { name: /full/i }));
 
 		await waitFor(() => {
 			const saveBtn = screen.getByRole('button', { name: /save/i });
@@ -290,9 +290,9 @@ describe('Audit page — policy editor', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('radio', { name: /full/i }));
 
-		fireEvent.click(screen.getByRole('radio', { name: /full/i }));
+		await fireEvent.click(screen.getByRole('radio', { name: /full/i }));
 		await waitFor(() => screen.getByRole('button', { name: /save/i }));
-		fireEvent.click(screen.getByRole('button', { name: /save/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /save/i }));
 
 		await waitFor(() => {
 			expect(mockPutAuditPolicy).toHaveBeenCalledWith({
@@ -311,9 +311,9 @@ describe('Audit page — policy editor', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
-		fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
+		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
 		await waitFor(() => screen.getByRole('button', { name: /save/i }));
-		fireEvent.click(screen.getByRole('button', { name: /save/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /save/i }));
 
 		await waitFor(() => {
 			expect(screen.getByRole('dialog')).toBeInTheDocument();
@@ -328,9 +328,9 @@ describe('Audit page — policy editor', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
-		fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
+		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
 		await waitFor(() => screen.getByRole('button', { name: /save/i }));
-		fireEvent.click(screen.getByRole('button', { name: /save/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /save/i }));
 
 		await waitFor(() => screen.getByRole('dialog'));
 
@@ -347,9 +347,9 @@ describe('Audit page — policy editor', () => {
 		await renderAsUser(AuditPage, {}, { isAdmin: true });
 		await waitFor(() => screen.getByRole('radio', { name: /lean/i }));
 
-		fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
+		await fireEvent.click(screen.getByRole('radio', { name: /lean/i }));
 		await waitFor(() => screen.getByRole('button', { name: /save/i }));
-		fireEvent.click(screen.getByRole('button', { name: /save/i }));
+		await fireEvent.click(screen.getByRole('button', { name: /save/i }));
 
 		await waitFor(() => screen.getByRole('dialog'));
 

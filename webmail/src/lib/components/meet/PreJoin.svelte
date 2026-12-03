@@ -220,7 +220,6 @@
 <div class="prejoin">
 	<div class="prejoin__preview" data-testid="prejoin-preview">
 		{#if camOn && deviceState === 'granted' && previewStream}
-			<!-- svelte-ignore a11y_media_has_caption -->
 			<video bind:this={videoEl} autoplay muted playsinline class="prejoin__video"></video>
 		{:else}
 			<div class="prejoin__preview-placeholder">

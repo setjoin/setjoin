@@ -127,7 +127,6 @@
 	}
 </script>
 
-<!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="availability-grid" role="grid" aria-label="Attendee availability">
 	{#if loading}
 		<div class="grid-loading" role="status">Loading availability...</div>
@@ -150,7 +149,7 @@
 				<thead>
 					<tr>
 						<th class="grid-label-col" scope="col"></th>
-						{#each timeColumns as col, i}
+						{#each timeColumns as _col, i (i)}
 							<th class="grid-time-col" scope="col">
 								{hourLabel(i)}
 							</th>
@@ -186,7 +185,7 @@
 							<td class="grid-row-label">
 								<div class="grid-label-text grid-label--mutual">Mutual free</div>
 							</td>
-							{#each timeColumns as col, i}
+							{#each timeColumns as _col, i (i)}
 								{@const matching = mutualFreeSlots.filter((s) => isSlotColumn(s, i))}
 								{@const isFree = matching.length > 0 && matching[0].attendeeFree && matching[0].roomFree}
 								{@const clickable = isFree && onSlotSelect !== undefined}

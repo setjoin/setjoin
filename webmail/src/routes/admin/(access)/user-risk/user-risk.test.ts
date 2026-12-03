@@ -32,7 +32,7 @@ describe('user-risk dashboard', () => {
 	it('reset is a dangerous action behind a confirm Dialog and announces the outcome', async () => {
 		const row = { user_id: 7, email: 'eve@corp', score: 95, level: 'high', signals: ['impossible_travel'], updated_at: '2026-06-23T00:00:00Z' };
 		let resetCalled = false;
-		mockFetch((url: string, init?: any) => {
+		mockFetch((url: string, _init?: any) => {
 			if (url.includes('/reset')) { resetCalled = true; return { ok: true, status: 204 }; }
 			return { ok: true, status: 200, headers: new Headers(), json: async () => [row] };
 		});

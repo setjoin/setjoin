@@ -8,7 +8,7 @@
 		adminConfigGet, adminConfigSet,
 		type RetentionPolicy, type LogRetentionSettings
 	} from '$lib/admin/client';
-	import { Card, Badge, Button, Input, Dialog, EmptyState, Spinner, Select, Checkbox, ConfirmDestructive } from '$lib/components/ui';
+	import { Card, Badge, Button, Input, Dialog, EmptyState, Checkbox, ConfirmDestructive } from '$lib/components/ui';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 
 	let policies = $state<RetentionPolicy[]>([]);

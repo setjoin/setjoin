@@ -23,7 +23,7 @@ const FILE = {
 };
 
 test.describe('Attachment @user', () => {
-  test('choosing a file runs the compose upload pipeline to a rendered attachment chip', async ({ page }, testInfo) => {
+  test('choosing a file runs the compose upload pipeline to a rendered attachment chip', async ({ page }, _testInfo) => {
 
     await loginAsUser(page);
     await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Mail' }).click();
@@ -55,7 +55,7 @@ test.describe('Attachment @user', () => {
   // carries the file and downloads. This drove the whole P0 backend (Go-at-submission
   // MIME assembler) + the SeaweedFS S3 signing fix + the reducer message_attachments
   // write + the reading-pane download chips.
-  test('a sent message carries its attachment (round-trip)', async ({ page }, testInfo) => {
+  test('a sent message carries its attachment (round-trip)', async ({ page }, _testInfo) => {
     // Shrink the undo-send window so the message actually sends before the Sent assertion.
     await page.addInitScript(() => {
       try { localStorage.setItem('sj-undo-window', '5'); } catch { /* ignore */ }

@@ -260,7 +260,7 @@ describe('Privacy read-receipt policy save (WP5)', () => {
 	});
 
 	it('rolls back the policy and surfaces the authored error when the save fails', async () => {
-		const calls = stubPolicyFetch({ status: 500, body: { error: 'quota exceeded' } });
+		stubPolicyFetch({ status: 500, body: { error: 'quota exceeded' } });
 		render(PrivacyPage);
 
 		const select = await changePolicy('never');

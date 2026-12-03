@@ -4,7 +4,7 @@
 	import { Badge } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import OutboundTimeline from '$lib/components/mail/delivery/OutboundTimeline.svelte';
-	import type { TraceTimeline, TraceEvent } from '$lib/admin/client';
+	import type { TraceTimeline } from '$lib/admin/client';
 
 	let { timeline }: { timeline: TraceTimeline } = $props();
 

@@ -1321,7 +1321,7 @@ describe('SyncEngine — P4 Task 17: branch-sibling materialization', () => {
 	async function seedMergedBranchSibling(harness: {
 		engine: SyncEngine; http: FakeHttp; store: MemContentStore; index: SqlMirrorIndex;
 	}, branchRow: { diskSha256: string | null }, manifestAtSibling?: Manifest) {
-		const { engine, http, store, index } = harness;
+		const { http, store, index } = harness;
 		await index.upsertMirror({
 			nodeId: 1,
 			spaceId: 1,

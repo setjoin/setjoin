@@ -4,7 +4,7 @@
  *
  * Tests use real data-testid assertions per the brief's "real assertions" mandate.
  */
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/svelte';
 import en from '$lib/i18n/en';
 import zh from '$lib/i18n/zh';
@@ -263,8 +263,7 @@ describe('Simulate page', () => {
 
 	it('LOADING state: shows skeleton trace rows + Run button disabled', async () => {
 		// Resolve never so we stay in loading
-		let resolveP: (v: any) => void;
-		const p = new Promise((res) => { resolveP = res; });
+		const p = new Promise(() => {});
 		mockFetch.mockReturnValue(p);
 
 		const { container } = render(SimulatePage, {});
@@ -693,7 +692,7 @@ describe('Why-blocked page', () => {
 	});
 
 	it('OutcomeLegend is always shown (teaches colors to the admin)', () => {
-		const { container } = render(WhyPage, {});
+		render(WhyPage, {});
 		// OutcomeLegend renders all 6 outcomes
 		expect(screen.getByText('Applied')).toBeTruthy();
 	});

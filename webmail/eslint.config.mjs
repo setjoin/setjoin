@@ -3,6 +3,17 @@ import playwright from 'eslint-plugin-playwright';
 import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
+import { setjoinRatchetPlugin } from './eslint-ratchets.mjs';
+
+const UNUSED_VARS_RULE = [
+	'error',
+	{
+		argsIgnorePattern: '^_',
+		varsIgnorePattern: '^_',
+		caughtErrorsIgnorePattern: '^_',
+		ignoreRestSiblings: true,
+	},
+];
 
 // ── Route raw-fetch ratchet (WP5, decision 5A; retired to zero in #709) ─────
 //
@@ -273,22 +284,25 @@ export default tseslint.config(
 			'no-redeclare': 'off',
 			'@typescript-eslint/no-explicit-any': 'off',
 			'@typescript-eslint/no-unused-expressions': 'off',
-			'@typescript-eslint/no-unused-vars': 'off'
+			'@typescript-eslint/no-unused-vars': UNUSED_VARS_RULE
 		}
 	},
 	{
 		files: ['**/*.svelte.{js,ts}'],
+		plugins: { 'setjoin-ratchet': setjoinRatchetPlugin },
 		languageOptions: {
 			parser: tseslint.parser
 		},
 		rules: {
 			'no-useless-assignment': 'off',
 			'svelte/no-navigation-without-resolve': 'off',
-			'svelte/prefer-svelte-reactivity': 'off'
+			'svelte/prefer-svelte-reactivity': 'off',
+			'setjoin-ratchet/prefer-svelte-reactivity': 'error'
 		}
 	},
 	{
 		files: ['**/*.svelte'],
+		plugins: { 'setjoin-ratchet': setjoinRatchetPlugin },
 		languageOptions: {
 			globals: globals.browser,
 			parserOptions: {
@@ -299,17 +313,46 @@ export default tseslint.config(
 			'no-undef': 'off',
 			'@typescript-eslint/no-explicit-any': 'off',
 			'@typescript-eslint/no-unused-expressions': 'off',
-			'@typescript-eslint/no-unused-vars': 'off',
+			'@typescript-eslint/no-unused-vars': UNUSED_VARS_RULE,
 			'no-useless-assignment': 'off',
-			// These migration-oriented Svelte rules are tracked separately from the
-			// correctness gate; enabling them would require broad UI rewrites.
+			// Tracked via #708 C1 ratchets / strict checks; remaining legacy migration
+			// rules stay tracked separately.
 			'svelte/no-navigation-without-resolve': 'off',
-			'svelte/no-unused-svelte-ignore': 'off',
+			'svelte/no-unused-svelte-ignore': 'error',
 			'svelte/no-useless-children-snippet': 'off',
 			'svelte/prefer-svelte-reactivity': 'off',
 			'svelte/prefer-writable-derived': 'off',
 			'svelte/require-each-key': 'off',
-			'svelte/valid-prop-names-in-kit-pages': 'off'
+			'svelte/valid-prop-names-in-kit-pages': 'off',
+			'setjoin-ratchet/require-each-key': 'error',
+			'setjoin-ratchet/prefer-svelte-reactivity': 'error'
+		}
+	},
+	{
+		// #708 C1: Type-aware promise safety across src/**/*.ts and e2e/**/*.ts.
+		// Lint-latency benchmark (Windows NTFS): 32839 ms pre-C1 vs 161148 ms cold /
+		// 84362 ms warm post-C1 (+51.5s warm, ~2.6x). Decision: keep .svelte templates
+		// out of projectService to preserve the lint latency budget unless widened later.
+		files: ['src/**/*.ts', 'e2e/**/*.ts'],
+		languageOptions: {
+			parserOptions: {
+				projectService: {
+					allowDefaultProject: [
+						'e2e/planted.spec.ts',
+						'src/planted-type-aware.ts',
+						'src/lib/warmup.ts',
+						'src/lib/sample.ts',
+						'src/routes/sample.test.ts',
+						'src/lib/sample.spec.ts',
+						'src/lib/__tests__/helper.ts',
+					],
+				},
+				tsconfigRootDir: import.meta.dirname,
+			}
+		},
+		rules: {
+			'@typescript-eslint/no-floating-promises': 'error',
+			'@typescript-eslint/no-misused-promises': 'error'
 		}
 	},
 	{

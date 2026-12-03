@@ -98,7 +98,6 @@
 
 <div class="ptile" data-testid={`tile-${participant.identity}`} class:ptile--self={isLocal}>
 	{#if cameraOn}
-		<!-- svelte-ignore a11y_media_has_caption -->
 		<video bind:this={videoEl} autoplay playsinline muted={isLocal} class="ptile__video" class:ptile__video--mirror={isLocal}
 		></video>
 	{:else}
@@ -112,7 +111,6 @@
 		</div>
 	{/if}
 	{#if !isLocal}
-		<!-- svelte-ignore a11y_media_has_caption -->
 		<audio bind:this={audioEl} autoplay></audio>
 	{/if}
 

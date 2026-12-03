@@ -197,7 +197,7 @@
 			<div class="sj-form">
 				{#if usersLoadError}<p class="sj-field-error">{usersLoadError}</p>{/if}
 				<div class="form-group"><label for="create-user">User</label>
-					<select id="create-user" bind:value={createUserId}><option value={null}>Select user</option>{#each users as u}<option value={u.id}>{u.email}</option>{/each}</select>
+					<select id="create-user" bind:value={createUserId}><option value={null}>Select user</option>{#each users as u (u.id)}<option value={u.id}>{u.email}</option>{/each}</select>
 				</div>
 				<Input label="Name" value={createName} oninput={(e) => createName = (e.target as HTMLInputElement).value} placeholder="e.g. Project team" />
 				<Input label="Role" value={createRole} oninput={(e) => createRole = (e.target as HTMLInputElement).value} placeholder="e.g. custom" />
@@ -239,7 +239,7 @@
 				<p class="sj-hint">No folders (system folders auto-created).</p>
 			{:else}
 				<ul class="sj-folder-list">
-					{#each folders as f}
+					{#each folders as f (f.id)}
 						<li><span class="sj-folder-path">{f.path}</span>{#if f.role}<Badge variant="info" label={f.role} />{/if}<span class="sj-folder-count">{f.totalCount} msgs ({f.unreadCount} unread)</span><Button variant="ghost" size="sm" onclick={() => removeFolder(f)} disabled={!hasPermission($adminPermissions, 'users.create')}>Delete</Button></li>
 					{/each}
 				</ul>
@@ -263,7 +263,7 @@
 			<div class="form-group"><input type="file" accept=".mbox,.eml,.zip" onchange={(e) => { importFile = (e.target as HTMLInputElement).files?.[0] ?? null; }} /></div>
 			{#if importResult}
 				<div class="sj-result"><p class="sj-result-ok">Imported: {importResult.imported}</p>
-					{#if importResult.failed.length}<p class="sj-result-fail">Failed: {importResult.failed.length}</p><ul>{#each importResult.failed as f}<li>{f.file ? f.file : 'Message ' + f.index}: {f.error}</li>{/each}</ul>{/if}
+					{#if importResult.failed.length}<p class="sj-result-fail">Failed: {importResult.failed.length}</p><ul>{#each importResult.failed as f, i (i)}<li>{f.file ? f.file : 'Message ' + f.index}: {f.error}</li>{/each}</ul>{/if}
 				</div>
 			{/if}
 		{/snippet}

@@ -53,7 +53,7 @@
 	import { locale } from '$lib/i18n';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import {
-		Badge, Button, Card, Dialog, EmptyState, Input, Select, Spinner, Textarea, showToast,
+		Badge, Button, Card, Dialog, EmptyState, Input, Spinner, Textarea, showToast,
 	} from '$lib/components/ui';
 
 	type Section = 'overview' | 'sources' | 'people' | 'conflicts' | 'transitions' | 'audit';

@@ -47,27 +47,23 @@ interface CalendarTestHarness {
 
 function setupCalendarTest(): CalendarTestHarness {
 	let eventSetResolve: (v: Response) => void = () => {};
-	let eventSetReject: (e: Error) => void = () => {};
 	let eventSetPromise: Promise<Response> = Promise.resolve(new Response());
 	let rsvpResolve: (v: Response) => void = () => {};
-	let rsvpReject: (e: Error) => void = () => {};
 	let rsvpPromise: Promise<Response> = Promise.resolve(new Response());
 
 	const eventSetRequests: { body: unknown }[] = [];
 	const rsvpRequests: { body: unknown }[] = [];
 
 	function createEventSetPromise() {
-		eventSetPromise = new Promise<Response>((resolve, reject) => {
+		eventSetPromise = new Promise<Response>((resolve) => {
 			eventSetResolve = resolve;
-			eventSetReject = reject;
 		});
 	}
 	createEventSetPromise();
 
 	function createRsvpPromise() {
-		rsvpPromise = new Promise<Response>((resolve, reject) => {
+		rsvpPromise = new Promise<Response>((resolve) => {
 			rsvpResolve = resolve;
-			rsvpReject = reject;
 		});
 	}
 	createRsvpPromise();
@@ -262,7 +258,7 @@ describe('Calendar Page - Loading States', () => {
 
 		// Click the event pill to open detail modal
 		const eventBtn = screen.getByText((c) => c.includes('Meeting with Team')).closest('button')!;
-		fireEvent.click(eventBtn);
+		await fireEvent.click(eventBtn);
 
 		// Detail modal should appear with Delete button in footer
 		await waitFor(() => {
@@ -280,7 +276,7 @@ describe('Calendar Page - Loading States', () => {
 		});
 
 		const eventBtn = screen.getByText((c) => c.includes('Meeting with Team')).closest('button')!;
-		fireEvent.click(eventBtn);
+		await fireEvent.click(eventBtn);
 
 		// Detail modal should show Accept button (user is attendee)
 		await waitFor(() => {
@@ -288,7 +284,7 @@ describe('Calendar Page - Loading States', () => {
 		});
 
 		const acceptBtn = screen.getByText('Accept').closest('button')!;
-		fireEvent.click(acceptBtn);
+		await fireEvent.click(acceptBtn);
 
 		// Accept button should show loading text
 		await waitFor(() => {
@@ -313,14 +309,14 @@ describe('Calendar Page - Loading States', () => {
 		});
 
 		const eventBtn = screen.getByText((c) => c.includes('Meeting with Team')).closest('button')!;
-		fireEvent.click(eventBtn);
+		await fireEvent.click(eventBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Tentative')).toBeTruthy();
 		});
 
 		const tentativeBtn = screen.getByText('Tentative').closest('button')!;
-		fireEvent.click(tentativeBtn);
+		await fireEvent.click(tentativeBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Responding...')).toBeTruthy();
@@ -342,14 +338,14 @@ describe('Calendar Page - Loading States', () => {
 		});
 
 		const eventBtn = screen.getByText((c) => c.includes('Meeting with Team')).closest('button')!;
-		fireEvent.click(eventBtn);
+		await fireEvent.click(eventBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Decline')).toBeTruthy();
 		});
 
 		const declineBtn = screen.getByText('Decline').closest('button')!;
-		fireEvent.click(declineBtn);
+		await fireEvent.click(declineBtn);
 
 		await waitFor(() => {
 			expect(screen.getByText('Responding...')).toBeTruthy();
