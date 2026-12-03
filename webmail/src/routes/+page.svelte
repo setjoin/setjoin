@@ -8,7 +8,7 @@
 	import { logger } from '$lib/logger';
 	import { onMount, onDestroy } from 'svelte';
 	import { t } from '$lib/i18n';
-	import { httpRequest } from '$lib/http';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { parseOIDCOPContinuation } from '$lib/auth/oidcContinue';
 
 	// D-I.3: show a flash when redirected here after secure-account
@@ -41,14 +41,14 @@
 		const domain = mail.split('@')[1];
 		if (!domain) return;
 		try {
-			const resp = await fetch(`/api/discover?domain=${encodeURIComponent(domain)}`);
-			if (resp.ok) {
-				const data = await resp.json();
-				discoveredServer = data.url;
-				serverURL = data.url;
-				loginField = data.login_field || 'email';
-				loginDomainHint = data.login_domain_hint || '';
-			}
+			const data = await typedFetch<{ url: string; login_field?: 'email' | 'upn'; login_domain_hint?: string }>(
+				`/api/discover?domain=${encodeURIComponent(domain)}`,
+				{ loginRedirect: null }
+			);
+			discoveredServer = data.url;
+			serverURL = data.url;
+			loginField = data.login_field || 'email';
+			loginDomainHint = data.login_domain_hint || '';
 		} catch { /* discovery failed — user can enter server manually */ }
 	}
 
@@ -81,19 +81,17 @@
 	onMount(async () => {
 		// Branding fetch only — wordmark theme sync is CSS-driven
 		try {
-			const resp = await fetch('/jmap/session');
-			if (resp.ok) {
-				const session = await resp.json();
-				brandName = session.branding?.name || 'SetJoin';
-				brandLogoUrl = session.branding?.logoUrl || '';
-			}
+			const session = await typedFetch<{ branding?: { name?: string; logoUrl?: string } }>('/jmap/session', {
+				loginRedirect: null
+			});
+			brandName = session.branding?.name || 'SetJoin';
+			brandLogoUrl = session.branding?.logoUrl || '';
 		} catch { /* use defaults */ }
 
 		// CA-3b: check if a client cert was presented but rejected; show a non-blocking
 		// informational banner above the password form. Fail-open: any error is ignored.
 		try {
-			const cr = await fetch('/api/cert-hint');
-			const cd = await cr.json() as { cert_status?: string };
+			const cd = await typedFetch<{ cert_status?: string }>('/api/cert-hint', { loginRedirect: null });
 			const s = cd.cert_status ?? '';
 			if (s === 'expired' || s === 'untrusted' || s === 'no_match') certStatus = s;
 		} catch { /* not critical — omit banner */ }

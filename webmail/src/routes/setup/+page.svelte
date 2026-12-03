@@ -1,16 +1,20 @@
 <svelte:options runes={true} />
 
 <script lang="ts">
+	import { typedFetch } from '$lib/http';
+
 	let status = $state<'checking' | 'waiting' | 'unavailable'>('checking');
 
 	$effect(() => {
 		let stopped = false;
 		let timer: ReturnType<typeof setTimeout> | undefined;
+		const controller = new AbortController();
 		const check = async () => {
 			try {
-				const response = await fetch('/setup/status');
-				if (!response.ok) throw new Error('status unavailable');
-				const data = (await response.json()) as { initialized?: boolean };
+				const data = await typedFetch<{ initialized?: boolean }>('/setup/status', {
+					loginRedirect: null,
+					signal: controller.signal
+				});
 				if (data.initialized) {
 					window.location.replace('/auth/login');
 					return;
@@ -24,6 +28,7 @@
 		void check();
 		return () => {
 			stopped = true;
+			controller.abort();
 			if (timer) clearTimeout(timer);
 		};
 	});
