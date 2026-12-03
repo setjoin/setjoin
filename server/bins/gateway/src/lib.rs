@@ -899,6 +899,7 @@ fn is_internal_only_auth_path(raw: &str) -> bool {
         collapsed.pop();
     }
     collapsed.eq_ignore_ascii_case("/auth/scim/disable")
+        || collapsed.eq_ignore_ascii_case("/auth/agent/token")
         || collapsed.eq_ignore_ascii_case("/admin/reload")
 }
 

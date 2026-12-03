@@ -93,6 +93,9 @@ GET /.well-known/carddav	(none)
 GET /.well-known/jmap	requireAuth
 GET /.well-known/jwks.json	(none)
 GET /.well-known/oauth-authorization-server	(none)
+GET /.well-known/oauth-authorization-server/api/v1/agent/oauth	(none)
+GET /.well-known/oauth-protected-resource	(none)
+GET /.well-known/oauth-protected-resource/mcp	(none)
 GET /.well-known/openid-configuration	(none)
 GET /.well-known/setjoin	(none)
 GET /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
@@ -390,6 +393,7 @@ GET /user/vip-senders	requireAuth
 GET /v1/agent/audit	requireAuth
 GET /v1/agent/grants	requireAuth
 GET /v1/agent/me	(none)
+GET /v1/agent/oauth/authorize	requireAuth
 PATCH /v1/agent/grants/{grantId}	requireAuth
 POST /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
 POST /admin/access-reviews/{id}/close	adminLimit > requireAuth > requireRolesManage
@@ -635,6 +639,9 @@ POST /user/profile	requireAuth
 POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
 POST /v1/agent/grants	requireAuth
+POST /v1/agent/oauth/authorize	requireAuth
+POST /v1/agent/oauth/register	(none)
+POST /v1/agent/oauth/token	(none)
 PUT /admin/access-reviews/{id}/items	adminLimit > requireAuth > requireRolesManage
 PUT /admin/access-reviews/{id}/items/{itemId}	adminLimit > requireAuth > requireRolesManage
 PUT /admin/ad/config	adminLimit > requireAuth > requireIdentityWrite

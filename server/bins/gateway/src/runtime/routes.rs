@@ -943,6 +943,7 @@ async fn build_with_keys<K: KeySource + 'static>(
         issuer: issuer.clone(),
         production: push.production,
         denylist: runtime.session_cache(),
+        auth_authority: auth_authority.clone(),
     };
     let mut table = table
         .with_admission(

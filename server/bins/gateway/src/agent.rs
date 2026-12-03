@@ -1,29 +1,58 @@
-//! Agent Access Door gateway transport adapter (`#719`, ARCH-039).
+//! Agent Access Door gateway transport adapter (`#719`, `#720`, ARCH-039).
 //!
 //! - `/mcp` and `/api/v1/agent/me` authenticate exclusively through
-//!   [`PolicyGate`] on [`ProtocolSurface::Agent`] (`sja_...` tokens only; strict
-//!   `Origin` / `Sec-Fetch-Site: cross-site` validation -> `403`; zero
-//!   permissive CORS headers; `AdminPrincipal` unreachable).
+//!   [`PolicyGate`] on [`ProtocolSurface::Agent`] (`sja_...` personal tokens or
+//!   15-min ES256 `agent_access` JWTs; strict `Origin` / `Sec-Fetch-Site: cross-site`
+//!   validation -> `403`; zero permissive CORS headers; `AdminPrincipal` unreachable).
+//!   Unauthorized `/mcp` responses emit RFC 9728 `WWW-Authenticate` challenges when
+//!   `feature.agent_access` is enabled.
+//! - `/.well-known/oauth-protected-resource*` and
+//!   `/.well-known/oauth-authorization-server/api/v1/agent/oauth` advertise RFC 9728 /
+//!   RFC 8414 + CIMD metadata when `feature.agent_access = TRUE` (fail closed `403`
+//!   when disabled).
+//! - `/api/v1/agent/oauth/authorize` (`GET`/`POST`) authenticates exclusively via
+//!   interactive [`ProtocolSurface::Http`] non-guest member sessions; `/oauth/token`
+//!   handles PKCE `S256` code exchange & rotating refresh tokens; `/oauth/register`
+//!   rejects open Dynamic Client Registration (`403`).
 //! - `/api/v1/agent/grants*` and `/api/v1/agent/audit` authenticate exclusively
-//!   through interactive [`ProtocolSurface::Http`] member sessions (`sja_...`
-//!   rejected; step-up proof required for grant creation and widening).
+//!   through interactive [`ProtocolSurface::Http`] member sessions (`sja_...` and
+//!   agent OAuth JWTs rejected; step-up proof required for grant creation/widening).
 
 use crate::{Body, BoxFuture, Intercept, RequestContext};
 use http_body_util::{BodyExt, Full};
-use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use hyper::header::{
+    HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE,
+};
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::json;
+use serde_json::{json, Value};
+use setjoin_agent::cimd::CimdClient;
+use setjoin_agent::oauth::{
+    canonical_mcp_resource, check_no_token_passthrough, exchange_code, rotate_refresh_token,
+    validate_resource_indicator, AuthorizeParams, OAuthError, ALL_SUPPORTED_SCOPES,
+};
 use setjoin_agent::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
 use setjoin_authz::{
+    auth_authority::AuthAuthority,
     policy_gate::{
         DenylistView, GateCredential, GateDenial, GateRequest, PolicyGate, ProtocolSurface,
     },
     token::KeySource,
 };
+use setjoin_contracts::ids::ActorId;
 use setjoin_pg::ScopedExecutor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const MAX_BODY_BYTES: usize = 1 << 20;
+
+static CIMD_CLIENT: OnceLock<Arc<CimdClient>> = OnceLock::new();
+
+fn shared_cimd_client() -> Result<Arc<CimdClient>, String> {
+    if let Some(c) = CIMD_CLIENT.get() {
+        return Ok(c.clone());
+    }
+    let client = Arc::new(CimdClient::new()?);
+    Ok(CIMD_CLIENT.get_or_init(|| client).clone())
+}
 
 pub struct AgentRoute<K: KeySource + 'static> {
     pub exec: ScopedExecutor,
@@ -32,6 +61,7 @@ pub struct AgentRoute<K: KeySource + 'static> {
     pub issuer: String,
     pub production: bool,
     pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    pub auth_authority: Option<Arc<dyn AuthAuthority>>,
 }
 
 struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
@@ -54,13 +84,26 @@ fn is_agent_surface_path(path: &str) -> bool {
     path == "/mcp" || path == "/api/v1/agent/me"
 }
 
+fn is_public_oauth_or_discovery_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/.well-known/oauth-protected-resource"
+            | "/.well-known/oauth-protected-resource/mcp"
+            | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
+            | "/api/v1/agent/oauth/token"
+            | "/api/v1/agent/oauth/register"
+    )
+}
+
 impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
     fn skips_outer_guest_belt(&self, req: &Request<Body>) -> bool {
-        is_agent_surface_path(req.uri().path())
+        let p = req.uri().path();
+        is_agent_surface_path(p) || is_public_oauth_or_discovery_path(p)
     }
 
     fn requires_session(&self, req: &Request<Body>) -> bool {
-        !is_agent_surface_path(req.uri().path())
+        let p = req.uri().path();
+        !is_agent_surface_path(p) && !is_public_oauth_or_discovery_path(p)
     }
 
     fn matches(&self, req: &Request<Body>) -> bool {
@@ -79,6 +122,16 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("PATCH", "/api/v1/agent/grants/{grantId}"),
             ("DELETE", "/api/v1/agent/grants/{grantId}"),
             ("GET", "/api/v1/agent/audit"),
+            ("GET", "/.well-known/oauth-protected-resource"),
+            ("GET", "/.well-known/oauth-protected-resource/mcp"),
+            (
+                "GET",
+                "/.well-known/oauth-authorization-server/api/v1/agent/oauth",
+            ),
+            ("GET", "/api/v1/agent/oauth/authorize"),
+            ("POST", "/api/v1/agent/oauth/authorize"),
+            ("POST", "/api/v1/agent/oauth/token"),
+            ("POST", "/api/v1/agent/oauth/register"),
         ]
         .iter()
         .any(|(m, p)| method == *m && crate::inventory::path_score(p, path).is_some())
@@ -100,22 +153,65 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
         let issuer = self.issuer.clone();
         let production = self.production;
         let denylist = self.denylist.clone();
+        let auth_authority = self.auth_authority.clone();
 
         Box::pin(async move {
             let path = req.uri().path().to_owned();
             let method = req.method().clone();
             let client_ip = ctx.identity.client_ip.to_string();
+            let origin = request_origin(req.headers(), ctx.identity.proto);
 
             if is_agent_surface_path(&path) {
                 return handle_agent_surface(
                     exec, worker, keys, issuer, production, denylist, req, ctx, &path, &method,
-                    &client_ip,
+                    &client_ip, &origin,
                 )
                 .await;
             }
 
-            // Human management endpoints (/api/v1/agent/grants*, /api/v1/agent/audit)
-            // MUST authenticate exclusively via ProtocolSurface::Http member sessions.
+            if matches!(
+                path.as_str(),
+                "/.well-known/oauth-protected-resource"
+                    | "/.well-known/oauth-protected-resource/mcp"
+                    | "/.well-known/oauth-authorization-server/api/v1/agent/oauth"
+            ) && matches!(method, Method::GET | Method::HEAD)
+            {
+                return handle_oauth_discovery(
+                    &exec,
+                    &worker,
+                    &path,
+                    &method,
+                    &origin,
+                    ctx.identity.proto,
+                )
+                .await;
+            }
+
+            if path == "/api/v1/agent/oauth/register" && method == Method::POST {
+                return oauth_error_response(
+                    OAuthError::access_denied(
+                        403,
+                        "Dynamic client registration is disabled; use an admin-allowlisted client_id or verified HTTPS CIMD metadata URL",
+                    ),
+                    ctx.identity.proto,
+                );
+            }
+
+            if path == "/api/v1/agent/oauth/token" && method == Method::POST {
+                return handle_oauth_token(
+                    exec,
+                    worker,
+                    auth_authority,
+                    req,
+                    ctx,
+                    &client_ip,
+                    &origin,
+                )
+                .await;
+            }
+
+            // Human management & OAuth authorize endpoints MUST authenticate
+            // exclusively via ProtocolSurface::Http member sessions.
             let auth =
                 match crate::deny::admit(&exec, &keys, &issuer, &req, crate::deny::Scope::Member)
                     .await
@@ -149,6 +245,20 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     ctx.identity.proto,
                 );
             };
+
+            if path == "/api/v1/agent/oauth/authorize" {
+                return handle_oauth_authorize(
+                    &tx,
+                    &user,
+                    req,
+                    &method,
+                    &client_ip,
+                    &origin,
+                    ctx.identity.proto,
+                )
+                .await;
+            }
+
             let session_claims = json!({
                 "jti": auth.token_id(),
                 "fam": auth.token_family(),
@@ -266,6 +376,553 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
     }
 }
 
+async fn handle_oauth_discovery(
+    exec: &ScopedExecutor,
+    worker: &ScopedExecutor,
+    path: &str,
+    method: &Method,
+    origin: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    let Some(tx) = crate::policy_composition::tx_factory_from_executors(exec, Some(worker)) else {
+        return json_error(503, "unavailable", "Database unavailable", proto);
+    };
+    match setjoin_agent::is_feature_enabled(&tx).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error(
+                403,
+                "agent_access_disabled",
+                "Agent access is disabled",
+                proto,
+            );
+        }
+        Err(e) => return map_agent_error(e, proto),
+    }
+
+    let doc = if path == "/.well-known/oauth-authorization-server/api/v1/agent/oauth" {
+        json!({
+            "issuer": format!("{origin}/api/v1/agent/oauth"),
+            "authorization_endpoint": format!("{origin}/api/v1/agent/oauth/authorize"),
+            "token_endpoint": format!("{origin}/api/v1/agent/oauth/token"),
+            "jwks_uri": format!("{origin}/.well-known/jwks.json"),
+            "scopes_supported": ALL_SUPPORTED_SCOPES,
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "token_endpoint_auth_methods_supported": ["none"],
+            "code_challenge_methods_supported": ["S256"],
+            "client_id_metadata_document_supported": true,
+        })
+    } else {
+        json!({
+            "resource": canonical_mcp_resource(origin),
+            "authorization_servers": [format!("{origin}/api/v1/agent/oauth")],
+            "scopes_supported": ALL_SUPPORTED_SCOPES,
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Setjoin MCP Server",
+        })
+    };
+
+    let mut res = json_ok(200, &doc, proto);
+    if *method == Method::HEAD {
+        *res.body_mut() = full_body(Vec::new());
+    }
+    res
+}
+
+async fn handle_oauth_authorize(
+    tx: &setjoin_authz::principals::TxFactory,
+    user: &setjoin_authz::principals::UserPrincipal,
+    mut req: Request<Body>,
+    method: &Method,
+    client_ip: &str,
+    origin: &str,
+    proto: &'static str,
+) -> Response<Body> {
+    let Ok(cimd) = shared_cimd_client() else {
+        return oauth_error_response(
+            OAuthError::server_error("CIMD client initialization failed"),
+            proto,
+        );
+    };
+    let expected_resource = canonical_mcp_resource(origin);
+
+    if matches!(*method, Method::GET | Method::HEAD) {
+        let query = req.uri().query().unwrap_or("");
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let get = |name: &str| -> String {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let get_opt = |name: &str| -> Option<String> {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+
+        let response_type = get("response_type");
+        let code_challenge_method = get("code_challenge_method");
+        let code_challenge = get("code_challenge");
+        let resource = get("resource");
+        let client_id = get("client_id");
+        let redirect_uri = get("redirect_uri");
+        if response_type != "code" {
+            return oauth_error_response(
+                OAuthError::invalid_request("response_type must be 'code'"),
+                proto,
+            );
+        }
+        if code_challenge_method != "S256"
+            || !setjoin_agent::oauth::is_valid_pkce_challenge_s256(&code_challenge)
+        {
+            return oauth_error_response(
+                OAuthError::invalid_request("PKCE S256 code_challenge is required"),
+                proto,
+            );
+        }
+        if let Err(err) = validate_resource_indicator(&resource, &expected_resource) {
+            return oauth_error_response(err, proto);
+        }
+        let client =
+            match setjoin_agent::oauth::resolve_oauth_client(tx, &cimd, Some(user), &client_id)
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => return oauth_error_response(err, proto),
+            };
+        if !client.redirect_uris.iter().any(|u| u == &redirect_uri) {
+            return oauth_error_response(
+                OAuthError::invalid_request("redirect_uri is not allowed for this client"),
+                proto,
+            );
+        }
+        let preview_scopes: Vec<String> = match get_opt("scope") {
+            Some(s) => s.split_whitespace().map(str::to_owned).collect(),
+            None => client.allowed_scopes.clone(),
+        };
+        let mut res = json_ok(
+            200,
+            &json!({
+                "clientId": client.client_id,
+                "clientName": client.client_name,
+                "redirectUri": redirect_uri,
+                "resource": resource,
+                "scopes": preview_scopes,
+                "state": get_opt("state"),
+                "codeChallengeMethod": "S256",
+            }),
+            proto,
+        );
+        if *method == Method::HEAD {
+            *res.body_mut() = full_body(Vec::new());
+        }
+        return res;
+    }
+
+    if *method != Method::POST {
+        return json_error(405, "method_not_allowed", "Method not allowed", proto);
+    }
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let wants_json = req
+        .headers()
+        .get(ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
+        || content_type.starts_with("application/json");
+
+    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+        return oauth_error_response(
+            OAuthError::invalid_request("request body too large or unreadable"),
+            proto,
+        );
+    };
+
+    let params = match parse_authorize_post_params(&content_type, &body_bytes) {
+        Ok(p) => p,
+        Err(err) => return oauth_error_response(err, proto),
+    };
+
+    let issued = match setjoin_agent::oauth::authorize_issue(
+        tx,
+        &cimd,
+        user,
+        client_ip,
+        &expected_resource,
+        params,
+    )
+    .await
+    {
+        Ok(i) => i,
+        Err(err) => return oauth_error_response(err, proto),
+    };
+
+    let mut parsed_redir = match url::Url::parse(&issued.redirect_uri) {
+        Ok(u) => u,
+        Err(_) => {
+            return oauth_error_response(
+                OAuthError::invalid_request("invalid redirect_uri"),
+                proto,
+            );
+        }
+    };
+    {
+        let mut qp = parsed_redir.query_pairs_mut();
+        qp.append_pair("code", &issued.code);
+        if let Some(st) = &issued.state {
+            qp.append_pair("state", st);
+        }
+    }
+    let redirect_to = parsed_redir.to_string();
+
+    if wants_json {
+        return json_ok(
+            200,
+            &json!({
+                "code": issued.code,
+                "redirectUri": issued.redirect_uri,
+                "redirectTo": redirect_to,
+                "state": issued.state,
+                "scopes": issued.scopes,
+            }),
+            proto,
+        );
+    }
+
+    let mut res = Response::new(full_body(Vec::new()));
+    *res.status_mut() = StatusCode::FOUND;
+    if let Ok(val) = HeaderValue::from_str(&redirect_to) {
+        res.headers_mut().insert(LOCATION, val);
+    }
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn parse_authorize_post_params(
+    content_type: &str,
+    body_bytes: &[u8],
+) -> Result<AuthorizeParams, OAuthError> {
+    if content_type.starts_with("application/x-www-form-urlencoded") {
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(body_bytes)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        let get = |k: &str| -> String {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let get_opt = |k: &str| -> Option<String> {
+            pairs
+                .iter()
+                .find(|(key, _)| key == k)
+                .map(|(_, v)| v.clone())
+                .filter(|s| !s.trim().is_empty())
+        };
+        let allow_delegated = matches!(
+            get("allow_delegated_mailboxes").as_str(),
+            "true" | "1" | "on"
+        );
+        return Ok(AuthorizeParams {
+            client_id: get("client_id"),
+            redirect_uri: get("redirect_uri"),
+            response_type: get("response_type"),
+            resource: get("resource"),
+            code_challenge: get("code_challenge"),
+            code_challenge_method: get("code_challenge_method"),
+            scope: get_opt("scope"),
+            state: get_opt("state"),
+            allow_delegated_mailboxes: allow_delegated,
+        });
+    }
+
+    let v: Value = serde_json::from_slice(body_bytes)
+        .map_err(|_| OAuthError::invalid_request("invalid JSON authorization request"))?;
+    let str_either = |snake: &str, camel: &str| -> String {
+        v.get(snake)
+            .or_else(|| v.get(camel))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let opt_either = |snake: &str, camel: &str| -> Option<String> {
+        v.get(snake)
+            .or_else(|| v.get(camel))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let allow_delegated = v
+        .get("allow_delegated_mailboxes")
+        .or_else(|| v.get("allowDelegatedMailboxes"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Ok(AuthorizeParams {
+        client_id: str_either("client_id", "clientId"),
+        redirect_uri: str_either("redirect_uri", "redirectUri"),
+        response_type: str_either("response_type", "responseType"),
+        resource: str_either("resource", "resource"),
+        code_challenge: str_either("code_challenge", "codeChallenge"),
+        code_challenge_method: str_either("code_challenge_method", "codeChallengeMethod"),
+        scope: opt_either("scope", "scope"),
+        state: opt_either("state", "state"),
+        allow_delegated_mailboxes: allow_delegated,
+    })
+}
+
+async fn handle_oauth_token(
+    exec: ScopedExecutor,
+    worker: ScopedExecutor,
+    auth_authority: Option<Arc<dyn AuthAuthority>>,
+    mut req: Request<Body>,
+    ctx: RequestContext,
+    client_ip: &str,
+    origin: &str,
+) -> Response<Body> {
+    let proto = ctx.identity.proto;
+    let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
+    else {
+        return oauth_error_response(OAuthError::server_error("Database unavailable"), proto);
+    };
+    let Some(authority) = auth_authority else {
+        return oauth_error_response(
+            OAuthError::server_error("auth authority unavailable for agent token issuance"),
+            proto,
+        );
+    };
+
+    match setjoin_agent::is_feature_enabled(&tx).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error_response(
+                OAuthError::access_denied(403, "agent access is disabled"),
+                proto,
+            );
+        }
+        Err(_) => {
+            return oauth_error_response(
+                OAuthError::server_error("feature toggle check failed"),
+                proto,
+            );
+        }
+    }
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let Some(body_bytes) = read_body_bounded(&mut req).await else {
+        return oauth_error_response(
+            OAuthError::invalid_request("request body too large or unreadable"),
+            proto,
+        );
+    };
+
+    let pairs = match parse_token_pairs(&content_type, &body_bytes) {
+        Ok(p) => p,
+        Err(err) => return oauth_error_response(err, proto),
+    };
+    if let Err(err) = check_no_token_passthrough(&pairs) {
+        return oauth_error_response(err, proto);
+    }
+
+    let get = |key: &str| -> String {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
+    };
+    let get_opt = |key: &str| -> Option<String> {
+        pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .filter(|s| !s.trim().is_empty())
+    };
+
+    let expected_resource = canonical_mcp_resource(origin);
+    let grant_type = get("grant_type");
+
+    match grant_type.as_str() {
+        "authorization_code" => {
+            let code = get("code");
+            let redirect_uri = get("redirect_uri");
+            let client_id = get("client_id");
+            let resource = get("resource");
+            let code_verifier = get("code_verifier");
+            if code.is_empty()
+                || redirect_uri.is_empty()
+                || client_id.is_empty()
+                || code_verifier.is_empty()
+            {
+                return oauth_error_response(
+                    OAuthError::invalid_request(
+                        "code, redirect_uri, client_id, resource, and code_verifier are required",
+                    ),
+                    proto,
+                );
+            }
+            if let Err(err) = validate_resource_indicator(&resource, &expected_resource) {
+                return oauth_error_response(err, proto);
+            }
+            let code_hash = setjoin_agent::sha256_hex(code.as_bytes());
+            let (uid, email) = match tx.resolve_agent_oauth_code_user(&code_hash).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return oauth_error_response(
+                        OAuthError::invalid_grant("invalid authorization code"),
+                        proto,
+                    );
+                }
+                Err(_) => {
+                    return oauth_error_response(
+                        OAuthError::server_error("code lookup failed"),
+                        proto,
+                    );
+                }
+            };
+            let Ok(actor) = ActorId::new(uid) else {
+                return oauth_error_response(
+                    OAuthError::invalid_grant("invalid authorization code user"),
+                    proto,
+                );
+            };
+            let Ok(user) = tx.mint_capability_user(actor, &email, client_ip).await else {
+                return oauth_error_response(
+                    OAuthError::server_error("failed to bind user capability scope"),
+                    proto,
+                );
+            };
+
+            match exchange_code(
+                &tx,
+                authority.as_ref(),
+                &user,
+                &email,
+                client_ip,
+                &expected_resource,
+                &code,
+                &client_id,
+                &redirect_uri,
+                &resource,
+                &code_verifier,
+            )
+            .await
+            {
+                Ok(tok) => raw_json_response(200, tok.to_json_string(), proto),
+                Err(err) => oauth_error_response(err, proto),
+            }
+        }
+        "refresh_token" => {
+            let refresh_token = get("refresh_token");
+            let client_id = get("client_id");
+            let resource = get_opt("resource");
+            let scope = get_opt("scope");
+            if refresh_token.is_empty() || client_id.is_empty() {
+                return oauth_error_response(
+                    OAuthError::invalid_request("refresh_token and client_id are required"),
+                    proto,
+                );
+            }
+            let tok_hash = setjoin_agent::sha256_hex(refresh_token.as_bytes());
+            let (uid, email) = match tx.resolve_agent_oauth_refresh_user(&tok_hash).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => {
+                    return oauth_error_response(
+                        OAuthError::invalid_grant("invalid refresh_token"),
+                        proto,
+                    );
+                }
+                Err(_) => {
+                    return oauth_error_response(
+                        OAuthError::server_error("refresh token lookup failed"),
+                        proto,
+                    );
+                }
+            };
+            let Ok(actor) = ActorId::new(uid) else {
+                return oauth_error_response(
+                    OAuthError::invalid_grant("invalid refresh token user"),
+                    proto,
+                );
+            };
+            let Ok(user) = tx.mint_capability_user(actor, &email, client_ip).await else {
+                return oauth_error_response(
+                    OAuthError::server_error("failed to bind user capability scope"),
+                    proto,
+                );
+            };
+
+            match rotate_refresh_token(
+                &tx,
+                authority.as_ref(),
+                &user,
+                &email,
+                client_ip,
+                &expected_resource,
+                &refresh_token,
+                &client_id,
+                resource.as_deref(),
+                scope.as_deref(),
+            )
+            .await
+            {
+                Ok(tok) => raw_json_response(200, tok.to_json_string(), proto),
+                Err(err) => oauth_error_response(err, proto),
+            }
+        }
+        _ => oauth_error_response(
+            OAuthError::unsupported_grant_type(
+                "supported grant_type values are authorization_code and refresh_token",
+            ),
+            proto,
+        ),
+    }
+}
+
+fn parse_token_pairs(
+    content_type: &str,
+    body_bytes: &[u8],
+) -> Result<Vec<(String, String)>, OAuthError> {
+    if content_type.starts_with("application/json") {
+        let obj = serde_json::from_slice::<Value>(body_bytes)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| OAuthError::invalid_request("invalid JSON token request"))?;
+        let mut pairs = Vec::with_capacity(obj.len());
+        for (k, v) in obj {
+            let s = v
+                .as_str()
+                .ok_or_else(|| OAuthError::invalid_request("token parameters must be strings"))?;
+            pairs.push((k, s.to_owned()));
+        }
+        return Ok(pairs);
+    }
+
+    Ok(url::form_urlencoded::parse(body_bytes)
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_agent_surface<K: KeySource + 'static>(
     exec: ScopedExecutor,
@@ -279,6 +936,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     path: &str,
     method: &Method,
     client_ip: &str,
+    origin: &str,
 ) -> Response<Body> {
     let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
     else {
@@ -295,6 +953,16 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     }
 
     let raw_token = extract_bearer_token(req.headers()).unwrap_or("");
+    let expected_resource = canonical_mcp_resource(origin);
+    let credential = if raw_token.is_empty() || raw_token.starts_with("sja_") {
+        GateCredential::AgentToken(raw_token)
+    } else {
+        GateCredential::AgentOAuthJwt {
+            token: raw_token,
+            expected_resource: &expected_resource,
+        }
+    };
+
     let ua = req
         .headers()
         .get(hyper::header::USER_AGENT)
@@ -303,7 +971,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 
     let gate_req = GateRequest {
         surface: ProtocolSurface::Agent,
-        credential: GateCredential::AgentToken(raw_token),
+        credential,
         client_ip: ctx.identity.client_ip,
         user_agent: ua,
         scheme: ctx.identity.proto,
@@ -322,7 +990,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 
     let admission = match gate.admit(&gate_req).await {
         Ok(adm) => adm,
-        Err(denial) => return map_gate_denial(denial, ctx.identity.proto),
+        Err(denial) => {
+            return map_gate_denial(denial, ctx.identity.proto, origin, raw_token.is_empty())
+        }
     };
     let agent = match admission.mint_agent(&tx).await {
         Ok(agent) => agent,
@@ -375,9 +1045,9 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             setjoin_agent::mcp::McpDispatch::Accepted => {
                 let mut res = Response::new(full_body(Vec::new()));
                 *res.status_mut() = StatusCode::ACCEPTED;
-                crate::jmap::reply::security_headers(res.headers_mut(), ctx.identity.proto);
                 res.headers_mut()
                     .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                crate::jmap::reply::security_headers(res.headers_mut(), ctx.identity.proto);
                 return res;
             }
             setjoin_agent::mcp::McpDispatch::JsonResponse(val) => {
@@ -400,28 +1070,42 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     )
 }
 
+fn request_origin(headers: &hyper::HeaderMap, proto: &'static str) -> String {
+    let raw_host = headers
+        .get(hyper::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|h| {
+            !h.is_empty()
+                && !h
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        })
+        .unwrap_or("localhost");
+    format!("{proto}://{raw_host}")
+}
+
 fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
-    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
-    let (scheme, token) = raw.split_once(' ')?;
-    scheme
-        .eq_ignore_ascii_case("Bearer")
-        .then_some(token.trim())
+    let mut auth = headers.get_all(AUTHORIZATION).iter();
+    match (auth.next(), auth.next()) {
+        (Some(v), None) => v.to_str().ok()?.strip_prefix("Bearer ").map(str::trim),
+        _ => None,
+    }
 }
 
 async fn read_body_bounded(req: &mut Request<Body>) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    while out.len() <= MAX_BODY_BYTES {
-        match req.body_mut().frame().await {
-            Some(Ok(frame)) => {
-                if let Ok(data) = frame.into_data() {
+    while let Some(frame) = req.body_mut().frame().await {
+        match frame {
+            Ok(f) => {
+                if let Some(data) = f.data_ref() {
                     if out.len().saturating_add(data.len()) > MAX_BODY_BYTES {
                         return None;
                     }
-                    out.extend_from_slice(&data);
+                    out.extend_from_slice(data);
                 }
             }
-            Some(Err(_)) => return None,
-            None => break,
+            Err(_) => return None,
         }
     }
     Some(out)
@@ -431,6 +1115,22 @@ fn full_body(bytes: Vec<u8>) -> Body {
     Full::new(bytes::Bytes::from(bytes))
         .map_err(|never| match never {})
         .boxed()
+}
+
+fn raw_json_response(status: u16, json_body: String, proto: &'static str) -> Response<Body> {
+    let mut res = Response::new(full_body(json_body.into_bytes()));
+    *res.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+    res.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    crate::jmap::reply::security_headers(res.headers_mut(), proto);
+    res
+}
+
+fn oauth_error_response(err: OAuthError, proto: &'static str) -> Response<Body> {
+    let (status, body) = err.into_json();
+    raw_json_response(status, body, proto)
 }
 
 fn sse_response(payload: String, proto: &'static str) -> Response<Body> {
@@ -500,7 +1200,13 @@ fn map_agent_error(err: setjoin_agent::AgentError, proto: &'static str) -> Respo
     }
 }
 
-fn map_gate_denial(denial: GateDenial, proto: &'static str) -> Response<Body> {
+fn map_gate_denial(
+    denial: GateDenial,
+    proto: &'static str,
+    origin: &str,
+    missing_token: bool,
+) -> Response<Body> {
+    let resource_meta = format!("{origin}/.well-known/oauth-protected-resource/mcp");
     match denial {
         GateDenial::CsrfOrOriginRejected => json_error(
             403,
@@ -525,17 +1231,35 @@ fn map_gate_denial(denial: GateDenial, proto: &'static str) -> Response<Body> {
                 proto,
             )
         }
-        GateDenial::EntitlementDenied(app) => json_error(
-            403,
-            "entitlement_denied",
-            &format!("Missing entitlement or scope: {app}"),
-            proto,
-        ),
+        GateDenial::EntitlementDenied(app) => {
+            let mut res = json_error(
+                403,
+                "entitlement_denied",
+                &format!("Missing entitlement or scope: {app}"),
+                proto,
+            );
+            let hdr = format!(
+                "Bearer error=\"insufficient_scope\", resource_metadata=\"{resource_meta}\""
+            );
+            if let Ok(v) = HeaderValue::from_str(&hdr) {
+                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+            }
+            res
+        }
         GateDenial::PolicyBlocked { reason, .. } => {
             json_error(403, "policy_blocked", &reason, proto)
         }
         GateDenial::InvalidCredential | GateDenial::SessionRevoked => {
-            json_error(401, "unauthorized", "Invalid or revoked agent token", proto)
+            let mut res = json_error(401, "unauthorized", "Invalid or revoked agent token", proto);
+            let hdr = if missing_token {
+                format!("Bearer resource_metadata=\"{resource_meta}\"")
+            } else {
+                format!("Bearer error=\"invalid_token\", resource_metadata=\"{resource_meta}\"")
+            };
+            if let Ok(v) = HeaderValue::from_str(&hdr) {
+                res.headers_mut().insert(WWW_AUTHENTICATE, v);
+            }
+            res
         }
         GateDenial::Unavailable(msg) => json_error(503, "unavailable", &msg, proto),
         other => json_error(403, "forbidden", &format!("{other}"), proto),

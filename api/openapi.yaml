@@ -357,6 +357,48 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/OidcProviderMetadata" }
 
+  /.well-known/oauth-authorization-server/api/v1/agent/oauth:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Agent MCP OAuth 2.1 Authorization Server metadata (RFC 8414 + CIMD)
+      security: []
+      responses:
+        "200":
+          description: Agent OAuth 2.1 Authorization Server metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /.well-known/oauth-protected-resource:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: RFC 9728 OAuth Protected Resource metadata for Setjoin MCP
+      security: []
+      responses:
+        "200":
+          description: RFC 9728 Protected Resource metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /.well-known/oauth-protected-resource/mcp:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: RFC 9728 OAuth Protected Resource metadata for /mcp
+      security: []
+      responses:
+        "200":
+          description: RFC 9728 Protected Resource metadata
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   /.well-known/jwks.json:
     x-visibility: public
     get:
@@ -10251,6 +10293,57 @@ paths:
       responses:
         "200": { description: Agent identity and live scopes, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/authorize:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: Validate OAuth 2.1 + PKCE S256 + RFC 8707 parameters and preview client consent
+      responses:
+        "200": { description: Authorization preview metadata, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [agent]
+      summary: Approve an OAuth 2.1 + PKCE S256 + RFC 8707 authorization request
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Issued authorization code (JSON mode), content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "302": { description: Redirect with single-use authorization code }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/token:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Exchange an OAuth 2.1 PKCE authorization code or rotate a grant-bound refresh token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: OAuth 2.1 ES256 access token and rotating refresh token, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/oauth/register:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Reject open Dynamic Client Registration (use allowlist or CIMD)
+      security: []
+      responses:
         "403": { $ref: "#/components/responses/Forbidden" }
 
 components:

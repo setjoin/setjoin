@@ -5344,6 +5344,9 @@ dependencies = [
 name = "setjoin-agent"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
+ "form_urlencoded",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
@@ -5354,6 +5357,9 @@ dependencies = [
  "setjoin-pg",
  "setjoin-sql-catalog",
  "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "url",
 ]
 
 [[package]]
@@ -6426,6 +6432,7 @@ dependencies = [
 name = "setjoind"
 version = "0.0.0"
 dependencies = [
+ "base64 0.22.1",
  "bcrypt",
  "bytes",
  "http-body-util",

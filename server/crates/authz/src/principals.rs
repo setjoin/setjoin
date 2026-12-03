@@ -2473,6 +2473,56 @@ SELECT ra.role_group_id, \
             .run_pre_auth_read_contract(contract, values)
             .await
     }
+
+    /// Resolve the owning `(user_id, email)` for an OAuth 2.1 authorization code
+    /// hash before entering `UserTx` `FORCE RLS` (#720).
+    ///
+    /// Does not filter `consumed_at IS NULL` so replay attempts also resolve the
+    /// owner and audit/burn cleanly inside the `FORCE RLS` reducer.
+    pub async fn resolve_agent_oauth_code_user(
+        &self,
+        code_hash: &str,
+    ) -> Result<Option<(i64, String)>, StatementFailure> {
+        const SQL: &str = "\
+            SELECT r.user_id, u.email \
+              FROM public.agent_oauth_auth_requests r \
+              JOIN public.users u ON u.id = r.user_id \
+             WHERE r.code_hash = $1 \
+             LIMIT 1";
+        let pool = self.require_admin_pool()?;
+        let rows = pool
+            .run_pre_auth_read_pipelined(SQL, &[(&code_hash, setjoin_pg::Type::TEXT)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some((row.get(0), row.get(1))))
+    }
+
+    /// Resolve the owning `(user_id, email)` for an OAuth 2.1 refresh token
+    /// hash before entering `UserTx` `FORCE RLS` (#720).
+    ///
+    /// Includes spent or revoked rows so reuse detection runs under the owning
+    /// `UserTx` and immediately revokes the full refresh family and grant.
+    pub async fn resolve_agent_oauth_refresh_user(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(i64, String)>, StatementFailure> {
+        const SQL: &str = "\
+            SELECT rt.user_id, u.email \
+              FROM public.agent_oauth_refresh_tokens rt \
+              JOIN public.users u ON u.id = rt.user_id \
+             WHERE rt.token_hash = $1 \
+             LIMIT 1";
+        let pool = self.require_admin_pool()?;
+        let rows = pool
+            .run_pre_auth_read_pipelined(SQL, &[(&token_hash, setjoin_pg::Type::TEXT)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        Ok(Some((row.get(0), row.get(1))))
+    }
 }
 
 #[cfg(test)]

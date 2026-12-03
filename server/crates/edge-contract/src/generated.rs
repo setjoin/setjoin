@@ -344,6 +344,99 @@ pub struct AgentMeResponse {
     pub allow_delegated_mailboxes: bool,
 }
 
+/// Issued OAuth 2.1 authorization code response (JSON mode).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizeIssuedResponse {
+    pub code: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    #[serde(rename = "redirectTo")]
+    pub redirect_to: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub state: Option<String>,
+    pub scopes: Vec<String>,
+}
+
+/// OAuth 2.1 authorization request consent preview returned on GET /api/v1/agent/oauth/authorize.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizePreviewResponse {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "clientName")]
+    pub client_name: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    pub resource: String,
+    pub scopes: Vec<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub state: Option<String>,
+    #[serde(rename = "codeChallengeMethod")]
+    pub code_challenge_method: String,
+}
+
+/// Request body to approve an OAuth 2.1 + PKCE authorization request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthAuthorizeRequest {
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "redirectUri")]
+    pub redirect_uri: String,
+    #[serde(rename = "responseType")]
+    pub response_type: String,
+    pub resource: String,
+    #[serde(rename = "codeChallenge")]
+    pub code_challenge: String,
+    #[serde(rename = "codeChallengeMethod")]
+    pub code_challenge_method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(
+        rename = "allowDelegatedMailboxes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_delegated_mailboxes: Option<bool>,
+}
+
+/// RFC 6749 OAuth error body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthErrorResponse {
+    pub error: String,
+    pub error_description: String,
+}
+
+/// OAuth 2.1 authorization_code or refresh_token exchange request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthTokenRequest {
+    pub grant_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_verifier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+/// OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOAuthTokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: i64,
+    pub refresh_token: String,
+    pub scope: String,
+}
+
 /// Org-wide Agent Access policy bounds exposed to grant management.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPolicySummary {
@@ -3634,6 +3727,10 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("DELETE", "/api/v1/agent/grants/{grantId}"),
     ("PATCH", "/api/v1/agent/grants/{grantId}"),
     ("GET", "/api/v1/agent/me"),
+    ("GET", "/api/v1/agent/oauth/authorize"),
+    ("POST", "/api/v1/agent/oauth/authorize"),
+    ("POST", "/api/v1/agent/oauth/register"),
+    ("POST", "/api/v1/agent/oauth/token"),
     ("POST", "/auth/admin/users/{id}/impersonate"),
     ("POST", "/auth/backup-codes/generate"),
     ("POST", "/auth/change-password"),

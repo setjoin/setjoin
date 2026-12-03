@@ -1,8 +1,10 @@
 //! Agent Access Door domain crate (`#719`, ARCH-039).
 #![forbid(unsafe_code)]
 
+pub mod cimd;
 pub mod grants;
 pub mod mcp;
+pub mod oauth;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{CreateAgentGrantRequest, UpdateAgentGrantRequest};

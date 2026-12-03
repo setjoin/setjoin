@@ -843,6 +843,30 @@
     },
     {
       "method": "GET",
+      "path": "/.well-known/oauth-authorization-server/api/v1/agent/oauth",
+      "pattern": "GET /.well-known/oauth-authorization-server/api/v1/agent/oauth",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/oauth-protected-resource",
+      "pattern": "GET /.well-known/oauth-protected-resource",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/.well-known/oauth-protected-resource/mcp",
+      "pattern": "GET /.well-known/oauth-protected-resource/mcp",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
       "path": "/.well-known/openid-configuration",
       "pattern": "GET /.well-known/openid-configuration",
       "owner": "gateway",
@@ -7136,6 +7160,38 @@
       "method": "GET",
       "path": "/v1/agent/me",
       "pattern": "GET /v1/agent/me",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/oauth/authorize",
+      "pattern": "GET /v1/agent/oauth/authorize",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/oauth/authorize",
+      "pattern": "POST /v1/agent/oauth/authorize",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/oauth/register",
+      "pattern": "POST /v1/agent/oauth/register",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/oauth/token",
+      "pattern": "POST /v1/agent/oauth/token",
       "owner": "gateway",
       "middleware": "(none)",
       "visibility": "public"
