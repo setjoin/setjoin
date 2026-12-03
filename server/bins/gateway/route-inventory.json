@@ -17471,6 +17471,34 @@
     },
     {
       "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/drafts",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/organize",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
       "method": "GET",
       "path": "/v1/agent/mail/threads/{threadId}",
       "family": "F22",
@@ -17487,6 +17515,20 @@
       "listener": "gateway",
       "method": "GET",
       "path": "/v1/agent/calendar/list",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/calendar/events",
       "family": "F22",
       "slice": "agent",
       "upstream": "local-rust",
@@ -17529,6 +17571,20 @@
       "listener": "gateway",
       "method": "POST",
       "path": "/v1/agent/drive/search",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/drive/drafts",
       "family": "F22",
       "slice": "agent",
       "upstream": "local-rust",

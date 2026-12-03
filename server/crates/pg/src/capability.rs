@@ -239,6 +239,7 @@ pub struct VerifiedMailbox {
     actor: ActorId,
     mailbox: MailboxId,
     generation: Generation,
+    agent_grant_id: Option<String>,
 }
 
 impl VerifiedMailbox {
@@ -252,6 +253,10 @@ impl VerifiedMailbox {
 
     pub const fn generation(&self) -> Generation {
         self.generation
+    }
+
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
     }
 
     pub const fn authority(&self) -> AuthorityKey {
@@ -268,6 +273,7 @@ impl VerifiedMailbox {
 pub struct VerifiedUser {
     actor: ActorId,
     generation: Generation,
+    agent_grant_id: Option<String>,
 }
 
 impl VerifiedUser {
@@ -277,6 +283,10 @@ impl VerifiedUser {
 
     pub const fn generation(&self) -> Generation {
         self.generation
+    }
+
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
     }
 
     pub const fn authority(&self) -> AuthorityKey {
@@ -330,12 +340,45 @@ pub mod mint {
             actor,
             mailbox,
             generation,
+            agent_grant_id: None,
+        }
+    }
+
+    /// Mint a verified agent-attributed mailbox principal strictly from `PolicyGate` (`ProtocolSurface::Agent`).
+    pub const fn agent_mailbox(
+        actor: ActorId,
+        mailbox: MailboxId,
+        generation: Generation,
+        grant_id: String,
+    ) -> VerifiedMailbox {
+        VerifiedMailbox {
+            actor,
+            mailbox,
+            generation,
+            agent_grant_id: Some(grant_id),
         }
     }
 
     /// Mint a verified mailbox-less user principal from authenticated session state.
     pub const fn user(actor: ActorId, generation: Generation) -> VerifiedUser {
-        VerifiedUser { actor, generation }
+        VerifiedUser {
+            actor,
+            generation,
+            agent_grant_id: None,
+        }
+    }
+
+    /// Mint a verified agent-attributed user principal strictly from `PolicyGate` (`ProtocolSurface::Agent`).
+    pub const fn agent_user(
+        actor: ActorId,
+        generation: Generation,
+        grant_id: String,
+    ) -> VerifiedUser {
+        VerifiedUser {
+            actor,
+            generation,
+            agent_grant_id: Some(grant_id),
+        }
     }
 
     /// Mint a verified admin principal after role/permission verification.
@@ -2097,6 +2140,7 @@ impl AppPool {
         let preamble = Preamble {
             mailbox: String::new(),
             actor: String::new(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: self.audit_keys.clone(),
             lock_key: None,
@@ -2323,6 +2367,7 @@ impl AppPool {
         Preamble {
             mailbox: principal.mailbox.decimal(),
             actor: principal.actor.decimal(),
+            agent_grant_id: principal.agent_grant_id.clone().unwrap_or_default(),
             operation_id: operation.map(operation_hex),
             audit_keys: self.audit_keys.clone(),
             lock_key,
@@ -2332,12 +2377,14 @@ impl AppPool {
     fn user_preamble(
         &self,
         actor: ActorId,
+        agent_grant_id: Option<&str>,
         operation: Option<OperationId>,
         lock_key: Option<String>,
     ) -> Preamble {
         Preamble {
             mailbox: String::new(),
             actor: actor.decimal(),
+            agent_grant_id: agent_grant_id.unwrap_or("").to_owned(),
             operation_id: operation.map(operation_hex),
             audit_keys: self.audit_keys.clone(),
             lock_key,
@@ -2656,7 +2703,7 @@ impl AppPool {
         &self,
         principal: &VerifiedUser,
     ) -> Result<UserTx<ReadOnly>, StatementFailure> {
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, principal.agent_grant_id(), None, None);
         let lease = begin_read_only_with_retry(&self.pool, &preamble).await?;
         Ok(UserTx {
             lease,
@@ -2674,7 +2721,7 @@ impl AppPool {
         sql: &'static str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, principal.agent_grant_id(), None, None);
         execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
     }
 
@@ -2706,7 +2753,12 @@ impl AppPool {
         };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, Some(envelope.operation), Some(lock));
+        let preamble = self.user_preamble(
+            principal.actor,
+            principal.agent_grant_id(),
+            Some(envelope.operation),
+            Some(lock),
+        );
         execute_write_pipeline(
             &self.pool,
             envelope,
@@ -2741,7 +2793,12 @@ impl AppPool {
         };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, Some(envelope.operation), Some(lock));
+        let preamble = self.user_preamble(
+            principal.actor,
+            principal.agent_grant_id(),
+            Some(envelope.operation),
+            Some(lock),
+        );
         let lease = match begin_write_with_retry(&self.pool, &preamble, deadline).await {
             Ok(l) => l,
             Err(Rejection::Unavailable) => {
@@ -2811,7 +2868,12 @@ impl AppPool {
             };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, Some(envelope.operation), Some(lock));
+        let preamble = self.user_preamble(
+            principal.actor,
+            principal.agent_grant_id(),
+            Some(envelope.operation),
+            Some(lock),
+        );
         let lease = match begin_write_with_retry_opts(
             &self.pool,
             &preamble,
@@ -2885,7 +2947,7 @@ impl AppPool {
     ) -> Result<OperationLookup, StatementFailure> {
         let op_hex = operation_hex(operation);
         let lock = format!("setjoin-command:0:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, principal.agent_grant_id(), None, None);
         let actor_id = principal.actor.get();
         let rows = execute_read_pipeline(
             &self.pool,
@@ -2912,7 +2974,7 @@ impl AppPool {
         &self,
         principal: &VerifiedAdmin,
     ) -> Result<AdminReadTx<Standard>, StatementFailure> {
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, None, None, None);
         let lease = begin_read_only_with_retry(&self.pool, &preamble).await?;
         Ok(AdminReadTx {
             lease,
@@ -2928,7 +2990,7 @@ impl AppPool {
         sql: &'static str,
         params: &[Param<'_>],
     ) -> Result<Vec<Row>, StatementFailure> {
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, None, None, None);
         execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
     }
 
@@ -2954,7 +3016,7 @@ impl AppPool {
         self.commit_sensitive_read_audit(principal, audit).await?;
 
         // Tx 2: real BEGIN READ ONLY.
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, None, None, None);
         execute_read_pipeline(&self.pool, &preamble, sql, params, None).await
     }
 
@@ -2974,7 +3036,7 @@ impl AppPool {
     {
         self.commit_sensitive_read_audit(principal, audit).await?;
 
-        let preamble = self.user_preamble(principal.actor, None, None);
+        let preamble = self.user_preamble(principal.actor, None, None, None);
         let lease = begin_read_only_with_retry(&self.pool, &preamble).await?;
         let mut handle = AdminSensitiveRead {
             lease,
@@ -3022,7 +3084,8 @@ impl AppPool {
             TransactionLifecycle::new(envelope, deadline).map_err(Rejection::Authority)?;
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-admin-command:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, Some(envelope.operation), Some(lock));
+        let preamble =
+            self.user_preamble(principal.actor, None, Some(envelope.operation), Some(lock));
         let lease = begin_write_with_retry(&self.pool, &preamble, deadline).await?;
         Ok(AdminWriteTx {
             lease,
@@ -3069,7 +3132,8 @@ impl AppPool {
         };
         let op_hex = operation_hex(envelope.operation);
         let lock = format!("setjoin-admin-command:{}:{op_hex}", principal.actor.get());
-        let preamble = self.user_preamble(principal.actor, Some(envelope.operation), Some(lock));
+        let preamble =
+            self.user_preamble(principal.actor, None, Some(envelope.operation), Some(lock));
         execute_write_pipeline(
             &self.pool,
             envelope,
@@ -3136,6 +3200,7 @@ async fn commit_sensitive_read_audit_on(
     let preamble = Preamble {
         mailbox: String::new(),
         actor: principal.actor.decimal(),
+        agent_grant_id: String::new(),
         operation_id: None,
         audit_keys,
         lock_key: None,
@@ -3329,6 +3394,7 @@ impl AdminWorkerPool {
         Preamble {
             mailbox: String::new(),
             actor: actor.decimal(),
+            agent_grant_id: String::new(),
             operation_id: operation.map(operation_hex),
             audit_keys: self.audit_keys.clone(),
             lock_key,
@@ -3339,6 +3405,7 @@ impl AdminWorkerPool {
         Preamble {
             mailbox: String::new(),
             actor: String::new(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: self.audit_keys.clone(),
             lock_key: None,
@@ -3685,6 +3752,7 @@ impl WorkerPool {
         Preamble {
             mailbox: String::new(),
             actor: String::new(),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: self.audit_keys.clone(),
             lock_key: None,
@@ -3704,6 +3772,7 @@ impl WorkerPool {
         let preamble = Preamble {
             mailbox: mailbox.map_or_else(String::new, |m| m.decimal()),
             actor: actor.map_or_else(String::new, |a| a.decimal()),
+            agent_grant_id: String::new(),
             operation_id: None,
             audit_keys: self.audit_keys.clone(),
             lock_key: None,
@@ -3738,6 +3807,7 @@ impl WorkerPool {
         let preamble = Preamble {
             mailbox: String::new(),
             actor: actor.decimal(),
+            agent_grant_id: String::new(),
             operation_id: Some(op_hex),
             audit_keys: self.audit_keys.clone(),
             lock_key: Some(lock),

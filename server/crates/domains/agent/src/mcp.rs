@@ -2,7 +2,7 @@
 use crate::{
     calendar::{self, CalendarListQuery},
     chat::{self, ChatChannelListQuery, ChatReadMessagesQuery},
-    drive::{self, DriveBlobReader},
+    drive::{self, DriveBlobReader, DriveBlobWriter},
     mail, record_agent_audit, AgentError,
 };
 use serde_json::{json, Value};
@@ -11,7 +11,9 @@ use setjoin_authz::{
     principals::{AgentPrincipal, TxFactory},
 };
 use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentMailSearchRequest, AgentMeResponse,
+    AgentCalendarAttendeeInput, AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest,
+    AgentDriveSearchRequest, AgentDriveWriteDraftRequest, AgentMailAddressInput,
+    AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -38,6 +40,7 @@ pub async fn handle_jsonrpc(
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     drive_blobs: Option<&dyn DriveBlobReader>,
+    drive_writer: Option<&dyn DriveBlobWriter>,
     client_ip: &str,
     body: &[u8],
 ) -> McpDispatch {
@@ -156,6 +159,7 @@ pub async fn handle_jsonrpc(
                 admission,
                 agent,
                 drive_blobs,
+                drive_writer,
                 client_ip,
                 rpc_id,
                 tool_name,
@@ -186,6 +190,7 @@ async fn dispatch_tool_call(
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     drive_blobs: Option<&dyn DriveBlobReader>,
+    drive_writer: Option<&dyn DriveBlobWriter>,
     client_ip: &str,
     rpc_id: Value,
     tool_name: &str,
@@ -376,6 +381,118 @@ async fn dispatch_tool_call(
                 Err(err) => tool_err(rpc_id, err),
             }
         }
+        "mail_upsert_draft" => {
+            let to = match arg_addr_inputs(&args, &["to"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let cc = match arg_addr_inputs(&args, &["cc"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let req = AgentMailUpsertDraftRequest {
+                draft_id: arg_str_or_int(&args, &["draftId", "draft_id"]),
+                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
+                to,
+                cc,
+                bcc,
+                subject: arg_str(&args, &["subject"]),
+                body_text: arg_str(&args, &["bodyText", "body_text"]),
+                in_reply_to: arg_str(&args, &["inReplyTo", "in_reply_to"]),
+                references: arg_str(&args, &["references"]),
+            };
+            match mail::mail_upsert_draft(tx, admission, agent, client_ip, "mcp", req).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "mail_organize" => {
+            let Some(message_ids) = arg_str_or_int_vec(&args, &["messageIds", "message_ids"])
+            else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("message_ids is required".into()),
+                );
+            };
+            let req = AgentMailOrganizeRequest {
+                message_ids,
+                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
+                mark_read: arg_bool(&args, &["markRead", "mark_read"]),
+                flagged: arg_bool(&args, &["flagged"]),
+                add_tags: arg_str_vec(&args, &["addTags", "add_tags"]),
+                remove_tags: arg_str_vec(&args, &["removeTags", "remove_tags"]),
+                move_to_folder: arg_str(&args, &["moveToFolder", "move_to_folder"]),
+                archive: arg_bool(&args, &["archive"]),
+                snooze_until: arg_str(&args, &["snoozeUntil", "snooze_until"]),
+            };
+            match mail::mail_organize(tx, admission, agent, client_ip, "mcp", req).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "calendar_propose_mutate" => {
+            let Some(action) = arg_str(&args, &["action"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("action is required".into()),
+                );
+            };
+            let attendees = match arg_attendee_inputs(&args, &["attendees"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let req = AgentCalendarMutateRequest {
+                action,
+                event_id: arg_str_or_int(&args, &["eventId", "event_id"]),
+                calendar_id: arg_str_or_int(&args, &["calendarId", "calendar_id"]),
+                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
+                delegated_from: arg_str(&args, &["delegatedFrom", "delegated_from"]),
+                title: arg_str(&args, &["title"]),
+                description: arg_str(&args, &["description"]),
+                location: arg_str(&args, &["location"]),
+                start: arg_str(&args, &["start"]),
+                end: arg_str(&args, &["end"]),
+                all_day: arg_bool(&args, &["allDay", "all_day", "isAllDay"]),
+                timezone: arg_str(&args, &["timezone", "timeZone"]),
+                status: arg_str(&args, &["status"]),
+                free_busy_status: arg_str(&args, &["freeBusyStatus", "free_busy_status"]),
+                privacy: arg_str(&args, &["privacy"]),
+                recurrence_rule: arg_str(&args, &["recurrenceRule", "recurrence_rule"]),
+                attendees,
+            };
+            match calendar::calendar_propose_mutate(tx, admission, agent, client_ip, "mcp", req)
+                .await
+            {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "drive_write_draft" => {
+            let Some(content) = arg_str(&args, &["content"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("content is required".into()),
+                );
+            };
+            let req = AgentDriveWriteDraftRequest {
+                space_id: arg_i64(&args, &["spaceId", "space_id"]),
+                parent_id: arg_i64(&args, &["parentId", "parent_id"]),
+                node_id: arg_str_or_int(&args, &["nodeId", "node_id", "fileId", "file_id"]),
+                name: arg_str(&args, &["name"]),
+                content_type: arg_str(&args, &["contentType", "content_type"]),
+                content,
+                base_version_id: arg_str_or_int(&args, &["baseVersionId", "base_version_id"]),
+                note: arg_str(&args, &["note"]),
+            };
+            match drive::drive_write_draft(tx, drive_writer, agent, client_ip, "mcp", req).await {
+                Ok(resp) => tool_ok(rpc_id, &resp),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
         _ => {
             let _ = record_agent_audit(
                 tx,
@@ -505,11 +622,71 @@ fn arg_i64_vec(args: &Value, keys: &[&str]) -> Option<Vec<i64>> {
     None
 }
 
+fn arg_str_or_int_vec(args: &Value, keys: &[&str]) -> Option<Vec<String>> {
+    for k in keys {
+        if let Some(arr) = args.get(*k).and_then(Value::as_array) {
+            return Some(
+                arr.iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .collect(),
+            );
+        }
+    }
+    None
+}
+
+fn arg_addr_inputs(
+    args: &Value,
+    keys: &[&str],
+) -> Result<Option<Vec<AgentMailAddressInput>>, AgentError> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                return Ok(None);
+            }
+            let list: Vec<AgentMailAddressInput> = serde_json::from_value(v.clone())
+                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be address list")))?;
+            return Ok(Some(list));
+        }
+    }
+    Ok(None)
+}
+
+fn arg_attendee_inputs(
+    args: &Value,
+    keys: &[&str],
+) -> Result<Option<Vec<AgentCalendarAttendeeInput>>, AgentError> {
+    for k in keys {
+        if let Some(v) = args.get(*k) {
+            if v.is_null() {
+                return Ok(None);
+            }
+            let list: Vec<AgentCalendarAttendeeInput> = serde_json::from_value(v.clone())
+                .map_err(|_| AgentError::InvalidArgument(format!("{k} must be attendee list")))?;
+            return Ok(Some(list));
+        }
+    }
+    Ok(None)
+}
+
 fn readonly_annotations() -> Value {
     json!({
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
+
+fn write_local_annotations(idempotent: bool) -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": idempotent,
         "openWorldHint": false
     })
 }
@@ -707,6 +884,110 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                 "requiredScope": "chat:read"
             }
         }),
+        json!({
+            "name": "mail_upsert_draft",
+            "description": "Create or update a local mail draft (honors grant allow_delegated_mailboxes; never sends external mail).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": ["string", "integer"] },
+                    "mailbox_id": { "type": "integer" },
+                    "to": { "type": "array", "items": { "type": "object" } },
+                    "cc": { "type": "array", "items": { "type": "object" } },
+                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "subject": { "type": "string" },
+                    "body_text": { "type": "string" },
+                    "in_reply_to": { "type": "string" },
+                    "references": { "type": "string" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": write_local_annotations(false),
+            "_meta": {
+                "requiredScope": "mail:write_local"
+            }
+        }),
+        json!({
+            "name": "mail_organize",
+            "description": "Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (hard-rejects Trash, Spam, and Quarantined).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message_ids"],
+                "properties": {
+                    "message_ids": {
+                        "type": "array",
+                        "items": { "type": ["string", "integer"] },
+                        "minItems": 1,
+                        "maxItems": 25
+                    },
+                    "mailbox_id": { "type": "integer" },
+                    "mark_read": { "type": "boolean" },
+                    "flagged": { "type": "boolean" },
+                    "add_tags": { "type": "array", "items": { "type": "string" } },
+                    "remove_tags": { "type": "array", "items": { "type": "string" } },
+                    "move_to_folder": { "type": "string" },
+                    "archive": { "type": "boolean" },
+                    "snooze_until": { "type": "string" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": write_local_annotations(true),
+            "_meta": {
+                "requiredScope": "mail:write_local"
+            }
+        }),
+        json!({
+            "name": "calendar_propose_mutate",
+            "description": "Create or update own non-attendee calendar events (hard-rejects attendee payloads, existing attendee events, shared calendars, and deletions).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "event_id": { "type": ["string", "integer"] },
+                    "calendar_id": { "type": ["string", "integer"] },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "location": { "type": "string" },
+                    "start": { "type": "string" },
+                    "end": { "type": "string" },
+                    "all_day": { "type": "boolean" },
+                    "timezone": { "type": "string" },
+                    "status": { "type": "string" },
+                    "free_busy_status": { "type": "string" },
+                    "privacy": { "type": "string" },
+                    "recurrence_rule": { "type": "string" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": write_local_annotations(false),
+            "_meta": {
+                "requiredScope": "calendar:write_local"
+            }
+        }),
+        json!({
+            "name": "drive_write_draft",
+            "description": "Create or update a plain-text draft file strictly inside regular Drive spaces (excludes secure, gxp, chat-bound, and meeting-bound spaces; 256 KiB cap).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["content"],
+                "properties": {
+                    "space_id": { "type": "integer" },
+                    "parent_id": { "type": "integer" },
+                    "node_id": { "type": ["string", "integer"] },
+                    "name": { "type": "string" },
+                    "content_type": { "type": "string" },
+                    "content": { "type": "string" },
+                    "base_version_id": { "type": ["string", "integer"] },
+                    "note": { "type": "string" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": write_local_annotations(false),
+            "_meta": {
+                "requiredScope": "drive:write_local"
+            }
+        }),
     ]
 }
 
@@ -770,6 +1051,32 @@ mod tests {
             assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
             assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
             assert_eq!(tool["annotations"]["idempotentHint"], true, "{name}");
+            assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+            assert_eq!(tool["_meta"]["requiredScope"], scope, "{name}");
+            assert!(tool["inputSchema"]["properties"].is_object(), "{name}");
+        }
+    }
+
+    #[test]
+    fn write_local_tools_expose_accurate_non_destructive_annotations() {
+        let tools = tool_definitions(&[
+            "mail:write_local",
+            "calendar:write_local",
+            "drive:write_local",
+        ]);
+        for (name, scope, idempotent) in [
+            ("mail_upsert_draft", "mail:write_local", false),
+            ("mail_organize", "mail:write_local", true),
+            ("calendar_propose_mutate", "calendar:write_local", false),
+            ("drive_write_draft", "drive:write_local", false),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert_eq!(tool["annotations"]["readOnlyHint"], false, "{name}");
+            assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+            assert_eq!(tool["annotations"]["idempotentHint"], idempotent, "{name}");
             assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
             assert_eq!(tool["_meta"]["requiredScope"], scope, "{name}");
             assert!(tool["inputSchema"]["properties"].is_object(), "{name}");

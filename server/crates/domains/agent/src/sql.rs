@@ -565,6 +565,79 @@ pub const CHAT_READ_MESSAGES: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const MAIL_UPSERT_DRAFT: SqlContract = SqlContract {
+    id: "agent.mail_upsert_draft",
+    domain: "agent",
+    sql: "SELECT public.agent_mail_upsert_draft($1, $2, $3, $4::text::jsonb)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const MAIL_ORGANIZE: SqlContract = SqlContract {
+    id: "agent.mail_organize",
+    domain: "agent",
+    sql: "SELECT public.agent_mail_organize($1, $2, $3::bigint[], $4::text::jsonb)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CALENDAR_PROPOSE_MUTATE: SqlContract = SqlContract {
+    id: "agent.calendar_propose_mutate",
+    domain: "agent",
+    sql: "SELECT public.agent_calendar_propose_mutate($1, $2, $3, $4, $5, $6::text::jsonb)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_WRITE_PREFLIGHT: SqlContract = SqlContract {
+    id: "agent.drive_write_preflight",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_write_preflight($1, $2, $3, $4)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_WRITE_DRAFT: SqlContract = SqlContract {
+    id: "agent.drive_write_draft",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_write_draft($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)::text",
+    params: &[
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+        Type::INT8,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -598,4 +671,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     DRIVE_AUDIT_VIEW,
     CHAT_LIST_CHANNELS,
     CHAT_READ_MESSAGES,
+    MAIL_UPSERT_DRAFT,
+    MAIL_ORGANIZE,
+    CALENDAR_PROPOSE_MUTATE,
+    DRIVE_WRITE_PREFLIGHT,
+    DRIVE_WRITE_DRAFT,
 ];

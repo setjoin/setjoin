@@ -33,9 +33,10 @@ use setjoin_agent::oauth::{
 use setjoin_agent::{
     calendar::CalendarListQuery,
     chat::{ChatChannelListQuery, ChatReadMessagesQuery},
-    drive::DriveBlobReader,
-    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentError, AgentMailSearchRequest,
-    CreateAgentGrantRequest, UpdateAgentGrantRequest,
+    drive::{DriveBlobReader, DriveBlobWriter},
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentDriveSearchRequest,
+    AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest, AgentMailSearchRequest,
+    AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 use setjoin_authz::{
     auth_authority::AuthAuthority,
@@ -118,6 +119,24 @@ impl DriveBlobReader for GatewayDriveBlobReader {
     }
 }
 
+impl DriveBlobWriter for GatewayDriveBlobReader {
+    fn put_chunk<'a>(
+        &'a self,
+        storage_ref: &'a str,
+        bytes: &'a [u8],
+        content_type: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AgentError>> + Send + 'a>>
+    {
+        use crate::recovery_worker::ObjectStore as _;
+        Box::pin(async move {
+            self.0
+                .put(storage_ref, bytes, content_type)
+                .await
+                .map_err(|_| AgentError::Unavailable("drive blob storage write failed".into()))
+        })
+    }
+}
+
 struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
 
 impl DenylistView for AgentDenylistBridge {
@@ -177,11 +196,15 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("POST", "/mcp"),
             ("GET", "/api/v1/agent/me"),
             ("POST", "/api/v1/agent/mail/search"),
+            ("POST", "/api/v1/agent/mail/drafts"),
+            ("POST", "/api/v1/agent/mail/organize"),
             ("GET", "/api/v1/agent/mail/threads/{threadId}"),
             ("GET", "/api/v1/agent/calendar/list"),
+            ("POST", "/api/v1/agent/calendar/events"),
             ("GET", "/api/v1/agent/calendar/events/{eventId}"),
             ("POST", "/api/v1/agent/calendar/freebusy"),
             ("POST", "/api/v1/agent/drive/search"),
+            ("POST", "/api/v1/agent/drive/drafts"),
             ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
             ("GET", "/api/v1/agent/chat/channels"),
             ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
@@ -1143,6 +1166,38 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         }
     }
 
+    if path == "/api/v1/agent/mail/drafts" && *method == Method::POST {
+        let payload: AgentMailUpsertDraftRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_upsert_draft(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/mail/organize" && *method == Method::POST {
+        let payload: AgentMailOrganizeRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_organize(
+            &tx, &admission, &agent, client_ip, "rest", payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
     if path == "/api/v1/agent/calendar/list" && matches!(*method, Method::GET | Method::HEAD) {
         let q = req.uri().query();
         let params = CalendarListQuery {
@@ -1157,6 +1212,22 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         };
         return match setjoin_agent::calendar::calendar_list(
             &tx, &admission, &agent, client_ip, "rest", params,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/calendar/events" && *method == Method::POST {
+        let payload: AgentCalendarMutateRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::calendar::calendar_propose_mutate(
+            &tx, &admission, &agent, client_ip, "rest", payload,
         )
         .await
         {
@@ -1222,6 +1293,29 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     let drive_reader: Option<GatewayDriveBlobReader> = drive_store.map(GatewayDriveBlobReader);
     let drive_blobs: Option<&dyn DriveBlobReader> =
         drive_reader.as_ref().map(|r| r as &dyn DriveBlobReader);
+    let drive_writer: Option<&dyn DriveBlobWriter> =
+        drive_reader.as_ref().map(|r| r as &dyn DriveBlobWriter);
+
+    if path == "/api/v1/agent/drive/drafts" && *method == Method::POST {
+        let payload: AgentDriveWriteDraftRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::drive::drive_write_draft(
+            &tx,
+            drive_writer,
+            &agent,
+            client_ip,
+            "rest",
+            payload,
+        )
+        .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
 
     if path == "/api/v1/agent/drive/search" && *method == Method::POST {
         let Some(body_bytes) = read_body_bounded(&mut req).await else {
@@ -1358,6 +1452,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             &admission,
             &agent,
             drive_blobs,
+            drive_writer,
             client_ip,
             &body_bytes,
         )
@@ -1477,6 +1572,22 @@ async fn read_body_bounded(req: &mut Request<Body>) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+async fn read_agent_json<T: serde::de::DeserializeOwned>(
+    req: &mut Request<Body>,
+    proto: &'static str,
+) -> Result<T, Response<Body>> {
+    let Some(body_bytes) = read_body_bounded(req).await else {
+        return Err(json_error(
+            400,
+            "invalid_request",
+            "Request body too large or unreadable",
+            proto,
+        ));
+    };
+    serde_json::from_slice::<T>(&body_bytes)
+        .map_err(|_| json_error(400, "invalid_json", "Invalid JSON payload", proto))
 }
 
 fn full_body(bytes: Vec<u8>) -> Body {

@@ -667,3 +667,68 @@ async fn run_mailbox_audited_read_contract_rejects_mailbox_read_write() {
         other => panic!("expected RolledBack(Statement(scope mismatch)), got {other:?}"),
     }
 }
+
+#[test]
+fn statement_admit_refuses_app_current_agent_grant_id_set_config() {
+    for sql in [
+        "SELECT set_config('app.current_agent_grant_id', '00000000-0000-0000-0000-000000000001', true)",
+        "SELECT \"set_config\"('app.current_agent_grant_id', '', true)",
+        "SET LOCAL app.current_agent_grant_id = '00000000-0000-0000-0000-000000000001'",
+    ] {
+        assert!(admit(sql).is_err(), "expected refusal for {sql:?}");
+    }
+}
+
+#[test]
+fn preamble_binds_and_clears_app_current_agent_grant_id() {
+    let non_agent = crate::pipeline::Preamble {
+        mailbox: "10".into(),
+        actor: "20".into(),
+        agent_grant_id: String::new(),
+        operation_id: None,
+        audit_keys: None,
+        lock_key: None,
+    };
+    let step = non_agent.to_step().expect("non-agent preamble");
+    assert!(step.sql.contains("app.current_agent_grant_id"));
+    assert_eq!(step.types(), vec![Type::TEXT, Type::TEXT, Type::TEXT]);
+
+    let agent = crate::pipeline::Preamble {
+        mailbox: "10".into(),
+        actor: "20".into(),
+        agent_grant_id: "00000000-0000-0000-0000-000000000001".into(),
+        operation_id: Some("abcd".into()),
+        audit_keys: None,
+        lock_key: Some("lock".into()),
+    };
+    let agent_step = agent.to_step().expect("agent preamble");
+    assert!(agent_step.sql.contains("app.current_agent_grant_id"));
+    assert_eq!(
+        agent_step.types(),
+        vec![Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT, Type::TEXT]
+    );
+}
+
+#[test]
+fn verified_principals_only_attach_agent_grant_id_via_agent_mint() {
+    use setjoin_contracts::ids::{ActorId, Generation, MailboxId};
+    let actor = ActorId::new(10).unwrap();
+    let mb = MailboxId::new(20).unwrap();
+
+    assert_eq!(
+        crate::mint::user(actor, Generation(1)).agent_grant_id(),
+        None
+    );
+    assert_eq!(
+        crate::mint::mailbox(actor, mb, Generation(1)).agent_grant_id(),
+        None
+    );
+    assert_eq!(
+        crate::mint::agent_user(actor, Generation(1), "grant-u".into()).agent_grant_id(),
+        Some("grant-u")
+    );
+    assert_eq!(
+        crate::mint::agent_mailbox(actor, mb, Generation(1), "grant-m".into()).agent_grant_id(),
+        Some("grant-m")
+    );
+}

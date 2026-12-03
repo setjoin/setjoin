@@ -301,6 +301,15 @@ pub struct AgentCalendarAttendee {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarAttendeeInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCalendarBusyInterval {
     pub start: String,
     pub end: String,
@@ -420,6 +429,70 @@ pub struct AgentCalendarListResponse {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
+}
+
+/// Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarMutateRequest {
+    pub action: String,
+    #[serde(rename = "eventId", default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    #[serde(
+        rename = "calendarId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub calendar_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(
+        rename = "delegatedFrom",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub delegated_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(rename = "allDay", default, skip_serializing_if = "Option::is_none")]
+    pub all_day: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(
+        rename = "freeBusyStatus",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub free_busy_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub privacy: Option<String>,
+    #[serde(
+        rename = "recurrenceRule",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub recurrence_rule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attendees: Option<Vec<AgentCalendarAttendeeInput>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCalendarMutateResponse {
+    pub action: String,
+    #[serde(rename = "eventId")]
+    pub event_id: String,
+    #[serde(rename = "calendarId")]
+    pub calendar_id: String,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -653,6 +726,54 @@ pub struct AgentDriveSearchResponse {
     pub truncated: bool,
 }
 
+/// Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveWriteDraftRequest {
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(rename = "parentId", default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<i64>,
+    #[serde(rename = "nodeId", default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(
+        rename = "contentType",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub content_type: Option<String>,
+    pub content: String,
+    #[serde(
+        rename = "baseVersionId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub base_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveWriteDraftResponse {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "versionId")]
+    pub version_id: String,
+    #[serde(rename = "headVersionId")]
+    pub head_version_id: String,
+    #[serde(rename = "branchId")]
+    pub branch_id: String,
+    pub created: bool,
+    pub conflict: bool,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+}
+
 /// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGrantSummary {
@@ -703,6 +824,13 @@ pub struct AgentMailAddress {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailAddressInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMailAttachmentMeta {
     #[serde(deserialize_with = "deserialize_required_nullable")]
     pub filename: Option<String>,
@@ -711,6 +839,50 @@ pub struct AgentMailAttachmentMeta {
     pub disposition: String,
     #[serde(rename = "sizeBytes")]
     pub size_bytes: i64,
+}
+
+/// Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailOrganizeRequest {
+    #[serde(rename = "messageIds")]
+    pub message_ids: Vec<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(rename = "markRead", default, skip_serializing_if = "Option::is_none")]
+    pub mark_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flagged: Option<bool>,
+    #[serde(rename = "addTags", default, skip_serializing_if = "Option::is_none")]
+    pub add_tags: Option<Vec<String>>,
+    #[serde(
+        rename = "removeTags",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub remove_tags: Option<Vec<String>>,
+    #[serde(
+        rename = "moveToFolder",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub move_to_folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive: Option<bool>,
+    #[serde(
+        rename = "snoozeUntil",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub snooze_until: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailOrganizeResponse {
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    #[serde(rename = "updatedIds")]
+    pub updated_ids: Vec<String>,
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -820,6 +992,42 @@ pub struct AgentMailThreadResponse {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
+}
+
+/// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailUpsertDraftRequest {
+    #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(rename = "bodyText", default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(rename = "inReplyTo", default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailUpsertDraftResponse {
+    #[serde(rename = "draftId")]
+    pub draft_id: String,
+    #[serde(rename = "threadId")]
+    pub thread_id: String,
+    #[serde(rename = "mailboxId")]
+    pub mailbox_id: i64,
+    pub subject: String,
+    pub created: bool,
+    pub state: String,
 }
 
 /// Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent.
@@ -4225,17 +4433,21 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
     ("GET", "/api/v1/agent/audit"),
+    ("POST", "/api/v1/agent/calendar/events"),
     ("GET", "/api/v1/agent/calendar/events/{eventId}"),
     ("POST", "/api/v1/agent/calendar/freebusy"),
     ("GET", "/api/v1/agent/calendar/list"),
     ("GET", "/api/v1/agent/chat/channels"),
     ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+    ("POST", "/api/v1/agent/drive/drafts"),
     ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
     ("POST", "/api/v1/agent/drive/search"),
     ("GET", "/api/v1/agent/grants"),
     ("POST", "/api/v1/agent/grants"),
     ("DELETE", "/api/v1/agent/grants/{grantId}"),
     ("PATCH", "/api/v1/agent/grants/{grantId}"),
+    ("POST", "/api/v1/agent/mail/drafts"),
+    ("POST", "/api/v1/agent/mail/organize"),
     ("POST", "/api/v1/agent/mail/search"),
     ("GET", "/api/v1/agent/mail/threads/{threadId}"),
     ("GET", "/api/v1/agent/me"),

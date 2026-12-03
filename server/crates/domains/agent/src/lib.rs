@@ -13,8 +13,9 @@ pub mod oauth;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentMailSearchRequest,
-    CreateAgentGrantRequest, UpdateAgentGrantRequest,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentDriveSearchRequest,
+    AgentDriveWriteDraftRequest, AgentMailOrganizeRequest, AgentMailSearchRequest,
+    AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 pub use sql::SQL_CONTRACTS;
 
@@ -23,7 +24,7 @@ use setjoin_authz::principals::{AgentPrincipal, PrincipalError, TxFactory, UserP
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
     command::CommandEnvelope,
-    ids::{ActorId, Digest, Generation, OperationId},
+    ids::{ActorId, Digest, Generation, MailboxId, OperationId},
     rfc3339::parse_strict,
 };
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
@@ -97,8 +98,9 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn user_envelope(
+fn build_envelope(
     actor: ActorId,
+    scope: ResourceScope,
     op_salt: &str,
     digest_input: &str,
 ) -> CommandEnvelope<()> {
@@ -109,13 +111,35 @@ pub(crate) fn user_envelope(
         operation: OperationId(op),
         authority: AuthorityKey {
             actor,
-            scope: ResourceScope::User(actor),
+            scope,
             generation: Generation(1),
         },
         binding: setjoin_db::lifecycle::accepted_contract(),
         payload_digest: Digest(Sha256::digest(digest_input.as_bytes()).into()),
         command: (),
     }
+}
+
+pub(crate) fn user_envelope(
+    actor: ActorId,
+    op_salt: &str,
+    digest_input: &str,
+) -> CommandEnvelope<()> {
+    build_envelope(actor, ResourceScope::User(actor), op_salt, digest_input)
+}
+
+pub(crate) fn mailbox_envelope(
+    actor: ActorId,
+    mailbox: MailboxId,
+    op_salt: &str,
+    digest_input: &str,
+) -> CommandEnvelope<()> {
+    build_envelope(
+        actor,
+        ResourceScope::Mailbox(mailbox),
+        op_salt,
+        digest_input,
+    )
 }
 
 pub(crate) fn deadline() -> Instant {
@@ -154,6 +178,12 @@ pub(crate) fn parse_reducer_json(rows: &[setjoin_pg::Row]) -> Result<Value, Stat
             hint: None,
             message: "missing agent reducer JSON result".into(),
         })
+}
+
+pub(crate) fn parse_reducer_json_owned(
+    rows: Vec<setjoin_pg::Row>,
+) -> Result<Value, StatementFailure> {
+    parse_reducer_json(&rows)
 }
 
 pub fn step_up_problem_json(reason: &str, required_factors: &Value) -> String {

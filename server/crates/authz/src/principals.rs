@@ -459,6 +459,7 @@ pub struct MailboxPrincipal {
     groups: Arc<GroupMembership>,
     impersonator: Option<ActorId>,
     audit_meta: AuditMeta,
+    agent_grant_id: Option<String>,
 }
 
 impl MailboxPrincipal {
@@ -471,6 +472,7 @@ impl MailboxPrincipal {
         groups: Arc<GroupMembership>,
         impersonator: Option<ActorId>,
         audit_meta: AuditMeta,
+        agent_grant_id: Option<String>,
     ) -> Self {
         Self {
             actor,
@@ -480,6 +482,7 @@ impl MailboxPrincipal {
             groups,
             impersonator,
             audit_meta,
+            agent_grant_id,
         }
     }
 
@@ -511,8 +514,20 @@ impl MailboxPrincipal {
         &self.audit_meta
     }
 
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
+    }
+
     fn verified_mailbox(&self) -> VerifiedMailbox {
-        setjoin_pg::mint::mailbox(self.actor, self.mailbox, self.generation)
+        match &self.agent_grant_id {
+            Some(grant_id) => setjoin_pg::mint::agent_mailbox(
+                self.actor,
+                self.mailbox,
+                self.generation,
+                grant_id.clone(),
+            ),
+            None => setjoin_pg::mint::mailbox(self.actor, self.mailbox, self.generation),
+        }
     }
 
     /// `Gate::Personal`: requires `Owner` only.
@@ -778,7 +793,7 @@ impl AgentPrincipal {
     }
 
     pub(crate) fn verified_user(&self) -> VerifiedUser {
-        setjoin_pg::mint::user(self.user, self.generation)
+        setjoin_pg::mint::agent_user(self.user, self.generation, self.grant_id.clone())
     }
 }
 
@@ -1209,6 +1224,7 @@ impl TxFactory {
             Generation(1),
             impersonator,
             AuditMeta::new(ctx.email(), client_ip),
+            None,
         )
         .await
     }
@@ -1282,6 +1298,7 @@ impl TxFactory {
             Generation(1),
             None,
             AuditMeta::new(email, client_ip),
+            None,
         )
         .await
     }
@@ -1303,6 +1320,7 @@ impl TxFactory {
             Generation(1),
             None,
             AuditMeta::new(email, client_ip),
+            None,
         )
         .await
     }
@@ -1326,6 +1344,7 @@ impl TxFactory {
         generation: Generation,
         impersonator: Option<ActorId>,
         audit_meta: AuditMeta,
+        agent_grant_id: Option<String>,
     ) -> Result<MailboxPrincipal, PrincipalError> {
         if is_guest {
             return Err(PrincipalError::GuestRefused);
@@ -1395,6 +1414,7 @@ impl TxFactory {
             groups,
             impersonator,
             audit_meta,
+            agent_grant_id,
         ))
     }
 
@@ -2538,7 +2558,46 @@ mod tests {
             Arc::new(GroupMembership::default()),
             None,
             AuditMeta::new("alice@example.test", "127.0.0.1"),
+            None,
         )
+    }
+
+    #[test]
+    fn mailbox_and_agent_principals_propagate_agent_grant_id_guc_only_when_agent_backed() {
+        let non_agent = principal_with(MailboxAuthority::Owner);
+        assert_eq!(non_agent.agent_grant_id(), None);
+        assert_eq!(non_agent.verified_mailbox().agent_grant_id(), None);
+
+        let agent_mb = MailboxPrincipal::new(
+            ActorId::new(10).unwrap(),
+            MailboxId::new(20).unwrap(),
+            MailboxAuthority::Owner,
+            Generation(1),
+            Arc::new(GroupMembership::default()),
+            None,
+            AuditMeta::new("alice@example.test", "127.0.0.1"),
+            Some("grant-123".into()),
+        );
+        assert_eq!(agent_mb.agent_grant_id(), Some("grant-123"));
+        assert_eq!(
+            agent_mb.verified_mailbox().agent_grant_id(),
+            Some("grant-123")
+        );
+
+        let agent = AgentPrincipal::new(
+            ActorId::new(10).unwrap(),
+            "grant-123".into(),
+            "personal_token".into(),
+            "personal_token".into(),
+            BTreeSet::new(),
+            false,
+            None,
+            Arc::new(GroupMembership::default()),
+            BTreeSet::new(),
+            Generation(1),
+            AuditMeta::new("alice@example.test", "127.0.0.1"),
+        );
+        assert_eq!(agent.verified_user().agent_grant_id(), Some("grant-123"));
     }
 
     #[test]
