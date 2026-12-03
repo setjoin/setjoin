@@ -251,6 +251,102 @@ fn parse_action_response(
     )
 }
 
+pub fn normalize_status_filter(raw: Option<&str>) -> Result<String, AgentError> {
+    let trimmed = raw.unwrap_or("").trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    match trimmed.as_str() {
+        "pending"
+        | "executing"
+        | "executed"
+        | "rejected"
+        | "expired"
+        | "cancelled"
+        | "failed"
+        | "awaiting_org_approval" => Ok(trimmed),
+        _ => Err(AgentError::InvalidArgument(
+            "invalid pending action status filter".into(),
+        )),
+    }
+}
+
+fn parse_pending_action_row(
+    r: &setjoin_pg::Row,
+) -> Result<setjoin_edge_contract::generated::AgentPendingActionResponse, AgentError> {
+    let col_err = || AgentError::Unavailable("malformed agent_pending_actions row".into());
+    let payload_raw: String = r.try_get(9).map_err(|_| col_err())?;
+    let payload_val = serde_json::from_str::<Value>(&payload_raw).unwrap_or(Value::Null);
+    let result_raw: Option<String> = r.try_get(14).map_err(|_| col_err())?;
+    let result_summary = result_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v.is_object())
+        .map(|v| value_to_btree(Some(&v)));
+
+    Ok(
+        setjoin_edge_contract::generated::AgentPendingActionResponse {
+            action_id: r.try_get(0).map_err(|_| col_err())?,
+            agent_grant_id: r.try_get(1).map_err(|_| col_err())?,
+            grant_name: r.try_get(2).map_err(|_| col_err())?,
+            grant_revoked: r.try_get(3).map_err(|_| col_err())?,
+            client_id: r.try_get(4).map_err(|_| col_err())?,
+            tool_name: r.try_get(5).map_err(|_| col_err())?,
+            required_scope: r.try_get(6).map_err(|_| col_err())?,
+            summary: r.try_get(7).map_err(|_| col_err())?,
+            status: r.try_get(8).map_err(|_| col_err())?,
+            payload: value_to_btree(Some(&payload_val)),
+            payload_sha256: r.try_get(10).map_err(|_| col_err())?,
+            expires_at: r.try_get(11).map_err(|_| col_err())?,
+            created_at: r.try_get(12).map_err(|_| col_err())?,
+            decided_at: r.try_get(13).map_err(|_| col_err())?,
+            result_summary,
+            error_detail: r.try_get(15).map_err(|_| col_err())?,
+            agent_access_enabled: Some(true),
+        },
+    )
+}
+
+/// Human-only queue list (`GET /api/v1/agent/actions`, `ProtocolSurface::Http` ONLY).
+pub async fn list_user_pending_actions(
+    tx: &TxFactory,
+    user: &UserPrincipal,
+    status_filter: Option<&str>,
+    limit: Option<i64>,
+) -> Result<setjoin_edge_contract::generated::AgentPendingActionsListResponse, AgentError> {
+    if !crate::is_feature_enabled(tx).await? {
+        return Err(AgentError::FeatureDisabled);
+    }
+    let filter = normalize_status_filter(status_filter)?;
+    let clamped = limit.unwrap_or(50).clamp(1, 100);
+    let uid = user.user().get();
+
+    let count_rows = tx
+        .run_user_read_contract(user, &sql::COUNT_OPEN_PENDING_ACTIONS, &[&uid])
+        .await
+        .map_err(AgentError::from_failure)?;
+    let pending_count: i32 = count_rows
+        .first()
+        .and_then(|r| r.try_get(0).ok())
+        .unwrap_or(0);
+
+    let rows = tx
+        .run_user_read_contract(user, &sql::LIST_PENDING_ACTIONS, &[&uid, &filter, &clamped])
+        .await
+        .map_err(AgentError::from_failure)?;
+    let mut actions = Vec::with_capacity(rows.len());
+    for row in &rows {
+        actions.push(parse_pending_action_row(row)?);
+    }
+
+    Ok(
+        setjoin_edge_contract::generated::AgentPendingActionsListResponse {
+            actions,
+            pending_count,
+        },
+    )
+}
+
 /// Agent polling endpoint (`GET /api/v1/agent/actions/{actionId}` + MCP `agent_action_status`).
 pub async fn get_agent_action_status(
     tx: &TxFactory,
@@ -695,5 +791,13 @@ mod tests {
                 .unwrap()
                 .grant_revoked
         );
+    }
+
+    #[test]
+    fn validates_pending_action_list_status_filter() {
+        assert_eq!(normalize_status_filter(None).unwrap(), "");
+        assert_eq!(normalize_status_filter(Some("  PENDING ")).unwrap(), "pending");
+        assert_eq!(normalize_status_filter(Some("executed")).unwrap(), "executed");
+        assert!(normalize_status_filter(Some("bogus_status")).is_err());
     }
 }

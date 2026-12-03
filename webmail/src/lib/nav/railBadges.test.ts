@@ -180,4 +180,40 @@ describe('scheduleRailBadgeHydration', () => {
 		await Promise.resolve();
 		expect(onApprovalsCount).not.toHaveBeenCalled();
 	});
+
+	it('probes agentPending only for non-guest sessions when agentPendingEnabled is true', async () => {
+		const fetchAgentPending = vi.fn().mockResolvedValue(undefined);
+		scheduleRailBadgeHydration({
+			approvalsEnabled: false,
+			chatEnabled: false,
+			agentPendingEnabled: true,
+			guestSession: true,
+			userEmail: 'guest@partner.example',
+			fetchAgentPending,
+		});
+		await vi.runAllTimersAsync();
+		expect(fetchAgentPending).not.toHaveBeenCalled();
+
+		scheduleRailBadgeHydration({
+			approvalsEnabled: false,
+			chatEnabled: false,
+			agentPendingEnabled: false,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchAgentPending,
+		});
+		await vi.runAllTimersAsync();
+		expect(fetchAgentPending).not.toHaveBeenCalled();
+
+		scheduleRailBadgeHydration({
+			approvalsEnabled: false,
+			chatEnabled: false,
+			agentPendingEnabled: true,
+			guestSession: false,
+			userEmail: 'alice@example.com',
+			fetchAgentPending,
+		});
+		await vi.runAllTimersAsync();
+		expect(fetchAgentPending).toHaveBeenCalledTimes(1);
+	});
 });

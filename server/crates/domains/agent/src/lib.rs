@@ -18,7 +18,8 @@ pub use setjoin_edge_contract::generated::{
     AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload, AgentDriveSearchRequest,
     AgentDriveWriteDraftRequest, AgentMailOrganizeRequest, AgentMailSearchRequest,
     AgentMailSendRequest, AgentMailTrashRequest, AgentMailUpsertDraftRequest,
-    AgentPendingActionResponse, CreateAgentGrantRequest, UpdateAgentGrantRequest,
+    AgentPendingActionResponse, AgentPendingActionsListResponse, CreateAgentGrantRequest,
+    UpdateAgentGrantRequest,
 };
 pub use sql::SQL_CONTRACTS;
 

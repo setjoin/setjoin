@@ -123,6 +123,7 @@ pub async fn settings(tx_factory: &TxFactory, read: &ReadCapability) -> Settings
         "feature.shared_task_lists",
         "feature.biometric_unlock",
         "feature.windows_sso_unlock",
+        "feature.agent_access",
         "dengbao.sod_mode",
     ];
     if let Ok(rows) = tx_factory

@@ -3904,3 +3904,274 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn agent_pending_actions_list_and_session_capability_726() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let alice_email = format!("agent726-alice-{nonce}@example.test");
+    let bob_email = format!("agent726-bob-{nonce}@example.test");
+    let password = "AgentPassword123!";
+    let _alice_uid = common::seed_test_user(&owner_dsn, &alice_email, password).await;
+    let _bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
+
+    let owner = db_connect(&owner_dsn).await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let base = format!("http://{http_addr}");
+
+    let login_json = |email: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let email = email.to_owned();
+        let password = password.to_owned();
+        async move {
+            let resp = client
+                .post(format!("{base}/auth/login"))
+                .header("content-type", "application/json")
+                .header("sec-fetch-site", "same-origin")
+                .body(json!({ "email": email, "password": password }).to_string())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.json::<Value>().await.unwrap()["access_token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let alice_jwt = login_json(&alice_email).await;
+    let bob_jwt = login_json(&bob_email).await;
+
+    // 1. Toggle OFF: /.well-known/jmap reports agent_access = false, GET /api/v1/agent/actions -> 403.
+    let jmap_off: Value = client
+        .get(format!("{base}/.well-known/jmap"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        jmap_off["effectiveCapabilities"]["features"]["agent_access"],
+        json!(false)
+    );
+    let actions_off = client
+        .get(format!("{base}/api/v1/agent/actions"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(actions_off.status(), 403);
+
+    // 2. Toggle ON: /.well-known/jmap reports agent_access = true.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let jmap_on: Value = client
+        .get(format!("{base}/.well-known/jmap"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        jmap_on["effectiveCapabilities"]["features"]["agent_access"],
+        json!(true)
+    );
+
+    // Mint grants for Alice and Bob, stage actions for each.
+    let (alice_sja, alice_grant_id) = mint_grant_with_jwt(
+        &client,
+        &base,
+        &alice_jwt,
+        password,
+        "Alice UI Grant",
+        &["mail:read", "mail:act"],
+        false,
+    )
+    .await;
+    let (bob_sja, _bob_grant_id) = mint_grant_with_jwt(
+        &client,
+        &base,
+        &bob_jwt,
+        password,
+        "Bob UI Grant",
+        &["mail:read", "mail:act"],
+        false,
+    )
+    .await;
+
+    // Agent token is rejected on human list endpoint GET /api/v1/agent/actions.
+    let agent_list_rejected = client
+        .get(format!("{base}/api/v1/agent/actions"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        agent_list_rejected.status() == 401 || agent_list_rejected.status() == 403,
+        "sja_ token must be rejected on human /api/v1/agent/actions"
+    );
+
+    let stage = |sja: &str, to_addr: &str, subj: &str| {
+        let client = client.clone();
+        let base = base.clone();
+        let sja = sja.to_owned();
+        let to_addr = to_addr.to_owned();
+        let subj = subj.to_owned();
+        async move {
+            let r = client
+                .post(format!("{base}/api/v1/agent/mail/send"))
+                .header("authorization", format!("Bearer {sja}"))
+                .header("content-type", "application/json")
+                .body(
+                    json!({
+                        "to": [{"email": to_addr}],
+                        "subject": subj,
+                        "bodyText": "Body 726"
+                    })
+                    .to_string(),
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 202);
+            r.json::<Value>().await.unwrap()["actionId"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+
+    let alice_action_1 = stage(&alice_sja, &bob_email, "Alice Pending 1").await;
+    let alice_action_2 = stage(&alice_sja, &bob_email, "Alice Pending 2").await;
+    let _bob_action = stage(&bob_sja, &alice_email, "Bob Pending").await;
+
+    // Alice lists her open pending actions -> sees 2 (never Bob's).
+    let list_1: Value = client
+        .get(format!("{base}/api/v1/agent/actions?status=pending"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_1["pendingCount"], 2);
+    let ids_1: Vec<&str> = list_1["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["actionId"].as_str().unwrap())
+        .collect();
+    assert!(ids_1.contains(&alice_action_1.as_str()));
+    assert!(ids_1.contains(&alice_action_2.as_str()));
+    assert_eq!(ids_1.len(), 2);
+
+    // Reject one action -> pendingCount drops to 1.
+    let rej = client
+        .post(format!("{base}/api/v1/agent/confirm/{alice_action_1}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "reject", "reason": "skip"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej.status(), 200);
+
+    let list_2: Value = client
+        .get(format!("{base}/api/v1/agent/actions?status=pending"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_2["pendingCount"], 1);
+    assert_eq!(
+        list_2["actions"].as_array().unwrap()[0]["actionId"],
+        alice_action_2
+    );
+
+    // Revoking grant clears remaining open action -> pendingCount drops to 0.
+    let rev = client
+        .delete(format!("{base}/api/v1/agent/grants/{alice_grant_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev.status(), 200);
+
+    let list_3: Value = client
+        .get(format!("{base}/api/v1/agent/actions"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list_3["pendingCount"], 0);
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+}

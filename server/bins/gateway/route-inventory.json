@@ -17528,6 +17528,20 @@
     {
       "listener": "gateway",
       "method": "GET",
+      "path": "/v1/agent/actions",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
       "path": "/v1/agent/actions/{actionId}",
       "family": "F22",
       "slice": "agent",

@@ -738,6 +738,45 @@ pub const MAIL_TRASH_PRECHECK: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const COUNT_OPEN_PENDING_ACTIONS: SqlContract = SqlContract {
+    id: "agent.count_open_pending_actions",
+    domain: "agent",
+    sql: "SELECT count(*)::int4 FROM public.agent_pending_actions WHERE user_id = $1 AND status = 'pending' AND expires_at > now()",
+    params: &[Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::INT4)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const LIST_PENDING_ACTIONS: SqlContract = SqlContract {
+    id: "agent.list_pending_actions",
+    domain: "agent",
+    sql: "SELECT a.id::text, a.agent_grant_id::text, COALESCE(ag.name, ''), (ag.id IS NULL OR ag.revoked_at IS NOT NULL OR ag.expires_at <= now() OR NOT (a.required_scope = ANY(COALESCE(ag.scopes, '{}'::text[])))), a.client_id, a.tool_name, a.required_scope, a.summary, CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END, a.payload::text, a.payload_sha256, to_char(a.expires_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), to_char(a.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), CASE WHEN a.decided_at IS NULL THEN NULL ELSE to_char(a.decided_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END, a.result_summary::text, a.error_detail FROM public.agent_pending_actions a LEFT JOIN public.agent_grants ag ON ag.id = a.agent_grant_id AND ag.user_id = a.user_id WHERE a.user_id = $1 AND ($2::text = '' OR CASE WHEN a.status = 'pending' AND a.expires_at <= now() THEN 'expired' ELSE a.status END = $2::text) ORDER BY CASE WHEN a.status = 'pending' AND a.expires_at > now() THEN 0 ELSE 1 END, a.created_at DESC LIMIT $3",
+    params: &[Type::INT8, Type::TEXT, Type::INT8],
+    columns: &[
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::BOOL),
+        ColumnSpec::named("client_id", Type::TEXT),
+        ColumnSpec::named("tool_name", Type::TEXT),
+        ColumnSpec::named("required_scope", Type::TEXT),
+        ColumnSpec::named("summary", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("payload_sha256", Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::unnamed(Type::TEXT),
+        ColumnSpec::named("error_detail", Type::TEXT),
+    ],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -784,4 +823,6 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
     MAIL_DRAFT_SNAPSHOT,
     MAIL_TRASH_PRECHECK,
+    COUNT_OPEN_PENDING_ACTIONS,
+    LIST_PENDING_ACTIONS,
 ];

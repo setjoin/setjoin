@@ -203,6 +203,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("POST", "/api/v1/agent/mail/send"),
             ("POST", "/api/v1/agent/mail/trash"),
             ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+            ("GET", "/api/v1/agent/actions"),
             ("GET", "/api/v1/agent/actions/{actionId}"),
             ("GET", "/api/v1/agent/confirm/{actionId}"),
             ("POST", "/api/v1/agent/confirm/{actionId}"),
@@ -476,6 +477,28 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         .and_then(|v| v.parse::<i64>().ok())
                 });
                 return match setjoin_agent::grants::list_audit(&tx, &user, limit).await {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, ctx.identity.proto),
+                };
+            }
+            if path == "/api/v1/agent/actions" && matches!(method, Method::GET | Method::HEAD) {
+                let query = req.uri().query().unwrap_or("");
+                let status_filter = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("status="))
+                    .map(percent_decode);
+                let limit = query
+                    .split('&')
+                    .find_map(|kv| kv.strip_prefix("limit="))
+                    .and_then(|v| v.parse::<i64>().ok());
+                return match setjoin_agent::actions::list_user_pending_actions(
+                    &tx,
+                    &user,
+                    status_filter.as_deref(),
+                    limit,
+                )
+                .await
+                {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
                     Err(e) => map_agent_error(e, ctx.identity.proto),
                 };

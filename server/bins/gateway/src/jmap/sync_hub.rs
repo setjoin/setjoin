@@ -47,6 +47,7 @@ pub const SCOPE_REVOKED_LISTEN_CAPACITY: usize = 4096;
 pub const DRIVE_ACCESS_LISTEN_CAPACITY: usize = 1024;
 pub const GROUP_MEMBERSHIP_LISTEN_CAPACITY: usize = 1024;
 pub const CHAT_EPHEMERAL_LISTEN_CAPACITY: usize = 1024;
+pub const AGENT_PENDING_LISTEN_CAPACITY: usize = 1024;
 
 /// Scope family key aligned with `#555` `ScopeKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1514,7 +1515,14 @@ impl SyncWakeupHub {
             _ = listen_hub.wait_connected() => {}
         }
 
-        let (mut sync_sub, mut revoke_sub, mut drive_sub, mut group_sub, mut ephemeral_sub) = match (
+        let (
+            mut sync_sub,
+            mut revoke_sub,
+            mut drive_sub,
+            mut group_sub,
+            mut ephemeral_sub,
+            mut agent_pending_sub,
+        ) = match (
             listen_hub
                 .subscribe_with_capacity("sync", SYNC_LISTEN_CAPACITY)
                 .await,
@@ -1533,8 +1541,11 @@ impl SyncWakeupHub {
             listen_hub
                 .subscribe_with_capacity("chat_ephemeral", CHAT_EPHEMERAL_LISTEN_CAPACITY)
                 .await,
+            listen_hub
+                .subscribe_with_capacity("agent_pending", AGENT_PENDING_LISTEN_CAPACITY)
+                .await,
         ) {
-            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => (a, b, c, d, e),
+            (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
             _ => return,
         };
 
@@ -1627,44 +1638,38 @@ impl SyncWakeupHub {
                         None => break,
                     }
                 }
+                ev = agent_pending_sub.recv() => {
+                    let Some(hub) = weak_hub.upgrade() else { break };
+                    match ev {
+                        Some(ListenEvent::Notification(notif)) => {
+                            hub.handle_agent_pending_notification(&notif.payload);
+                        }
+                        Some(ListenEvent::ResyncRequired { .. }) => {
+                            hub.handle_agent_pending_notification("{}");
+                        }
+                        None => break,
+                    }
+                }
             }
         }
         // Explicitly drop all subscriptions on shutdown.
-        drop((sync_sub, revoke_sub, drive_sub, group_sub, ephemeral_sub));
+        drop((sync_sub, revoke_sub, drive_sub, group_sub, ephemeral_sub, agent_pending_sub));
     }
 
     fn handle_sync_bell(&self, payload: &str) {
-        let Some(bell) = parse_sync_bell(payload) else {
-            return;
-        };
         let reg = self
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(conn_ids) = reg.scope_index.get(&bell.key) else {
-            return;
-        };
-        for conn_id in conn_ids {
-            let Some(conn) = reg.connections.get(conn_id) else {
-                continue;
-            };
-            let Some(attached) = conn.scopes.get(&bell.key) else {
-                continue;
-            };
-            if bell.key.kind == ScopeKind::Mailbox {
-                let allowed = attached
-                    .mailbox_types
-                    .unwrap_or(MailboxDataTypes::ALL)
-                    .filter(&bell.data_types);
-                if allowed.is_empty() {
-                    continue;
-                }
-                conn.wakeups.push(bell.key, &attached.alias, 0, &allowed);
-            } else {
-                conn.wakeups
-                    .push(bell.key, &attached.alias, bell.seq, &bell.data_types);
-            }
-        }
+        dispatch_sync_bell(&reg, payload);
+    }
+
+    fn handle_agent_pending_notification(&self, payload: &str) {
+        let reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        dispatch_agent_pending_notification(&reg, payload);
     }
 
     fn handle_chat_ephemeral(&self, payload: &str) {
@@ -2582,6 +2587,78 @@ fn expand_mailbox_data_type(dt: &str) -> Vec<String> {
     }
 }
 
+fn dispatch_sync_bell(reg: &Registry, payload: &str) {
+    let Some(bell) = parse_sync_bell(payload) else {
+        return;
+    };
+    let Some(conn_ids) = reg.scope_index.get(&bell.key) else {
+        return;
+    };
+    for conn_id in conn_ids {
+        let Some(conn) = reg.connections.get(conn_id) else {
+            continue;
+        };
+        let Some(attached) = conn.scopes.get(&bell.key) else {
+            continue;
+        };
+        if bell.key.kind == ScopeKind::Mailbox {
+            let mut allowed = attached
+                .mailbox_types
+                .unwrap_or(MailboxDataTypes::ALL)
+                .filter(&bell.data_types);
+            if conn.is_guest || conn.primary_mailbox != Some(bell.key.id) {
+                allowed.retain(|dt| dt != "AgentPending");
+            }
+            if allowed.is_empty() {
+                continue;
+            }
+            conn.wakeups.push(bell.key, &attached.alias, 0, &allowed);
+        } else {
+            conn.wakeups
+                .push(bell.key, &attached.alias, bell.seq, &bell.data_types);
+        }
+    }
+}
+
+fn dispatch_agent_pending_notification(reg: &Registry, payload: &str) {
+    let parsed = serde_json::from_str::<Value>(payload).ok();
+    let target_user_id = parsed
+        .as_ref()
+        .and_then(|v| v.get("user_id"))
+        .and_then(Value::as_i64);
+    let data_types = vec!["AgentPending".to_owned()];
+
+    let push_conn = |conn: &ConnEntry| {
+        if conn.is_guest {
+            return;
+        }
+        let Some(primary_mb) = conn.primary_mailbox else {
+            return;
+        };
+        let key = ScopeKey {
+            kind: ScopeKind::Mailbox,
+            id: primary_mb,
+        };
+        if let Some(attached) = conn.scopes.get(&key) {
+            conn.wakeups.push(key, &attached.alias, 0, &data_types);
+        }
+    };
+
+    if let Some(uid) = target_user_id {
+        if let Some(conn_ids) = reg.user_index.get(&uid) {
+            for cid in conn_ids {
+                if let Some(conn) = reg.connections.get(cid) {
+                    push_conn(conn);
+                }
+            }
+        }
+    } else {
+        for conn in reg.connections.values() {
+            push_conn(conn);
+        }
+    }
+}
+
 /// Format a `ScopeAttachResponse` JSON envelope.
 pub fn format_scope_attach_response(request_id: &str, res: &ScopeAttachResult) -> String {
     let attached: Vec<Value> = res
@@ -2879,5 +2956,85 @@ mod tests {
         }
         conn.prune_stale_detached_markers();
         assert!(conn.detached_at.is_empty());
+    }
+
+    #[test]
+    fn agent_pending_notify_wakes_only_owner_primary_mailbox_and_skips_guests_and_delegates() {
+        let make_conn = |user_id: i64, primary_mailbox: Option<i64>, is_guest: bool| {
+            let (control_tx, _control_rx) = mpsc::channel(1);
+            let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(1);
+            let restart_close: Arc<dyn Fn(&'static str) + Send + Sync> = Arc::new(|_| {});
+            ConnEntry {
+                user_id,
+                primary_mailbox,
+                is_guest,
+                scopes: HashMap::new(),
+                op_seq: 0,
+                active_attach_ops: BTreeSet::new(),
+                detached_at: HashMap::new(),
+                control_tx,
+                wakeups: Arc::new(WakeupMailbox::new()),
+                ephemeral_tx,
+                restart_close,
+            }
+        };
+
+        let mut reg = Registry::default();
+        // Alice (user 101, primary mailbox 11) attaches her own primary mailbox.
+        let alice_wakeups = {
+            let entry = make_conn(101, Some(11), false);
+            let w = entry.wakeups.clone();
+            reg.connections.insert(1, entry);
+            reg.user_index.entry(101).or_default().insert(1);
+            reg.attach_scope(1, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "primary".into(), 1, Some(MailboxDataTypes::ALL), 1);
+            w
+        };
+        // Bob (user 102, primary mailbox 22) attaches his own primary (22) AND Alice's delegated mailbox (11).
+        let bob_wakeups = {
+            let entry = make_conn(102, Some(22), false);
+            let w = entry.wakeups.clone();
+            reg.connections.insert(2, entry);
+            reg.user_index.entry(102).or_default().insert(2);
+            reg.attach_scope(2, ScopeKey { kind: ScopeKind::Mailbox, id: 22 }, "primary".into(), 2, Some(MailboxDataTypes::ALL), 1);
+            reg.attach_scope(2, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "11".into(), 3, Some(MailboxDataTypes::ALL), 2);
+            w
+        };
+        // Guest (user 103) must never receive AgentPending wakeups.
+        let guest_wakeups = {
+            let entry = make_conn(103, Some(11), true);
+            let w = entry.wakeups.clone();
+            reg.connections.insert(3, entry);
+            reg.user_index.entry(103).or_default().insert(3);
+            reg.attach_scope(3, ScopeKey { kind: ScopeKind::Mailbox, id: 11 }, "11".into(), 4, Some(MailboxDataTypes::ALL), 1);
+            w
+        };
+
+        // 1. User-targeted app_notify('agent_pending', ...) wakes ONLY Alice on primary.
+        dispatch_agent_pending_notification(
+            &reg,
+            r#"{"event":"staged","user_id":101,"action_id":"91000100-0000-4000-8000-000000000001"}"#,
+        );
+        let alice_out = alice_wakeups.take_all();
+        assert_eq!(alice_out.len(), 1);
+        assert_eq!(alice_out[0].scope_id, "primary");
+        assert_eq!(alice_out[0].data_types, vec!["AgentPending"]);
+        assert!(bob_wakeups.take_all().is_empty());
+        assert!(guest_wakeups.take_all().is_empty());
+
+        // 2. Sync bell mailbox:11:0:AgentPending wakes ONLY owner Alice (never Bob delegate or Guest).
+        dispatch_sync_bell(&reg, "mailbox:11:0:AgentPending");
+        assert_eq!(alice_wakeups.take_all().len(), 1);
+        assert!(bob_wakeups.take_all().is_empty());
+        assert!(guest_wakeups.take_all().is_empty());
+
+        // 3. Global broadcast app_notify('agent_pending', ...) without user_id (feature_disabled / expired_sweep)
+        // wakes both non-guest members on their own primary mailbox, never Guest.
+        dispatch_agent_pending_notification(&reg, r#"{"event":"feature_disabled","cancelled":2}"#);
+        assert_eq!(alice_wakeups.take_all().len(), 1);
+        let bob_out = bob_wakeups.take_all();
+        assert_eq!(bob_out.len(), 1);
+        assert_eq!(bob_out[0].scope_id, "primary");
+        assert_eq!(bob_out[0].data_types, vec!["AgentPending"]);
+        assert!(guest_wakeups.take_all().is_empty());
     }
 }

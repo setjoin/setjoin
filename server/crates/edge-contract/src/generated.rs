@@ -1287,6 +1287,14 @@ pub struct AgentPendingActionResponse {
     pub agent_access_enabled: Option<bool>,
 }
 
+/// List of owned PendingAgentActions and live open pending count for the authenticated user.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPendingActionsListResponse {
+    pub actions: Vec<AgentPendingActionResponse>,
+    #[serde(rename = "pendingCount")]
+    pub pending_count: i32,
+}
+
 /// Org-wide Agent Access policy bounds exposed to grant management.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentPolicySummary {
@@ -4580,6 +4588,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/settings/view"),
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
+    ("GET", "/api/v1/agent/actions"),
     ("GET", "/api/v1/agent/actions/{actionId}"),
     ("GET", "/api/v1/agent/audit"),
     ("POST", "/api/v1/agent/calendar/events"),
