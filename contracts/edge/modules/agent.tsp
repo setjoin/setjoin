@@ -564,6 +564,134 @@ model AgentChatMessagesOkResponse {
   @body body: AgentChatMessagesResponse;
 }
 
+model AgentMailAddressInput {
+  name?: string;
+  email: string;
+}
+
+@doc("Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).")
+model AgentMailUpsertDraftRequest {
+  draftId?: string;
+  mailboxId?: int64;
+  to?: AgentMailAddressInput[];
+  cc?: AgentMailAddressInput[];
+  bcc?: AgentMailAddressInput[];
+  subject?: string;
+  bodyText?: string;
+  inReplyTo?: string;
+  references?: string;
+}
+
+model AgentMailUpsertDraftResponse {
+  draftId: string;
+  threadId: string;
+  mailboxId: int64;
+  subject: string;
+  created: boolean;
+  state: string;
+}
+
+model AgentMailUpsertDraftOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentMailUpsertDraftResponse;
+}
+
+@doc("Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).")
+model AgentMailOrganizeRequest {
+  messageIds: string[];
+  mailboxId?: int64;
+  markRead?: boolean;
+  flagged?: boolean;
+  addTags?: string[];
+  removeTags?: string[];
+  moveToFolder?: string;
+  archive?: boolean;
+  snoozeUntil?: string;
+}
+
+model AgentMailOrganizeResponse {
+  mailboxId: int64;
+  updatedIds: string[];
+  state: string;
+}
+
+model AgentMailOrganizeOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentMailOrganizeResponse;
+}
+
+model AgentCalendarAttendeeInput {
+  name?: string;
+  email: string;
+  role?: string;
+}
+
+@doc("Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).")
+model AgentCalendarMutateRequest {
+  action: string;
+  eventId?: string;
+  calendarId?: string;
+  mailboxId?: int64;
+  delegatedFrom?: string;
+  title?: string;
+  description?: string;
+  location?: string;
+  start?: string;
+  end?: string;
+  allDay?: boolean;
+  timezone?: string;
+  status?: string;
+  freeBusyStatus?: string;
+  privacy?: string;
+  recurrenceRule?: string;
+  attendees?: AgentCalendarAttendeeInput[];
+}
+
+model AgentCalendarMutateResponse {
+  action: string;
+  eventId: string;
+  calendarId: string;
+  state: string;
+}
+
+model AgentCalendarMutateOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentCalendarMutateResponse;
+}
+
+@doc("Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).")
+model AgentDriveWriteDraftRequest {
+  spaceId?: int64;
+  parentId?: int64;
+  nodeId?: string;
+  name?: string;
+  contentType?: string;
+  content: string;
+  baseVersionId?: string;
+  note?: string;
+}
+
+model AgentDriveWriteDraftResponse {
+  nodeId: string;
+  spaceId: int64;
+  versionId: string;
+  headVersionId: string;
+  branchId: string;
+  created: boolean;
+  conflict: boolean;
+  sizeBytes: int64;
+  contentType: string;
+}
+
+model AgentDriveWriteDraftOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentDriveWriteDraftResponse;
+}
+
 @tag("Agent")
 interface AgentOperations {
   @get
@@ -840,6 +968,66 @@ interface AgentOperations {
     @query limit?: int32,
   ):
     | AgentChatMessagesOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/mail/drafts")
+  @summary("Create or update a local mail draft (requires mail:write_local; honors allowDelegatedMailboxes, ProtocolSurface::Agent)")
+  upsertAgentMailDraft(
+    @body body: AgentMailUpsertDraftRequest,
+  ):
+    | AgentMailUpsertDraftOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/mail/organize")
+  @summary("Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash/Spam/Quarantined, ProtocolSurface::Agent)")
+  organizeAgentMail(
+    @body body: AgentMailOrganizeRequest,
+  ):
+    | AgentMailOrganizeOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/calendar/events")
+  @summary("Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee inputs, existing attendee events, shared calendars, and deletions, ProtocolSurface::Agent)")
+  mutateAgentCalendarEvent(
+    @body body: AgentCalendarMutateRequest,
+  ):
+    | AgentCalendarMutateOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/drive/drafts")
+  @summary("Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure/gxp/chat-bound/meeting-bound spaces, ProtocolSurface::Agent)")
+  writeAgentDriveDraft(
+    @body body: AgentDriveWriteDraftRequest,
+  ):
+    | AgentDriveWriteDraftOkResponse
     | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem

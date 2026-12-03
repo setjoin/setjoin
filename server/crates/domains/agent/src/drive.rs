@@ -1,25 +1,29 @@
-//! Read-only Drive tools (`drive_search`, `drive_read_text`) for Agent Access (`#722`, ARCH-039).
+//! Drive tools (`drive_search`, `drive_read_text`, `drive_write_draft`) for Agent Access (`#722`, `#723`, ARCH-039).
 //!
 //! Hard-excludes Drive spaces with `classification IN ('secure', 'gxp')`,
 //! `chat_channel_id IS NOT NULL` (`Chat-bound space`, DES-009), and
 //! `meeting_id IS NOT NULL` (DES-009 Extension).
 
 use crate::{
+    deadline,
     framing::{
         clamp_list_limit, frame_untrusted_content, is_allowed_text_file, sanitize_plain_text,
         UntrustedContentEnvelope, MAX_DRIVE_STREAM_BYTES, MAX_ITEM_CONTENT_BYTES, MAX_LIST_ITEMS,
         MAX_RESPONSE_BYTES,
     },
-    parse_reducer_json, record_agent_audit, sql, unwrap_user_outcome, user_envelope, AgentError,
+    parse_reducer_json, parse_reducer_json_owned, record_agent_audit, sha256_hex, sql,
+    unwrap_user_outcome, user_envelope, AgentError,
 };
 use serde_json::{json, Value};
 use setjoin_authz::principals::{AgentPrincipal, TxFactory};
 use setjoin_edge_contract::generated::{
     AgentDriveReadTextResponse, AgentDriveSearchItem, AgentDriveSearchRequest,
-    AgentDriveSearchResponse,
+    AgentDriveSearchResponse, AgentDriveWriteDraftRequest, AgentDriveWriteDraftResponse,
 };
 use std::{future::Future, pin::Pin};
 use tokio::sync::mpsc;
+
+pub const MAX_DRIVE_DRAFT_BYTES: usize = 256 * 1024;
 
 pub trait DriveBlobReader: Send + Sync {
     fn open_chunk_stream<'a>(
@@ -33,6 +37,15 @@ pub trait DriveBlobReader: Send + Sync {
                 + 'a,
         >,
     >;
+}
+
+pub trait DriveBlobWriter: Send + Sync {
+    fn put_chunk<'a>(
+        &'a self,
+        storage_ref: &'a str,
+        bytes: &'a [u8],
+        content_type: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AgentError>> + Send + 'a>>;
 }
 
 #[derive(Clone, Debug)]
@@ -579,6 +592,386 @@ async fn stream_and_frame_drive_text(
     Ok(env)
 }
 
+fn parse_positive_drive_id(raw: &str, field: &str) -> Result<i64, AgentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} must be a positive integer"
+        )));
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
+}
+
+fn validate_drive_draft_input(
+    req: &AgentDriveWriteDraftRequest,
+) -> Result<(Option<i64>, Option<i64>, Option<String>, Option<String>), AgentError> {
+    let bytes = req.content.as_bytes();
+    if bytes.len() > MAX_DRIVE_DRAFT_BYTES {
+        return Err(AgentError::InvalidArgument(
+            "drive draft content exceeds 256 KiB limit".into(),
+        ));
+    }
+    if bytes.contains(&0) {
+        return Err(AgentError::InvalidArgument(
+            "drive draft content must not contain NUL bytes".into(),
+        ));
+    }
+
+    let node_id_opt = match req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_positive_drive_id(raw, "nodeId")?),
+        None => None,
+    };
+    let base_version_opt = match req
+        .base_version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_positive_drive_id(raw, "baseVersionId")?),
+        None => None,
+    };
+
+    if let Some(sid) = req.space_id {
+        if sid <= 0 {
+            return Err(AgentError::InvalidArgument(
+                "spaceId must be positive".into(),
+            ));
+        }
+    }
+    if let Some(pid) = req.parent_id {
+        if pid <= 0 {
+            return Err(AgentError::InvalidArgument(
+                "parentId must be positive".into(),
+            ));
+        }
+    }
+
+    let name_opt = non_empty_opt(req.name.as_deref());
+    if let Some(name) = &name_opt {
+        if name.contains('/') || name.contains('\\') || name.contains('\0') {
+            return Err(AgentError::InvalidArgument(
+                "file name must not contain path separators".into(),
+            ));
+        }
+    }
+
+    if node_id_opt.is_none() && (req.space_id.is_none() || name_opt.is_none()) {
+        return Err(AgentError::InvalidArgument(
+            "spaceId and name are required when creating a Drive draft".into(),
+        ));
+    }
+
+    let content_type_opt = non_empty_opt(req.content_type.as_deref());
+    if let Some(ct) = &content_type_opt {
+        if !is_allowed_text_file(name_opt.as_deref(), ct) {
+            return Err(AgentError::InvalidArgument(
+                "unsupported or executable Drive draft file type".into(),
+            ));
+        }
+    } else if let Some(name) = &name_opt {
+        if !is_allowed_text_file(Some(name.as_str()), "text/plain") {
+            return Err(AgentError::InvalidArgument(
+                "executable Drive draft file extensions are prohibited".into(),
+            ));
+        }
+    }
+
+    Ok((node_id_opt, base_version_opt, name_opt, content_type_opt))
+}
+
+pub async fn drive_write_draft(
+    tx: &TxFactory,
+    writer: Option<&dyn DriveBlobWriter>,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    req: AgentDriveWriteDraftRequest,
+) -> Result<AgentDriveWriteDraftResponse, AgentError> {
+    if !agent.has_scope("drive:write_local") {
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "drive_write_draft",
+            Some("drive_node"),
+            &[],
+            "denied",
+            &json!({
+                "reason": "missing_scope",
+                "required_scope": "drive:write_local",
+                "transport": transport,
+            }),
+            client_ip,
+        )
+        .await;
+        return Err(AgentError::Forbidden(
+            "missing drive:write_local scope".into(),
+        ));
+    }
+
+    let (node_id_opt, base_version_opt, name_opt, content_type_opt) =
+        validate_drive_draft_input(&req)?;
+
+    let uid = agent.user().get();
+    let preflight_rows = tx
+        .run_agent_read_contract(
+            agent,
+            &sql::DRIVE_WRITE_PREFLIGHT,
+            &[&uid, &req.space_id, &req.parent_id, &node_id_opt],
+        )
+        .await
+        .map_err(AgentError::from_failure)?;
+    let preflight = parse_reducer_json(&preflight_rows).map_err(AgentError::from_failure)?;
+    let preflight_status = preflight
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let audit_targets: Vec<String> = node_id_opt.into_iter().map(|id| id.to_string()).collect();
+
+    match preflight_status {
+        "ok" => {}
+        "excluded" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_write_draft",
+                Some("drive_node"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": "excluded_space", "space_id": req.space_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            return Err(AgentError::Forbidden(
+                "target Drive space is excluded from agent access (secure, gxp, chat-bound, or meeting-bound)".into(),
+            ));
+        }
+        "forbidden" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_write_draft",
+                Some("drive_node"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": "forbidden", "space_id": req.space_id, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            return Err(AgentError::Forbidden(
+                "drive write permission denied".into(),
+            ));
+        }
+        "not_found" => {
+            return Err(AgentError::NotFound(
+                "drive space, parent folder, or file not found".into(),
+            ));
+        }
+        "not_file" | "not_folder" => {
+            return Err(AgentError::InvalidArgument(
+                "target node kind mismatch".into(),
+            ));
+        }
+        other => {
+            let detail = preflight
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid Drive draft target")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_write_draft",
+                Some("drive_node"),
+                &audit_targets,
+                "error",
+                &json!({"reason": other, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            return Err(AgentError::InvalidArgument(detail));
+        }
+    }
+
+    let eff_name = name_opt.clone().or_else(|| {
+        preflight
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    });
+    let eff_ctype = content_type_opt.unwrap_or_else(|| {
+        preflight
+            .get("contentType")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("text/plain")
+            .to_owned()
+    });
+    if !is_allowed_text_file(eff_name.as_deref(), &eff_ctype) {
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "drive_write_draft",
+            Some("drive_node"),
+            &audit_targets,
+            "denied",
+            &json!({"reason": "disallowed_file_type", "transport": transport}),
+            client_ip,
+        )
+        .await;
+        return Err(AgentError::Forbidden(
+            "drive_write_draft only allows non-executable plain-text MIME types".into(),
+        ));
+    }
+
+    let bytes = req.content.as_bytes();
+    let size = i64::try_from(bytes.len())
+        .map_err(|_| AgentError::InvalidArgument("content length overflow".into()))?;
+    let digest_hex = sha256_hex(bytes);
+
+    if size > 0 {
+        let blob_writer = writer
+            .ok_or_else(|| AgentError::Unavailable("drive blob writer is not configured".into()))?;
+        let storage_ref = format!("drive/g/{digest_hex}");
+        blob_writer
+            .put_chunk(&storage_ref, bytes, "application/octet-stream")
+            .await?;
+    }
+
+    let note_opt = non_empty_opt(req.note.as_deref());
+    let env = user_envelope(
+        agent.user(),
+        &format!(
+            "drive-draft:{}:{}:{}",
+            agent.grant_id(),
+            req.space_id.unwrap_or(0),
+            node_id_opt.unwrap_or(0)
+        ),
+        &format!("{digest_hex}:{size}"),
+    );
+
+    let outcome = tx
+        .run_agent_write_contract_pipelined(
+            agent,
+            &env,
+            deadline(),
+            &sql::DRIVE_WRITE_DRAFT,
+            &[
+                &uid,
+                &req.space_id,
+                &req.parent_id,
+                &node_id_opt,
+                &name_opt,
+                &eff_ctype,
+                &digest_hex,
+                &size,
+                &base_version_opt,
+                &note_opt,
+            ],
+            None,
+            parse_reducer_json_owned,
+        )
+        .await;
+    let res = unwrap_user_outcome(outcome)?;
+
+    match res.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {
+            let node_id = res
+                .get("nodeId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let space_id = res.get("spaceId").and_then(Value::as_i64).unwrap_or(0);
+            let version_id = res
+                .get("versionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let head_version_id = res
+                .get("headVersionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let branch_id = res
+                .get("branchId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let created = res.get("created").and_then(Value::as_bool).unwrap_or(false);
+            let conflict = res
+                .get("conflict")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let size_bytes = res.get("sizeBytes").and_then(Value::as_i64).unwrap_or(size);
+            let content_type = res
+                .get("contentType")
+                .and_then(Value::as_str)
+                .unwrap_or(&eff_ctype)
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_write_draft",
+                Some("drive_node"),
+                std::slice::from_ref(&node_id),
+                "ok",
+                &json!({
+                    "space_id": space_id,
+                    "version_id": version_id,
+                    "created": created,
+                    "conflict": conflict,
+                    "size_bytes": size_bytes,
+                    "transport": transport,
+                }),
+                client_ip,
+            )
+            .await;
+            Ok(AgentDriveWriteDraftResponse {
+                node_id,
+                space_id,
+                version_id,
+                head_version_id,
+                branch_id,
+                created,
+                conflict,
+                size_bytes,
+                content_type,
+            })
+        }
+        "excluded" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "drive_write_draft",
+                Some("drive_node"),
+                &audit_targets,
+                "denied",
+                &json!({"reason": "excluded_space", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::Forbidden(
+                "target Drive space is excluded from agent access".into(),
+            ))
+        }
+        "not_found" => Err(AgentError::NotFound("drive space or file not found".into())),
+        other => Err(AgentError::InvalidArgument(
+            res.get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or(other)
+                .to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +1075,42 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AgentError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn drive_draft_validation_enforces_size_nul_and_text_mime() {
+        let valid = AgentDriveWriteDraftRequest {
+            space_id: Some(10),
+            parent_id: None,
+            node_id: None,
+            name: Some("notes.md".into()),
+            content_type: Some("text/markdown".into()),
+            content: "# Notes\nhello".into(),
+            base_version_id: None,
+            note: Some("draft".into()),
+        };
+        assert!(validate_drive_draft_input(&valid).is_ok());
+
+        let mut too_big = valid.clone();
+        too_big.content = "x".repeat(MAX_DRIVE_DRAFT_BYTES + 1);
+        assert!(matches!(
+            validate_drive_draft_input(&too_big),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        let mut with_nul = valid.clone();
+        with_nul.content = "abc\0def".into();
+        assert!(matches!(
+            validate_drive_draft_input(&with_nul),
+            Err(AgentError::InvalidArgument(_))
+        ));
+
+        let mut exec_ext = valid;
+        exec_ext.name = Some("run.sh".into());
+        exec_ext.content_type = Some("text/plain".into());
+        assert!(matches!(
+            validate_drive_draft_input(&exec_ext),
+            Err(AgentError::InvalidArgument(_))
+        ));
     }
 }

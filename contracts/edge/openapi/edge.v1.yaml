@@ -6948,6 +6948,68 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/calendar/events:
+    post:
+      operationId: AgentOperations_mutateAgentCalendarEvent
+      summary: Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee inputs, existing attendee events, shared calendars, and deletions, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentCalendarMutateResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentCalendarMutateRequest'
   /api/v1/agent/calendar/events/{eventId}:
     get:
       operationId: AgentOperations_getAgentCalendarEvent
@@ -7338,6 +7400,68 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/drive/drafts:
+    post:
+      operationId: AgentOperations_writeAgentDriveDraft
+      summary: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure/gxp/chat-bound/meeting-bound spaces, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveWriteDraftResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveWriteDraftRequest'
   /api/v1/agent/drive/files/{nodeId}/text:
     get:
       operationId: AgentOperations_readAgentDriveText
@@ -7698,6 +7822,130 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/mail/drafts:
+    post:
+      operationId: AgentOperations_upsertAgentMailDraft
+      summary: Create or update a local mail draft (requires mail:write_local; honors allowDelegatedMailboxes, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailUpsertDraftResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailUpsertDraftRequest'
+  /api/v1/agent/mail/organize:
+    post:
+      operationId: AgentOperations_organizeAgentMail
+      summary: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash/Spam/Quarantined, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentMailOrganizeResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailOrganizeRequest'
   /api/v1/agent/mail/search:
     post:
       operationId: AgentOperations_searchAgentMail
@@ -10397,6 +10645,17 @@ components:
           anyOf:
             - type: string
             - type: 'null'
+    Agent.AgentCalendarAttendeeInput:
+      type: object
+      required:
+        - email
+      properties:
+        name:
+          type: string
+        email:
+          type: string
+        role:
+          type: string
     Agent.AgentCalendarBusyInterval:
       type: object
       required:
@@ -10628,6 +10887,65 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentCalendarMutateRequest:
+      type: object
+      required:
+        - action
+      properties:
+        action:
+          type: string
+        eventId:
+          type: string
+        calendarId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        delegatedFrom:
+          type: string
+        title:
+          type: string
+        description:
+          type: string
+        location:
+          type: string
+        start:
+          type: string
+        end:
+          type: string
+        allDay:
+          type: boolean
+        timezone:
+          type: string
+        status:
+          type: string
+        freeBusyStatus:
+          type: string
+        privacy:
+          type: string
+        recurrenceRule:
+          type: string
+        attendees:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentCalendarAttendeeInput'
+      description: Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).
+    Agent.AgentCalendarMutateResponse:
+      type: object
+      required:
+        - action
+        - eventId
+        - calendarId
+        - state
+      properties:
+        action:
+          type: string
+        eventId:
+          type: string
+        calendarId:
+          type: string
+        state:
+          type: string
     Agent.AgentCalendarSummary:
       type: object
       required:
@@ -10985,6 +11303,63 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentDriveWriteDraftRequest:
+      type: object
+      required:
+        - content
+      properties:
+        spaceId:
+          type: integer
+          format: int64
+        parentId:
+          type: integer
+          format: int64
+        nodeId:
+          type: string
+        name:
+          type: string
+        contentType:
+          type: string
+        content:
+          type: string
+        baseVersionId:
+          type: string
+        note:
+          type: string
+      description: Create or update a plain-text draft file in a regular Drive space (requires drive:write_local; excludes secure, gxp, chat-bound, and meeting-bound spaces).
+    Agent.AgentDriveWriteDraftResponse:
+      type: object
+      required:
+        - nodeId
+        - spaceId
+        - versionId
+        - headVersionId
+        - branchId
+        - created
+        - conflict
+        - sizeBytes
+        - contentType
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        versionId:
+          type: string
+        headVersionId:
+          type: string
+        branchId:
+          type: string
+        created:
+          type: boolean
+        conflict:
+          type: boolean
+        sizeBytes:
+          type: integer
+          format: int64
+        contentType:
+          type: string
     Agent.AgentGrantSummary:
       type: object
       required:
@@ -11059,6 +11434,15 @@ components:
             - type: 'null'
         email:
           type: string
+    Agent.AgentMailAddressInput:
+      type: object
+      required:
+        - email
+      properties:
+        name:
+          type: string
+        email:
+          type: string
     Agent.AgentMailAttachmentMeta:
       type: object
       required:
@@ -11078,6 +11462,53 @@ components:
         sizeBytes:
           type: integer
           format: int64
+    Agent.AgentMailOrganizeRequest:
+      type: object
+      required:
+        - messageIds
+      properties:
+        messageIds:
+          type: array
+          items:
+            type: string
+        mailboxId:
+          type: integer
+          format: int64
+        markRead:
+          type: boolean
+        flagged:
+          type: boolean
+        addTags:
+          type: array
+          items:
+            type: string
+        removeTags:
+          type: array
+          items:
+            type: string
+        moveToFolder:
+          type: string
+        archive:
+          type: boolean
+        snoozeUntil:
+          type: string
+      description: Organize messages via read/flag toggles, non-sensitive folders/tags, archive, or snooze (requires mail:write_local; rejects Trash, Spam, and Quarantined).
+    Agent.AgentMailOrganizeResponse:
+      type: object
+      required:
+        - mailboxId
+        - updatedIds
+        - state
+      properties:
+        mailboxId:
+          type: integer
+          format: int64
+        updatedIds:
+          type: array
+          items:
+            type: string
+        state:
+          type: string
     Agent.AgentMailSearchItem:
       type: object
       required:
@@ -11253,6 +11684,58 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentMailUpsertDraftRequest:
+      type: object
+      properties:
+        draftId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        bcc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        subject:
+          type: string
+        bodyText:
+          type: string
+        inReplyTo:
+          type: string
+        references:
+          type: string
+      description: Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
+    Agent.AgentMailUpsertDraftResponse:
+      type: object
+      required:
+        - draftId
+        - threadId
+        - mailboxId
+        - subject
+        - created
+        - state
+      properties:
+        draftId:
+          type: string
+        threadId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        subject:
+          type: string
+        created:
+          type: boolean
+        state:
+          type: string
     Agent.AgentMeResponse:
       type: object
       required:

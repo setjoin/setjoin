@@ -686,6 +686,16 @@ impl GateAdmission {
         factory: &TxFactory,
         target_mailbox: MailboxId,
     ) -> Result<MailboxPrincipal, PrincipalError> {
+        let agent_grant_id = if self.surface == ProtocolSurface::Agent {
+            let Some(agent) = &self.agent else {
+                return Err(PrincipalError::Forbidden(
+                    "missing verified AgentGrant metadata",
+                ));
+            };
+            Some(agent.grant_id.clone())
+        } else {
+            None
+        };
         factory
             .mint_mailbox_principal(
                 self.actor,
@@ -694,6 +704,7 @@ impl GateAdmission {
                 self.generation,
                 self.impersonator,
                 self.audit_meta.clone(),
+                agent_grant_id,
             )
             .await
     }

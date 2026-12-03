@@ -1,15 +1,16 @@
-//! Read-only Calendar tools (`calendar_list`, `calendar_get`, `calendar_freebusy`)
-//! for Agent Access (`#721`, ARCH-039).
+//! Calendar tools (`calendar_list`, `calendar_get`, `calendar_freebusy`, `calendar_propose_mutate`)
+//! for Agent Access (`#721`, `#723`, ARCH-039).
 
 use crate::{
+    deadline,
     framing::{
         clamp_list_limit, frame_untrusted_content, sanitize_plain_text, truncate_utf8,
         MAX_ITEM_CONTENT_BYTES, MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
-    map_principal_error, parse_strict_utc_secs, record_agent_audit, sql, validate_rfc3339_arg,
-    AgentError,
+    mailbox_envelope, map_principal_error, parse_reducer_json_owned, parse_strict_utc_secs,
+    record_agent_audit, sql, unwrap_user_outcome, validate_rfc3339_arg, AgentError,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use setjoin_authz::{
     policy_gate::GateAdmission,
     principals::{AgentPrincipal, CalendarCapability, TxFactory},
@@ -18,8 +19,8 @@ use setjoin_contracts::ids::MailboxId;
 use setjoin_edge_contract::generated::{
     AgentCalendarAttendee, AgentCalendarBusyInterval, AgentCalendarEventResponse,
     AgentCalendarEventSummary, AgentCalendarFreeBusyEntry, AgentCalendarFreeBusyRequest,
-    AgentCalendarFreeBusyResponse, AgentCalendarListResponse, AgentCalendarSummary,
-    AgentMailAddress,
+    AgentCalendarFreeBusyResponse, AgentCalendarListResponse, AgentCalendarMutateRequest,
+    AgentCalendarMutateResponse, AgentCalendarSummary, AgentMailAddress,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1119,4 +1120,436 @@ fn parse_intervals(raw: Option<&Value>) -> Vec<AgentCalendarBusyInterval> {
             Some(AgentCalendarBusyInterval { start, end, status })
         })
         .collect()
+}
+
+fn parse_positive_cal_id(raw: &str, field: &str) -> Result<i64, AgentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} must be a positive integer"
+        )));
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
+}
+
+fn precheck_calendar_mutate_request(
+    req: &AgentCalendarMutateRequest,
+    own_mailbox_id: i64,
+) -> Result<(), (AgentError, &'static str)> {
+    if let Some(req_mb) = req.mailbox_id {
+        if req_mb != own_mailbox_id {
+            return Err((
+                AgentError::Forbidden(
+                    "mutating shared or delegated calendars requires calendar:act confirmation"
+                        .into(),
+                ),
+                "shared_calendar_forbidden",
+            ));
+        }
+    }
+    if req
+        .delegated_from
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err((
+            AgentError::Forbidden(
+                "mutating shared or delegated calendars requires calendar:act confirmation".into(),
+            ),
+            "shared_calendar_forbidden",
+        ));
+    }
+    if req.attendees.as_ref().is_some_and(|a| !a.is_empty()) {
+        return Err((
+            AgentError::Forbidden(
+                "calendar events with attendees require calendar:act confirmation".into(),
+            ),
+            "attendees_forbidden",
+        ));
+    }
+    if req.action.trim().eq_ignore_ascii_case("delete") {
+        return Err((
+            AgentError::Forbidden(
+                "deleting calendar events requires calendar:act confirmation".into(),
+            ),
+            "delete_requires_act",
+        ));
+    }
+    Ok(())
+}
+
+pub async fn calendar_propose_mutate(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    req: AgentCalendarMutateRequest,
+) -> Result<AgentCalendarMutateResponse, AgentError> {
+    if !agent.has_scope("calendar:write_local") {
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "calendar_propose_mutate",
+            Some("calendar_event"),
+            &[],
+            "denied",
+            &json!({"reason": "missing_scope", "required_scope": "calendar:write_local", "transport": transport}),
+            client_ip,
+        )
+        .await;
+        return Err(AgentError::Forbidden(
+            "missing calendar:write_local scope".into(),
+        ));
+    }
+
+    let mb_principal = admission
+        .mint_primary_mailbox(tx)
+        .await
+        .map_err(map_principal_error)?;
+    if !mb_principal.authority().is_owner() {
+        return Err(AgentError::Forbidden(
+            "calendar:write_local only allows own-calendar mutations".into(),
+        ));
+    }
+    let cal_cap = mb_principal
+        .require_manage_calendar()
+        .map_err(|_| AgentError::Forbidden("calendar write permission denied".into()))?;
+    let mb_id = cal_cap.mailbox().get();
+
+    if let Err((err, reason)) = precheck_calendar_mutate_request(&req, mb_id) {
+        let target_ids: Vec<String> = req.event_id.into_iter().collect();
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "calendar_propose_mutate",
+            Some("calendar_event"),
+            &target_ids,
+            "denied",
+            &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
+            client_ip,
+        )
+        .await;
+        return Err(err);
+    }
+
+    let action = req.action.trim().to_ascii_lowercase();
+    if action != "create" && action != "update" {
+        return Err(AgentError::InvalidArgument(
+            "action must be 'create' or 'update'".into(),
+        ));
+    }
+
+    let event_id_opt = match action.as_str() {
+        "create" => {
+            if req
+                .event_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                return Err(AgentError::InvalidArgument(
+                    "eventId must not be provided when action is 'create'".into(),
+                ));
+            }
+            None
+        }
+        "update" => {
+            let raw = req
+                .event_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AgentError::InvalidArgument(
+                        "eventId is required when action is 'update'".into(),
+                    )
+                })?;
+            Some(parse_positive_cal_id(raw, "eventId")?)
+        }
+        _ => unreachable!(),
+    };
+
+    let start = validate_rfc3339_arg(req.start.as_deref(), "start")?;
+    let end = validate_rfc3339_arg(req.end.as_deref(), "end")?;
+    if action == "create" && (start.is_none() || end.is_none()) {
+        return Err(AgentError::InvalidArgument(
+            "start and end are required when creating a calendar event".into(),
+        ));
+    }
+    if let (Some(s), Some(e)) = (start.as_deref(), end.as_deref()) {
+        let s_secs = parse_strict_utc_secs(s)
+            .ok_or_else(|| AgentError::InvalidArgument("invalid start timestamp".into()))?;
+        let e_secs = parse_strict_utc_secs(e)
+            .ok_or_else(|| AgentError::InvalidArgument("invalid end timestamp".into()))?;
+        if e_secs < s_secs {
+            return Err(AgentError::InvalidArgument(
+                "end must not precede start".into(),
+            ));
+        }
+    }
+
+    let mut payload = Map::new();
+    if let Some(cal_id) = non_empty_opt(req.calendar_id.as_deref()) {
+        let _ = parse_positive_cal_id(&cal_id, "calendarId")?;
+        payload.insert("calendarId".into(), Value::String(cal_id));
+    }
+    if let Some(title) = req.title {
+        payload.insert("title".into(), Value::String(title));
+    } else if action == "create" {
+        return Err(AgentError::InvalidArgument(
+            "title is required when creating a calendar event".into(),
+        ));
+    }
+    if let Some(desc) = req.description {
+        payload.insert("description".into(), Value::String(desc));
+    }
+    if let Some(loc) = req.location {
+        payload.insert("location".into(), Value::String(loc));
+    }
+    if let Some(s) = start {
+        payload.insert("start".into(), Value::String(s));
+    }
+    if let Some(e) = end {
+        payload.insert("end".into(), Value::String(e));
+    }
+    if let Some(all_day) = req.all_day {
+        payload.insert("isAllDay".into(), Value::Bool(all_day));
+    }
+    if let Some(tz) = non_empty_opt(req.timezone.as_deref()) {
+        payload.insert("timeZone".into(), Value::String(tz));
+    }
+    if let Some(status) = non_empty_opt(req.status.as_deref()) {
+        payload.insert("status".into(), Value::String(status));
+    }
+    if let Some(fb) = non_empty_opt(req.free_busy_status.as_deref()) {
+        payload.insert("freeBusyStatus".into(), Value::String(fb));
+    }
+    if let Some(priv_val) = non_empty_opt(req.privacy.as_deref()) {
+        payload.insert("privacy".into(), Value::String(priv_val));
+    }
+    if let Some(rrule) = non_empty_opt(req.recurrence_rule.as_deref()) {
+        payload.insert("recurrenceRule".into(), Value::String(rrule));
+    }
+
+    let payload_json = Value::Object(payload).to_string();
+    let uid = agent.user().get();
+    let actor_email = "";
+    let env = mailbox_envelope(
+        agent.user(),
+        cal_cap.mailbox(),
+        &format!("calendar-mutate:{}:{}", agent.grant_id(), mb_id),
+        &payload_json,
+    );
+
+    let outcome = tx
+        .run_calendar_write_contract_pipelined(
+            &cal_cap,
+            &env,
+            deadline(),
+            &sql::CALENDAR_PROPOSE_MUTATE,
+            &[
+                &mb_id,
+                &uid,
+                &actor_email,
+                &action,
+                &event_id_opt,
+                &payload_json,
+            ],
+            None,
+            parse_reducer_json_owned,
+        )
+        .await;
+    let res = unwrap_user_outcome(outcome)?;
+
+    let req_ids: Vec<String> = event_id_opt.into_iter().map(|id| id.to_string()).collect();
+    match res.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {
+            let event_id = res
+                .get("eventId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let calendar_id = res
+                .get("calendarId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let state = res
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                std::slice::from_ref(&event_id),
+                "ok",
+                &json!({
+                    "mailbox_id": mb_id,
+                    "action": action,
+                    "calendar_id": calendar_id,
+                    "transport": transport,
+                }),
+                client_ip,
+            )
+            .await;
+            Ok(AgentCalendarMutateResponse {
+                action,
+                event_id,
+                calendar_id,
+                state,
+            })
+        }
+        "attendees_forbidden" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                &req_ids,
+                "denied",
+                &json!({"mailbox_id": mb_id, "reason": "attendees_forbidden", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::Forbidden(
+                "modifying or creating events with attendees requires calendar:act confirmation"
+                    .into(),
+            ))
+        }
+        "shared_calendar_forbidden" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                &req_ids,
+                "denied",
+                &json!({"mailbox_id": mb_id, "reason": "shared_calendar_forbidden", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::Forbidden(
+                "mutating shared or delegated calendars requires calendar:act confirmation".into(),
+            ))
+        }
+        "delete_requires_act" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                &req_ids,
+                "denied",
+                &json!({"mailbox_id": mb_id, "reason": "delete_requires_act", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::Forbidden(
+                "deleting calendar events requires calendar:act confirmation".into(),
+            ))
+        }
+        "not_found" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                &req_ids,
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::NotFound("calendar or event not found".into()))
+        }
+        other => {
+            let detail = res
+                .get("detail")
+                .and_then(Value::as_str)
+                .or_else(|| res.pointer("/error/description").and_then(Value::as_str))
+                .unwrap_or("invalid calendar mutation request")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "calendar_propose_mutate",
+                Some("calendar_event"),
+                &req_ids,
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::InvalidArgument(detail))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use setjoin_edge_contract::generated::AgentCalendarAttendeeInput;
+
+    #[test]
+    fn rejects_attendees_shared_calendar_and_delete_before_db() {
+        let base = AgentCalendarMutateRequest {
+            action: "create".into(),
+            event_id: None,
+            calendar_id: None,
+            mailbox_id: None,
+            delegated_from: None,
+            title: Some("Solo block".into()),
+            description: None,
+            location: None,
+            start: Some("2026-12-04T10:00:00Z".into()),
+            end: Some("2026-12-04T11:00:00Z".into()),
+            all_day: None,
+            timezone: None,
+            status: None,
+            free_busy_status: None,
+            privacy: None,
+            recurrence_rule: None,
+            attendees: None,
+        };
+
+        let mut with_attendees = base.clone();
+        with_attendees.attendees = Some(vec![AgentCalendarAttendeeInput {
+            name: None,
+            email: "bob@example.com".into(),
+            role: None,
+        }]);
+        assert_eq!(
+            precheck_calendar_mutate_request(&with_attendees, 42)
+                .unwrap_err()
+                .1,
+            "attendees_forbidden"
+        );
+
+        let mut cross_mbox = base.clone();
+        cross_mbox.mailbox_id = Some(99);
+        assert_eq!(
+            precheck_calendar_mutate_request(&cross_mbox, 42)
+                .unwrap_err()
+                .1,
+            "shared_calendar_forbidden"
+        );
+
+        let mut delete_req = base;
+        delete_req.action = "delete".into();
+        assert_eq!(
+            precheck_calendar_mutate_request(&delete_req, 42)
+                .unwrap_err()
+                .1,
+            "delete_requires_act"
+        );
+    }
 }

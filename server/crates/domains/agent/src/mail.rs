@@ -1,35 +1,44 @@
-//! Read-only Mail tools (`mail_search`, `mail_get_thread`) for Agent Access (`#721`, ARCH-039).
+//! Mail tools (`mail_search`, `mail_get_thread`, `mail_upsert_draft`, `mail_organize`)
+//! for Agent Access (`#721`, `#723`, ARCH-039).
 
 use crate::{
+    deadline,
     framing::{
         clamp_list_limit, frame_smime_encrypted_placeholder, frame_untrusted_content,
         is_executable_attachment, sanitize_plain_text, truncate_utf8, ResponseBudget,
         MAX_LIST_ITEMS, MAX_RESPONSE_BYTES,
     },
-    map_principal_error, record_agent_audit, sql, validate_rfc3339_arg, AgentError,
+    mailbox_envelope, map_principal_error, parse_reducer_json_owned, record_agent_audit, sql,
+    unwrap_user_outcome, validate_rfc3339_arg, AgentError,
 };
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use setjoin_authz::{
     policy_gate::GateAdmission,
-    principals::{AgentPrincipal, ReadCapability, TxFactory},
+    principals::{
+        AgentPrincipal, MailboxPrincipal, MutateCapability, ReadCapability, SubmitCapability,
+        TxFactory,
+    },
 };
 use setjoin_contracts::ids::MailboxId;
 use setjoin_edge_contract::generated::{
-    AgentMailAddress, AgentMailAttachmentMeta, AgentMailSearchItem, AgentMailSearchRequest,
+    AgentMailAddress, AgentMailAddressInput, AgentMailAttachmentMeta, AgentMailOrganizeRequest,
+    AgentMailOrganizeResponse, AgentMailSearchItem, AgentMailSearchRequest,
     AgentMailSearchResponse, AgentMailThreadMessage, AgentMailThreadResponse,
+    AgentMailUpsertDraftRequest, AgentMailUpsertDraftResponse,
 };
 use std::collections::BTreeMap;
 
-pub(crate) async fn resolve_mail_read_cap(
+async fn resolve_mail_principal(
     tx: &TxFactory,
     admission: &GateAdmission,
     agent: &AgentPrincipal,
     mailbox_id: Option<i64>,
+    required_scope: &str,
     tool_name: &str,
     client_ip: &str,
     transport: &str,
-) -> Result<ReadCapability, AgentError> {
-    if !agent.has_scope("mail:read") {
+) -> Result<MailboxPrincipal, AgentError> {
+    if !agent.has_scope(required_scope) {
         let _ = record_agent_audit(
             tx,
             agent,
@@ -37,14 +46,16 @@ pub(crate) async fn resolve_mail_read_cap(
             Some("mailbox"),
             &[],
             "denied",
-            &json!({"reason": "missing_scope", "required_scope": "mail:read", "transport": transport}),
+            &json!({"reason": "missing_scope", "required_scope": required_scope, "transport": transport}),
             client_ip,
         )
         .await;
-        return Err(AgentError::Forbidden("missing mail:read scope".into()));
+        return Err(AgentError::Forbidden(format!(
+            "missing {required_scope} scope"
+        )));
     }
 
-    let mb_principal = match mailbox_id {
+    match mailbox_id {
         Some(raw_id) => {
             let mb_id = MailboxId::new(raw_id)
                 .map_err(|_| AgentError::InvalidArgument("mailboxId must be positive".into()))?;
@@ -68,17 +79,91 @@ pub(crate) async fn resolve_mail_read_cap(
                     "delegated mailboxes are not enabled on this grant".into(),
                 ));
             }
-            mb
+            Ok(mb)
         }
         None => admission
             .mint_primary_mailbox(tx)
             .await
-            .map_err(map_principal_error)?,
-    };
+            .map_err(map_principal_error),
+    }
+}
+
+pub(crate) async fn resolve_mail_read_cap(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    mailbox_id: Option<i64>,
+    tool_name: &str,
+    client_ip: &str,
+    transport: &str,
+) -> Result<ReadCapability, AgentError> {
+    let mb_principal = resolve_mail_principal(
+        tx,
+        admission,
+        agent,
+        mailbox_id,
+        "mail:read",
+        tool_name,
+        client_ip,
+        transport,
+    )
+    .await?;
 
     mb_principal
         .require_read()
         .map_err(|_| AgentError::Forbidden("mailbox read permission denied".into()))
+}
+
+async fn resolve_mail_submit_cap(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    mailbox_id: Option<i64>,
+    tool_name: &str,
+    client_ip: &str,
+    transport: &str,
+) -> Result<SubmitCapability, AgentError> {
+    let mb_principal = resolve_mail_principal(
+        tx,
+        admission,
+        agent,
+        mailbox_id,
+        "mail:write_local",
+        tool_name,
+        client_ip,
+        transport,
+    )
+    .await?;
+
+    mb_principal
+        .require_submit()
+        .map_err(|_| AgentError::Forbidden("mailbox submit permission denied".into()))
+}
+
+async fn resolve_mail_mutate_cap(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    mailbox_id: Option<i64>,
+    tool_name: &str,
+    client_ip: &str,
+    transport: &str,
+) -> Result<MutateCapability, AgentError> {
+    let mb_principal = resolve_mail_principal(
+        tx,
+        admission,
+        agent,
+        mailbox_id,
+        "mail:write_local",
+        tool_name,
+        client_ip,
+        transport,
+    )
+    .await?;
+
+    mb_principal
+        .require_mutate()
+        .map_err(|_| AgentError::Forbidden("mailbox mutate permission denied".into()))
 }
 
 fn non_empty_opt(v: Option<&str>) -> Option<String> {
@@ -478,4 +563,549 @@ pub async fn mail_get_thread(
     .await;
 
     Ok(resp)
+}
+
+fn parse_positive_id_str(raw: &str, field: &str) -> Result<i64, AgentError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} must be a positive integer"
+        )));
+    }
+    trimmed
+        .parse::<i64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| AgentError::InvalidArgument(format!("{field} must be a positive integer")))
+}
+
+fn encode_address_inputs(
+    items: &[AgentMailAddressInput],
+    field: &str,
+) -> Result<Value, AgentError> {
+    if items.len() > 100 {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} exceeds maximum recipient count"
+        )));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let email = entry.email.trim();
+        if email.is_empty() || email.contains('\r') || email.contains('\n') || !email.contains('@')
+        {
+            return Err(AgentError::InvalidArgument(format!(
+                "{field} contains invalid email address"
+            )));
+        }
+        let mut obj = Map::new();
+        obj.insert("email".into(), Value::String(email.to_owned()));
+        if let Some(name) = entry
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if name.contains('\r') || name.contains('\n') {
+                return Err(AgentError::InvalidArgument(format!(
+                    "{field} name must not contain line breaks"
+                )));
+            }
+            obj.insert("name".into(), Value::String(name.to_owned()));
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
+fn classify_prohibited_mail_target(raw: &str) -> Option<&'static str> {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm == "trash" {
+        Some("trash_requires_act")
+    } else if matches!(norm.as_str(), "spam" | "quarantined" | "quarantine") {
+        Some("spam_or_quarantined_excluded")
+    } else {
+        None
+    }
+}
+
+fn validate_organize_targets(
+    req: &AgentMailOrganizeRequest,
+) -> Result<(), (AgentError, &'static str)> {
+    if let Some(folder) = non_empty_opt(req.move_to_folder.as_deref()) {
+        if let Some(reason) = classify_prohibited_mail_target(&folder) {
+            let msg = if reason == "trash_requires_act" {
+                "moving messages to Trash requires mail:act confirmation"
+            } else {
+                "reading or modifying Spam/Quarantined messages is prohibited"
+            };
+            return Err((AgentError::Forbidden(msg.into()), reason));
+        }
+    }
+    for tag in req
+        .add_tags
+        .iter()
+        .flatten()
+        .chain(req.remove_tags.iter().flatten())
+    {
+        if let Some(reason) = classify_prohibited_mail_target(tag) {
+            let msg = if reason == "trash_requires_act" {
+                "moving messages to Trash requires mail:act confirmation"
+            } else {
+                "reading or modifying Spam/Quarantined messages is prohibited"
+            };
+            return Err((AgentError::Forbidden(msg.into()), reason));
+        }
+    }
+    Ok(())
+}
+
+pub async fn mail_upsert_draft(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    req: AgentMailUpsertDraftRequest,
+) -> Result<AgentMailUpsertDraftResponse, AgentError> {
+    let submit_cap = resolve_mail_submit_cap(
+        tx,
+        admission,
+        agent,
+        req.mailbox_id,
+        "mail_upsert_draft",
+        client_ip,
+        transport,
+    )
+    .await?;
+
+    let draft_id_opt = match req
+        .draft_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(parse_positive_id_str(raw, "draftId")?),
+        None => None,
+    };
+
+    let mut draft_obj = Map::new();
+    if let Some(to) = &req.to {
+        draft_obj.insert("to".into(), encode_address_inputs(to, "to")?);
+    }
+    if let Some(cc) = &req.cc {
+        draft_obj.insert("cc".into(), encode_address_inputs(cc, "cc")?);
+    }
+    if let Some(bcc) = &req.bcc {
+        draft_obj.insert("bcc".into(), encode_address_inputs(bcc, "bcc")?);
+    }
+    if let Some(subject) = &req.subject {
+        if subject.contains('\r') || subject.contains('\n') {
+            return Err(AgentError::InvalidArgument(
+                "subject must not contain line breaks".into(),
+            ));
+        }
+        draft_obj.insert("subject".into(), Value::String(subject.clone()));
+    }
+    if let Some(body_text) = &req.body_text {
+        draft_obj.insert("bodyText".into(), Value::String(body_text.clone()));
+    }
+    if let Some(in_reply_to) = non_empty_opt(req.in_reply_to.as_deref()) {
+        draft_obj.insert("inReplyTo".into(), Value::String(in_reply_to));
+    }
+    if let Some(references) = non_empty_opt(req.references.as_deref()) {
+        draft_obj.insert("references".into(), Value::String(references));
+    }
+
+    let payload_json = Value::Object(draft_obj).to_string();
+    let uid = agent.user().get();
+    let mb_id = submit_cap.mailbox().get();
+    let env = mailbox_envelope(
+        agent.user(),
+        submit_cap.mailbox(),
+        &format!("mail-draft:{}:{}", agent.grant_id(), mb_id),
+        &payload_json,
+    );
+
+    let outcome = tx
+        .run_mailbox_submit_contract_pipelined(
+            &submit_cap,
+            &env,
+            deadline(),
+            &sql::MAIL_UPSERT_DRAFT,
+            &[&mb_id, &uid, &draft_id_opt, &payload_json],
+            None,
+            parse_reducer_json_owned,
+        )
+        .await;
+    let res = unwrap_user_outcome(outcome)?;
+
+    match res.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {
+            let draft_id = res
+                .get("draftId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let thread_id = res
+                .get("threadId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let created = res
+                .get("created")
+                .and_then(Value::as_bool)
+                .unwrap_or(draft_id_opt.is_none());
+            let subject =
+                sanitize_plain_text(res.get("subject").and_then(Value::as_str).unwrap_or(""));
+            let state = res
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_upsert_draft",
+                Some("mail_draft"),
+                std::slice::from_ref(&draft_id),
+                "ok",
+                &json!({
+                    "mailbox_id": mb_id,
+                    "created": created,
+                    "transport": transport,
+                }),
+                client_ip,
+            )
+            .await;
+            Ok(AgentMailUpsertDraftResponse {
+                draft_id,
+                thread_id,
+                mailbox_id: mb_id,
+                subject,
+                created,
+                state,
+            })
+        }
+        "not_found" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_upsert_draft",
+                Some("mail_draft"),
+                &draft_id_opt
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>(),
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::NotFound("draft not found".into()))
+        }
+        "not_draft" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_upsert_draft",
+                Some("mail_draft"),
+                &draft_id_opt
+                    .into_iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>(),
+                "denied",
+                &json!({"mailbox_id": mb_id, "reason": "not_a_draft", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::Forbidden(
+                "only draft messages can be modified by mail_upsert_draft".into(),
+            ))
+        }
+        other => {
+            let detail = res
+                .get("detail")
+                .and_then(Value::as_str)
+                .or_else(|| res.pointer("/error/description").and_then(Value::as_str))
+                .unwrap_or("invalid draft request")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_upsert_draft",
+                Some("mail_draft"),
+                &[],
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::InvalidArgument(detail))
+        }
+    }
+}
+
+pub async fn mail_organize(
+    tx: &TxFactory,
+    admission: &GateAdmission,
+    agent: &AgentPrincipal,
+    client_ip: &str,
+    transport: &str,
+    req: AgentMailOrganizeRequest,
+) -> Result<AgentMailOrganizeResponse, AgentError> {
+    let mutate_cap = resolve_mail_mutate_cap(
+        tx,
+        admission,
+        agent,
+        req.mailbox_id,
+        "mail_organize",
+        client_ip,
+        transport,
+    )
+    .await?;
+
+    let mb_id = mutate_cap.mailbox().get();
+    if req.message_ids.is_empty() || req.message_ids.len() > MAX_LIST_ITEMS {
+        return Err(AgentError::InvalidArgument(
+            "messageIds must contain between 1 and 25 IDs".into(),
+        ));
+    }
+    let mut msg_ids = Vec::with_capacity(req.message_ids.len());
+    for raw in &req.message_ids {
+        let id = parse_positive_id_str(raw, "messageIds")?;
+        if !msg_ids.contains(&id) {
+            msg_ids.push(id);
+        }
+    }
+
+    if let Err((err, reason)) = validate_organize_targets(&req) {
+        let audit_ids: Vec<String> = msg_ids.iter().map(i64::to_string).collect();
+        let _ = record_agent_audit(
+            tx,
+            agent,
+            "mail_organize",
+            Some("mail_message"),
+            &audit_ids,
+            "denied",
+            &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
+            client_ip,
+        )
+        .await;
+        return Err(err);
+    }
+
+    let move_to_folder = non_empty_opt(req.move_to_folder.as_deref());
+    let archive = req.archive.unwrap_or(false);
+    if archive && move_to_folder.is_some() {
+        return Err(AgentError::InvalidArgument(
+            "cannot specify both archive and moveToFolder".into(),
+        ));
+    }
+    let snooze_until = validate_rfc3339_arg(req.snooze_until.as_deref(), "snoozeUntil")?;
+
+    let mut ops = Map::new();
+    if let Some(mark_read) = req.mark_read {
+        ops.insert("markRead".into(), Value::Bool(mark_read));
+    }
+    if let Some(flagged) = req.flagged {
+        ops.insert("flagged".into(), Value::Bool(flagged));
+    }
+    if let Some(add_tags) = &req.add_tags {
+        ops.insert(
+            "addTags".into(),
+            Value::Array(
+                add_tags
+                    .iter()
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| Value::String(t.to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(remove_tags) = &req.remove_tags {
+        ops.insert(
+            "removeTags".into(),
+            Value::Array(
+                remove_tags
+                    .iter()
+                    .map(|t| t.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(|t| Value::String(t.to_owned()))
+                    .collect(),
+            ),
+        );
+    }
+    if let Some(folder) = move_to_folder {
+        ops.insert("moveToFolder".into(), Value::String(folder));
+    }
+    if archive {
+        ops.insert("archive".into(), Value::Bool(true));
+    }
+    if let Some(snooze) = snooze_until {
+        ops.insert("snoozeUntil".into(), Value::String(snooze));
+    }
+
+    let ops_json = Value::Object(ops).to_string();
+    let uid = agent.user().get();
+    let env = mailbox_envelope(
+        agent.user(),
+        mutate_cap.mailbox(),
+        &format!("mail-organize:{}:{}", agent.grant_id(), mb_id),
+        &ops_json,
+    );
+
+    let outcome = tx
+        .run_mailbox_write_contract_pipelined(
+            &mutate_cap,
+            &env,
+            deadline(),
+            &sql::MAIL_ORGANIZE,
+            &[&mb_id, &uid, &msg_ids, &ops_json],
+            None,
+            parse_reducer_json_owned,
+        )
+        .await;
+    let res = unwrap_user_outcome(outcome)?;
+
+    let audit_ids: Vec<String> = msg_ids.iter().map(i64::to_string).collect();
+    match res.get("status").and_then(Value::as_str).unwrap_or("") {
+        "ok" => {
+            let updated_ids: Vec<String> = res
+                .get("updatedIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|| audit_ids.clone());
+            let state = res
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_organize",
+                Some("mail_message"),
+                &updated_ids,
+                "ok",
+                &json!({
+                    "mailbox_id": mb_id,
+                    "count": updated_ids.len(),
+                    "archive": archive,
+                    "transport": transport,
+                }),
+                client_ip,
+            )
+            .await;
+            Ok(AgentMailOrganizeResponse {
+                mailbox_id: mb_id,
+                updated_ids,
+                state,
+            })
+        }
+        "forbidden" => {
+            let reason = res
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("forbidden");
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_organize",
+                Some("mail_message"),
+                &audit_ids,
+                "denied",
+                &json!({"mailbox_id": mb_id, "reason": reason, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            let msg = if reason == "trash_requires_act" {
+                "moving messages to Trash requires mail:act confirmation"
+            } else {
+                "reading or modifying Spam/Quarantined messages is prohibited"
+            };
+            Err(AgentError::Forbidden(msg.into()))
+        }
+        "not_found" => {
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_organize",
+                Some("mail_message"),
+                &audit_ids,
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": "not_found", "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::NotFound(
+                "one or more messages or tags not found".into(),
+            ))
+        }
+        other => {
+            let detail = res
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("invalid mail_organize request")
+                .to_owned();
+            let _ = record_agent_audit(
+                tx,
+                agent,
+                "mail_organize",
+                Some("mail_message"),
+                &audit_ids,
+                "error",
+                &json!({"mailbox_id": mb_id, "reason": other, "transport": transport}),
+                client_ip,
+            )
+            .await;
+            Err(AgentError::InvalidArgument(detail))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_trash_spam_and_quarantined_targets() {
+        let base = AgentMailOrganizeRequest {
+            message_ids: vec!["1".into()],
+            mailbox_id: None,
+            mark_read: None,
+            flagged: None,
+            add_tags: None,
+            remove_tags: None,
+            move_to_folder: None,
+            archive: None,
+            snooze_until: None,
+        };
+
+        let mut req_trash = base.clone();
+        req_trash.move_to_folder = Some("Trash".into());
+        assert_eq!(
+            validate_organize_targets(&req_trash).unwrap_err().1,
+            "trash_requires_act"
+        );
+
+        let mut req_spam = base.clone();
+        req_spam.add_tags = Some(vec!["Spam".into()]);
+        assert_eq!(
+            validate_organize_targets(&req_spam).unwrap_err().1,
+            "spam_or_quarantined_excluded"
+        );
+
+        let mut req_quarantine = base;
+        req_quarantine.remove_tags = Some(vec!["Quarantined".into()]);
+        assert_eq!(
+            validate_organize_targets(&req_quarantine).unwrap_err().1,
+            "spam_or_quarantined_excluded"
+        );
+    }
 }
