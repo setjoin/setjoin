@@ -97,7 +97,7 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		expect(screen.queryByText(/is editing/)).toBeNull();
 	});
 
-	it('shows the folder-admins entry point on a folder row for a manager only', () => {
+	it('shows the folder-admins entry point on a folder row for a manager only', async () => {
 		const onManageFolderAdmins = vi.fn();
 		const { rerender } = render(FileList, {
 			nodes: [node({ kind: 'folder', name: 'Docs' })],
@@ -115,7 +115,7 @@ describe('FileList — P4 branch badge + lock presence', () => {
 		btn.click();
 		expect(onManageFolderAdmins).toHaveBeenCalled();
 
-		rerender({
+		await rerender({
 			nodes: [node({ kind: 'folder', name: 'Docs', capabilities: ['read_metadata'] })],
 			loading: false,
 			deletedView: false,

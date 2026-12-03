@@ -9,7 +9,6 @@ import {
 	alertSeverity,
 	formatAuditTime,
 	formatAuditTarget,
-	type SeverityLevel,
 } from './audit';
 
 describe('severityBadgeVariant', () => {

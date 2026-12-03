@@ -16,7 +16,7 @@ const ITEM = {
 };
 
 function mockQuarantineFetch(previewHtml = '<p>hi</p><script>alert(1)</script>') {
-	return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+	return vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
 		const url = typeof input === 'string' ? input : input.toString();
 		if (url.includes('/preview')) {
 			return {
@@ -94,7 +94,7 @@ describe('Quarantine page', () => {
 			// Undo before the window elapses.
 			const undo = toasts.find((t) => !!t.onAction);
 			expect(undo).toBeTruthy();
-			undo?.onAction?.();
+			await undo?.onAction?.();
 
 			await vi.advanceTimersByTimeAsync(7000);
 			expect(fetchSpy.mock.calls.some((c) => String(c[0]).includes('/release'))).toBe(false);

@@ -10,7 +10,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
-import { apiLogin, apiToken, loginAsAdmin, psql, setFeature } from "./helpers";
+import { apiToken, loginAsAdmin, psql, setFeature } from "./helpers";
 import { TEST_USERS } from "./fixtures/test-data";
 
 const exec = promisify(execFile);

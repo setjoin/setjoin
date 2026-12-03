@@ -127,7 +127,7 @@ describe('Approvals App', () => {
 		mockFetch();
 		await renderAsUser(ApprovalsPage);
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('Bob Smith'));
+		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => {
 			expect(screen.getByText('Helpdesk')).toBeInTheDocument(); // role name from payload
 		});
@@ -150,11 +150,11 @@ describe('Approvals App', () => {
 
 		await renderAsUser(ApprovalsPage);
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('Bob Smith'));
+		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
 
 		const approveBtn = screen.getByRole('button', { name: /Approve/ });
-		fireEvent.click(approveBtn);
+		await fireEvent.click(approveBtn);
 
 		await waitFor(() => expect(postCalled).toBe(true));
 		// Button should be disabled after click
@@ -165,9 +165,9 @@ describe('Approvals App', () => {
 		mockFetch({ decideError: 'BZ108' });
 		await renderAsUser(ApprovalsPage);
 		await waitFor(() => expect(screen.getByText('Bob Smith')).toBeInTheDocument());
-		fireEvent.click(screen.getByText('Bob Smith'));
+		await fireEvent.click(screen.getByText('Bob Smith'));
 		await waitFor(() => expect(screen.getByRole('button', { name: /Approve/ })).toBeInTheDocument());
-		fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
+		await fireEvent.click(screen.getByRole('button', { name: /Approve/ }));
 		await waitFor(() => expect(screen.queryByText('Bob Smith')).toBeNull());
 	});
 
@@ -198,11 +198,11 @@ describe('Approvals App', () => {
 		}));
 
 		await renderAsUser(ApprovalsPage);
-		fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
+		await fireEvent.click(screen.getByText(t('approvals.tab.my_requests')));
 		await waitFor(() => expect(screen.getByText(myPendingRow.subject)).toBeInTheDocument());
-		fireEvent.click(screen.getByText(myPendingRow.subject));
+		await fireEvent.click(screen.getByText(myPendingRow.subject));
 		await waitFor(() => expect(screen.getByRole('button', { name: t('approvals.btn.cancel_request') })).toBeInTheDocument());
-		fireEvent.click(screen.getByRole('button', { name: t('approvals.btn.cancel_request') }));
+		await fireEvent.click(screen.getByRole('button', { name: t('approvals.btn.cancel_request') }));
 
 		await waitFor(() => expect(calledUrl).toContain('/cancel'));
 		expect(calledUrl).not.toContain('/decide');

@@ -42,7 +42,6 @@ import {
 	type OptionalJobRecord,
 } from './jobStore';
 import { legacySchemaInitSql } from './migrations';
-import type { SyncCheckpoint } from './work-contract';
 
 function baseJob(overrides: Partial<OptionalJobRecord> = {}): OptionalJobRecord {
 	return {
@@ -309,14 +308,11 @@ describe('durable job persistence edge branches (real SQLite)', () => {
 		const fence = await jobs.claimLease('job-1', 'owner-a', 0);
 		expect(fence).not.toBeNull();
 		let applyCalls = 0;
-		let rollbackCalls = 0;
 		const compose = {
 			applyPage: async () => {
 				applyCalls += 1;
 			},
-			rollbackPage: async () => {
-				rollbackCalls += 1;
-			},
+			rollbackPage: async () => {},
 		};
 		// Unknown job: no page effect at all.
 		expect(

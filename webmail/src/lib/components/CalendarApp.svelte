@@ -326,10 +326,6 @@
 		return `${MONTHS[date.getMonth()]} ${date.getFullYear()}`;
 	}
 
-	function formatDate(d: Date) {
-		return d.toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
-	}
-
 	function formatDateShort(iso: string | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleDateString(localeCode(), { month: 'short', day: 'numeric' });
@@ -338,11 +334,6 @@
 	function formatTime(iso: string | undefined) {
 		if (!iso) return '';
 		return new Date(iso).toLocaleTimeString(localeCode(), { hour: 'numeric', minute: '2-digit', hour12: true });
-	}
-
-	function formatDateFull(iso: string | undefined) {
-		if (!iso) return '';
-		return new Date(iso).toLocaleDateString(localeCode(), { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 	}
 
 	function getMonthGrid() {
@@ -1225,7 +1216,7 @@
 	{#snippet sidebar()}
 		<h3 class="sidebar-title">Calendars</h3>
 		<ul class="calendar-list">
-			{#each $calendars as cal}
+			{#each $calendars as cal (cal.id)}
 				{@const sub = calendarSubscriptions.forCalendar(cal.id)}
 				<li>
 					<div class="cal-item">
@@ -1282,7 +1273,7 @@
 				<label class="field-sublabel" for="cal-tz2">{t('calendar.second_timezone')}</label>
 				<select id="cal-tz2" class="tz2-select" bind:value={tz2} onchange={persistTz2}>
 					<option value="">{t('calendar.second_timezone_none')}</option>
-					{#each TIMEZONES as tz}
+					{#each TIMEZONES as tz (tz)}
 						<option value={tz}>{tz}</option>
 					{/each}
 				</select>
@@ -1298,10 +1289,10 @@
 				</div>
 			{:else if $viewMode === 'month'}
 				<div class="month-grid">
-					{#each DAYS as day}
+					{#each DAYS as day (day)}
 						<div class="day-header">{day}</div>
 					{/each}
-					{#each getMonthGrid() as cell}
+					{#each getMonthGrid() as cell (cell.date.getTime())}
 						<div
 							class="month-cell"
 							class:other-month={!cell.isCurrentMonth}
@@ -1312,7 +1303,7 @@
 							onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCreateModal(cell.date, null); } }}
 						>
 							<span class="day-num">{cell.dayNum}</span>
-							{#each cell.events.slice(0, 3) as ev}
+							{#each cell.events.slice(0, 3) as ev, i (`${ev.id}-${i}`)}
 								<button
 									type="button"
 									class="event-pill"
@@ -1322,7 +1313,7 @@
 									{#if !ev.isAllDay}{formatTime(ev.start)}{/if} {ev.title}
 								</button>
 							{/each}
-							{#each cell.tasks.slice(0, Math.max(0, 3 - cell.events.length)) as task}
+							{#each cell.tasks.slice(0, Math.max(0, 3 - cell.events.length)) as task (task.id)}
 								<button
 									type="button"
 									class="event-pill task-pill"
@@ -1342,24 +1333,24 @@
 			{:else if $viewMode === 'week' || $viewMode === 'workweek'}
 				<div class="time-grid week-grid">
 					<div class="time-gutter">
-						{#each HOURS as h}
+						{#each HOURS as h (h)}
 							<div class="time-label">{h === 0 ? '' : new Date(0, 0, 0, h).toLocaleString(localeCode(), {hour:'numeric', hour12:true})}</div>
 						{/each}
 					</div>
 					{#if tz2}
 						<div class="time-gutter">
-							{#each HOURS as h}
+							{#each HOURS as h (h)}
 								<div class="time-label">{h === 0 ? '' : formatHourTz($selectedDate, h, tz2)}</div>
 							{/each}
 						</div>
 					{/if}
-					{#each getWeekDays() as day}
+					{#each getWeekDays() as day (day.date.getTime())}
 						<div class="day-column" class:today={day.isToday} data-day={localDayKey(day.date)}>
 							<div class="day-column-header">
 								<span class="day-name">{DAYS[day.date.getDay()]}</span>
 								<span class="day-number" class:highlight={day.isToday}>{day.date.getDate()}</span>
 							</div>
-							{#each HOURS as h}
+							{#each HOURS as h (h)}
 								<button
 									type="button"
 									class="hour-slot"
@@ -1368,7 +1359,7 @@
 									onclick={() => openCreateModal(day.date, h)}
 								></button>
 							{/each}
-							{#each day.events as ev}
+							{#each day.events as ev, i (`${ev.id}-${i}`)}
 								{#if !ev.isAllDay}
 									<button
 										type="button"
@@ -1407,19 +1398,19 @@
 			{:else if $viewMode === 'day'}
 				<div class="time-grid day-grid">
 					<div class="time-gutter">
-						{#each HOURS as h}
+						{#each HOURS as h (h)}
 							<div class="time-label">{h === 0 ? '' : new Date(0, 0, 0, h).toLocaleString(localeCode(), {hour:'numeric', hour12:true})}</div>
 						{/each}
 					</div>
 					{#if tz2}
 						<div class="time-gutter">
-							{#each HOURS as h}
+							{#each HOURS as h (h)}
 								<div class="time-label">{h === 0 ? '' : formatHourTz($selectedDate, h, tz2)}</div>
 							{/each}
 						</div>
 					{/if}
 					<div class="day-column today" data-day={localDayKey($selectedDate)}>
-						{#each HOURS as h}
+						{#each HOURS as h (h)}
 							<button
 								type="button"
 								class="hour-slot"
@@ -1428,7 +1419,7 @@
 								onclick={() => openCreateModal($selectedDate, h)}
 							></button>
 						{/each}
-						{#each getEventsForDay($selectedDate) as ev}
+						{#each getEventsForDay($selectedDate) as ev, i (`${ev.id}-${i}`)}
 							{#if !ev.isAllDay}
 								<button
 									type="button"
@@ -1470,7 +1461,7 @@
 					{#if agendaEvents.length === 0 && agendaTasks.length === 0}
 						<EmptyState title="No upcoming events" />
 					{:else}
-						{#each agendaEvents as ev}
+						{#each agendaEvents as ev, i (`${ev.id}-${i}`)}
 							<button
 								type="button"
 								class="agenda-item"
@@ -1490,7 +1481,7 @@
 								</div>
 							</button>
 						{/each}
-						{#each agendaTasks as task}
+						{#each agendaTasks as task (task.id)}
 							<button
 								type="button"
 								class="agenda-item task-agenda-item"
@@ -1699,7 +1690,7 @@
 					</div>
 				{/if}
 				<div class="attendee-list">
-					{#each sortedAttendees as a}
+					{#each sortedAttendees as a, i (`${a.email}-${i}`)}
 						<div class="attendee">
 							{a.name || a.email}
 							<span class="attendee-meta">
@@ -1807,7 +1798,7 @@
 	{#if freeSlots.length > 0}
 		<div class="slots-list">
 			<h3>Available slots ({freeSlots.length})</h3>
-			{#each freeSlots as slot}
+			{#each freeSlots as slot, i (`${slot.start}-${slot.end}-${i}`)}
 				<button
 					type="button"
 					class="slot-item"

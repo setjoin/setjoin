@@ -5,7 +5,7 @@
 	import { adminFetch } from '$lib/admin/client';
 	import { adminPermissions, hasPermission } from '$lib/stores/auth';
 	import { sanitizeHTML } from '$lib/sanitize';
-	import { Card, Badge, Button, Select, Input, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
+	import { Card, Badge, Button, Dialog, EmptyState, ListSkeleton } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
 	// Resource layer (3): block every fetch the sandboxed preview could fire
@@ -102,7 +102,7 @@
 			<table class="sj-table">
 				<thead><tr><th>Date</th><th>From</th><th>Subject</th><th>Recipient</th><th>Reason</th><th>Status</th><th></th></tr></thead>
 				<tbody>
-					{#each items as item}
+					{#each items as item (item.id)}
 						<tr>
 							<td>{new Date(item.quarantinedAt).toLocaleDateString()}</td>
 							<td>{item.fromAddr}</td>

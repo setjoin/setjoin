@@ -26,7 +26,6 @@ import {
 	type JobResult,
 	type OptionalJobState,
 	type OptionalWorkClass,
-	type PauseReason,
 	type SyncCheckpoint,
 } from './work-contract';
 import {
@@ -462,7 +461,6 @@ export function createMemoryJobPersistence(): JobPersistence & { snapshotJobs():
 	return store;
 }
 
-type MemoryJobPersistence = ReturnType<typeof createMemoryJobPersistence>;
 
 // ── durable persistence over the native atomic batch ─────────────────────────
 
@@ -563,7 +561,7 @@ interface DurableOptions {
  */
 export function createDurableJobPersistence(
 	db: OfflineDbBridge,
-	options: DurableOptions = {},
+	_options: DurableOptions = {},
 ): JobPersistence {
 	if (typeof db.transactionBatch !== 'function') {
 		throw new Error(
@@ -579,7 +577,6 @@ export function createDurableJobPersistence(
 		}
 		return db.transactionBatch!('mail', statements, DEFAULT_BATCH_BUDGET);
 	};
-	const nowUtcMs = options.nowUtcMs ?? (() => Date.now());
 
 	async function queryJobs(sql: string, params: unknown[]): Promise<JobRow[]> {
 		return db.query<JobRow>('mail', sql, params);

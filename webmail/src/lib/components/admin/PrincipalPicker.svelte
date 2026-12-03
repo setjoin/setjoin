@@ -17,7 +17,6 @@
     { users: [{id,email,display_name}], groups: [{id,name}] }
 -->
 <script lang="ts">
-	import { onMount } from 'svelte';
 	import { Avatar, Badge, Spinner, Tooltip } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 	import { adminFetch } from '$lib/admin/client';
@@ -221,7 +220,6 @@
 	{/if}
 
 	<!-- Chip list + combobox input (the labelled field) -->
-	<!-- svelte-ignore a11y_role_has_required_aria_props -->
 	<div
 		class="pp__field"
 		role="combobox"
@@ -299,7 +297,6 @@
 
 	<!-- Dropdown listbox -->
 	{#if listOpen && !searchLoading}
-		<!-- svelte-ignore a11y_interactive_supports_focus -->
 		<ul
 			id={listboxId}
 			bind:this={listboxEl}
@@ -313,7 +310,6 @@
 				<li class="pp__list-empty">{t('admin.ca.picker.empty')}</li>
 			{:else}
 				{#each searchResults as result, i (result.id)}
-					<!-- svelte-ignore a11y_interactive_supports_focus -->
 					<li
 						id="{listboxId}-opt-{i}"
 						role="option"

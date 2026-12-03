@@ -98,7 +98,6 @@
 	// explicit user action, never an automatic fetch on open.
 	let loadState = $state('idle' as 'idle' | 'loading' | 'error' | 'done');
 	let preview = $state(null as PromotePreview | null);
-	let fetchError = $state('');
 
 	// Client-state TOCTOU guard: every loadPreview/reset writes shared dialog
 	// state across awaits. previewGeneration tokens each request; a response
@@ -166,7 +165,6 @@
 		previewGeneration++; // invalidate any in-flight preview writes
 		loadState = 'idle';
 		preview = null;
-		fetchError = '';
 		ackChecked = false;
 		typeConfirm = '';
 		promoteError = '';
@@ -212,9 +210,8 @@
 			} else {
 				throw new Error(String(res.status));
 			}
-		} catch (e) {
+		} catch {
 			if (generation !== previewGeneration) return; // superseded — swallow stale failure too
-			fetchError = parseError(e).message;
 			loadState = 'error';
 			// §e: failure must announce the blocked-read state
 			enforceAnnounce = t('admin.ca.promote.announce.blocked_read');

@@ -13,7 +13,7 @@ import { loginAsUser, reloadAfterServiceWorkerControl } from '../../helpers';
 test.use({ viewport: { width: 1280, height: 2000 } });
 
 test.describe('Draft autosave @user', () => {
-  test('an autosaved compose draft persists and shows in Drafts', async ({ page }, testInfo) => {
+  test('an autosaved compose draft persists and shows in Drafts', async ({ page }, _testInfo) => {
 
     const subject = `Draft autosave ${Date.now()}`;
 

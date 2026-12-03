@@ -6,6 +6,7 @@
 	import { t } from '$lib/i18n';
 	import { logger } from '$lib/logger';
 	import { parseError } from '$lib/errors';
+	import { typedFetch } from '$lib/http';
 	import { Card, Button, Slider, Spinner, EmptyState, Dialog, Progress, showToast, Toast } from '$lib/components/ui';
 	import type { OfflineCaps } from '$lib/offline/caps';
 	import { offlineAllowed } from '$lib/offline/caps'; // pure resolver: caps.allowed && bridgePresent
@@ -96,8 +97,7 @@
 			liveCaps = __offlineCaps;
 		} else if (offlineAvailable) {
 			try {
-				const res = await fetch('/api/user/offline/caps', { credentials: 'include' });
-				if (res.ok) liveCaps = (await res.json()) as OfflineCaps;
+				liveCaps = await typedFetch<OfflineCaps>('/api/user/offline/caps', { loginRedirect: null });
 			} catch {
 				// ponytail: inert on failure — no offline controls without a server allow.
 			}

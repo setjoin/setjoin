@@ -1,5 +1,5 @@
 import { test, expect } from './fixtures/test';
-import { loginAs, loginAsAdmin, psql } from './helpers';
+import { loginAs, loginAsAdmin } from './helpers';
 
 /**
  * Admin provisioning journey (W3): create a domain → create a user in it →

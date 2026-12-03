@@ -180,7 +180,6 @@
 		<!-- The canvas surface is an interactive drawing plane when the
 		     temporary-ink tool is on (presenter-gated); role="application"
 		     marks it as a focusable widget region, not document content. -->
-		<!-- svelte-ignore a11y_no_static_element_interactions -->
 		<div
 			class="pres-stage__canvas-wrap"
 			role="application"

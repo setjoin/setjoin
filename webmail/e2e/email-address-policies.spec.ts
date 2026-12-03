@@ -14,7 +14,7 @@ test.describe('Email Address Policies console @admin', () => {
   // Runs once under the admin project — this console mutates the shared
   // email_address_policies table (UNIQUE enabled-priority index), so running it
   // concurrently under both projects races on priority 100 and the beforeEach reset.
-  test.beforeEach(async ({ page }, testInfo) => {
+  test.beforeEach(async ({ page }, _testInfo) => {
     // HERMETIC: the table starts empty in the seed, and there is a UNIQUE index on
     // priority WHERE enabled — so a policy left at priority 100 by an earlier run
     // (or a crashed run that never reached its delete step) makes the create at the

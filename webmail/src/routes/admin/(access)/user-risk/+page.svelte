@@ -4,6 +4,7 @@
 	import { Badge, Button, Dialog, EmptyState, Pagination, Select, Spinner, Table, showToast } from '$lib/components/ui';
 	import type { TableColumn, SortDir, SelectionScope } from '$lib/components/ui';
 	import { t, formatDate } from '$lib/i18n';
+	import { adminFetch } from '$lib/admin/transport';
 
 	interface RiskRow { user_id: number; email: string; score: number; level: string; signals: string[]; updated_at: string; }
 	type View = 'loading' | 'error' | 'empty-off' | 'empty-clean' | 'ready';
@@ -58,7 +59,7 @@
 	async function load() {
 		view = 'loading';
 		try {
-			const res = await fetch('/api/admin/user-risk');
+			const res = await adminFetch('/admin/user-risk', { allowStatuses: [409] });
 			if (!res.ok && (res.status === 409 || res.headers.get('x-feature-off') === 'user_risk')) {
 				view = 'empty-off'; return;
 			}
@@ -73,8 +74,12 @@
 	}
 
 	async function postUserRiskReset(id: number): Promise<boolean> {
-		const res = await fetch(`/api/admin/user-risk/${id}/reset`, { method: 'POST' });
-		return res.ok;
+		try {
+			await adminFetch(`/admin/user-risk/${id}/reset`, { method: 'POST' });
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	async function doReset() {

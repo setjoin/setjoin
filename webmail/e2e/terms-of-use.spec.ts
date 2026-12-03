@@ -29,7 +29,7 @@ test.describe('Terms-of-Use remediation (require_terms) @user', () => {
 		psql(`DELETE FROM terms_of_use_acceptance a USING users u WHERE a.user_id = u.id AND u.email = 'terms@test.local'`);
 	});
 
-	test('403 remediation=terms → TermsAcceptance mounts → scroll→accept→access flows', async ({ page, allowExpectedErrors }, testInfo) => {
+	test('403 remediation=terms → TermsAcceptance mounts → scroll→accept→access flows', async ({ page, allowExpectedErrors }, _testInfo) => {
 		allowExpectedErrors({
 			reason: 'Terms-gated user traffic intentionally receives HTTP 403 remediation=terms',
 			http: { status: 403, url: /\/(jmap|api\/)/ },

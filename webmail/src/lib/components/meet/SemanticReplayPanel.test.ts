@@ -3,7 +3,7 @@
 // empty timeline explains no replayable facts | integrity/missing-object
 // error names unavailable segment | deterministic playback | gaps shown on
 // timeline") plus local-only provenance and the export bounds/exclusions.
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/svelte/svelte5';
 import SemanticReplayPanel from './SemanticReplayPanel.svelte';
 import type { SemanticPackageRead } from '$lib/meet/semanticReplay';
@@ -114,18 +114,18 @@ describe('SemanticReplayPanel', () => {
 	it('seeking into a gap announces bounds and offers continue only when it exists', async () => {
 		const { container } = render(SemanticReplayPanel, { props: { pkg: pkg() } });
 		const gapButton = container.querySelector('.semantic-replay__gap') as HTMLButtonElement;
-		fireEvent.click(gapButton);
+		await fireEvent.click(gapButton);
 		expect(screen.getByText(/Unavailable 1.0s–2.0s/)).toBeTruthy();
 		expect(screen.getByText(/Continue at 2.0s/)).toBeTruthy();
 	});
 
-	it('a trailing gap offers no continue affordance', () => {
+	it('a trailing gap offers no continue affordance', async () => {
 		const trailing = pkg({
 			segments: [pkg().segments[0], { ...pkg().segments[1], state: 'failed', interruptReason: 'revoke' }],
 		});
 		const { container } = render(SemanticReplayPanel, { props: { pkg: trailing } });
 		const gapButton = container.querySelector('.semantic-replay__gap') as HTMLButtonElement;
-		fireEvent.click(gapButton);
+		await fireEvent.click(gapButton);
 		expect(screen.getByText(/Unavailable 1.0s–2.0s/)).toBeTruthy();
 		expect(screen.queryByText(/Continue at/)).toBeNull();
 	});

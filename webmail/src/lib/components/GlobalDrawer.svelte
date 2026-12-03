@@ -31,7 +31,7 @@
 		activeApp,
 		adminConsoles,
 		theme,
-		userName,
+		userName: _userName,
 		userEmail,
 		onNavigate,
 		onToggleTheme,

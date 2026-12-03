@@ -24,7 +24,7 @@ test.describe('Focused/Other split @user', () => {
             AND t.mailbox_id = mb.id AND mb.email = 'alice@test.local'`);
   });
 
-  test('seeded mail lands in Focused; a per-row move to Other persists across reload', async ({ page }, testInfo) => {
+  test('seeded mail lands in Focused; a per-row move to Other persists across reload', async ({ page }, _testInfo) => {
 
     const subject = 'E2E pile probe'; // dedicated fixture — inbox-read owns the numbered messages
 

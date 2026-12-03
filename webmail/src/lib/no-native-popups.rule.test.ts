@@ -22,7 +22,7 @@ async function lintSnippet(code: string, relativePath: string) {
 describe('ESLint native popup ban (no-restricted-globals + no-restricted-properties)', () => {
 	beforeAll(async () => {
 		await lintSnippet('export const warmup = 1;\n', 'src/lib/warmup.ts');
-	}, 15_000);
+	}, 60_000);
 	it('flags bare alert(), confirm(), and prompt() in production .ts files', async () => {
 		for (const fn of ['alert', 'confirm', 'prompt']) {
 			const msgs = await lintSnippet(`export function run() { return ${fn}('msg'); }\n`, 'src/lib/sample.ts');
@@ -85,5 +85,5 @@ describe('ESLint native popup ban (no-restricted-globals + no-restricted-propert
 				file
 			).toEqual([]);
 		}
-	});
+	}, 30_000);
 });

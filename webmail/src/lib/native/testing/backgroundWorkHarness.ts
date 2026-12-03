@@ -21,7 +21,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
 
 const isTestBuild =
 	process.env.VITEST === 'true' || process.env.NODE_ENV === 'test';

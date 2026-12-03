@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { t } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { logger } from '$lib/logger';
 	import { Card, Switch, Select, Input, Textarea, Button, showToast, Toast, Spinner } from '$lib/components/ui';
 	import { useUnsavedGuard } from '$lib/composables/unsaved-guard.svelte';
@@ -69,18 +70,15 @@
 
 	onMount(async () => {
 		try {
-			const res = await fetch('/api/user/automatic-replies', { credentials: 'include' });
-			if (res.ok) {
-				const data = (await res.json()) as AutoReplyWire;
-				enabled = !!data.enabled;
-				subject = data.subject ?? '';
-				bodyInternal = data.body_internal ?? '';
-				bodyExternal = data.body_external ?? '';
-				startDate = data.start_date ?? '';
-				endDate = data.end_date ?? '';
-				scheduled = !!(data.start_date || data.end_date);
-				audience = coerceAudience(data.external_audience ?? 'all');
-			}
+			const data = await typedFetch<AutoReplyWire>('/api/user/automatic-replies');
+			enabled = !!data.enabled;
+			subject = data.subject ?? '';
+			bodyInternal = data.body_internal ?? '';
+			bodyExternal = data.body_external ?? '';
+			startDate = data.start_date ?? '';
+			endDate = data.end_date ?? '';
+			scheduled = !!(data.start_date || data.end_date);
+			audience = coerceAudience(data.external_audience ?? 'all');
 		} catch (e) {
 			error = parseError(e).message;
 			logger.error('settings/automatic-replies: failed to load', e);
@@ -113,19 +111,17 @@
 			external_audience: audience
 		};
 		try {
-			const res = await fetch('/api/user/automatic-replies', {
+			await httpRequest('/api/user/automatic-replies', {
 				method: 'PUT',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				onError: async (res) => {
+					const data = (await res.json().catch(() => ({}))) as { detail?: string };
+					return data.detail || t('autoReply.save_failed');
+				}
 			});
-			if (res.ok) {
-				savedSnapshot = snapshot();
-				showToast(t('autoReply.saved'));
-			} else {
-				const data = (await res.json().catch(() => ({}))) as { detail?: string };
-				error = data.detail || t('autoReply.save_failed');
-			}
+			savedSnapshot = snapshot();
+			showToast(t('autoReply.saved'));
 		} catch (e) {
 			error = parseError(e).message;
 			logger.error('settings/automatic-replies: failed to save', e);

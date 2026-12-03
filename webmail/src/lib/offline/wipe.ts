@@ -104,7 +104,7 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 				body: JSON.stringify({ device_id: deviceId }),
 			}).then(() => {}));
 
-	return subscribeControl('offline.wipe', async (payload) => {
+	async function handleWipe(payload: Record<string, unknown>): Promise<void> {
 		const deviceId = typeof payload.deviceId === 'number' ? payload.deviceId : undefined;
 		const appKey = parseWipeAppKey(payload.appKey);
 		if (appKey === null) {
@@ -178,6 +178,12 @@ export function installWipeHandler(deps: WipeDeps): () => void {
 		}
 
 		deps.logout();
+	}
+
+	return subscribeControl('offline.wipe', (payload) => {
+		void handleWipe(payload).catch((e) => {
+			console.error('offline wipe: handler failed', e);
+		});
 	});
 }
 
@@ -215,5 +221,7 @@ export function installCapsHandler(deps?: {
 	}
 
 	void applyCaps(); // ponytail: bootstrap watermark + allowed on load, not just on push
-	return subscribeControl('capsChanged', applyCaps);
+	return subscribeControl('capsChanged', () => {
+		void applyCaps();
+	});
 }

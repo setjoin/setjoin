@@ -214,7 +214,6 @@ describe('native outbox wiring', () => {
 // quarantined to sync_issues as non-executable.
 describe('b1r2-011 offline account persistence', () => {
 	let offlineClient: typeof import('./offline-client');
-	let reconcile: typeof import('$lib/offline/reconcile');
 	let client: typeof import('./client');
 	let db: ReturnType<typeof fakeDb>;
 
@@ -224,7 +223,6 @@ describe('b1r2-011 offline account persistence', () => {
 		db = fakeDb();
 		(window as never as { setjoinNative: { db: ReturnType<typeof fakeDb> } }).setjoinNative = { db };
 		client = await import('./client');
-		reconcile = await import('$lib/offline/reconcile');
 		offlineClient = await import('./offline-client');
 	});
 

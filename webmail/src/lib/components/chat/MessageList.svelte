@@ -21,7 +21,6 @@
 	// through (single fetch, not duplicated per row).
 	import { tick } from 'svelte';
 	import { chatStore } from '$lib/chat/store.svelte';
-	import * as chatApi from '$lib/chat/api';
 	import type { RosterMember } from '$lib/chat/api';
 	import { isFederatedConversation } from '$lib/chat/federation';
 	import MessageRow, { sameGroup } from './MessageRow.svelte';

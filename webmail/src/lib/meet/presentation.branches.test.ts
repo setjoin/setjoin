@@ -100,7 +100,7 @@ describe('receive-path door checks', () => {
 });
 
 describe('raw wire payload extraction edges (receive path)', () => {
-	const pageChanged = (payload: unknown, extra = '') => ({
+	const _pageChanged = (payload: unknown, _extra = '') => ({
 		...frame(),
 		kind: 'page.changed' as const,
 		payload,

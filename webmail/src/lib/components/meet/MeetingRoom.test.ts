@@ -176,7 +176,7 @@ describe('MeetingRoom — captions mount (B3 Task 15)', () => {
 });
 
 describe('MeetingRoom — local presence wiring (#740)', () => {
-	it('passes presence="available" to intra-org tiles in gallery and speaker views while omitting presence for guests and external participants', () => {
+	it('passes presence="available" to intra-org tiles in gallery and speaker views while omitting presence for guests and external participants', async () => {
 		const orgRemote = fakeParticipant('u:2');
 		orgRemote.name = 'Alice';
 		const guestRemote = fakeParticipant('g:42');
@@ -204,7 +204,7 @@ describe('MeetingRoom — local presence wiring (#740)', () => {
 		expect(extTile.querySelector('[data-presence]')).toBeNull();
 
 		// Speaker view also wires presence="available" to stage & filmstrip tiles
-		rerender({
+		await rerender({
 			localParticipant: local,
 			remoteParticipants: [orgRemote, guestRemote],
 			view: 'speaker',

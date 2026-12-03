@@ -4,10 +4,10 @@
 	import { onMount } from 'svelte';
 	import { Button, Badge } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
-	import { user } from '$lib/stores/auth';
 	import { logger } from '$lib/logger';
 	import { getGlobalSourceConfig, type GlobalIMAPConfig, type GlobalEWSConfig } from '$lib/admin/client';
 	import { parseError } from '$lib/errors';
+	import { httpRequest, typedFetch } from '$lib/http';
 	import { t } from '$lib/i18n';
 
 	let step = $state<'config' | 'upload' | 'running' | 'complete'>('config');
@@ -89,10 +89,9 @@
 		testResult = null;
 		loading = true;
 		try {
-			const res = await fetch('/auth/me/migration/test-imap', {
+			const data = await typedFetch<{ success?: boolean; error?: string }>('/auth/me/migration/test-imap', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
 				body: JSON.stringify({
 					host: imapHost,
 					port: imapPort === 'other' ? parseInt(customPort) : parseInt(imapPort),
@@ -100,7 +99,6 @@
 					credentials: { username: imapUser, password: imapPass }
 				})
 			});
-			const data = await res.json();
 			testResult = data.success ? t('settings.migration.test_success') : `Failed: ${data.error}`;
 		} catch (err) {
 			testResult = `Error: ${parseError(err).message}`;
@@ -136,14 +134,12 @@
 					}
 				};
 			}
-			const res = await fetch('/auth/me/migration', {
+			const data = await typedFetch<{ id: number }>('/auth/me/migration', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				credentials: 'include',
-				body: JSON.stringify(body)
+				body: JSON.stringify(body),
+				onError: async (r) => (await r.text()) || 'Failed to start migration'
 			});
-			if (!res.ok) throw new Error(await res.text());
-			const data = await res.json();
 			jobId = data.id;
 
 			// 2. Upload ICS/VCF files if provided
@@ -153,9 +149,8 @@
 				const formData = new FormData();
 				if (icsFile) formData.append('ics', icsFile);
 				if (vcfFile) formData.append('vcf', vcfFile);
-				await fetch(`/auth/me/migration/upload?job_id=${jobId}`, {
+				await httpRequest(`/auth/me/migration/upload?job_id=${jobId}`, {
 					method: 'POST',
-					credentials: 'include',
 					body: formData
 				});
 			}
@@ -163,7 +158,7 @@
 			step = 'running';
 			pollTimer = setInterval(pollStatus, 2000);
 		} catch (err) {
-			error = `Failed to start migration: ${err}`;
+			error = `Failed to start migration: ${parseError(err).message}`;
 		} finally {
 			loading = false;
 		}
@@ -171,8 +166,11 @@
 
 	async function pollStatus() {
 		try {
-			const res = await fetch('/auth/me/migration', { credentials: 'include' });
-			const data = await res.json();
+			const data = await typedFetch<{
+				status: string;
+				progress?: Record<string, unknown>;
+				error_log?: string[];
+			}>('/auth/me/migration');
 			if (data.status === 'none') return;
 
 			jobStatus = data.status;
@@ -200,7 +198,7 @@
 		loading = true;
 		migrationError = '';
 		try {
-			await fetch('/auth/me/migration/cancel', { method: 'POST', credentials: 'include' });
+			await httpRequest('/auth/me/migration/cancel', { method: 'POST' });
 			clearInterval(pollTimer);
 			step = 'config';
 			error = t('settings.migration.cancelled');
@@ -216,7 +214,7 @@
 		loading = true;
 		migrationError = '';
 		try {
-			await fetch('/auth/me/migration/pause', { method: 'POST', credentials: 'include' });
+			await httpRequest('/auth/me/migration/pause', { method: 'POST' });
 			jobStatus = 'paused';
 		} catch (err) {
 			migrationError = parseError(err).message;
@@ -230,7 +228,7 @@
 		loading = true;
 		migrationError = '';
 		try {
-			await fetch('/auth/me/migration/resume', { method: 'POST', credentials: 'include' });
+			await httpRequest('/auth/me/migration/resume', { method: 'POST' });
 			jobStatus = 'fetching';
 			pollStatus();
 		} catch (err) {

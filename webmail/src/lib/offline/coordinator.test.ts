@@ -14,11 +14,14 @@ const OFF_POLICY = {
 	workOffline: false,
 };
 
-function noopStep() {
-	return createSyncDeltaStep({
-		emailChanges: async () => ({ newState: '1', hasMoreChanges: false, created: [], updated: [], destroyed: [] }),
-		emailGet: async () => ({ list: [], state: '1' }),
-	});
+function noopStep(nowMonoMs: () => number = () => 0) {
+	return createSyncDeltaStep(
+		{
+			emailChanges: async () => ({ newState: '1', hasMoreChanges: false, created: [], updated: [], destroyed: [] }),
+			emailGet: async () => ({ list: [], state: '1' }),
+		},
+		{ nowMonoMs },
+	);
 }
 
 describe('E4-I coordinator OFF defaults', () => {
@@ -125,19 +128,11 @@ function scriptedCoordinator(overrides: {
 			readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, receivedMonoMs: clock.nowMonoMs(), epoch: 0 }),
 		},
 		store: createMemoryOfflineStore(),
-		deltaStep: overrides.deltaStep ?? noopStep(),
-		windowStep: overrides.windowStep ?? noopStep(),
+		deltaStep: overrides.deltaStep ?? noopStep(() => clock.nowMonoMs()),
+		windowStep: overrides.windowStep ?? noopStep(() => clock.nowMonoMs()),
 		jobs: overrides.jobs ?? createMemoryJobPersistence(),
 	});
 	return { coordinator, policy };
-}
-
-function doneStep(done: number, outcome: 'partial' | 'complete' | 'blocked' = 'complete') {
-	return markBoundedSyncStep(async () => ({
-		checkpoint: { version: 1 as const, cursor: `c:${done}` },
-		progress: { done, chargedUnits: done },
-		outcome,
-	}));
 }
 
 describe('E4-I coordinator scheduling corrections (Astra)', () => {
@@ -165,7 +160,7 @@ describe('E4-I coordinator scheduling corrections (Astra)', () => {
 		};
 		const { coordinator } = scriptedCoordinator({
 			jobs,
-			deltaStep: createSyncDeltaStep(slowClient),
+			deltaStep: createSyncDeltaStep(slowClient, { nowMonoMs: () => 0 }),
 		});
 		for (const [kind, account] of [
 			['reconnect', 'acct-1'],
@@ -237,7 +232,7 @@ describe('E4-I coordinator scheduling corrections (Astra)', () => {
 			},
 			emailGet: async () => ({ list: [], state: '1' }),
 		};
-		const { coordinator, policy } = scriptedCoordinator({ deltaStep: createSyncDeltaStep(client) });
+		const { coordinator, policy } = scriptedCoordinator({ deltaStep: createSyncDeltaStep(client, { nowMonoMs: () => 0 }) });
 		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
 		await coordinator.runDueWork();
 		// Exactly ONE step ran; the job paused instead of completing.
@@ -264,7 +259,7 @@ describe('E4-I coordinator scheduling corrections (Astra)', () => {
 			},
 			emailGet: async () => ({ list: [], state: '1' }),
 		};
-		const { coordinator } = scriptedCoordinator({ deltaStep: createSyncDeltaStep(client) });
+		const { coordinator } = scriptedCoordinator({ deltaStep: createSyncDeltaStep(client, { nowMonoMs: () => 0 }) });
 		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
 		const cycle = coordinator.runDueWork();
 		await new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -298,7 +293,7 @@ describe('E4-I coordinator scheduling corrections (Astra)', () => {
 			};
 		});
 		const { coordinator } = scriptedCoordinator({
-			deltaStep: createSyncDeltaStep(prunedClient),
+			deltaStep: createSyncDeltaStep(prunedClient, { nowMonoMs: () => 0 }),
 			windowStep: windowStep as unknown as ReturnType<typeof createSyncDeltaStep>,
 		});
 		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
@@ -357,8 +352,8 @@ describe('E4-I coordinator r2 corrections (Astra)', () => {
 			policy: { readPolicy: async () => ({ ...HARNESS_EXECUTE_POLICY }) },
 			capability: { readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, receivedMonoMs: mono, epoch: 0 }) },
 			store: createMemoryOfflineStore(),
-			deltaStep: noopStep(),
-			windowStep: noopStep(),
+			deltaStep: noopStep(() => mono),
+			windowStep: noopStep(() => mono),
 			jobs,
 		});
 		// Flip Critical the moment the FIRST claim lands: the remaining
@@ -451,7 +446,7 @@ describe('E4-I coordinator r2 corrections (Astra)', () => {
 			capability: { readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, receivedMonoMs: mono, epoch: 0 }) },
 			store: createMemoryOfflineStore(),
 			deltaStep: step as unknown as ReturnType<typeof createSyncDeltaStep>,
-			windowStep: noopStep(),
+			windowStep: noopStep(() => mono),
 			jobs,
 		});
 		await coordinator.ingestTrigger({ kind: 'reconnect', accountId: 'acct-1', generation: 1 });
@@ -484,8 +479,8 @@ describe('E4-I coordinator r2 corrections (Astra)', () => {
 			} },
 			capability: { readCapability: async () => ({ snapshot: HARNESS_NOMINAL_SNAPSHOT, receivedMonoMs: 0, epoch: 0 }) },
 			store: createMemoryOfflineStore(),
-			deltaStep: noopStep(),
-			windowStep: noopStep(),
+			deltaStep: noopStep(() => 0),
+			windowStep: noopStep(() => 0),
 			jobs,
 		});
 		// Observe any post-drain claim.

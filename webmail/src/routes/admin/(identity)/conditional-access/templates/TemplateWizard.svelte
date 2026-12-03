@@ -35,10 +35,7 @@
 
 	// ── Wizard step: 2=review, 3=scope, 4=confirm, 5=success ──
 	let step = $state(2); // always start at review (template pre-selected in step 1)
-	const STEPS = ['review', 'scope', 'confirm'] as const;
-	type WizardStep = 'review' | 'scope' | 'confirm';
 
-	const stepIndexOf = (s: WizardStep) => STEPS.indexOf(s);
 
 	// ponytail: templates are born report_only — impact is moot until instantiated as a real
 	// policy. Fetching with template.id would hit the wrong policy-impact endpoint (id collision).

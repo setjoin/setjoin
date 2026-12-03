@@ -12,7 +12,7 @@
 	import { focusTrap } from '$lib/actions/focusTrap';
 	import {
 		assignGuestProfile, createGuestProfile, deleteGuestProfile, disableGuest, enableGuest,
-		extendGuest, getGuest, inviteGuest, listGuestProfileDomains, listGuestProfiles, listGuests,
+		extendGuest, getGuest, listGuestProfileDomains, listGuestProfiles, listGuests,
 		listGuestSponsorOptions, reinviteGuest, revokeGuestInvite, transferGuest, updateGuestProfile,
 		InviteDeliveryUnconfirmedError, GuestInviteStateError, type GuestDetail, type GuestProfile, type GuestProfileDomain,
 		type GuestProfileInput, type GuestStatus, type GuestSummary,
@@ -516,7 +516,7 @@
 		<section><h3>{t('admin.guests.profileAssignment')}</h3>
 			<div class="guest-sheet__assign">
 				<Select label={t('admin.guests.profile.label')} bind:value={assignedProfile} disabled={!canManage}>
-					{#snippet children()}<option value="">{t('admin.guests.noProfile')}</option>{#each profiles as profile}<option value={profile.id}>{profile.name}</option>{/each}{/snippet}
+					{#snippet children()}<option value="">{t('admin.guests.noProfile')}</option>{#each profiles as profile (profile.id)}<option value={profile.id}>{profile.name}</option>{/each}{/snippet}
 				</Select>
 				{#if canManage}<Button variant="secondary" aria-busy={assignBusy} disabled={assignBusy} onclick={assignProfile}>{assignBusy ? t('common.loading') : t('admin.guests.assignProfile')}</Button>{/if}
 			</div>
@@ -528,7 +528,7 @@
 
 		<section><h3>{t('admin.guests.channelGrants')}</h3>
 			{#if detail.channelGrants.length === 0}<p class="guest-sheet__muted">{t('admin.guests.noGrants')}</p>
-			{:else}<ul class="guest-sheet__grants">{#each detail.channelGrants as grant}<li>
+			{:else}<ul class="guest-sheet__grants">{#each detail.channelGrants as grant, i (`${grant.kind}-${grant.channelId}-${i}`)}<li>
 				<span>{grant.name || (grant.kind === 'dm' ? t('admin.guests.directMessage') : `#${grant.channelId}`)}</span>
 				<div class="guest-sheet__grant-badges">
 					<Badge variant={grant.canPost === true ? 'success' : 'neutral'} label={grantPostingLabel(grant.canPost)} />
@@ -587,7 +587,7 @@
 		<Select label={t('admin.guests.transferSponsor')} bind:value={selectedSponsor} required>
 			{#snippet children()}
 				<option value="">{t('admin.guests.transferChoose')}</option>
-				{#each sponsorOptions as option}<option value={String(option.id)}>{option.displayName} · {option.email}</option>{/each}
+				{#each sponsorOptions as option (option.id)}<option value={String(option.id)}>{option.displayName} · {option.email}</option>{/each}
 			{/snippet}
 		</Select>
 	{/snippet}
@@ -603,7 +603,7 @@
 			<Select label={t('admin.guests.profile.domain')} bind:value={hostDomainId} disabled={profileEditor !== 'new'} required>
 				{#snippet children()}
 					{#if profileDomains.length === 0}<option value="">{t('admin.guests.profile.noDomains')}</option>{/if}
-					{#each profileDomains as domain}<option value={String(domain.id)}>{domain.name}</option>{/each}
+					{#each profileDomains as domain (domain.id)}<option value={String(domain.id)}>{domain.name}</option>{/each}
 				{/snippet}
 			</Select>
 			<Input label={t('admin.guests.profile.name')} bind:value={profileForm.name} maxlength={120} required />
@@ -616,7 +616,7 @@
 			<Switch label={t('admin.guests.profile.canInitiateDm')} bind:checked={profileForm.canInitiateDm} />
 			<Switch label={t('admin.guests.profile.allowNativeShell')} description={t('admin.guests.profile.nativeAdvisory')} bind:checked={profileForm.allowNativeShell} />
 			<fieldset><legend>{t('admin.guests.profile.apps')}</legend>
-				{#each ['chat', 'drive', 'meet'] as app}<Switch label={t(`app.${app}`)} checked={profileForm.apps.includes(app as 'chat' | 'drive' | 'meet')} onchange={(event) => setProfileApp(app as 'chat' | 'drive' | 'meet', event.currentTarget.checked)} />{/each}
+				{#each ['chat', 'drive', 'meet'] as app (app)}<Switch label={t(`app.${app}`)} checked={profileForm.apps.includes(app as 'chat' | 'drive' | 'meet')} onchange={(event) => setProfileApp(app as 'chat' | 'drive' | 'meet', event.currentTarget.checked)} />{/each}
 			</fieldset>
 		</div>
 	{/snippet}

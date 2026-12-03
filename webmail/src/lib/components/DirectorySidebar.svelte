@@ -48,7 +48,7 @@
 </script>
 
 <div class="dir-tree" role="tree" aria-label={t('directory.tree.label')}>
-	{#each tree as node}
+	{#each tree as node (node.id)}
 		{#snippet treenode(args: { node: TreeNode; depth: number })}
 			{@const { node: n, depth } = args}
 			{@const hasChildren = n.children.length > 0 || n.memberCount > 0}
@@ -82,7 +82,7 @@
 			</div>
 			{#if expanded.has(n.id) && n.children.length > 0}
 				<div role="group">
-					{#each n.children as child}
+					{#each n.children as child (child.id)}
 						{@render treenode({ node: child, depth: depth + 1 })}
 					{/each}
 				</div>

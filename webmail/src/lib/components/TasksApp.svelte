@@ -904,7 +904,7 @@
 			{:else if $viewMode === 'kanban'}
 				{@const grouped = groupByStatus(boardTasks)}
 				<div class="kanban">
-					{#each statusColumns as status}
+					{#each statusColumns as status (status)}
 						<div
 							class="kanban-column"
 							role="list"
@@ -1161,7 +1161,7 @@
 				<div class="form-group">
 					<span class="field-label">Categories</span>
 					<div class="categories-list">
-						{#each form.categories as cat, idx}
+						{#each form.categories as cat, idx (idx)}
 							<div class="category-row">
 								<Input value={cat} oninput={(e) => updateCategory(idx, e.currentTarget.value)} placeholder="Category" maxlength={100} />
 								<IconButton label="Remove category" variant="ghost" size="sm" onclick={() => removeCategory(idx)}>
@@ -1261,7 +1261,7 @@
 					{/if}
 					{#if editingTask.categories && editingTask.categories.length > 0}
 						<div class="detail-tags">
-							{#each editingTask.categories as cat}
+							{#each editingTask.categories as cat, i (`${cat}-${i}`)}
 								<span class="tag-chip">{cat}</span>
 							{/each}
 						</div>

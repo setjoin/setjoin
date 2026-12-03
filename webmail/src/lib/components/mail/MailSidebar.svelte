@@ -108,7 +108,7 @@
 		composeDisabledReason = '',
 		activeSharedId = null,
 		sharedName = '',
-		sharedPermissionLabel = '',
+		sharedPermissionLabel: _sharedPermissionLabel = '',
 		onBackToMyMail = () => {},
 	}: Props = $props();
 

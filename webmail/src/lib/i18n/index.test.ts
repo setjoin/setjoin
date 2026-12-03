@@ -1,6 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { t, setLocale, registerBundle, locale, localeCode, meta, formatNumber, formatDate, formatRelativeTime, formatMessage, dir } from './index';
-import { get } from 'svelte/store';
+import { t, setLocale, registerBundle, localeCode, meta, formatNumber, formatDate, formatRelativeTime, formatMessage, dir } from './index';
 
 describe('i18n framework', () => {
 	beforeEach(() => {

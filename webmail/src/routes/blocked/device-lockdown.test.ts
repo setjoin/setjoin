@@ -46,7 +46,7 @@ describe('device-lockdown recovery workflows', () => {
 		(window as unknown as { setjoinNative: unknown }).setjoinNative = { capabilities: [] };
 		const fetchMock = vi.fn()
 			.mockResolvedValueOnce({ ok: true })
-			.mockResolvedValueOnce({ ok: false })
+			.mockResolvedValueOnce({ ok: false, status: 403 })
 			.mockResolvedValueOnce({ ok: true });
 		vi.stubGlobal('fetch', fetchMock);
 		render(Page);

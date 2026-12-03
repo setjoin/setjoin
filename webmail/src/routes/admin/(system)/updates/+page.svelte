@@ -3,7 +3,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { adminFetch } from '$lib/admin/client';
-	import { Card, Badge, Button, Table, ListSkeleton, EmptyState } from '$lib/components/ui';
+	import { Card, Badge, Table, ListSkeleton, EmptyState } from '$lib/components/ui';
 	import type { TableColumn } from '$lib/components/ui';
 	import { t } from '$lib/i18n';
 
@@ -25,7 +25,7 @@
 			summary = await sumRes.json();
 			const devData = await devRes.json();
 			devices = devData.devices || [];
-		} catch (e) {
+		} catch {
 			error = 'Could not load version data.';
 		} finally {
 			loading = false;

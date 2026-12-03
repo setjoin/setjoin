@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { riskBars, actionBadgeVariant, parseThreatResponse, type ThreatFlow } from './threat';
+import { riskBars, actionBadgeVariant, parseThreatResponse } from './threat';
 
 describe('riskBars', () => {
 	it('returns 3 for high risk', () => {

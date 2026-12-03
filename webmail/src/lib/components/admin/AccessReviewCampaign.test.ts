@@ -225,7 +225,7 @@ describe('AccessReviewCampaign (behavioral)', () => {
 			(b) => b.textContent?.trim() === 'All'
 		);
 		expect(allFilterBtn).toBeTruthy();
-		fireEvent.click(allFilterBtn!);
+		await fireEvent.click(allFilterBtn!);
 		await new Promise((r) => setTimeout(r, 0));
 
 		// The "not applied" tag must appear for the revoke+null row
@@ -323,14 +323,14 @@ describe('AccessReviewCampaign (behavioral)', () => {
 		const allFilterBtn = Array.from(container.querySelectorAll('.sj-arc-filter')).find(
 			(b) => b.textContent?.trim() === 'All'
 		);
-		allFilterBtn && fireEvent.click(allFilterBtn);
+		if (allFilterBtn) await fireEvent.click(allFilterBtn);
 		await new Promise((r) => setTimeout(r, 0));
 
 		// Find and click the Keep button for the row
 		const toggleBtns = container.querySelectorAll<HTMLButtonElement>('.sj-arc-toggle');
 		const keepBtn = Array.from(toggleBtns).find((b) => b.textContent?.trim() === 'Keep');
 		expect(keepBtn).toBeTruthy();
-		fireEvent.click(keepBtn!);
+		await fireEvent.click(keepBtn!);
 
 		// Wait for API call to be made and rejected
 		await waitFor(() => {

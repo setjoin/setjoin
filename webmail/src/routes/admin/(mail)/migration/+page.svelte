@@ -5,8 +5,8 @@
     import { Checkbox, Badge } from '$lib/components/ui';
     import Icon from '$lib/components/Icon.svelte';
     import { logger } from '$lib/logger';
-    import { parseError } from '$lib/errors';
     import { createResponseStatusError, isUnavailableError } from '$lib/admin/unavailable';
+    import { adminFetch } from '$lib/admin/transport';
     import AdminUnavailableState from '$lib/components/admin/AdminUnavailableState.svelte';
     import { downloadBlob } from '$lib/utils/downloadBlob';
     import { adminPermissions, hasPermission } from '$lib/stores/auth';
@@ -237,7 +237,7 @@
 
     async function loadJobs() {
         try {
-            const res = await fetch('/api/admin/migration/jobs', { credentials: 'include' });
+            const res = await adminFetch('/admin/migration/jobs', { allowStatuses: [404, 503] });
             if (!res.ok) {
                 if (res.status === 404 || res.status === 503) {
                     unavailableError = createResponseStatusError(res);
@@ -279,20 +279,13 @@
                 payload.username = `${ewsDomain}\\${ewsUser}`;
                 payload.password = ewsPassword;
             }
-            const res = await fetch('/api/admin/migration/test-connection', {
+            await adminFetch('/admin/migration/test-connection', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify(payload),
+                onError: async (r) => (await r.text()) || 'Connection failed',
             });
-            if (res.ok) {
-                connectionResult = 'success';
-                connectionMessage = 'Connection successful';
-            } else {
-                connectionResult = 'fail';
-                const text = await res.text();
-                connectionMessage = text || 'Connection failed';
-            }
+            connectionResult = 'success';
+            connectionMessage = 'Connection successful';
         } catch (err) {
             connectionResult = 'fail';
             connectionMessage = (err as Error).message;
@@ -322,17 +315,13 @@
                 payload.ews_username = `${ewsDomain}\\${ewsUser}`;
                 payload.ews_password = ewsPassword;
             }
-            const res = await fetch('/api/admin/migration/start', {
+            await adminFetch('/admin/migration/start', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                credentials: 'include',
                 body: JSON.stringify(payload),
             });
-            if (res.ok) {
-                targets = [];
-                csvPreview = [];
-                await loadJobs();
-            }
+            targets = [];
+            csvPreview = [];
+            await loadJobs();
         } catch (err) {
             logger.error('start migration', err);
         }
@@ -368,7 +357,6 @@
         const reader = new FileReader();
         reader.onload = () => {
             const lines = (reader.result as string).split('\n').filter(l => l.trim());
-            const headers = lines[0].toLowerCase().split(',');
             const imported: TargetEntry[] = [];
             for (let i = 1; i < lines.length; i++) {
                 const cols = lines[i].split(',');
@@ -392,7 +380,7 @@
 
     async function cancelJob(id: number) {
         try {
-            await fetch(`/api/admin/migration/jobs/${id}/cancel`, { method: 'POST', credentials: 'include' });
+            await adminFetch(`/admin/migration/jobs/${id}/cancel`, { method: 'POST' });
             await loadJobs();
         } catch (err) {
             logger.error('cancel migration job', err);
@@ -401,7 +389,7 @@
 
     async function retryJob(id: number) {
         try {
-            await fetch(`/api/admin/migration/jobs/${id}/retry`, { method: 'POST', credentials: 'include' });
+            await adminFetch(`/admin/migration/jobs/${id}/retry`, { method: 'POST' });
             await loadJobs();
         } catch (err) {
             logger.error('retry migration job', err);
@@ -411,7 +399,7 @@
     async function cancelSelected() {
         for (const id of selectedJobs) {
             try {
-                await fetch(`/api/admin/migration/jobs/${id}/cancel`, { method: 'POST', credentials: 'include' });
+                await adminFetch(`/admin/migration/jobs/${id}/cancel`, { method: 'POST' });
             } catch (err) {
                 logger.error('cancel migration job', err);
             }
@@ -671,7 +659,7 @@
                         EWS Impersonation Setup Guide
                     </h3>
                     <ul style="list-style:none;padding:0;display:flex;flex-direction:column;gap:var(--space-1)">
-                        {#each ewsPermissions as perm, i}
+                        {#each ewsPermissions as perm, i (i)}
                             <li style="display:flex;gap:var(--space-1);align-items:flex-start">
                                 <span class="badge badge--active" style="flex-shrink:0;margin-top:2px">{i + 1}</span>
                                 <div>
@@ -851,7 +839,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                             {#if authMode === 'per_user'}<th>Password</th>{/if}
                         </tr></thead>
                         <tbody>
-                            {#each csvPreview as row}
+                            {#each csvPreview as row, i (i)}
                                 <tr>
                                     <td>{row.sourceEmail}</td>
                                     <td>{row.targetEmail}</td>
@@ -876,7 +864,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                         <th style="width:60px"></th>
                     </tr></thead>
                     <tbody>
-                        {#each targets as t, i}
+                        {#each targets as t, i (t)}
                             <tr>
                                 <td><span class="small" style="color:var(--text-disabled)">{i + 1}</span></td>
                                 <td>{t.sourceEmail}</td>
@@ -942,7 +930,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                         <th style="width:120px">Actions</th>
                     </tr></thead>
                     <tbody>
-                        {#each jobs as job}
+                        {#each jobs as job (job.id)}
                             {@const badge = statusBadge(job.status)}
                             <tr role="button" tabindex="0" style="cursor:pointer"
                                 onclick={() => expandedJob = expandedJob === job.id ? null : job.id}
@@ -1029,7 +1017,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                                                 <div style="margin-top:var(--space-2)">
                                                     <small style="font-weight:var(--weight-semibold);color:var(--danger-solid);display:block;margin-bottom:var(--space-1)">Errors</small>
                                                     <ul style="list-style:none;padding:0;display:flex;flex-direction:column;gap:var(--space-1)">
-                                                        {#each job.error_log as err}
+                                                        {#each job.error_log as err, i (i)}
                                                             <li>
                                                                 <small style="color:var(--danger-fg);background:var(--danger-bg);padding:var(--space-1) var(--space-1);border-radius:var(--radius-sm);display:block;font-family:var(--font-mono);font-size:11px">{err}</small>
                                                             </li>

@@ -3,7 +3,6 @@ import { cleanup, render, waitFor } from '@testing-library/svelte/svelte5';
 import { get } from 'svelte/store';
 import { jmapSession, sessionResolved } from '$lib/stores/session';
 import { httpRequest } from '$lib/http';
-import { authedBootstrap } from './authed-bootstrap.svelte';
 import BootstrapHarness from './authed-bootstrap.harness.svelte';
 
 // loadSessionStore probes /.well-known/jmap through the $lib/http seam.

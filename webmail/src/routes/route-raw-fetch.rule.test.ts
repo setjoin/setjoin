@@ -163,22 +163,12 @@ describe('route raw-fetch baseline (frozen census)', () => {
 		).not.toThrow();
 	});
 
-	it('freezes the post-completion census: 15 grandfathered files, 40 calls', () => {
+	it('enforces an empty baseline after retiring all 15 remaining routes (#709)', () => {
 		const files = Object.keys(routeRawFetchBaseline);
-		expect(files).toHaveLength(15);
-		const entries = routeRawFetchBaseline as Record<string, { calls: string[]; reason: string }>;
-		const total = Object.values(entries).reduce((sum, e) => sum + e.calls.length, 0);
-		expect(total).toBe(40);
-		// Every fingerprint names its raw callee and method — the binding the
-		// review demanded instead of per-file counts.
-		for (const [file, entry] of Object.entries(entries)) {
-			for (const fp of entry.calls) {
-				expect(fp, `${file}: ${fp}`).toMatch(/^(fetch|window\.fetch|globalThis\.fetch) (GET|POST|PUT|DELETE|PATCH|HEAD) /);
-			}
-		}
+		expect(files).toHaveLength(0);
 	});
 
-	it('gives the migrated routes no grandfathering', () => {
+	it('gives all migrated routes no grandfathering', () => {
 		const entries = routeRawFetchBaseline as Record<string, { calls: string[] } | undefined>;
 		// Fully migrated: any new raw fetch in these files fails with noBaseline.
 		expect(entries['settings/signatures/+page.svelte']).toBeUndefined();
@@ -186,5 +176,20 @@ describe('route raw-fetch baseline (frozen census)', () => {
 		expect(entries['quarantine/+page.svelte']).toBeUndefined();
 		expect(entries['settings/security/+page.svelte']).toBeUndefined();
 		expect(entries['settings/about/+page.svelte']).toBeUndefined();
+		expect(entries['settings/storage/+page.svelte']).toBeUndefined();
+		expect(entries['settings/+page.svelte']).toBeUndefined();
+		expect(entries['settings/notifications/+page.svelte']).toBeUndefined();
+		expect(entries['settings/automatic-replies/+page.svelte']).toBeUndefined();
+		expect(entries['settings/approval-delegation/+page.svelte']).toBeUndefined();
+		expect(entries['settings/migration/+page.svelte']).toBeUndefined();
+		expect(entries['inbox/+page.svelte']).toBeUndefined();
+		expect(entries['admin/(mail)/migration/+page.svelte']).toBeUndefined();
+		expect(entries['admin/(identity)/terms-of-use/+page.svelte']).toBeUndefined();
+		expect(entries['admin/(access)/user-risk/+page.svelte']).toBeUndefined();
+		expect(entries['admin/+page.svelte']).toBeUndefined();
+		expect(entries['+page.svelte']).toBeUndefined();
+		expect(entries['blocked/+page.svelte']).toBeUndefined();
+		expect(entries['setup/+page.svelte']).toBeUndefined();
+		expect(entries['recover/+page.svelte']).toBeUndefined();
 	});
 });

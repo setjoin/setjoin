@@ -131,7 +131,7 @@
 		busyItems = new Set(busyItems).add(item.id);
 		try {
 			await decideAccessReviewItem(id, item.id, decision);
-		} catch (e) {
+		} catch {
 			// Revert
 			item.decision = prev as typeof item.decision;
 			showToast(t('admin.access_reviews.decide_error'));
@@ -240,7 +240,7 @@
 
 	{#if loading}
 		<div class="sj-arc-skeleton" aria-hidden="true">
-			{#each [1, 2, 3, 4] as _}<div class="sj-arc-skel-row"></div>{/each}
+			{#each [1, 2, 3, 4] as n (n)}<div class="sj-arc-skel-row"></div>{/each}
 		</div>
 	{:else if detail}
 		<!-- Campaign header -->
@@ -299,7 +299,7 @@
 		<!-- Controls row -->
 		<div class="sj-arc-controls">
 			<div class="sj-arc-filters" role="group" aria-label={t('admin.access_reviews.filter_label')}>
-				{#each (['all', 'undecided', 'keep', 'revoke'] as const) as f}
+				{#each (['all', 'undecided', 'keep', 'revoke'] as const) as f (f)}
 					<button
 						class="sj-arc-filter"
 						class:sj-arc-filter--active={filter === f}

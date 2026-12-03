@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { asRich, assistComplete, type AssistMessage } from './assist';
+import { asRich, assistComplete } from './assist';
 import en from '$lib/i18n/en';
 
 describe('asRich', () => {

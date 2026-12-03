@@ -5,11 +5,7 @@ import {
 	createEvent,
 	findFreeSlots,
 	openSharedCalendar,
-	sendMeetingUpdate,
-	listResources,
-	listDelegations,
-	rsvpOnBehalf,
-	updateOccurrence
+	listResources
 } from '$lib/stores/calendar';
 import { selectedDate, viewMode } from '$lib/stores/calendar';
 import { calendarEvents } from '$lib/stores/calendarEvents.svelte';
@@ -194,14 +190,14 @@ describe('CalendarApp', () => {
 	it('clicking Create in the event dialog calls createEvent', async () => {
 		render(CalendarApp);
 		// Open the create dialog via the New event button
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => {
 			expect(screen.getByLabelText('Title')).toBeTruthy();
 		});
-		fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Test Event' } });
+		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Test Event' } });
 		// Click the primary Create button in the dialog footer
 		const createBtn = screen.getByText('Create').closest('button')!;
-		fireEvent.click(createBtn);
+		await fireEvent.click(createBtn);
 		await waitFor(() => {
 			expect(createEvent).toHaveBeenCalled();
 		});
@@ -210,11 +206,11 @@ describe('CalendarApp', () => {
 	it('Meet B1 Task 16: checking "Add setjoin Meet" on a new event creates a bound meeting after the event saves', async () => {
 		vi.mocked(createEvent).mockResolvedValue({ created: { k1: '777' } } as unknown as Awaited<ReturnType<typeof createEvent>>);
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Standup' } });
-		fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
-		fireEvent.click(screen.getByText('Create').closest('button')!);
+		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Standup' } });
+		await fireEvent.click(screen.getByLabelText('Add setjoin Meet'));
+		await fireEvent.click(screen.getByText('Create').closest('button')!);
 		await waitFor(() => expect(createEvent).toHaveBeenCalled());
 		await waitFor(() =>
 			expect(createMeeting).toHaveBeenCalledWith(expect.objectContaining({ title: 'Standup', calendarEventId: 777 })),
@@ -223,13 +219,13 @@ describe('CalendarApp', () => {
 
 	it('clicking Find slots in the scheduling dialog calls findFreeSlots', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Find a time').closest('button')!);
+		await fireEvent.click(screen.getByText('Find a time').closest('button')!);
 		await waitFor(() => {
 			expect(screen.getByLabelText('Attendees (emails)')).toBeTruthy();
 		});
-		fireEvent.input(screen.getByLabelText('Attendees (emails)'), { target: { value: 'a@b.com' } });
+		await fireEvent.input(screen.getByLabelText('Attendees (emails)'), { target: { value: 'a@b.com' } });
 		const findBtn = screen.getByText('Find slots').closest('button')!;
-		fireEvent.click(findBtn);
+		await fireEvent.click(findBtn);
 		await waitFor(() => {
 			expect(findFreeSlots).toHaveBeenCalled();
 		});
@@ -247,12 +243,12 @@ describe('CalendarApp', () => {
 			}
 		]);
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Find a time').closest('button')!);
+		await fireEvent.click(screen.getByText('Find a time').closest('button')!);
 		await waitFor(() => {
 			expect(screen.getByLabelText('Attendees (emails)')).toBeTruthy();
 		});
-		fireEvent.input(screen.getByLabelText('Attendees (emails)'), { target: { value: 'a@b.com' } });
-		fireEvent.click(screen.getByText('Find slots').closest('button')!);
+		await fireEvent.input(screen.getByLabelText('Attendees (emails)'), { target: { value: 'a@b.com' } });
+		await fireEvent.click(screen.getByText('Find slots').closest('button')!);
 		await waitFor(() => {
 			expect(document.querySelector('.slot-conflict')).toBeTruthy();
 		});
@@ -262,7 +258,7 @@ describe('CalendarApp', () => {
 
 	it('the event editor renders the RecurrenceEditor (interval/BYDAY/end), not a fixed Repeat select', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
 		// RecurrenceEditor exposes a "Repeat" frequency select with a "does not repeat" option,
 		// and (when weekly) interval + weekday toggles — none of which the old fixed select had.
@@ -275,10 +271,10 @@ describe('CalendarApp', () => {
 
 	it('a toolbar "Open shared calendar" action calls openSharedCalendar with the owner email', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Open shared calendar').closest('button')!);
+		await fireEvent.click(screen.getByText('Open shared calendar').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText("Owner's email")).toBeTruthy());
-		fireEvent.input(screen.getByLabelText("Owner's email"), { target: { value: 'alice@x.test' } });
-		fireEvent.click(screen.getByText('Open').closest('button')!);
+		await fireEvent.input(screen.getByLabelText("Owner's email"), { target: { value: 'alice@x.test' } });
+		await fireEvent.click(screen.getByText('Open').closest('button')!);
 		await waitFor(() => {
 			expect(openSharedCalendar).toHaveBeenCalledWith('alice@x.test');
 		});
@@ -286,9 +282,9 @@ describe('CalendarApp', () => {
 
 	it('the editor "Add room" action opens the RoomFinder', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.click(screen.getByText('Add room').closest('button')!);
+		await fireEvent.click(screen.getByText('Add room').closest('button')!);
 		await waitFor(() => {
 			expect(listResources).toHaveBeenCalled();
 		});
@@ -296,10 +292,10 @@ describe('CalendarApp', () => {
 
 	it('the editor has an "Add Scheduling Assistant" affordance that opens the scheduling dialog prefilled', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), { target: { value: 'x@y.com' } });
-		fireEvent.click(screen.getByText('Add Scheduling Assistant').closest('button')!);
+		await fireEvent.input(screen.getByLabelText('Attendees (comma-separated emails)'), { target: { value: 'x@y.com' } });
+		await fireEvent.click(screen.getByText('Add Scheduling Assistant').closest('button')!);
 		await waitFor(() => {
 			// The scheduling dialog is open (its Attendees field is rendered), prefilled.
 			const sched = screen.getByLabelText('Attendees (emails)') as HTMLInputElement;
@@ -348,11 +344,11 @@ describe('CalendarApp', () => {
 
 	it('picking a color in the editor includes it in the created event patch', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Party' } });
-		fireEvent.input(screen.getByLabelText('Color'), { target: { value: '#00ff00' } });
-		fireEvent.click(screen.getByText('Create').closest('button')!);
+		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Party' } });
+		await fireEvent.input(screen.getByLabelText('Color'), { target: { value: '#00ff00' } });
+		await fireEvent.click(screen.getByText('Create').closest('button')!);
 		await waitFor(() => {
 			expect(createEvent).toHaveBeenCalledWith(expect.objectContaining({ color: '#00ff00' }));
 		});
@@ -362,13 +358,13 @@ describe('CalendarApp', () => {
 
 	it('defaults freeBusyStatus to busy and includes the chosen value in the created event patch', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Focus' } });
+		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Focus' } });
 		const showAs = screen.getByLabelText('Show as') as HTMLSelectElement;
 		expect(showAs.value).toBe('busy');
 		await fireEvent.change(showAs, { target: { value: 'free' } });
-		fireEvent.click(screen.getByText('Create').closest('button')!);
+		await fireEvent.click(screen.getByText('Create').closest('button')!);
 		await waitFor(() => {
 			expect(createEvent).toHaveBeenCalledWith(expect.objectContaining({ freeBusyStatus: 'free' }));
 		});
@@ -380,10 +376,10 @@ describe('CalendarApp', () => {
 		];
 		const { container } = render(CalendarApp);
 		await vi.waitFor(() => expect(eventPill(container, 'Tentative one')).toBeTruthy());
-		fireEvent.click(eventPill(container, 'Tentative one')!);
+		await fireEvent.click(eventPill(container, 'Tentative one')!);
 		// Detail dialog → Edit opens the editor.
 		await waitFor(() => expect(screen.getByText('Edit').closest('button')).toBeTruthy());
-		fireEvent.click(screen.getByText('Edit').closest('button')!);
+		await fireEvent.click(screen.getByText('Edit').closest('button')!);
 		await waitFor(() => {
 			const showAs = screen.getByLabelText('Show as') as HTMLSelectElement;
 			expect(showAs.value).toBe('tentative');
@@ -394,13 +390,13 @@ describe('CalendarApp', () => {
 
 	it('checking the Private box sets privacy:private in the created event patch', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('New event').closest('button')!);
+		await fireEvent.click(screen.getByText('New event').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Title')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Secret' } });
+		await fireEvent.input(screen.getByLabelText('Title'), { target: { value: 'Secret' } });
 		const priv = screen.getByLabelText('Private') as HTMLInputElement;
 		expect(priv.checked).toBe(false); // defaults to public (unchecked)
-		fireEvent.click(priv);
-		fireEvent.click(screen.getByText('Create').closest('button')!);
+		await fireEvent.click(priv);
+		await fireEvent.click(screen.getByText('Create').closest('button')!);
 		await waitFor(() => {
 			expect(createEvent).toHaveBeenCalledWith(expect.objectContaining({ privacy: 'private' }));
 		});
@@ -412,9 +408,9 @@ describe('CalendarApp', () => {
 		];
 		const { container } = render(CalendarApp);
 		await vi.waitFor(() => expect(eventPill(container, 'Hidden')).toBeTruthy());
-		fireEvent.click(eventPill(container, 'Hidden')!);
+		await fireEvent.click(eventPill(container, 'Hidden')!);
 		await waitFor(() => expect(screen.getByText('Edit').closest('button')).toBeTruthy());
-		fireEvent.click(screen.getByText('Edit').closest('button')!);
+		await fireEvent.click(screen.getByText('Edit').closest('button')!);
 		await waitFor(() => {
 			const priv = screen.getByLabelText('Private') as HTMLInputElement;
 			expect(priv.checked).toBe(true);
@@ -425,7 +421,7 @@ describe('CalendarApp', () => {
 
 	it('clicking "Subscribe to calendar" opens the subscribe dialog', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
+		await fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
 		await waitFor(() => {
 			expect(screen.getByLabelText('Calendar URL')).toBeTruthy();
 		});
@@ -433,11 +429,11 @@ describe('CalendarApp', () => {
 
 	it('submitting the subscribe dialog calls calendarSubscriptions.subscribe with the URL and name', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
+		await fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Calendar URL')).toBeTruthy());
-		fireEvent.input(screen.getByLabelText('Calendar URL'), { target: { value: 'webcal://ex.test/feed.ics' } });
-		fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Team Holidays' } });
-		fireEvent.click(screen.getByText('Subscribe').closest('button')!);
+		await fireEvent.input(screen.getByLabelText('Calendar URL'), { target: { value: 'webcal://ex.test/feed.ics' } });
+		await fireEvent.input(screen.getByLabelText('Name'), { target: { value: 'Team Holidays' } });
+		await fireEvent.click(screen.getByText('Subscribe').closest('button')!);
 		await waitFor(() => {
 			expect(calendarSubscriptionsMock.subscribe).toHaveBeenCalledWith('webcal://ex.test/feed.ics', 'Team Holidays');
 		});
@@ -445,9 +441,9 @@ describe('CalendarApp', () => {
 
 	it('submitting the subscribe dialog with an empty URL shows a validation error and does not call subscribe', async () => {
 		render(CalendarApp);
-		fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
+		await fireEvent.click(screen.getByText('Subscribe to calendar').closest('button')!);
 		await waitFor(() => expect(screen.getByLabelText('Calendar URL')).toBeTruthy());
-		fireEvent.click(screen.getByText('Subscribe').closest('button')!);
+		await fireEvent.click(screen.getByText('Subscribe').closest('button')!);
 		await waitFor(() => {
 			expect(screen.getByText('Enter a calendar URL first.')).toBeTruthy();
 		});

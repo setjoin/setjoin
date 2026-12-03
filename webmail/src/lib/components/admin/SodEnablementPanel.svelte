@@ -166,11 +166,11 @@
 				{t('admin.sod.violations_count', { count: String(totalViolations) })}
 			</p>
 			<ul class="sod-panel__list" role="list" aria-label={t('admin.sod.violations_list_label')}>
-				{#each Object.entries(groupedViolations) as [type, rows]}
+				{#each Object.entries(groupedViolations) as [type, rows] (type)}
 					<li class="sod-panel__group">
 						<span class="sod-panel__type-label">{violationTypeLabel(type)}</span>
 						<ul class="sod-panel__type-rows" role="list">
-							{#each rows as v}
+							{#each rows as v, i (`${v.subject}-${i}`)}
 								<li class="sod-panel__row" role="listitem">
 									<span class="sod-panel__danger-dot" aria-hidden="true"></span>
 									<code class="sod-panel__subject">{v.subject}</code>

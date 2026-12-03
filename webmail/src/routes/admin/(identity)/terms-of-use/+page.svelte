@@ -5,6 +5,7 @@
 	import type { TableColumn } from '$lib/components/ui';
 	import { t, formatDate } from '$lib/i18n';
 	import { parseError } from '$lib/errors';
+	import { adminFetch } from '$lib/admin/transport';
 
 	interface TouDoc {
 		id: number;
@@ -20,7 +21,6 @@
 
 	let docs = $state<TouDoc[]>([]);
 	let view = $state<View>('loading');
-	let listError = $state('');
 
 	// Edit/create dialog
 	let showForm = $state(false);
@@ -43,14 +43,11 @@
 
 	async function load() {
 		view = 'loading';
-		listError = '';
 		try {
-			const res = await fetch('/api/admin/terms-of-use');
-			if (!res.ok) throw new Error(String(res.status));
+			const res = await adminFetch('/admin/terms-of-use');
 			docs = await res.json();
 			view = docs.length === 0 ? 'empty' : 'ready';
-		} catch (e) {
-			listError = parseError(e).message;
+		} catch {
 			view = 'error';
 		}
 	}
@@ -74,13 +71,12 @@
 		formError = '';
 		try {
 			const method = editing ? 'PUT' : 'POST';
-			const url = editing ? `/api/admin/terms-of-use/${editing.id}` : '/api/admin/terms-of-use';
-			const res = await fetch(url, {
+			const path = editing ? `/admin/terms-of-use/${editing.id}` : '/admin/terms-of-use';
+			const res = await adminFetch(path, {
 				method,
-				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify(form),
+				onError: async (r) => parseError(await r.text()).message,
 			});
-			if (!res.ok) { formError = parseError(await res.text()).message; return; }
 			const doc: TouDoc = await res.json();
 			if (editing) {
 				docs = docs.map((d) => (d.id === doc.id ? doc : d));
@@ -101,14 +97,16 @@
 		if (!deleteTarget) return;
 		deleting = true;
 		try {
-			const res = await fetch(`/api/admin/terms-of-use/${deleteTarget.id}`, { method: 'DELETE' });
-			if (!res.ok) { listError = parseError(await res.text()).message; return; }
+			await adminFetch(`/admin/terms-of-use/${deleteTarget.id}`, {
+				method: 'DELETE',
+				onError: async (r) => parseError(await r.text()).message,
+			});
 			docs = docs.filter((d) => d.id !== deleteTarget!.id);
 			if (docs.length === 0) view = 'empty';
 			deleteTarget = null;
 			showToast(t('tou_admin.deleted_toast'));
-		} catch (e) {
-			listError = parseError(e).message;
+		} catch {
+			// deletion failure leaves modal target untouched
 		} finally {
 			deleting = false;
 		}
