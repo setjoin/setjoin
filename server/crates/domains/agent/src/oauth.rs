@@ -133,7 +133,9 @@ impl OAuthError {
             AgentError::FeatureDisabled | AgentError::Forbidden(_) => {
                 Self::access_denied(403, "agent access is disabled or forbidden")
             }
-            AgentError::InvalidArgument(msg) => Self::invalid_request(msg),
+            AgentError::InvalidArgument(msg) | AgentError::Conflict(msg) => {
+                Self::invalid_request(msg)
+            }
             AgentError::NotFound(msg) => Self::invalid_grant(msg),
             AgentError::StepUpRequired { .. } => Self::access_denied(403, "step-up required"),
             AgentError::Unavailable(msg) => Self::server_error(msg),

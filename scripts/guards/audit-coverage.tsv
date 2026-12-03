@@ -1308,5 +1308,7 @@ agent_pending_actions.sql	agent_pending_action_get	READ_ONLY	-	pure read contrac
 agent_pending_actions.sql	agent_pending_action_reject	EXEMPT	-	marks pending action rejected and records agent_audit_log (#724)
 agent_pending_actions.sql	agent_pending_action_claim_and_execute	EXEMPT	-	claims pending action under savepoint, executes domain reducer with dual-layer audit, and records agent_audit_log (#724)
 agent_pending_actions.sql	expire_and_purge_agent_pending_actions	EXEMPT	-	ScheduleRunner worker sweep expiring stale pending actions and purging >30d terminal rows while retaining agent_audit_log (#724)
+agent_pending_actions.sql	agent_pending_action_draft_snapshot	READ_ONLY	-	pure read helper computing immutable draft preview and canonical SHA-256 snapshot for zero-drift mail_send staging (#724)
+agent_pending_actions.sql	agent_pending_action_trash_precheck	READ_ONLY	-	pure read precheck rejecting Spam/Quarantined/missing messages before staging mail_trash confirmation (#724)
 agent_drive_write.sql	agent_drive_write_preflight	READ_ONLY	-	pure read path checking regular unbound Drive write capability and exclusions (#723)
 agent_drive_write.sql	agent_drive_write_draft	EXEMPT	-	agent write_local Drive draft writer attributed via drive_access_audit and agent_audit_log (#723)

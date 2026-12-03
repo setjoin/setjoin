@@ -7221,6 +7221,46 @@
       "visibility": "public"
     },
     {
+      "method": "POST",
+      "path": "/v1/agent/mail/send",
+      "pattern": "POST /v1/agent/mail/send",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/mail/trash",
+      "pattern": "POST /v1/agent/mail/trash",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/actions/{actionId}",
+      "pattern": "GET /v1/agent/actions/{actionId}",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/confirm/{actionId}",
+      "pattern": "GET /v1/agent/confirm/{actionId}",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/confirm/{actionId}",
+      "pattern": "POST /v1/agent/confirm/{actionId}",
+      "owner": "gateway",
+      "middleware": "requireAuth",
+      "visibility": "public"
+    },
+    {
       "method": "GET",
       "path": "/v1/agent/mail/threads/{threadId}",
       "pattern": "GET /v1/agent/mail/threads/{threadId}",

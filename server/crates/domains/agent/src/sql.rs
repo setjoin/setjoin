@@ -638,6 +638,84 @@ pub const DRIVE_WRITE_DRAFT: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PENDING_ACTION_STAGE: SqlContract = SqlContract {
+    id: "agent.pending_action_stage",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_stage($1, $2::text::uuid, $3, $4, $5, $6, $7::text::jsonb, $8, $9, $10, NULLIF($11, '')::inet)::text",
+    params: &[
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT8,
+        Type::TEXT,
+        Type::TEXT,
+        Type::TEXT,
+        Type::INT4,
+        Type::TEXT,
+    ],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_GET: SqlContract = SqlContract {
+    id: "agent.pending_action_get",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_get($1, $2::text::uuid)::text",
+    params: &[Type::INT8, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_REJECT: SqlContract = SqlContract {
+    id: "agent.pending_action_reject",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_reject($1, $2::text::uuid, $3, NULLIF($4, '')::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
+    id: "agent.pending_action_claim_and_execute",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const MAIL_DRAFT_SNAPSHOT: SqlContract = SqlContract {
+    id: "agent.mail_draft_snapshot",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_draft_snapshot($1, $2, $3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const MAIL_TRASH_PRECHECK: SqlContract = SqlContract {
+    id: "agent.mail_trash_precheck",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_trash_precheck($1, $2, $3::bigint[])::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8_ARRAY],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadOnly,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -676,4 +754,10 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     CALENDAR_PROPOSE_MUTATE,
     DRIVE_WRITE_PREFLIGHT,
     DRIVE_WRITE_DRAFT,
+    PENDING_ACTION_STAGE,
+    PENDING_ACTION_GET,
+    PENDING_ACTION_REJECT,
+    PENDING_ACTION_CLAIM_AND_EXECUTE,
+    MAIL_DRAFT_SNAPSHOT,
+    MAIL_TRASH_PRECHECK,
 ];

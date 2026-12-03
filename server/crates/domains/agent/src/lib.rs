@@ -1,6 +1,7 @@
 //! Agent Access Door domain crate (`#719`, ARCH-039).
 #![forbid(unsafe_code)]
 
+pub mod actions;
 pub mod calendar;
 pub mod chat;
 pub mod cimd;
@@ -13,9 +14,11 @@ pub mod oauth;
 pub mod sql;
 
 pub use setjoin_edge_contract::generated::{
-    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentDriveSearchRequest,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentConfirmDecisionRequest,
+    AgentConfirmDecisionResponse, AgentConfirmationRequiredPayload, AgentDriveSearchRequest,
     AgentDriveWriteDraftRequest, AgentMailOrganizeRequest, AgentMailSearchRequest,
-    AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
+    AgentMailSendRequest, AgentMailTrashRequest, AgentMailUpsertDraftRequest,
+    AgentPendingActionResponse, CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 pub use sql::SQL_CONTRACTS;
 
@@ -41,6 +44,7 @@ pub enum AgentError {
     InvalidArgument(String),
     Forbidden(String),
     NotFound(String),
+    Conflict(String),
     Unavailable(String),
 }
 

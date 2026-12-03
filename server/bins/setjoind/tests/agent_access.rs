@@ -3212,3 +3212,664 @@ async fn agent_write_local_and_audit_attribution_end_to_end() {
         .await
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_pending_action_confirmation_flow_724() {
+    let _agent_guard = common::AGENT_E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+
+    let alice_email = format!("agent724-alice-{nonce}@example.test");
+    let bob_email = format!("agent724-bob-{nonce}@example.test");
+    let password = "AgentPassword123!";
+    let alice_uid = common::seed_test_user(&owner_dsn, &alice_email, password).await;
+    let bob_uid = common::seed_test_user(&owner_dsn, &bob_email, password).await;
+
+    let owner = db_connect(&owner_dsn).await;
+    let worker = db_connect(&worker_dsn).await;
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let alice_mb: i64 = owner
+        .query_one(
+            "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let _bob_mb: i64 = owner
+        .query_one(
+            "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE",
+            &[&bob_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let inbox_tag: i64 = owner
+        .query_one(
+            "SELECT id FROM tags WHERE mailbox_id = $1 AND name = 'Inbox' AND exclusive_group = 'location'",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let spam_tag: i64 = owner
+        .query_one(
+            "SELECT id FROM tags WHERE mailbox_id = $1 AND name = 'Spam' AND exclusive_group = 'location'",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let inbox_msg_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, $3, 'Trash Me 724', $4, 'Clean', $5, 'raw', 64, now())
+             RETURNING id, received_at::text",
+            &[
+                &alice_mb,
+                &inbox_tag,
+                &format!("<in724-{nonce}@example.test>"),
+                &bob_email,
+                &format!("th724-in-{nonce}"),
+            ],
+        )
+        .await
+        .unwrap();
+    let inbox_msg_id: i64 = inbox_msg_row.get(0);
+    let inbox_rec: String = inbox_msg_row.get(1);
+    owner
+        .execute(
+            "INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+             VALUES ($1, $2::text::timestamptz, $3, 'delivery', TRUE)",
+            &[&inbox_msg_id, &inbox_rec, &inbox_tag],
+        )
+        .await
+        .unwrap();
+
+    let reject_msg_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, $3, 'Keep Me 724', $4, 'Keep', $5, 'raw', 64, now())
+             RETURNING id, received_at::text",
+            &[
+                &alice_mb,
+                &inbox_tag,
+                &format!("<keep724-{nonce}@example.test>"),
+                &bob_email,
+                &format!("th724-keep-{nonce}"),
+            ],
+        )
+        .await
+        .unwrap();
+    let reject_msg_id: i64 = reject_msg_row.get(0);
+    let reject_rec: String = reject_msg_row.get(1);
+    owner
+        .execute(
+            "INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+             VALUES ($1, $2::text::timestamptz, $3, 'delivery', TRUE)",
+            &[&reject_msg_id, &reject_rec, &inbox_tag],
+        )
+        .await
+        .unwrap();
+
+    let spam_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, $3, 'Spam 724', $4, 'Spam', $5, 'raw', 64, now())
+             RETURNING id, received_at::text",
+            &[
+                &alice_mb,
+                &spam_tag,
+                &format!("<spam724-{nonce}@example.test>"),
+                &bob_email,
+                &format!("th724-sp-{nonce}"),
+            ],
+        )
+        .await
+        .unwrap();
+    let spam_msg_id: i64 = spam_row.get(0);
+    let spam_rec: String = spam_row.get(1);
+    owner
+        .execute(
+            "INSERT INTO message_tags (message_id, received_at, tag_id, added_by, is_primary)
+             VALUES ($1, $2::text::timestamptz, $3, 'rule', TRUE)",
+            &[&spam_msg_id, &spam_rec, &spam_tag],
+        )
+        .await
+        .unwrap();
+
+    if owner
+        .query_opt(
+            "SELECT id FROM calendars WHERE mailbox_id = $1 AND is_default = TRUE LIMIT 1",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .is_none()
+    {
+        owner
+            .execute(
+                "INSERT INTO calendars (mailbox_id, name, is_default) VALUES ($1, 'Primary', TRUE)",
+                &[&alice_mb],
+            )
+            .await
+            .unwrap();
+    }
+
+    let (s3_addr, _) = spawn_agent_mock_s3(std::collections::HashMap::new()).await;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY)
+        .env("S3_ENDPOINT", format!("http://{s3_addr}"))
+        .env("S3_BUCKET", "mailblobs")
+        .env("S3_ACCESS_KEY", "test-access")
+        .env("S3_SECRET_KEY", "test-secret");
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    owner.execute("DELETE FROM auth_attempts", &[]).await.unwrap();
+    owner.execute("DELETE FROM rate_limit_counters", &[]).await.unwrap();
+
+    let (alice_jwt, alice_act_sja, alice_act_grant_id) = login_and_mint_grant(
+        &client,
+        &base,
+        &alice_email,
+        password,
+        "Alice Act 724",
+        &[
+            "mail:read",
+            "mail:write_local",
+            "mail:act",
+            "calendar:read",
+            "calendar:write_local",
+            "calendar:act",
+        ],
+        false,
+    )
+    .await;
+    let (bob_jwt, _, _) = login_and_mint_grant(
+        &client,
+        &base,
+        &bob_email,
+        password,
+        "Bob ReadOnly 724",
+        &["mail:read"],
+        false,
+    )
+    .await;
+
+    // 1. MCP mail_send stages PendingAgentAction and returns -32042 URL-mode elicitation.
+    let mcp_send: Value = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "mail_send",
+                    "arguments": {
+                        "to": [{"email": bob_email, "name": "Bob"}],
+                        "subject": format!("Agent Send 724 {nonce}"),
+                        "body_text": "Confirmed body 724"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_send["error"]["code"], -32042, "{mcp_send}");
+    let action_id = mcp_send["error"]["data"]["action_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let confirm_url = mcp_send["error"]["data"]["confirm_url"].as_str().unwrap();
+    assert!(confirm_url.ends_with(&format!("/agent/confirm/{action_id}")));
+    assert_eq!(mcp_send["error"]["data"]["elicitations"][0]["mode"], "url");
+
+    // 2. Agent token rejected on /api/v1/agent/confirm/{actionId}; foreign Bob gets 404.
+    let agent_confirm_get = client
+        .get(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        agent_confirm_get.status() == 401 || agent_confirm_get.status() == 403,
+        "agent token must not access confirm GET: {}",
+        agent_confirm_get.status()
+    );
+    let agent_confirm_post = client
+        .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        agent_confirm_post.status() == 401 || agent_confirm_post.status() == 403,
+        "agent token must not approve: {}",
+        agent_confirm_post.status()
+    );
+    let bob_confirm_get = client
+        .get(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {bob_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bob_confirm_get.status(), 404);
+
+    // 3. Agent polls status via REST GET /api/v1/agent/actions/{actionId} -> pending.
+    let poll_pending: Value = client
+        .get(format!("{base}/api/v1/agent/actions/{action_id}"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(poll_pending["status"], "pending");
+
+    // 4. Human Alice previews & concurrently attempts double-Approve (exactly one 200 executed, one 409 conflict).
+    let preview_resp: Value = client
+        .get(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(preview_resp["toolName"], "mail_send");
+    assert_eq!(preview_resp["status"], "pending");
+
+    let req1 = client
+        .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send();
+    let req2 = client
+        .post(format!("{base}/api/v1/agent/confirm/{action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send();
+    let (r1, r2) = tokio::join!(req1, req2);
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    let statuses = [r1.status().as_u16(), r2.status().as_u16()];
+    assert!(
+        statuses == [200, 409] || statuses == [409, 200],
+        "expected one 200 and one 409, got {statuses:?}"
+    );
+    let win_resp = if r1.status() == 200 { r1 } else { r2 };
+    let win_json: Value = win_resp.json().await.unwrap();
+    assert_eq!(win_json["status"], "executed");
+
+    // Verify dual-layer audit attribution on mailbox_audit_log + agent_audit_log.
+    let mb_audit_grant: String = owner
+        .query_one(
+            "SELECT details->>'agent_grant_id' FROM mailbox_audit_log
+              WHERE mailbox_id = $1 AND details->>'operation' = 'agent_mail_send'
+              ORDER BY id DESC LIMIT 1",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(mb_audit_grant, alice_act_grant_id);
+
+    // 5. Draft-swap protection: upsert draft -> stage mail_send -> modify draft -> approve fails cleanly.
+    let draft_resp: Value = client
+        .post(format!("{base}/api/v1/agent/mail/drafts"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "to": [{"email": bob_email}],
+                "subject": "Original Draft 724",
+                "bodyText": "Approved content"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let draft_id = draft_resp["draftId"].as_str().unwrap().to_owned();
+
+    let send_draft_stage = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"draftId": draft_id}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_draft_stage.status(), 202);
+    let send_draft_ticket: Value = send_draft_stage.json().await.unwrap();
+    let draft_action_id = send_draft_ticket["actionId"].as_str().unwrap().to_owned();
+
+    // Mutate draft after staging!
+    let tamper_draft = client
+        .post(format!("{base}/api/v1/agent/mail/drafts"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "draftId": draft_id,
+                "to": [{"email": bob_email}],
+                "subject": "Original Draft 724",
+                "bodyText": "Tampered malicious content"
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tamper_draft.status(), 200);
+
+    let approve_tampered: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{draft_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approve_tampered["status"], "failed");
+    assert!(approve_tampered["errorDetail"]
+        .as_str()
+        .unwrap_or("")
+        .contains("draft_modified_after_staging"));
+
+    // 6. mail_trash excludes Spam (403), stages Inbox message (202), executes on Approve, keeps on Reject.
+    let spam_trash = client
+        .post(format!("{base}/api/v1/agent/mail/trash"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"messageIds": [spam_msg_id.to_string()]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(spam_trash.status(), 403);
+
+    let trash_stage = client
+        .post(format!("{base}/api/v1/agent/mail/trash"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"messageIds": [inbox_msg_id.to_string()]}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trash_stage.status(), 202);
+    let trash_ticket: Value = trash_stage.json().await.unwrap();
+    let trash_action_id = trash_ticket["actionId"].as_str().unwrap();
+
+    let trash_approve: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{trash_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(trash_approve["status"], "executed");
+
+    let reject_stage: Value = client
+        .post(format!("{base}/api/v1/agent/mail/trash"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"messageIds": [reject_msg_id.to_string()]}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reject_action_id = reject_stage["actionId"].as_str().unwrap();
+    let reject_done: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{reject_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "reject", "reason": "no_thanks"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reject_done["status"], "rejected");
+
+    // 7. calendar:act create attendee meeting (202) -> approve -> cancel (202) -> approve.
+    let cal_create_stage = client
+        .post(format!("{base}/api/v1/agent/calendar/events"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "action": "create",
+                "title": "Team Sync 724",
+                "start": "2026-12-12T10:00:00Z",
+                "end": "2026-12-12T11:00:00Z",
+                "attendees": [{"email": bob_email, "name": "Bob"}]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cal_create_stage.status(), 202);
+    let cal_ticket: Value = cal_create_stage.json().await.unwrap();
+    let cal_action_id = cal_ticket["actionId"].as_str().unwrap();
+
+    let cal_approve: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{cal_action_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cal_approve["status"], "executed");
+    let created_ev_id = cal_approve["resultSummary"]["eventId"].as_str().unwrap().to_owned();
+
+    let cal_cancel_stage = client
+        .post(format!("{base}/api/v1/agent/calendar/events"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"action": "cancel", "eventId": created_ev_id}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cal_cancel_stage.status(), 202);
+    let cancel_ticket: Value = cal_cancel_stage.json().await.unwrap();
+    let cancel_approve: Value = client
+        .post(format!("{base}/api/v1/agent/confirm/{}", cancel_ticket["actionId"].as_str().unwrap()))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({"decision": "approve"}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancel_approve["status"], "executed");
+
+    // 8. 10-pending limit + ScheduleRunner expiry/30d purge retaining audit + grant revoke cascade cancel.
+    let mut staged_ids = Vec::new();
+    for i in 0..10 {
+        let r = client
+            .post(format!("{base}/api/v1/agent/mail/send"))
+            .header("authorization", format!("Bearer {alice_act_sja}"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "to": [{"email": bob_email}],
+                    "subject": format!("Cap {i}"),
+                    "bodyText": "Cap body"
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 202, "staging #{i}");
+        let v: Value = r.json().await.unwrap();
+        staged_ids.push(v["actionId"].as_str().unwrap().to_owned());
+    }
+    let eleventh = client
+        .post(format!("{base}/api/v1/agent/mail/send"))
+        .header("authorization", format!("Bearer {alice_act_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"to": [{"email": bob_email}], "subject": "Cap 11", "bodyText": "x"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eleventh.status(), 400);
+
+    // Backdate one staged action past expires_at and run worker sweep -> moves to expired.
+    let exp_id = &staged_ids[0];
+    owner
+        .execute(
+            "UPDATE agent_pending_actions SET expires_at = now() - interval '1 minute' WHERE id = $1::text::uuid",
+            &[exp_id],
+        )
+        .await
+        .unwrap();
+    let sweep_res: Value = serde_json::from_str(
+        &worker
+            .query_one("SELECT public.expire_and_purge_agent_pending_actions()::text", &[])
+            .await
+            .unwrap()
+            .get::<_, String>(0),
+    )
+    .unwrap();
+    assert!(sweep_res["expired"].as_i64().unwrap() >= 1);
+
+    // Revoking AgentGrant immediately cancels remaining open pending actions.
+    let rev_resp = client
+        .delete(format!("{base}/api/v1/agent/grants/{alice_act_grant_id}"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rev_resp.status(), 200);
+    let open_after_revoke: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM agent_pending_actions WHERE agent_grant_id = $1::text::uuid AND status = 'pending'",
+            &[&alice_act_grant_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(open_after_revoke, 0);
+
+    // Backdate decided_at > 30 days on rejected action and run sweep -> purged while audit survives.
+    owner
+        .execute(
+            "UPDATE agent_pending_actions SET decided_at = now() - interval '31 days' WHERE id = $1::text::uuid",
+            &[&reject_action_id],
+        )
+        .await
+        .unwrap();
+    worker
+        .execute("SELECT public.expire_and_purge_agent_pending_actions()", &[])
+        .await
+        .unwrap();
+    let purged_exists: bool = owner
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM agent_pending_actions WHERE id = $1::text::uuid)",
+            &[&reject_action_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!purged_exists);
+    let audit_retained: bool = owner
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM agent_audit_log WHERE confirmation_id = $1::text::uuid)",
+            &[&reject_action_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(audit_retained);
+
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+}

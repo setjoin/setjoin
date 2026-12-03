@@ -1574,6 +1574,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/actions/{actionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Poll status of an owned PendingAgentAction (ProtocolSurface::Agent) */
+        get: operations["AgentOperations_getAgentActionStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/audit": {
         parameters: {
             query?: never;
@@ -1600,7 +1617,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee inputs, existing attendee events, shared calendars, and deletions, ProtocolSurface::Agent) */
+        /** Create, update, or stage a calendar mutation (200 for local calendar:write_local, 202 confirmation_required for calendar:act, ProtocolSurface::Agent) */
         post: operations["AgentOperations_mutateAgentCalendarEvent"];
         delete?: never;
         options?: never;
@@ -1687,6 +1704,24 @@ export interface paths {
         get: operations["AgentOperations_readAgentChatMessages"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/confirm/{actionId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Preview a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY) */
+        get: operations["AgentOperations_previewAgentConfirmAction"];
+        put?: never;
+        /** Approve or reject a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY) */
+        post: operations["AgentOperations_decideAgentConfirmAction"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1831,6 +1866,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/mail/send": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage sending an email from a draft or immutable snapshot for human confirmation (requires mail:act, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_stageAgentMailSend"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/mail/threads/{threadId}": {
         parameters: {
             query?: never;
@@ -1842,6 +1894,23 @@ export interface paths {
         get: operations["AgentOperations_getAgentMailThread"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/mail/trash": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stage moving messages to Trash for human confirmation (requires mail:act, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_stageAgentMailTrash"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2832,7 +2901,7 @@ export interface components {
             hasMore: boolean;
             truncated: boolean;
         };
-        /** @description Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions). */
+        /** @description Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation). */
         "Agent.AgentCalendarMutateRequest": {
             action: string;
             eventId?: string;
@@ -2852,6 +2921,8 @@ export interface components {
             privacy?: string;
             recurrenceRule?: string;
             attendees?: components["schemas"]["Agent.AgentCalendarAttendeeInput"][];
+            /** Format: int32 */
+            ttlSeconds?: number;
         };
         "Agent.AgentCalendarMutateResponse": {
             action: string;
@@ -2934,6 +3005,34 @@ export interface components {
             messages: components["schemas"]["Agent.AgentChatMessageItem"][];
             hasMore: boolean;
             truncated: boolean;
+        };
+        /** @description Human confirmation decision on a PendingAgentAction (approve or reject). */
+        "Agent.AgentConfirmDecisionRequest": {
+            /** @enum {string} */
+            decision: "approve" | "reject";
+            reason?: string;
+        };
+        /** @description Outcome of a human confirmation decision on a PendingAgentAction. */
+        "Agent.AgentConfirmDecisionResponse": {
+            actionId: string;
+            status: string;
+            decidedAt: string;
+            resultSummary: {
+                [key: string]: unknown;
+            } | null;
+            errorDetail: string | null;
+        };
+        /** @description Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool. */
+        "Agent.AgentConfirmationRequiredPayload": {
+            /** @enum {string} */
+            status: "confirmation_required";
+            actionId: string;
+            toolName: string;
+            requiredScope: string;
+            summary: string;
+            payloadSha256: string;
+            expiresAt: string;
+            confirmUrl: string;
         };
         "Agent.AgentDriveReadTextResponse": {
             nodeId: string;
@@ -3097,6 +3196,22 @@ export interface components {
             hasMore: boolean;
             truncated: boolean;
         };
+        /** @description Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes). */
+        "Agent.AgentMailSendRequest": {
+            draftId?: string;
+            /** Format: int64 */
+            mailboxId?: number;
+            fromEmail?: string;
+            to?: components["schemas"]["Agent.AgentMailAddressInput"][];
+            cc?: components["schemas"]["Agent.AgentMailAddressInput"][];
+            bcc?: components["schemas"]["Agent.AgentMailAddressInput"][];
+            subject?: string;
+            bodyText?: string;
+            inReplyTo?: string;
+            references?: string;
+            /** Format: int32 */
+            ttlSeconds?: number;
+        };
         "Agent.AgentMailThreadMessage": {
             id: string;
             threadId: string;
@@ -3121,6 +3236,14 @@ export interface components {
             messages: components["schemas"]["Agent.AgentMailThreadMessage"][];
             hasMore: boolean;
             truncated: boolean;
+        };
+        /** @description Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes). */
+        "Agent.AgentMailTrashRequest": {
+            messageIds: string[];
+            /** Format: int64 */
+            mailboxId?: number;
+            /** Format: int32 */
+            ttlSeconds?: number;
         };
         /** @description Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes). */
         "Agent.AgentMailUpsertDraftRequest": {
@@ -3208,6 +3331,30 @@ export interface components {
             expires_in: number;
             refresh_token: string;
             scope: string;
+        };
+        /** @description PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview. */
+        "Agent.AgentPendingActionResponse": {
+            actionId: string;
+            agentGrantId: string;
+            grantName: string;
+            grantRevoked: boolean;
+            clientId: string;
+            toolName: string;
+            requiredScope: string;
+            summary: string;
+            status: string;
+            payload: {
+                [key: string]: unknown;
+            };
+            payloadSha256: string;
+            expiresAt: string;
+            createdAt: string;
+            decidedAt: string | null;
+            resultSummary: {
+                [key: string]: unknown;
+            } | null;
+            errorDetail: string | null;
+            agentAccessEnabled?: boolean;
         };
         /** @description Org-wide Agent Access policy bounds exposed to grant management. */
         "Agent.AgentPolicySummary": {
@@ -13381,6 +13528,91 @@ export interface operations {
             };
         };
     };
+    AgentOperations_getAgentActionStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                actionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentPendingActionResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AgentOperations_listAgentAudit: {
         parameters: {
             query?: {
@@ -13470,6 +13702,15 @@ export interface operations {
                     "application/json": components["schemas"]["Agent.AgentCalendarMutateResponse"];
                 };
             };
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
+                };
+            };
             /** @description The server could not understand the request due to invalid syntax. */
             400: {
                 headers: {
@@ -13499,6 +13740,15 @@ export interface operations {
             };
             /** @description The server cannot find the requested resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13924,6 +14174,189 @@ export interface operations {
             };
             /** @description The server cannot find the requested resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_previewAgentConfirmAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                actionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentPendingActionResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_decideAgentConfirmAction: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                actionId: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentConfirmDecisionRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmDecisionResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -14785,6 +15218,102 @@ export interface operations {
             };
         };
     };
+    AgentOperations_stageAgentMailSend: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentMailSendRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AgentOperations_getAgentMailThread: {
         parameters: {
             query?: {
@@ -14836,6 +15365,102 @@ export interface operations {
             };
             /** @description The server cannot find the requested resource. */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_stageAgentMailTrash: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentMailTrashRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has been accepted for processing, but processing has not yet completed. */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentConfirmationRequiredPayload"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The request conflicts with the current state of the server. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

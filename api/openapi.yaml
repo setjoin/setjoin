@@ -10410,6 +10410,82 @@ paths:
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
 
+  /api/v1/agent/mail/send:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage sending an email from draft or immutable snapshot for human confirmation (mail:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/mail/trash:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Stage moving messages to Trash for human confirmation (mail:act)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "202": { description: Pending confirmation required, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/actions/{actionId}:
+    x-visibility: public
+    parameters:
+      - { name: actionId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Poll PendingAgentAction status (ProtocolSurface::Agent)
+      responses:
+        "200": { description: PendingAgentAction status projection, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/confirm/{actionId}:
+    x-visibility: public
+    parameters:
+      - { name: actionId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Preview PendingAgentAction for human confirmation (ProtocolSurface::Http only)
+      responses:
+        "200": { description: PendingAgentAction confirmation preview, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [agent]
+      summary: Approve or reject PendingAgentAction (ProtocolSurface::Http only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: PendingAgentAction confirmation decision result, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
   /api/v1/agent/calendar/list:
     x-visibility: public
     get:
@@ -10426,7 +10502,7 @@ paths:
     x-visibility: public
     post:
       tags: [agent]
-      summary: Create or update own non-attendee calendar events (calendar:write_local)
+      summary: Create, update, or stage a calendar mutation (calendar:write_local or calendar:act)
       requestBody:
         required: true
         content:
@@ -10434,6 +10510,7 @@ paths:
             schema: { type: object, additionalProperties: true }
       responses:
         "200": { description: Mutated calendar event summary, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "202": { description: Pending confirmation required for calendar:act, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
         "400": { $ref: "#/components/responses/BadRequest" }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
