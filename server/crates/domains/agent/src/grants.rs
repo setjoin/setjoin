@@ -153,7 +153,9 @@ pub async fn create_grant(
                 token: raw_token,
             })
         }
-        _ => Err(AgentError::Unavailable("unexpected grant_create status".into())),
+        _ => Err(AgentError::Unavailable(
+            "unexpected grant_create status".into(),
+        )),
     }
 }
 
@@ -228,7 +230,9 @@ pub async fn update_grant(
                 .ok_or_else(|| AgentError::NotFound("agent grant not found".into()))?;
             parse_grant_row(row)
         }
-        _ => Err(AgentError::Unavailable("unexpected grant_widen status".into())),
+        _ => Err(AgentError::Unavailable(
+            "unexpected grant_widen status".into(),
+        )),
     }
 }
 

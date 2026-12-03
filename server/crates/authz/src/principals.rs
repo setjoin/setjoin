@@ -1462,7 +1462,9 @@ impl TxFactory {
             )
             .await?;
         let Some(row) = rows.first() else {
-            return Err(PrincipalError::Forbidden("user account disabled or missing"));
+            return Err(PrincipalError::Forbidden(
+                "user account disabled or missing",
+            ));
         };
         let domain_id: Option<i64> = row.try_get::<_, Option<i64>>(0).ok().flatten();
         let groups = self.groups.resolve(actor_id).await?;

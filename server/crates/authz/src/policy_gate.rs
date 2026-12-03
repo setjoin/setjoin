@@ -652,7 +652,9 @@ impl GateAdmission {
             ));
         }
         let Some(agent) = &self.agent else {
-            return Err(PrincipalError::Forbidden("missing verified AgentGrant metadata"));
+            return Err(PrincipalError::Forbidden(
+                "missing verified AgentGrant metadata",
+            ));
         };
         factory
             .mint_agent_principal(
@@ -1625,7 +1627,9 @@ impl<K: KeySource + 'static> PolicyGate<K> {
     ) -> Result<VerifiedStep<'a>, GateDenial> {
         if !raw.starts_with("sja_")
             || raw.len() < 12
-            || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || raw
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
         {
             return Err(GateDenial::InvalidCredential);
         }
@@ -1650,9 +1654,10 @@ impl<K: KeySource + 'static> PolicyGate<K> {
             .and_then(TxFactory::admin_worker_pool);
         let rows = tokio::time::timeout(crate::precheck_timeout(), async {
             match pre_auth {
-                Some(pool) => pool
-                    .run_pre_auth_read_pipelined(SQL, &[(&token_hash, Type::TEXT)])
-                    .await,
+                Some(pool) => {
+                    pool.run_pre_auth_read_pipelined(SQL, &[(&token_hash, Type::TEXT)])
+                        .await
+                }
                 None => self.exec.read(SQL, &[(&token_hash, Type::TEXT)]).await,
             }
         })
@@ -1663,24 +1668,48 @@ impl<K: KeySource + 'static> PolicyGate<K> {
         let Some(row) = rows.first() else {
             return Err(GateDenial::InvalidCredential);
         };
-        let grant_id: String = row.try_get(0).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let user_id: i64 = row.try_get(1).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let email: String = row.try_get(2).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let user_enabled: bool = row.try_get(3).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let client_id: String = row.try_get(4).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let token_kind: String = row.try_get(5).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let grant_scopes: Vec<String> = row.try_get(6).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let allow_delegated_mailboxes: bool =
-            row.try_get(7).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let created_at: i64 = row.try_get(8).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let expires_at: f64 = row.try_get(9).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let last_used_at: f64 =
-            row.try_get(10).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let revoked: bool = row.try_get(11).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let org_max_scopes: Vec<String> =
-            row.try_get(12).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
-        let idle_ttl_secs: i32 =
-            row.try_get(13).map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let grant_id: String = row
+            .try_get(0)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let user_id: i64 = row
+            .try_get(1)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let email: String = row
+            .try_get(2)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let user_enabled: bool = row
+            .try_get(3)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let client_id: String = row
+            .try_get(4)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let token_kind: String = row
+            .try_get(5)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let grant_scopes: Vec<String> = row
+            .try_get(6)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let allow_delegated_mailboxes: bool = row
+            .try_get(7)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let created_at: i64 = row
+            .try_get(8)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let expires_at: f64 = row
+            .try_get(9)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let last_used_at: f64 = row
+            .try_get(10)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let revoked: bool = row
+            .try_get(11)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let org_max_scopes: Vec<String> = row
+            .try_get(12)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let idle_ttl_secs: i32 = row
+            .try_get(13)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
 
         if !user_enabled {
             return Err(GateDenial::InvalidCredential);

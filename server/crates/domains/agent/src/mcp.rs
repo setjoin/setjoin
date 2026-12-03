@@ -114,17 +114,8 @@ pub async fn handle_jsonrpc(
             ))
         }
         "ping" => {
-            let _ = record_agent_audit(
-                tx,
-                agent,
-                "ping",
-                None,
-                &[],
-                "ok",
-                &json!({}),
-                client_ip,
-            )
-            .await;
+            let _ =
+                record_agent_audit(tx, agent, "ping", None, &[], "ok", &json!({}), client_ip).await;
             McpDispatch::JsonResponse(rpc_ok(rpc_id, json!({})))
         }
         "tools/list" => {

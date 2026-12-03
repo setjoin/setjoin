@@ -171,7 +171,11 @@ pub async fn record_agent_audit(
     let client_id = agent.client_id().to_owned();
     let meta_json = metadata.to_string();
     let confirmation_id: Option<String> = None;
-    let env = user_envelope(agent.user(), &format!("audit:{grant_id}:{tool_or_action}"), &meta_json);
+    let env = user_envelope(
+        agent.user(),
+        &format!("audit:{grant_id}:{tool_or_action}"),
+        &meta_json,
+    );
     let outcome = tx
         .run_agent_write_contract_pipelined(
             agent,

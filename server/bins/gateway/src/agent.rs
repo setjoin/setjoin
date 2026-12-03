@@ -13,13 +13,13 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderValue, ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::json;
+use setjoin_agent::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
 use setjoin_authz::{
     policy_gate::{
         DenylistView, GateCredential, GateDenial, GateRequest, PolicyGate, ProtocolSurface,
     },
     token::KeySource,
 };
-use setjoin_agent::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
 use setjoin_pg::ScopedExecutor;
 use std::sync::Arc;
 
@@ -116,27 +116,38 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 
             // Human management endpoints (/api/v1/agent/grants*, /api/v1/agent/audit)
             // MUST authenticate exclusively via ProtocolSurface::Http member sessions.
-            let auth = match crate::deny::admit(
-                &exec,
-                &keys,
-                &issuer,
-                &req,
-                crate::deny::Scope::Member,
-            )
-            .await
-            {
-                Ok(auth) => auth,
-                Err(refusal) => return crate::deny::answer(refusal, req, &ctx).await,
-            };
+            let auth =
+                match crate::deny::admit(&exec, &keys, &issuer, &req, crate::deny::Scope::Member)
+                    .await
+                {
+                    Ok(auth) => auth,
+                    Err(refusal) => return crate::deny::answer(refusal, req, &ctx).await,
+                };
             if auth.context().is_guest() {
-                return json_error(403, "guest_refused", "Guests cannot manage agent grants", ctx.identity.proto);
+                return json_error(
+                    403,
+                    "guest_refused",
+                    "Guests cannot manage agent grants",
+                    ctx.identity.proto,
+                );
             }
-            let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
+            let Some(tx) =
+                crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
             else {
-                return json_error(503, "unavailable", "Database unavailable", ctx.identity.proto);
+                return json_error(
+                    503,
+                    "unavailable",
+                    "Database unavailable",
+                    ctx.identity.proto,
+                );
             };
             let Ok(user) = tx.mint_user_from_authorized(&auth, &client_ip).await else {
-                return json_error(500, "database_error", "Failed to bind user scope", ctx.identity.proto);
+                return json_error(
+                    500,
+                    "database_error",
+                    "Failed to bind user scope",
+                    ctx.identity.proto,
+                );
             };
             let session_claims = json!({
                 "jti": auth.token_id(),
@@ -157,11 +168,21 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             }
             if path == "/api/v1/agent/grants" && method == Method::POST {
                 let Some(body_bytes) = read_body_bounded(&mut req).await else {
-                    return json_error(400, "invalid_request", "Request body too large or unreadable", ctx.identity.proto);
+                    return json_error(
+                        400,
+                        "invalid_request",
+                        "Request body too large or unreadable",
+                        ctx.identity.proto,
+                    );
                 };
                 let Ok(payload) = serde_json::from_slice::<CreateAgentGrantRequest>(&body_bytes)
                 else {
-                    return json_error(400, "invalid_json", "Invalid JSON payload", ctx.identity.proto);
+                    return json_error(
+                        400,
+                        "invalid_json",
+                        "Invalid JSON payload",
+                        ctx.identity.proto,
+                    );
                 };
                 let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                 return match setjoin_agent::grants::create_grant(
@@ -183,12 +204,22 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     let grant_id = grant_id.to_owned();
                     if method == Method::PATCH {
                         let Some(body_bytes) = read_body_bounded(&mut req).await else {
-                            return json_error(400, "invalid_request", "Request body too large or unreadable", ctx.identity.proto);
+                            return json_error(
+                                400,
+                                "invalid_request",
+                                "Request body too large or unreadable",
+                                ctx.identity.proto,
+                            );
                         };
                         let Ok(payload) =
                             serde_json::from_slice::<UpdateAgentGrantRequest>(&body_bytes)
                         else {
-                            return json_error(400, "invalid_json", "Invalid JSON payload", ctx.identity.proto);
+                            return json_error(
+                                400,
+                                "invalid_json",
+                                "Invalid JSON payload",
+                                ctx.identity.proto,
+                            );
                         };
                         let reauth = reauth_header.or_else(|| payload.reauth_token.clone());
                         return match setjoin_agent::grants::update_grant(
@@ -208,10 +239,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     }
                     if method == Method::DELETE {
                         return match setjoin_agent::grants::revoke_grant(
-                            &tx,
-                            &user,
-                            &client_ip,
-                            &grant_id,
+                            &tx, &user, &client_ip, &grant_id,
                         )
                         .await
                         {
@@ -222,14 +250,11 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 }
             }
             if path == "/api/v1/agent/audit" && matches!(method, Method::GET | Method::HEAD) {
-                let limit = req
-                    .uri()
-                    .query()
-                    .and_then(|q| {
-                        q.split('&')
-                            .find_map(|kv| kv.strip_prefix("limit="))
-                            .and_then(|v| v.parse::<i64>().ok())
-                    });
+                let limit = req.uri().query().and_then(|q| {
+                    q.split('&')
+                        .find_map(|kv| kv.strip_prefix("limit="))
+                        .and_then(|v| v.parse::<i64>().ok())
+                });
                 return match setjoin_agent::grants::list_audit(&tx, &user, limit).await {
                     Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
                     Err(e) => map_agent_error(e, ctx.identity.proto),
@@ -257,7 +282,12 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 ) -> Response<Body> {
     let Some(tx) = crate::policy_composition::tx_factory_from_executors(&exec, Some(&worker))
     else {
-        return json_error(503, "unavailable", "Database unavailable", ctx.identity.proto);
+        return json_error(
+            503,
+            "unavailable",
+            "Database unavailable",
+            ctx.identity.proto,
+        );
     };
     let mut gate = PolicyGate::new(exec, keys, issuer).with_tx_factory(tx.clone());
     if let Some(dl) = denylist {
@@ -296,7 +326,14 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     };
     let agent = match admission.mint_agent(&tx).await {
         Ok(agent) => agent,
-        Err(_) => return json_error(403, "forbidden", "Agent principal denied", ctx.identity.proto),
+        Err(_) => {
+            return json_error(
+                403,
+                "forbidden",
+                "Agent principal denied",
+                ctx.identity.proto,
+            )
+        }
     };
 
     let wants_sse = req
@@ -327,7 +364,12 @@ async fn handle_agent_surface<K: KeySource + 'static>(
 
     if path == "/mcp" && *method == Method::POST {
         let Some(body_bytes) = read_body_bounded(&mut req).await else {
-            return json_error(400, "invalid_request", "Request body too large or unreadable", ctx.identity.proto);
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                ctx.identity.proto,
+            );
         };
         match setjoin_agent::mcp::handle_jsonrpc(&tx, &agent, client_ip, &body_bytes).await {
             setjoin_agent::mcp::McpDispatch::Accepted => {
@@ -350,13 +392,20 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         }
     }
 
-    json_error(405, "method_not_allowed", "Method not allowed", ctx.identity.proto)
+    json_error(
+        405,
+        "method_not_allowed",
+        "Method not allowed",
+        ctx.identity.proto,
+    )
 }
 
 fn extract_bearer_token(headers: &hyper::HeaderMap) -> Option<&str> {
     let raw = headers.get(AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = raw.split_once(' ')?;
-    scheme.eq_ignore_ascii_case("Bearer").then_some(token.trim())
+    scheme
+        .eq_ignore_ascii_case("Bearer")
+        .then_some(token.trim())
 }
 
 async fn read_body_bounded(req: &mut Request<Body>) -> Option<Vec<u8>> {
@@ -424,9 +473,12 @@ fn json_error(status: u16, code: &str, detail: &str, proto: &'static str) -> Res
 fn map_agent_error(err: setjoin_agent::AgentError, proto: &'static str) -> Response<Body> {
     use setjoin_agent::AgentError;
     match err {
-        AgentError::FeatureDisabled => {
-            json_error(403, "agent_access_disabled", "Agent access is disabled", proto)
-        }
+        AgentError::FeatureDisabled => json_error(
+            403,
+            "agent_access_disabled",
+            "Agent access is disabled",
+            proto,
+        ),
         AgentError::StepUpRequired {
             reason,
             required_factors,
@@ -450,22 +502,38 @@ fn map_agent_error(err: setjoin_agent::AgentError, proto: &'static str) -> Respo
 
 fn map_gate_denial(denial: GateDenial, proto: &'static str) -> Response<Body> {
     match denial {
-        GateDenial::CsrfOrOriginRejected => {
-            json_error(403, "origin_rejected", "Origin or Sec-Fetch-Site validation failed", proto)
-        }
-        GateDenial::AgentAccessDisabled => {
-            json_error(403, "agent_access_disabled", "Agent access is disabled", proto)
-        }
+        GateDenial::CsrfOrOriginRejected => json_error(
+            403,
+            "origin_rejected",
+            "Origin or Sec-Fetch-Site validation failed",
+            proto,
+        ),
+        GateDenial::AgentAccessDisabled => json_error(
+            403,
+            "agent_access_disabled",
+            "Agent access is disabled",
+            proto,
+        ),
         GateDenial::EdgeRateLimited | GateDenial::ThreatRateLimited => {
             json_error(429, "rate_limited", "Rate limit exceeded", proto)
         }
         GateDenial::GuestRefused | GateDenial::GuestInactive | GateDenial::GuestNotFound => {
-            json_error(403, "guest_refused", "Guest accounts cannot access agent endpoints", proto)
+            json_error(
+                403,
+                "guest_refused",
+                "Guest accounts cannot access agent endpoints",
+                proto,
+            )
         }
-        GateDenial::EntitlementDenied(app) => {
-            json_error(403, "entitlement_denied", &format!("Missing entitlement or scope: {app}"), proto)
+        GateDenial::EntitlementDenied(app) => json_error(
+            403,
+            "entitlement_denied",
+            &format!("Missing entitlement or scope: {app}"),
+            proto,
+        ),
+        GateDenial::PolicyBlocked { reason, .. } => {
+            json_error(403, "policy_blocked", &reason, proto)
         }
-        GateDenial::PolicyBlocked { reason, .. } => json_error(403, "policy_blocked", &reason, proto),
         GateDenial::InvalidCredential | GateDenial::SessionRevoked => {
             json_error(401, "unauthorized", "Invalid or revoked agent token", proto)
         }

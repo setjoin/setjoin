@@ -168,7 +168,10 @@ async fn agent_access_foundation_end_to_end() {
     let created: Value = created_resp.json().await.expect("created json");
     let raw_sja = created["token"].as_str().expect("raw sja token");
     assert!(raw_sja.starts_with("sja_"));
-    let grant_id = created["grant"]["id"].as_str().expect("grant id").to_owned();
+    let grant_id = created["grant"]["id"]
+        .as_str()
+        .expect("grant id")
+        .to_owned();
     assert_eq!(
         created["grant"]["scopes"],
         json!(["mail:read", "calendar:read", "drive:read", "chat:read"])
@@ -199,7 +202,10 @@ async fn agent_access_foundation_end_to_end() {
         .map(|r| (r.get(0), r.get(1)))
         .expect("verify sha256 token_hash");
     assert_eq!(db_hash.0.len(), 64);
-    assert!(db_hash.1, "stored token_hash must equal SHA-256 of sja_ token");
+    assert!(
+        db_hash.1,
+        "stored token_hash must equal SHA-256 of sja_ token"
+    );
     assert_ne!(db_hash.0, raw_sja);
 
     let list_resp = client
@@ -210,8 +216,14 @@ async fn agent_access_foundation_end_to_end() {
         .expect("list grants");
     assert_eq!(list_resp.status(), 200);
     let list_text = list_resp.text().await.expect("list text");
-    assert!(!list_text.contains(raw_sja), "list must never return secret token");
-    assert!(!list_text.contains(&db_hash.0), "list must never expose token_hash");
+    assert!(
+        !list_text.contains(raw_sja),
+        "list must never return secret token"
+    );
+    assert!(
+        !list_text.contains(&db_hash.0),
+        "list must never expose token_hash"
+    );
 
     // 3. Strict Origin & Sec-Fetch-Site validation + zero CORS headers on /mcp.
     for (bad_header, val) in [
@@ -258,7 +270,10 @@ async fn agent_access_foundation_end_to_end() {
         .await
         .expect("mcp initialize");
     assert_eq!(init_resp.status(), 200);
-    assert!(init_resp.headers().get("access-control-allow-origin").is_none());
+    assert!(init_resp
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
     let init_json: Value = init_resp.json().await.expect("init json");
     assert_eq!(init_json["result"]["protocolVersion"], "2025-03-26");
 
@@ -282,7 +297,9 @@ async fn agent_access_foundation_end_to_end() {
         .expect("tools/list");
     assert_eq!(list_tools_resp.status(), 200);
     let tools_json: Value = list_tools_resp.json().await.expect("tools json");
-    let tools = tools_json["result"]["tools"].as_array().expect("tools array");
+    let tools = tools_json["result"]["tools"]
+        .as_array()
+        .expect("tools array");
     assert!(tools.iter().any(|t| t["name"] == "agent_who_am_i"));
 
     let sse_call_resp = client
@@ -308,7 +325,10 @@ async fn agent_access_foundation_end_to_end() {
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    assert!(ct.starts_with("text/event-stream"), "expected SSE content-type, got {ct}");
+    assert!(
+        ct.starts_with("text/event-stream"),
+        "expected SSE content-type, got {ct}"
+    );
     let sse_body = sse_call_resp.text().await.expect("sse text");
     assert!(sse_body.contains("event: message\ndata: "));
     assert!(sse_body.contains(&grant_id));
@@ -346,7 +366,11 @@ async fn agent_access_foundation_end_to_end() {
             .send()
             .await
             .expect("jwt on Agent surface");
-        assert_eq!(resp.status(), 401, "human JWT must fail (401) on {agent_path}");
+        assert_eq!(
+            resp.status(),
+            401,
+            "human JWT must fail (401) on {agent_path}"
+        );
     }
 
     // 6. Widening requires fresh step-up ('agent.grant.widen').
@@ -394,7 +418,10 @@ async fn agent_access_foundation_end_to_end() {
 
     // 7. Disabling user immediately fails closed; re-enabling restores until revoked.
     owner
-        .execute("UPDATE users SET enabled = FALSE WHERE id = $1", &[&user_id])
+        .execute(
+            "UPDATE users SET enabled = FALSE WHERE id = $1",
+            &[&user_id],
+        )
         .await
         .unwrap();
     let disabled_mcp = client
@@ -441,7 +468,10 @@ async fn agent_access_foundation_end_to_end() {
     assert!(!audit_text.contains(raw_sja));
     let audit_json: Value = serde_json::from_str(&audit_text).unwrap();
     let entries = audit_json["entries"].as_array().expect("entries array");
-    assert!(entries.len() >= 5, "expected multiple metadata-only audit rows: {audit_json}");
+    assert!(
+        entries.len() >= 5,
+        "expected multiple metadata-only audit rows: {audit_json}"
+    );
 
     // Restore toggle OFF cleanly.
     owner

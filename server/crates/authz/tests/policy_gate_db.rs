@@ -2527,7 +2527,8 @@ async fn agent_access_policy_gate_surface_matrix() {
         .await
         .unwrap();
     assert!(matches!(
-        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None)).await,
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
         Err(GateDenial::AgentAccessDisabled)
     ));
 
@@ -2591,7 +2592,8 @@ async fn agent_access_policy_gate_surface_matrix() {
 
     // 5. Guest account refused fail-closed on ProtocolSurface::Agent.
     assert!(matches!(
-        gate.admit(&req_for(ProtocolSurface::Agent, &guest_tok, None)).await,
+        gate.admit(&req_for(ProtocolSurface::Agent, &guest_tok, None))
+            .await,
         Err(GateDenial::GuestRefused)
     ));
 
@@ -2601,22 +2603,33 @@ async fn agent_access_policy_gate_surface_matrix() {
         .unwrap()
         .as_secs_f64();
     assert!(matches!(
-        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, Some(now_ts + 1_209_700.0)))
-            .await,
+        gate.admit(&req_for(
+            ProtocolSurface::Agent,
+            &raw_tok,
+            Some(now_ts + 1_209_700.0)
+        ))
+        .await,
         Err(GateDenial::InvalidCredential)
     ));
 
     // 7. Disabled user immediately fails closed.
     owner
-        .execute("UPDATE users SET enabled = FALSE WHERE id = $1", &[&alice.user])
+        .execute(
+            "UPDATE users SET enabled = FALSE WHERE id = $1",
+            &[&alice.user],
+        )
         .await
         .unwrap();
     assert!(matches!(
-        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None)).await,
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
         Err(GateDenial::InvalidCredential)
     ));
     owner
-        .execute("UPDATE users SET enabled = TRUE WHERE id = $1", &[&alice.user])
+        .execute(
+            "UPDATE users SET enabled = TRUE WHERE id = $1",
+            &[&alice.user],
+        )
         .await
         .unwrap();
 
@@ -2629,7 +2642,8 @@ async fn agent_access_policy_gate_surface_matrix() {
         .await
         .unwrap();
     assert!(matches!(
-        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None)).await,
+        gate.admit(&req_for(ProtocolSurface::Agent, &raw_tok, None))
+            .await,
         Err(GateDenial::SessionRevoked)
     ));
 
@@ -2648,7 +2662,10 @@ async fn agent_access_policy_gate_surface_matrix() {
         )
         .await;
     let _ = owner
-        .execute("DELETE FROM guest_accounts WHERE user_id = $1", &[&guest.user])
+        .execute(
+            "DELETE FROM guest_accounts WHERE user_id = $1",
+            &[&guest.user],
+        )
         .await;
     for a in [&alice, &guest] {
         fixture::remove(&owner, a).await.unwrap();
