@@ -7186,6 +7186,288 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/chat/channels:
+    get:
+      operationId: AgentOperations_listAgentChatChannels
+      summary: List joined Chat channels metadata-first (max 25 items, federated provenance flags, ProtocolSurface::Agent)
+      parameters:
+        - name: query
+          in: query
+          required: false
+          schema:
+            type: string
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+        - name: offset
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentChatChannelListResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/chat/channels/{channelId}/messages:
+    get:
+      operationId: AgentOperations_readAgentChatMessages
+      summary: Read framed Chat channel messages with [EXTERNAL FEDERATED] provenance markers (max 25 items, ProtocolSurface::Agent)
+      parameters:
+        - name: channelId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: beforeSeq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: aroundSeq
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int32
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentChatMessagesResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/drive/files/{nodeId}/text:
+    get:
+      operationId: AgentOperations_readAgentDriveText
+      summary: Stream and frame plain-text Drive file content (text MIME allowlist, 64 KiB cap, excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters:
+        - name: nodeId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: versionId
+          in: query
+          required: false
+          schema:
+            type: integer
+            format: int64
+          explode: false
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveReadTextResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+  /api/v1/agent/drive/search:
+    post:
+      operationId: AgentOperations_searchAgentDrive
+      summary: Search regular unbound Drive nodes metadata-first (max 25 items; excludes secure/gxp/chat-bound/meeting-bound, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentDriveSearchResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentDriveSearchRequest'
   /api/v1/agent/grants:
     get:
       operationId: AgentOperations_listAgentGrants
@@ -10372,6 +10654,336 @@ components:
         isShared:
           type: boolean
         isReadOnly:
+          type: boolean
+    Agent.AgentChatAttachmentMeta:
+      type: object
+      required:
+        - id
+        - fileNodeId
+        - filename
+        - contentType
+        - sizeBytes
+      properties:
+        id:
+          type: string
+        fileNodeId:
+          type: string
+        filename:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+    Agent.AgentChatChannelListResponse:
+      type: object
+      required:
+        - channels
+        - hasMore
+        - truncated
+      properties:
+        channels:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatChannelSummary'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentChatChannelSummary:
+      type: object
+      required:
+        - id
+        - kind
+        - name
+        - topic
+        - classification
+        - unreadCount
+        - hasMention
+        - hasExternalMembers
+        - federated
+        - federatedKind
+        - federatedPeerDomain
+        - federatedRemoteId
+        - federatedRoomId
+        - isFederatedRoomHub
+        - federatedRoomRemoved
+        - provenance
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        topic:
+          anyOf:
+            - type: string
+            - type: 'null'
+        classification:
+          type: string
+        unreadCount:
+          type: integer
+          format: int32
+        hasMention:
+          type: boolean
+        hasExternalMembers:
+          type: boolean
+        federated:
+          type: boolean
+        federatedKind:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedPeerDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRemoteId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRoomId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        isFederatedRoomHub:
+          type: boolean
+        federatedRoomRemoved:
+          type: boolean
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+    Agent.AgentChatMessageItem:
+      type: object
+      required:
+        - id
+        - channelId
+        - seq
+        - authorId
+        - authorExternal
+        - authorRemoved
+        - federated
+        - federatedSenderAddr
+        - federatedOriginDomain
+        - provenance
+        - parentMessageId
+        - msgType
+        - replyCount
+        - createdAt
+        - editedAt
+        - deleted
+        - attachments
+        - body
+      properties:
+        id:
+          type: string
+        channelId:
+          type: string
+        seq:
+          type: integer
+          format: int64
+        authorId:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        authorExternal:
+          type: boolean
+        authorRemoved:
+          type: boolean
+        federated:
+          type: boolean
+        federatedSenderAddr:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedOriginDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+        parentMessageId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        msgType:
+          type: string
+        replyCount:
+          type: integer
+          format: int64
+        createdAt:
+          type: string
+        editedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        deleted:
+          type: boolean
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatAttachmentMeta'
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentChatMessagesResponse:
+      type: object
+      required:
+        - channelId
+        - kind
+        - name
+        - federated
+        - federatedKind
+        - federatedPeerDomain
+        - federatedRoomId
+        - provenance
+        - messages
+        - hasMore
+        - truncated
+      properties:
+        channelId:
+          type: string
+        kind:
+          type: string
+        name:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federated:
+          type: boolean
+        federatedKind:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedPeerDomain:
+          anyOf:
+            - type: string
+            - type: 'null'
+        federatedRoomId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        provenance:
+          anyOf:
+            - type: string
+            - type: 'null'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentChatMessageItem'
+        hasMore:
+          type: boolean
+        truncated:
+          type: boolean
+    Agent.AgentDriveReadTextResponse:
+      type: object
+      required:
+        - nodeId
+        - spaceId
+        - spaceName
+        - versionId
+        - name
+        - contentType
+        - sizeBytes
+        - body
+      properties:
+        nodeId:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        spaceName:
+          type: string
+        versionId:
+          type: string
+        name:
+          type: string
+        contentType:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        body:
+          $ref: '#/components/schemas/Agent.AgentUntrustedContent'
+    Agent.AgentDriveSearchItem:
+      type: object
+      required:
+        - id
+        - spaceId
+        - spaceName
+        - parentId
+        - kind
+        - name
+        - contentType
+        - sizeBytes
+        - headVersionId
+        - createdAt
+      properties:
+        id:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        spaceName:
+          type: string
+        parentId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        kind:
+          type: string
+        name:
+          type: string
+        contentType:
+          anyOf:
+            - type: string
+            - type: 'null'
+        sizeBytes:
+          anyOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        headVersionId:
+          anyOf:
+            - type: string
+            - type: 'null'
+        createdAt:
+          type: string
+    Agent.AgentDriveSearchRequest:
+      type: object
+      properties:
+        query:
+          type: string
+        spaceId:
+          type: integer
+          format: int64
+        limit:
+          type: integer
+          format: int32
+        offset:
+          type: integer
+          format: int32
+      description: Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+    Agent.AgentDriveSearchResponse:
+      type: object
+      required:
+        - items
+        - hasMore
+        - truncated
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentDriveSearchItem'
+        hasMore:
+          type: boolean
+        truncated:
           type: boolean
     Agent.AgentGrantSummary:
       type: object

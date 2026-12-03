@@ -31,7 +31,10 @@ use setjoin_agent::oauth::{
     validate_resource_indicator, AuthorizeParams, OAuthError, ALL_SUPPORTED_SCOPES,
 };
 use setjoin_agent::{
-    calendar::CalendarListQuery, AgentCalendarFreeBusyRequest, AgentMailSearchRequest,
+    calendar::CalendarListQuery,
+    chat::{ChatChannelListQuery, ChatReadMessagesQuery},
+    drive::DriveBlobReader,
+    AgentCalendarFreeBusyRequest, AgentDriveSearchRequest, AgentError, AgentMailSearchRequest,
     CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 use setjoin_authz::{
@@ -65,6 +68,54 @@ pub struct AgentRoute<K: KeySource + 'static> {
     pub production: bool,
     pub denylist: Option<Arc<crate::workers::SessionDenylist>>,
     pub auth_authority: Option<Arc<dyn AuthAuthority>>,
+    pub drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
+}
+
+struct GatewayDriveBlobReader(Arc<crate::recovery_worker::S3Store>);
+
+impl DriveBlobReader for GatewayDriveBlobReader {
+    fn open_chunk_stream<'a>(
+        &'a self,
+        storage_ref: &'a str,
+        size_bytes: u64,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+                        AgentError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let mut body = self
+                .0
+                .stream_blob(storage_ref, size_bytes, None)
+                .await
+                .map_err(|_| AgentError::Unavailable("drive blob storage read failed".into()))?;
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(async move {
+                while let Some(frame) = body.frame().await {
+                    match frame {
+                        Ok(f) => {
+                            if let Some(data) = f.data_ref() {
+                                if !data.is_empty() && tx.send(Ok(data.to_vec())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e.to_string())).await;
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok(rx)
+        })
+    }
 }
 
 struct AgentDenylistBridge(Arc<crate::workers::SessionDenylist>);
@@ -88,6 +139,8 @@ fn is_agent_surface_path(path: &str) -> bool {
         || path == "/api/v1/agent/me"
         || path.starts_with("/api/v1/agent/mail/")
         || path.starts_with("/api/v1/agent/calendar/")
+        || path.starts_with("/api/v1/agent/drive/")
+        || path.starts_with("/api/v1/agent/chat/")
 }
 
 fn is_public_oauth_or_discovery_path(path: &str) -> bool {
@@ -128,6 +181,10 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("GET", "/api/v1/agent/calendar/list"),
             ("GET", "/api/v1/agent/calendar/events/{eventId}"),
             ("POST", "/api/v1/agent/calendar/freebusy"),
+            ("POST", "/api/v1/agent/drive/search"),
+            ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
+            ("GET", "/api/v1/agent/chat/channels"),
+            ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
             ("GET", "/api/v1/agent/grants"),
             ("POST", "/api/v1/agent/grants"),
             ("PATCH", "/api/v1/agent/grants/{grantId}"),
@@ -165,6 +222,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
         let production = self.production;
         let denylist = self.denylist.clone();
         let auth_authority = self.auth_authority.clone();
+        let drive_store = self.drive_store.clone();
 
         Box::pin(async move {
             let path = req.uri().path().to_owned();
@@ -174,8 +232,19 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
 
             if is_agent_surface_path(&path) {
                 return handle_agent_surface(
-                    exec, worker, keys, issuer, production, denylist, req, ctx, &path, &method,
-                    &client_ip, &origin,
+                    exec,
+                    worker,
+                    keys,
+                    issuer,
+                    production,
+                    denylist,
+                    drive_store,
+                    req,
+                    ctx,
+                    &path,
+                    &method,
+                    &client_ip,
+                    &origin,
                 )
                 .await;
             }
@@ -942,6 +1011,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
     issuer: String,
     production: bool,
     denylist: Option<Arc<crate::workers::SessionDenylist>>,
+    drive_store: Option<Arc<crate::recovery_worker::S3Store>>,
     mut req: Request<Body>,
     ctx: RequestContext,
     path: &str,
@@ -1149,6 +1219,116 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         };
     }
 
+    let drive_reader: Option<GatewayDriveBlobReader> = drive_store.map(GatewayDriveBlobReader);
+    let drive_blobs: Option<&dyn DriveBlobReader> =
+        drive_reader.as_ref().map(|r| r as &dyn DriveBlobReader);
+
+    if path == "/api/v1/agent/drive/search" && *method == Method::POST {
+        let Some(body_bytes) = read_body_bounded(&mut req).await else {
+            return json_error(
+                400,
+                "invalid_request",
+                "Request body too large or unreadable",
+                ctx.identity.proto,
+            );
+        };
+        let Ok(payload) = serde_json::from_slice::<AgentDriveSearchRequest>(&body_bytes) else {
+            return json_error(
+                400,
+                "invalid_json",
+                "Invalid JSON payload",
+                ctx.identity.proto,
+            );
+        };
+        return match setjoin_agent::drive::drive_search(&tx, &agent, client_ip, "rest", payload)
+            .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if let Some(rest_path) = path.strip_prefix("/api/v1/agent/drive/files/") {
+        if let Some(raw_node_id) = rest_path.strip_suffix("/text") {
+            if !raw_node_id.is_empty()
+                && !raw_node_id.contains('/')
+                && matches!(*method, Method::GET | Method::HEAD)
+            {
+                let Ok(node_id) = raw_node_id.parse::<i64>() else {
+                    return json_error(
+                        400,
+                        "invalid_arguments",
+                        "nodeId must be a valid integer",
+                        ctx.identity.proto,
+                    );
+                };
+                let version_id = query_param_i64(req.uri().query(), "versionId");
+                return match setjoin_agent::drive::drive_read_text(
+                    &tx,
+                    &agent,
+                    drive_blobs,
+                    client_ip,
+                    "rest",
+                    node_id,
+                    version_id,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, ctx.identity.proto),
+                };
+            }
+        }
+    }
+
+    if path == "/api/v1/agent/chat/channels" && matches!(*method, Method::GET | Method::HEAD) {
+        let q = req.uri().query();
+        let params = ChatChannelListQuery {
+            query: query_param_str(q, "query"),
+            limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+            offset: query_param_i64(q, "offset").and_then(|v| i32::try_from(v).ok()),
+        };
+        return match setjoin_agent::chat::chat_list_channels(&tx, &agent, client_ip, "rest", params)
+            .await
+        {
+            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if let Some(rest_path) = path.strip_prefix("/api/v1/agent/chat/channels/") {
+        if let Some(raw_channel_id) = rest_path.strip_suffix("/messages") {
+            if !raw_channel_id.is_empty()
+                && !raw_channel_id.contains('/')
+                && matches!(*method, Method::GET | Method::HEAD)
+            {
+                let Ok(channel_id) = raw_channel_id.parse::<i64>() else {
+                    return json_error(
+                        400,
+                        "invalid_arguments",
+                        "channelId must be a valid integer",
+                        ctx.identity.proto,
+                    );
+                };
+                let q = req.uri().query();
+                let params = ChatReadMessagesQuery {
+                    channel_id,
+                    before_seq: query_param_i64(q, "beforeSeq"),
+                    around_seq: query_param_i64(q, "aroundSeq"),
+                    limit: query_param_i64(q, "limit").and_then(|v| i32::try_from(v).ok()),
+                };
+                return match setjoin_agent::chat::chat_read_messages(
+                    &tx, &agent, client_ip, "rest", params,
+                )
+                .await
+                {
+                    Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                    Err(e) => map_agent_error(e, ctx.identity.proto),
+                };
+            }
+        }
+    }
+
     if path == "/mcp" && matches!(*method, Method::GET | Method::HEAD) {
         if wants_sse {
             return sse_response(": connected\n\n".into(), ctx.identity.proto);
@@ -1173,8 +1353,15 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 ctx.identity.proto,
             );
         };
-        match setjoin_agent::mcp::handle_jsonrpc(&tx, &admission, &agent, client_ip, &body_bytes)
-            .await
+        match setjoin_agent::mcp::handle_jsonrpc(
+            &tx,
+            &admission,
+            &agent,
+            drive_blobs,
+            client_ip,
+            &body_bytes,
+        )
+        .await
         {
             setjoin_agent::mcp::McpDispatch::Accepted => {
                 let mut res = Response::new(full_body(Vec::new()));

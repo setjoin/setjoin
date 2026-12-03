@@ -510,6 +510,61 @@ pub const CALENDAR_FREE_BUSY_CALENDARS: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const DRIVE_SEARCH: SqlContract = SqlContract {
+    id: "agent.drive_search",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_search($1, $2, $3, $4, $5)::text",
+    params: &[Type::INT8, Type::INT8, Type::TEXT, Type::INT4, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_READ_META: SqlContract = SqlContract {
+    id: "agent.drive_read_meta",
+    domain: "agent",
+    sql: "SELECT public.agent_drive_read_meta($1, $2, $3)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const DRIVE_AUDIT_VIEW: SqlContract = SqlContract {
+    id: "agent.drive_audit_view",
+    domain: "agent",
+    sql: "SELECT public.drive_access_audit_view($1, $2, $3)",
+    params: &[Type::INT8, Type::INT8, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::VOID)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CHAT_LIST_CHANNELS: SqlContract = SqlContract {
+    id: "agent.chat_list_channels",
+    domain: "agent",
+    sql: "SELECT public.agent_chat_list_channels($1, $2, $3, $4)::text",
+    params: &[Type::INT8, Type::TEXT, Type::INT4, Type::INT4],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const CHAT_READ_MESSAGES: SqlContract = SqlContract {
+    id: "agent.chat_read_messages",
+    domain: "agent",
+    sql: "SELECT public.agent_chat_read_messages($1, $2, $3, $4, $5)::text",
+    params: &[Type::INT8, Type::INT8, Type::INT8, Type::INT4, Type::INT8],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::UserScoped,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const SQL_CONTRACTS: &[SqlContract] = &[
     AGENT_FEATURE_ENABLED,
     AGENT_ORG_POLICY,
@@ -538,4 +593,9 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     RESOLVE_IDENTITY,
     CALENDAR_FREE_BUSY_USERS,
     CALENDAR_FREE_BUSY_CALENDARS,
+    DRIVE_SEARCH,
+    DRIVE_READ_META,
+    DRIVE_AUDIT_VIEW,
+    CHAT_LIST_CHANNELS,
+    CHAT_READ_MESSAGES,
 ];

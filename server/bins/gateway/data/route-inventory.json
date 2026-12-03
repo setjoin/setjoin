@@ -7235,6 +7235,38 @@
       "owner": "gateway",
       "middleware": "(none)",
       "visibility": "public"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agent/drive/search",
+      "pattern": "POST /v1/agent/drive/search",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/drive/files/{nodeId}/text",
+      "pattern": "GET /v1/agent/drive/files/{nodeId}/text",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/chat/channels",
+      "pattern": "GET /v1/agent/chat/channels",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agent/chat/channels/{channelId}/messages",
+      "pattern": "GET /v1/agent/chat/channels/{channelId}/messages",
+      "owner": "gateway",
+      "middleware": "(none)",
+      "visibility": "public"
     }
   ]
 }

@@ -437,6 +437,222 @@ pub struct AgentCalendarSummary {
     pub is_read_only: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatAttachmentMeta {
+    pub id: String,
+    #[serde(rename = "fileNodeId")]
+    pub file_node_id: String,
+    pub filename: String,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatChannelListResponse {
+    pub channels: Vec<AgentChatChannelSummary>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatChannelSummary {
+    pub id: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub topic: Option<String>,
+    pub classification: String,
+    #[serde(rename = "unreadCount")]
+    pub unread_count: i32,
+    #[serde(rename = "hasMention")]
+    pub has_mention: bool,
+    #[serde(rename = "hasExternalMembers")]
+    pub has_external_members: bool,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedKind",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_kind: Option<String>,
+    #[serde(
+        rename = "federatedPeerDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_peer_domain: Option<String>,
+    #[serde(
+        rename = "federatedRemoteId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_remote_id: Option<String>,
+    #[serde(
+        rename = "federatedRoomId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_room_id: Option<String>,
+    #[serde(rename = "isFederatedRoomHub")]
+    pub is_federated_room_hub: bool,
+    #[serde(rename = "federatedRoomRemoved")]
+    pub federated_room_removed: bool,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatMessageItem {
+    pub id: String,
+    #[serde(rename = "channelId")]
+    pub channel_id: String,
+    pub seq: i64,
+    #[serde(
+        rename = "authorId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub author_id: Option<i64>,
+    #[serde(rename = "authorExternal")]
+    pub author_external: bool,
+    #[serde(rename = "authorRemoved")]
+    pub author_removed: bool,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedSenderAddr",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_sender_addr: Option<String>,
+    #[serde(
+        rename = "federatedOriginDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_origin_domain: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+    #[serde(
+        rename = "parentMessageId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub parent_message_id: Option<String>,
+    #[serde(rename = "msgType")]
+    pub msg_type: String,
+    #[serde(rename = "replyCount")]
+    pub reply_count: i64,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(
+        rename = "editedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub edited_at: Option<String>,
+    pub deleted: bool,
+    pub attachments: Vec<AgentChatAttachmentMeta>,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChatMessagesResponse {
+    #[serde(rename = "channelId")]
+    pub channel_id: String,
+    pub kind: String,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub name: Option<String>,
+    pub federated: bool,
+    #[serde(
+        rename = "federatedKind",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_kind: Option<String>,
+    #[serde(
+        rename = "federatedPeerDomain",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_peer_domain: Option<String>,
+    #[serde(
+        rename = "federatedRoomId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub federated_room_id: Option<String>,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
+    pub provenance: Option<String>,
+    pub messages: Vec<AgentChatMessageItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveReadTextResponse {
+    #[serde(rename = "nodeId")]
+    pub node_id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "spaceName")]
+    pub space_name: String,
+    #[serde(rename = "versionId")]
+    pub version_id: String,
+    pub name: String,
+    #[serde(rename = "contentType")]
+    pub content_type: String,
+    #[serde(rename = "sizeBytes")]
+    pub size_bytes: i64,
+    pub body: AgentUntrustedContent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchItem {
+    pub id: String,
+    #[serde(rename = "spaceId")]
+    pub space_id: i64,
+    #[serde(rename = "spaceName")]
+    pub space_name: String,
+    #[serde(
+        rename = "parentId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub parent_id: Option<String>,
+    pub kind: String,
+    pub name: String,
+    #[serde(
+        rename = "contentType",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub content_type: Option<String>,
+    #[serde(
+        rename = "sizeBytes",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub size_bytes: Option<i64>,
+    #[serde(
+        rename = "headVersionId",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub head_version_id: Option<String>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+}
+
+/// Metadata-first Drive search request (excludes secure, gxp, chat-bound, and meeting-bound spaces; max 25 items).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(rename = "spaceId", default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentDriveSearchResponse {
+    pub items: Vec<AgentDriveSearchItem>,
+    #[serde(rename = "hasMore")]
+    pub has_more: bool,
+    pub truncated: bool,
+}
+
 /// Summary of a personal or OAuth AgentGrant (token hash is never exposed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentGrantSummary {
@@ -4012,6 +4228,10 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/v1/agent/calendar/events/{eventId}"),
     ("POST", "/api/v1/agent/calendar/freebusy"),
     ("GET", "/api/v1/agent/calendar/list"),
+    ("GET", "/api/v1/agent/chat/channels"),
+    ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+    ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
+    ("POST", "/api/v1/agent/drive/search"),
     ("GET", "/api/v1/agent/grants"),
     ("POST", "/api/v1/agent/grants"),
     ("DELETE", "/api/v1/agent/grants/{grantId}"),

@@ -393,6 +393,9 @@ GET /user/vip-senders	requireAuth
 GET /v1/agent/audit	requireAuth
 GET /v1/agent/calendar/events/{eventId}	(none)
 GET /v1/agent/calendar/list	(none)
+GET /v1/agent/chat/channels	(none)
+GET /v1/agent/chat/channels/{channelId}/messages	(none)
+GET /v1/agent/drive/files/{nodeId}/text	(none)
 GET /v1/agent/grants	requireAuth
 GET /v1/agent/mail/threads/{threadId}	(none)
 GET /v1/agent/me	(none)
@@ -642,6 +645,7 @@ POST /user/profile	requireAuth
 POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
 POST /v1/agent/calendar/freebusy	(none)
+POST /v1/agent/drive/search	(none)
 POST /v1/agent/grants	requireAuth
 POST /v1/agent/mail/search	(none)
 POST /v1/agent/oauth/authorize	requireAuth
