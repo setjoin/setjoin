@@ -104,7 +104,7 @@
 			<table class="sj-table">
 				<thead><tr><th>Time</th><th>Event</th><th>From</th><th>To</th><th>Message ID</th><th>Details</th></tr></thead>
 				<tbody>
-					{#each records as r}
+					{#each records as r, i (`${r.messageId}-${r.occurredAt}-${r.event}-${i}`)}
 						<tr class:sj-row-expanded={expandedMessageId === r.messageId}>
 							<td>{fmtDate(r.occurredAt)}</td>
 							<td><Badge variant={eventBadgeVariant(r.event)} label={r.event} /></td>

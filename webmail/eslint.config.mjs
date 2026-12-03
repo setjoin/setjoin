@@ -3,7 +3,7 @@ import playwright from 'eslint-plugin-playwright';
 import svelte from 'eslint-plugin-svelte';
 import globals from 'globals';
 import tseslint from 'typescript-eslint';
-import { setjoinRatchetPlugin } from './eslint-ratchets.mjs';
+import { diffMultisetOccurrences, setjoinRatchetPlugin } from './eslint-ratchets.mjs';
 
 const UNUSED_VARS_RULE = [
 	'error',
@@ -87,12 +87,6 @@ export function rawFetchCallFingerprint(context, node) {
 	return `${callee} ${method} ${arg0}`;
 }
 
-function countBy(fingerprints) {
-	const counts = new Map();
-	for (const fp of fingerprints) counts.set(fp, (counts.get(fp) ?? 0) + 1);
-	return counts;
-}
-
 // Named export: the ratchet's selftest drives this rule through RuleTester.
 export const routeRawFetchRule = {
 	meta: {
@@ -156,24 +150,21 @@ export const routeRawFetchRule = {
 				// REPLACEMENT at an unchanged count, and a DUPLICATE of a
 				// grandfathered call all report unknownCall, while a removed
 				// call leaves an unconsumed baseline fingerprint (stale below).
-				const expected = countBy(entry.calls);
-				const seen = new Map();
-				for (const node of calls) {
-					const fp = rawFetchCallFingerprint(context, node);
-					const occurrence = seen.get(fp) ?? 0;
-					seen.set(fp, occurrence + 1);
-					if (occurrence >= (expected.get(fp) ?? 0)) {
-						context.report({
-							node,
-							messageId: 'unknownCall',
-							data: { fingerprint: fp, calls: entry.calls.join(' | '), reason: entry.reason },
-						});
-					}
-				}
-				const missing = [];
-				for (const [fp, count] of expected) {
-					const present = seen.get(fp) ?? 0;
-					for (let i = present; i < count; i += 1) missing.push(fp);
+				const { unexpectedIndices, missing } = diffMultisetOccurrences(
+					calls.map((node) => rawFetchCallFingerprint(context, node)),
+					entry.calls,
+				);
+				for (const idx of unexpectedIndices) {
+					const node = calls[idx];
+					context.report({
+						node,
+						messageId: 'unknownCall',
+						data: {
+							fingerprint: rawFetchCallFingerprint(context, node),
+							calls: entry.calls.join(' | '),
+							reason: entry.reason,
+						},
+					});
 				}
 				if (missing.length > 0) {
 					context.report({
@@ -329,11 +320,11 @@ export default tseslint.config(
 		}
 	},
 	{
-		// #708 C1: Type-aware promise safety across src/**/*.ts and e2e/**/*.ts.
+		// #708 C1: Type-aware promise safety across src/**/*.ts, e2e/**/*.ts, and rehearsal/**/*.ts.
 		// Lint-latency benchmark (Windows NTFS): 32839 ms pre-C1 vs 161148 ms cold /
 		// 84362 ms warm post-C1 (+51.5s warm, ~2.6x). Decision: keep .svelte templates
 		// out of projectService to preserve the lint latency budget unless widened later.
-		files: ['src/**/*.ts', 'e2e/**/*.ts'],
+		files: ['src/**/*.ts', 'e2e/**/*.ts', 'rehearsal/**/*.ts'],
 		languageOptions: {
 			parserOptions: {
 				projectService: {

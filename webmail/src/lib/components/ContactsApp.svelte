@@ -806,7 +806,7 @@
 						</IconButton>
 					</div>
 					{#if formErrors.emails}<span class="field-error">{formErrors.emails}</span>{/if}
-					{#each form.emails as email, i (i)}
+					{#each form.emails as email, i (email)}
 						<div class="multi-row">
 							<Select bind:value={email.type} options={['home', 'work', 'other']} />
 							<Input type="email" bind:value={email.address} placeholder="email@example.com" />
@@ -826,7 +826,7 @@
 						</IconButton>
 					</div>
 					{#if formErrors.phones}<span class="field-error">{formErrors.phones}</span>{/if}
-					{#each form.phones as phone, i (i)}
+					{#each form.phones as phone, i (phone)}
 						<div class="multi-row">
 							<Select bind:value={phone.type} options={['home', 'work', 'mobile', 'other']} />
 							<Input type="tel" bind:value={phone.number} placeholder="+1-555-0100" />

@@ -1203,9 +1203,15 @@ ESLint uses `eslint.config.mjs` (with frozen baselines in `eslint-ratchets.mjs`)
 with TypeScript and Svelte's recommended AST rules plus `#708` C1 quality gates:
 `@typescript-eslint/no-unused-vars` (`^_` prefix allowed), `svelte/no-unused-svelte-ignore`,
 exact-occurrence multiset ratchets (`setjoin-ratchet/require-each-key` and
-`setjoin-ratchet/prefer-svelte-reactivity`), and type-aware `@typescript-eslint/no-floating-promises`
-and `@typescript-eslint/no-misused-promises` across `src/**/*.ts` and `e2e/**/*.ts`
-(via `projectService` and `e2e/tsconfig.json`). Intentional `{@html}` must be fed by
+`setjoin-ratchet/prefer-svelte-reactivity`, which also fail on missing/renamed
+baselined files), and type-aware `@typescript-eslint/no-floating-promises` and
+`@typescript-eslint/no-misused-promises` across `src/**/*.ts`, `e2e/**/*.ts`,
+and `rehearsal/**/*.ts` (via `projectService`, `e2e/tsconfig.json`, and `rehearsal/tsconfig.json`). Custom
+ESLint rules wrapping `context.report` must derive the child context via
+`Object.create(context, { report: ... })` (ESLint 9+ freezes `context.report`
+non-configurable, so `Proxy` throws `TypeError`), and virtual `lintText` filenames in
+rule selftests must stay within `allowDefaultProject`'s 8-file cap. Intentional
+`{@html}` must be fed by
 the existing sanitizer/escaping boundary and carry a narrow explanation; do not globally disable the rule.
 
 Stylelint uses `stylelint.config.mjs`, extends the standard CSS and Svelte HTML

@@ -864,7 +864,7 @@ Test-ApplicationAccessPolicy -Identity "user@domain.com" -AppId "{m365ClientId |
                         <th style="width:60px"></th>
                     </tr></thead>
                     <tbody>
-                        {#each targets as t, i (i)}
+                        {#each targets as t, i (t)}
                             <tr>
                                 <td><span class="small" style="color:var(--text-disabled)">{i + 1}</span></td>
                                 <td>{t.sourceEmail}</td>

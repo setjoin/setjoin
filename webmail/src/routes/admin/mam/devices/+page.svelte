@@ -182,7 +182,7 @@ import Icon from '$lib/components/Icon.svelte';
 					</tr>
 				</thead>
 				<tbody>
-					{#each filteredDevices as d}
+					{#each filteredDevices as d (d.id)}
 						<tr>
 							<td>
 								<Checkbox

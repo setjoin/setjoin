@@ -1,4 +1,9 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import svelte from 'eslint-plugin-svelte';
+
+const webmailRootDir = path.dirname(fileURLToPath(import.meta.url));
 
 /**
  * Validate that a ratchet baseline object is well-formed (POSIX src/ paths,
@@ -25,6 +30,18 @@ export function assertRatchetBaselineWellFormed(baseline, label) {
 			throw new Error(
 				`${label} baseline entry '${file}' must carry a non-empty occurrences array and a non-empty reason`
 			);
+		}
+	}
+}
+
+/**
+ * Verify every baselined relative file path still exists on disk so deleted or
+ * renamed files cannot silently leave orphaned baseline entries behind.
+ */
+export function assertRatchetBaselineFilesExist(baseline, rootDir, label) {
+	for (const file of Object.keys(baseline)) {
+		if (!fs.existsSync(path.join(rootDir, file))) {
+			throw new Error(`${label} baseline references missing file '${file}' — remove or rename the entry`);
 		}
 	}
 }
@@ -60,6 +77,31 @@ function countBy(fingerprints) {
 	const counts = new Map();
 	for (const fp of fingerprints) counts.set(fp, (counts.get(fp) ?? 0) + 1);
 	return counts;
+}
+
+/**
+ * Multiset diff between observed and baselined occurrence fingerprints.
+ * Returns the indices in `actualFingerprints` exceeding baseline counts and
+ * any expected baseline fingerprints no longer present.
+ */
+export function diffMultisetOccurrences(actualFingerprints, expectedFingerprints) {
+	const expected = countBy(expectedFingerprints);
+	const seen = new Map();
+	const unexpectedIndices = [];
+	for (let i = 0; i < actualFingerprints.length; i += 1) {
+		const fp = actualFingerprints[i];
+		const occurrence = seen.get(fp) ?? 0;
+		seen.set(fp, occurrence + 1);
+		if (occurrence >= (expected.get(fp) ?? 0)) {
+			unexpectedIndices.push(i);
+		}
+	}
+	const missing = [];
+	for (const [fp, expectedCount] of expected) {
+		const present = seen.get(fp) ?? 0;
+		for (let i = present; i < expectedCount; i += 1) missing.push(fp);
+	}
+	return { unexpectedIndices, missing };
 }
 
 /**
@@ -157,32 +199,25 @@ export function createRatchetedSvelteRule({
 						return;
 					}
 
-					const expected = countBy(entry.occurrences);
-					const seen = new Map();
-					for (const item of captured) {
-						const count = seen.get(item.fp) ?? 0;
-						seen.set(item.fp, count + 1);
-						if (count >= (expected.get(item.fp) ?? 0)) {
-							context.report({
-								...(item.descriptor.node
-									? { node: item.descriptor.node }
-									: { loc: item.descriptor.loc ?? node.loc }),
-								messageId: 'unknownOccurrence',
-								data: {
-									label: messageNoun,
-									file: relPath,
-									fingerprint: item.fp,
-									guidance: fixGuidance,
-									reason: entry.reason,
-								},
-							});
-						}
-					}
-
-					const missing = [];
-					for (const [fp, expectedCount] of expected) {
-						const present = seen.get(fp) ?? 0;
-						for (let i = present; i < expectedCount; i += 1) missing.push(fp);
+					const { unexpectedIndices, missing } = diffMultisetOccurrences(
+						captured.map((item) => item.fp),
+						entry.occurrences,
+					);
+					for (const idx of unexpectedIndices) {
+						const item = captured[idx];
+						context.report({
+							...(item.descriptor.node
+								? { node: item.descriptor.node }
+								: { loc: item.descriptor.loc ?? node.loc }),
+							messageId: 'unknownOccurrence',
+							data: {
+								label: messageNoun,
+								file: relPath,
+								fingerprint: item.fp,
+								guidance: fixGuidance,
+								reason: entry.reason,
+							},
+						});
 					}
 					if (missing.length > 0) {
 						context.report({
@@ -202,7 +237,7 @@ export function createRatchetedSvelteRule({
 	};
 }
 
-// ── Frozen require-each-key baseline (42 files / 93 static or legacy loops) ──
+// ── Frozen require-each-key baseline (37 files / 58 static or legacy loops) ──
 export const REQUIRE_EACH_KEY_BASELINE = {
 	"src/lib/admin/offline/DeviceApprovalQueue.svelte": {
 		"occurrences": [
@@ -280,33 +315,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/lib/components/admin/identity/IdentityModelConsole.svelte": {
-		"occurrences": [
-			"{#each sections as item, index}",
-			"{#each sections as item}",
-			"{#each people.slice(0, 10) as person}",
-			"{#each conflicts.slice(0, 6) as conflict}",
-			"{#each events.slice(0, 6) as event}",
-			"{#each Object.entries(detail.secretConfigured) as [name, configured]}",
-			"{#each sources as source}",
-			"{#each people as person}",
-			"{#each detail.links as link}",
-			"{#each detail.fieldAuthority as row}",
-			"{#each detail.entitlementProvenance as grant}",
-			"{#each detail.transitionHistory as item}",
-			"{#each detail.linkHistory as item}",
-			"{#each people as person}",
-			"{#each conflicts as conflict}",
-			"{#each detail.allowedDecisions as decision}",
-			"{#each detail.decisionHistory as item}",
-			"{#each conflicts as conflict}",
-			"{#each detail.steps ?? [] as step}",
-			"{#each detail.effects as effect}",
-			"{#each transitions as item}",
-			"{#each filteredEvents as event}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/lib/components/ui/Slider.svelte": {
 		"occurrences": [
 			"{#each stops as stop, i}"
@@ -368,17 +376,6 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/(mail)/exchange-replacement/+page.svelte": {
-		"occurrences": [
-			"{#each projects as project}",
-			"{#each views as view}",
-			"{#each runs as run}",
-			"{#each registry?.capabilities ?? [] as capability}",
-			"{#each registry?.capabilities??[] as capability}",
-			"{#each permissionKeys as permission}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/(mail)/reports/+page.svelte": {
 		"occurrences": [
 			"{#each data.daily as d}",
@@ -390,8 +387,7 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	},
 	"src/routes/admin/(mail)/retention/+page.svelte": {
 		"occurrences": [
-			"{#each pruneResult as r}",
-			"{#each policies as policy}"
+			"{#each pruneResult as r}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -417,8 +413,7 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 	},
 	"src/routes/admin/(mail)/trace/+page.svelte": {
 		"occurrences": [
-			"{#each eventOptions as opt}",
-			"{#each records as r}"
+			"{#each eventOptions as opt}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -449,35 +444,15 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
-	"src/routes/admin/content-search/+page.svelte": {
-		"occurrences": [
-			"{#each results as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/ediscovery/+page.svelte": {
-		"occurrences": [
-			"{#each results as r}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
 	"src/routes/admin/mam/devices/+page.svelte": {
 		"occurrences": [
-			"{#each platforms as p}",
-			"{#each filteredDevices as d}"
+			"{#each platforms as p}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
 	"src/routes/admin/mam/devices/[id]/+page.svelte": {
 		"occurrences": [
 			"{#each events as evt}"
-		],
-		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
-	},
-	"src/routes/admin/mam/policies/+page.svelte": {
-		"occurrences": [
-			"{#each globalPolicies as p}",
-			"{#each groupPolicies as p}"
 		],
 		"reason": "Static or legacy {#each} block frozen by #708 C1; key it cleanly when modifying."
 	},
@@ -510,6 +485,7 @@ export const REQUIRE_EACH_KEY_BASELINE = {
 };
 
 assertRatchetBaselineWellFormed(REQUIRE_EACH_KEY_BASELINE, 'require-each-key');
+assertRatchetBaselineFilesExist(REQUIRE_EACH_KEY_BASELINE, webmailRootDir, 'require-each-key');
 
 // ── Frozen prefer-svelte-reactivity baseline (65 files / 187 legacy sites) ──
 export const PREFER_SVELTE_REACTIVITY_BASELINE = {
@@ -1028,6 +1004,7 @@ export const PREFER_SVELTE_REACTIVITY_BASELINE = {
 };
 
 assertRatchetBaselineWellFormed(PREFER_SVELTE_REACTIVITY_BASELINE, 'prefer-svelte-reactivity');
+assertRatchetBaselineFilesExist(PREFER_SVELTE_REACTIVITY_BASELINE, webmailRootDir, 'prefer-svelte-reactivity');
 
 export const ratchetedRequireEachKeyRule = createRatchetedSvelteRule({
 	upstreamRule: svelte.rules['require-each-key'],

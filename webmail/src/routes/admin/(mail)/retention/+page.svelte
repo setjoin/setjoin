@@ -153,7 +153,7 @@
 					<table class="sj-table">
 						<thead><tr><th>Name</th><th>Retain</th><th>Action</th><th>Default</th><th>Domain</th><th></th></tr></thead>
 						<tbody>
-							{#each policies as policy}
+							{#each policies as policy (policy.id)}
 								<tr>
 									<td><div class="sj-policy-name">{policy.name}</div>{#if policy.description}<div class="sj-policy-desc">{policy.description}</div>{/if}</td>
 									<td>{policy.retainDays === null ? 'Forever' : policy.retainDays + ' days'}</td>

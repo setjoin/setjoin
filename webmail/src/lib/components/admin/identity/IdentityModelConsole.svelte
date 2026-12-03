@@ -703,7 +703,7 @@
 	</header>
 
 	<div class="identity-tabs" role="tablist" aria-label={copy.sections}>
-		{#each sections as item, index}
+		{#each sections as item, index (item.id)}
 			<a
 				id={sectionTabId(item.id)}
 				href={item.href}
@@ -719,7 +719,7 @@
 	<details class="identity-overflow">
 		<summary>{copy.sections}</summary>
 		<ul>
-			{#each sections as item}<li><a href={item.href}>{item.label}</a></li>{/each}
+			{#each sections as item (item.id)}<li><a href={item.href}>{item.label}</a></li>{/each}
 		</ul>
 	</details>
 
@@ -794,7 +794,7 @@
 						<caption>Normalized people and lifecycle authority</caption>
 						<thead><tr><th scope="col">Person</th><th scope="col">Lifecycle</th><th scope="col">Links</th><th scope="col">Action</th></tr></thead>
 						<tbody>
-							{#each people.slice(0, 10) as person}
+							{#each people.slice(0, 10) as person (person.userId)}
 								<tr>
 									<td data-label="Person"><strong>{person.displayName ?? person.email}</strong><small>{person.email} · ID {person.userId}</small></td>
 									<td data-label="Lifecycle"><Badge variant={person.lifecycleAuthority === 'local' ? 'neutral' : 'info'} label={person.lifecycleAuthority} /> {person.sourceKey ?? 'Setjoin local'}</td>
@@ -816,7 +816,7 @@
 						<EmptyState title="No unresolved identity conflicts" />
 					{:else if overviewState.conflicts.loaded}
 						<ul class="record-list">
-							{#each conflicts.slice(0, 6) as conflict}
+							{#each conflicts.slice(0, 6) as conflict (conflict.id)}
 								<li><Badge variant="warning" label={conflict.evidenceClass} /><a href={`/admin/identity/conflicts/${conflict.id}`}>{conflict.sourceKey}</a><span>{conflict.explanation}</span></li>
 							{/each}
 						</ul>
@@ -830,7 +830,7 @@
 						<EmptyState title="No identity events" />
 					{:else if overviewState.events.loaded}
 						<ul class="record-list">
-							{#each events.slice(0, 6) as event}
+							{#each events.slice(0, 6) as event, i (`${event.occurredAt}-${event.correlationId}-${i}`)}
 								<li><Badge variant="neutral" label={event.action} /><span>{event.reason}</span><small>{formatWhen(event.occurredAt)}</small></li>
 							{/each}
 						</ul>
@@ -934,7 +934,7 @@
 						{#if Object.keys(detail.secretConfigured).length === 0}
 							<p>This source kind has no external secret.</p>
 						{:else}
-							{#each Object.entries(detail.secretConfigured) as [name, configured]}
+							{#each Object.entries(detail.secretConfigured) as [name, configured] (name)}
 								<div class="secret-row">
 									<span><code>{name}</code> <Badge variant={configured ? 'success' : 'warning'} label={configured ? 'configured' : 'missing'} /></span>
 									<Input
@@ -985,7 +985,7 @@
 						<caption>Identity sources and current operating state</caption>
 						<thead><tr><th scope="col">Source</th><th scope="col">Capabilities</th><th scope="col">State</th><th scope="col">Generation</th><th scope="col">Health</th></tr></thead>
 						<tbody>
-							{#each sources as source}
+							{#each sources as source (source.sourceKey)}
 								<tr tabindex="0">
 									<td data-label="Source"><a href={`/admin/identity/sources/${encodeURIComponent(source.sourceKey)}`}><strong>{source.displayName}</strong></a><small><code>{source.sourceKey}</code> · {source.kind}</small></td>
 									<td data-label="Capabilities">{Object.keys(source.capabilities ?? {}).join(', ') || 'Not declared'}</td>
@@ -1006,7 +1006,7 @@
 			<div class="split-detail">
 				<aside class="desktop-master" aria-label="People">
 					<div class="master-list">
-						{#each people as person}
+						{#each people as person (person.userId)}
 							<a href={`/admin/identity/people/${person.userId}`} aria-current={person.userId === detail.userId ? 'page' : undefined}>
 								<strong>{person.displayName ?? person.email}</strong>
 								<span>{person.email} · ID {person.userId}</span>
@@ -1035,7 +1035,7 @@
 				<Card title="Authentication links">
 					{#snippet children()}
 						{#if detail.links.length === 0}<EmptyState title="No identity links" />{:else}
-							<ul class="record-list">{#each detail.links as link}<li><Badge variant={statusVariant(link.state)} label={link.state} /><strong>{link.sourceKey}</strong><span>{link.purposes.join(', ')} · generation {link.generation}</span><small>Subject fingerprint <code>{link.subjectFingerprint}</code></small></li>{/each}</ul>
+							<ul class="record-list">{#each detail.links as link, i (`${link.sourceKey}-${link.subjectFingerprint}-${i}`)}<li><Badge variant={statusVariant(link.state)} label={link.state} /><strong>{link.sourceKey}</strong><span>{link.purposes.join(', ')} · generation {link.generation}</span><small>Subject fingerprint <code>{link.subjectFingerprint}</code></small></li>{/each}</ul>
 						{/if}
 					{/snippet}
 				</Card>
@@ -1048,7 +1048,7 @@
 								<caption>Field ownership and source generation</caption>
 								<thead><tr><th scope="col">Field</th><th scope="col">Authority</th><th scope="col">Source</th><th scope="col">Generation</th><th scope="col">Override</th></tr></thead>
 								<tbody>
-									{#each detail.fieldAuthority as row}
+									{#each detail.fieldAuthority as row (row.field)}
 										<tr tabindex="0">
 											<td data-label="Field">{row.field}</td>
 											<td data-label="Authority">{row.authorityKind}</td>
@@ -1066,13 +1066,13 @@
 			<Card title="Entitlement provenance">
 				{#snippet children()}
 					{#if detail.entitlementProvenance.length === 0}<EmptyState title="No source-owned entitlement grants" />{:else}
-						<ul class="record-list">{#each detail.entitlementProvenance as grant}<li><Badge variant="neutral" label={grant.provenanceKind} /><strong>{grant.entitlementKind} {grant.entitlementId}</strong><span>{grant.sourceKey ?? 'Manual'} · generation {grant.sourceGeneration}</span></li>{/each}</ul>
+						<ul class="record-list">{#each detail.entitlementProvenance as grant, i (`${grant.entitlementKind}-${grant.entitlementId}-${i}`)}<li><Badge variant="neutral" label={grant.provenanceKind} /><strong>{grant.entitlementKind} {grant.entitlementId}</strong><span>{grant.sourceKey ?? 'Manual'} · generation {grant.sourceGeneration}</span></li>{/each}</ul>
 					{/if}
 				{/snippet}
 			</Card>
 			<Card title="Transition and link history">
 				{#snippet children()}
-					<ul class="record-list">{#each detail.transitionHistory as item}<li><Badge variant={statusVariant(item.state)} label={item.state} /><a href={`/admin/identity/transitions/${item.id}`}>{item.kind}</a><small>{formatWhen(item.updatedAt)}</small></li>{/each}{#each detail.linkHistory as item}<li><Badge variant="neutral" label={item.action} /><span>{item.reason}</span><small>{formatWhen(item.occurredAt)} · {item.correlationId}</small></li>{/each}</ul>
+					<ul class="record-list">{#each detail.transitionHistory as item (item.id)}<li><Badge variant={statusVariant(item.state)} label={item.state} /><a href={`/admin/identity/transitions/${item.id}`}>{item.kind}</a><small>{formatWhen(item.updatedAt)}</small></li>{/each}{#each detail.linkHistory as item, i (`${item.occurredAt}-${item.correlationId}-${i}`)}<li><Badge variant="neutral" label={item.action} /><span>{item.reason}</span><small>{formatWhen(item.occurredAt)} · {item.correlationId}</small></li>{/each}</ul>
 				{/snippet}
 			</Card>
 				</div>
@@ -1082,7 +1082,7 @@
 			<Input label="Search people" id="identity-people-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
 			{#if people.length === 0}<EmptyState title="No normalized people are available" />{:else}
-				<div class="master-list">{#each people as person}<a href={`/admin/identity/people/${person.userId}`}><strong>{person.displayName ?? person.email}</strong><span>{person.email} · ID {person.userId}</span><span><Badge variant={person.lifecycleAuthority === 'local' ? 'neutral' : 'info'} label={person.lifecycleAuthority} /> {person.sourceKey ?? 'Setjoin local'} · {person.activeLinks} active links</span></a>{/each}</div>
+				<div class="master-list">{#each people as person (person.userId)}<a href={`/admin/identity/people/${person.userId}`}><strong>{person.displayName ?? person.email}</strong><span>{person.email} · ID {person.userId}</span><span><Badge variant={person.lifecycleAuthority === 'local' ? 'neutral' : 'info'} label={person.lifecycleAuthority} /> {person.sourceKey ?? 'Setjoin local'} · {person.activeLinks} active links</span></a>{/each}</div>
 			{/if}
 		{/if}
 
@@ -1092,7 +1092,7 @@
 			<div class="split-detail">
 				<aside class="desktop-master" aria-label="Conflicts">
 					<div class="master-list">
-						{#each conflicts as conflict}
+						{#each conflicts as conflict (conflict.id)}
 							<a href={`/admin/identity/conflicts/${conflict.id}`} aria-current={conflict.id === detail.id ? 'page' : undefined}>
 								<strong>{conflict.sourceKey}</strong>
 								<span><Badge variant="warning" label={conflict.evidenceClass} /> {conflict.state}</span>
@@ -1128,7 +1128,7 @@
 					<p>No bulk-link action exists. The server rechecks the exact candidate generation and protected-account boundary.</p>
 					<Input label="Audited reason" id="conflict-reason" bind:value={reason} maxlength={1024} />
 					<div class="action-row">
-						{#each detail.allowedDecisions as decision}
+						{#each detail.allowedDecisions as decision (decision)}
 							<Button variant={decision === 'reject' ? 'danger' : decision === 'link' ? 'primary' : 'secondary'} onclick={() => decideConflict(decision)} disabled={busy || !reason.trim() || !canWrite}>{decision === 'link' ? 'Link evidenced person' : decision === 'create' ? 'Create new person' : decision === 'reject' ? 'Reject candidate' : 'Defer review'}</Button>
 						{/each}
 					</div>
@@ -1136,7 +1136,7 @@
 			</Card>
 			<Card title="Decision history">
 				{#snippet children()}
-					{#if detail.decisionHistory.length === 0}<EmptyState title="No prior decisions" />{:else}<ul class="record-list">{#each detail.decisionHistory as item}<li><Badge variant="neutral" label={item.decision} /><span>{item.reason}</span><small>{formatWhen(item.occurredAt)} · actor {item.decidedBy}</small></li>{/each}</ul>{/if}
+					{#if detail.decisionHistory.length === 0}<EmptyState title="No prior decisions" />{:else}<ul class="record-list">{#each detail.decisionHistory as item, i (`${item.decision}-${item.occurredAt}-${i}`)}<li><Badge variant="neutral" label={item.decision} /><span>{item.reason}</span><small>{formatWhen(item.occurredAt)} · actor {item.decidedBy}</small></li>{/each}</ul>{/if}
 				{/snippet}
 			</Card>
 				</div>
@@ -1146,7 +1146,7 @@
 			<Input label="Search conflicts" id="identity-conflict-filter" bind:value={filter} />
 			<div class="action-row"><Button variant="secondary" onclick={load}>Search</Button></div>
 			{#if conflicts.length === 0}<EmptyState title="No unresolved identity conflicts" />{:else}
-				<div class="master-list">{#each conflicts as conflict}<a href={`/admin/identity/conflicts/${conflict.id}`}><strong>{conflict.sourceKey}</strong><span><Badge variant="warning" label={conflict.evidenceClass} /> {conflict.state} · generation {conflict.generation}</span><span>{conflict.explanation}</span><small>Expires {formatWhen(conflict.expiresAt)}</small></a>{/each}</div>
+				<div class="master-list">{#each conflicts as conflict (conflict.id)}<a href={`/admin/identity/conflicts/${conflict.id}`}><strong>{conflict.sourceKey}</strong><span><Badge variant="warning" label={conflict.evidenceClass} /> {conflict.state} · generation {conflict.generation}</span><span>{conflict.explanation}</span><small>Expires {formatWhen(conflict.expiresAt)}</small></a>{/each}</div>
 			{/if}
 		{/if}
 
@@ -1175,7 +1175,7 @@
 			<Card title="Progress timeline">
 				{#snippet children()}
 					<div class="timeline" role="region" aria-label="Transition progress">
-						{#each detail.steps ?? [] as step}<div><Badge variant={statusVariant(step.state)} label={step.state} /><strong>{step.ordinal}. {step.stage}</strong><span>Attempt {step.attemptCount}{step.errorCode ? ` · ${step.errorCode}` : ''}</span></div>{/each}
+						{#each detail.steps ?? [] as step (`${step.ordinal}-${step.stage}`)}<div><Badge variant={statusVariant(step.state)} label={step.state} /><strong>{step.ordinal}. {step.stage}</strong><span>Attempt {step.attemptCount}{step.errorCode ? ` · ${step.errorCode}` : ''}</span></div>{/each}
 					</div>
 				{/snippet}
 			</Card>
@@ -1187,7 +1187,7 @@
 								<caption>Durable external effects</caption>
 								<thead><tr><th scope="col">Effect</th><th scope="col">State</th><th scope="col">Attempts</th><th scope="col">Next attempt</th><th scope="col">Recovery</th></tr></thead>
 								<tbody>
-									{#each detail.effects as effect}
+									{#each detail.effects as effect (effect.effectId)}
 										<tr tabindex="0">
 											<td data-label="Effect">{effect.kind}<small><code>{effect.effectId}</code></small></td>
 											<td data-label="State"><Badge variant={statusVariant(effect.state)} label={effect.state} />{effect.lastErrorCode ? ` ${effect.lastErrorCode}` : ''}</td>
@@ -1238,7 +1238,7 @@
 				<div class="preview-panel"><h3>Step 3 of 4 — Preview</h3><p>Transition <code>{transitionPreview.transitionId}</code></p><p>Digest <code dir="ltr">{transitionPreview.previewDigest}</code></p><p>Recovery {transitionPreview.recoveryReady ? 'ready' : 'blocked'} · protected {transitionPreview.protected ? 'yes' : 'no'}</p><div class="action-row"><Button variant="primary" onclick={() => beginStepUp('request')} disabled={busy || !transitionPreview.recoveryReady}>Authorize exact preview</Button></div></div>
 			{/if}
 			{#if transitions.length === 0}<EmptyState title="No identity transitions. Preview is required before any directory account is detached." />{:else}
-				<div class="master-list">{#each transitions as item}<a href={`/admin/identity/transitions/${item.id}`}><strong>{item.kind.replaceAll('_', ' → ')}</strong><span><Badge variant={statusVariant(item.state)} label={item.state} /> Person {item.userId} · {item.sourceKey}</span><span>{item.pendingEffects} pending effects{item.failureCode ? ` · ${item.failureCode}` : ''}</span><small>{formatWhen(item.updatedAt)}</small></a>{/each}</div>
+				<div class="master-list">{#each transitions as item (item.id)}<a href={`/admin/identity/transitions/${item.id}`}><strong>{item.kind.replaceAll('_', ' → ')}</strong><span><Badge variant={statusVariant(item.state)} label={item.state} /> Person {item.userId} · {item.sourceKey}</span><span>{item.pendingEffects} pending effects{item.failureCode ? ` · ${item.failureCode}` : ''}</span><small>{formatWhen(item.updatedAt)}</small></a>{/each}</div>
 			{/if}
 		{/if}
 
@@ -1265,7 +1265,7 @@
 					<caption>Identity link, authority, conflict, transition, and notice events</caption>
 					<thead><tr><th scope="col">When</th><th scope="col">Outcome</th><th scope="col">Scope</th><th scope="col">Actor</th><th scope="col">Reason</th><th scope="col">Correlation</th></tr></thead>
 					<tbody>
-						{#each filteredEvents as event}
+						{#each filteredEvents as event, i (`${event.occurredAt}-${event.correlationId}-${i}`)}
 							<tr tabindex="0">
 								<td data-label="When">{formatWhen(event.occurredAt)}</td>
 								<td data-label="Outcome"><Badge variant="neutral" label={event.action} /></td>

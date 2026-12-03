@@ -1192,7 +1192,7 @@
 					{#if compose.galShow && compose.galTarget === target}
 						<div class="gal-dropdown" id={`cmp-gal-${target}`} role="listbox">
 							<!-- Personal contact groups (flat index 0..G) -->
-							{#each compose.groupSuggestions as g, gi (gi)}
+							{#each compose.groupSuggestions as g, gi (g)}
 								<button type="button" class="gal-item gal-item--group" id={`cmp-gal-${target}-${gi}`} role="option" aria-selected={compose.galActive === gi} class:gal-item--active={compose.galActive === gi} onclick={() => compose.pickGroup(g)}>
 									<span class="gal-group-mark"><Icon name="Users" size={14} /></span>
 									<strong>{g.name}</strong>
@@ -1200,7 +1200,7 @@
 								</button>
 							{/each}
 							<!-- Cached past recipients (flat index G..G+C), each with a remove (X) -->
-							{#each compose.cacheSuggestions as s, ci (ci)}
+							{#each compose.cacheSuggestions as s, ci (s)}
 								{@const idx = compose.groupSuggestions.length + ci}
 								<div class="gal-item gal-item--cache" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx}>
 									<button type="button" class="gal-cache-pick" onclick={() => compose.pickCacheSuggestion(s)}>
@@ -1216,7 +1216,7 @@
 							{#if compose.galError}
 								<div class="gal-item gal-item-error">{t('compose.searchUnavailable')}</div>
 							{:else}
-								{#each compose.galResults as c, ri (ri)}
+								{#each compose.galResults as c, ri (c)}
 									{@const idx = compose.groupSuggestions.length + compose.cacheSuggestions.length + ri}
 									<button type="button" class="gal-item" id={`cmp-gal-${target}-${idx}`} role="option" aria-selected={compose.galActive === idx} class:gal-item--active={compose.galActive === idx} onclick={() => compose.pickContact(c)}>
 										<strong>{c.displayName || c.firstName + ' ' + c.lastName}</strong>

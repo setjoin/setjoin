@@ -135,14 +135,6 @@ function scriptedCoordinator(overrides: {
 	return { coordinator, policy };
 }
 
-function _doneStep(done: number, outcome: 'partial' | 'complete' | 'blocked' = 'complete') {
-	return markBoundedSyncStep(async () => ({
-		checkpoint: { version: 1 as const, cursor: `c:${done}` },
-		progress: { done, chargedUnits: done },
-		outcome,
-	}));
-}
-
 describe('E4-I coordinator scheduling corrections (Astra)', () => {
 	it('admission runs through the E2 scheduler: at most two concurrent jobs, never two per account', async () => {
 		// Astra finding 7 reproduction: four due jobs used to start four

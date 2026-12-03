@@ -106,7 +106,7 @@
                 <table class="sj-table">
                     <thead><tr><th><Checkbox checked={false} label="" /></th><th>Subject</th><th>From</th><th>Mailbox</th><th>Date</th></tr></thead>
                     <tbody>
-                        {#each results as r}
+                        {#each results as r (r.id)}
                             <tr>
                                 <td><Checkbox checked={selected.has(r.id)} onchange={() => toggleSelect(r.id)} label="" /></td>
                                 <td>{r.subject}</td>

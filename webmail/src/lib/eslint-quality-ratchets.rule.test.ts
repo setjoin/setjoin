@@ -10,6 +10,7 @@ import tseslint from 'typescript-eslint';
 import {
 	PREFER_SVELTE_REACTIVITY_BASELINE,
 	REQUIRE_EACH_KEY_BASELINE,
+	assertRatchetBaselineFilesExist,
 	assertRatchetBaselineWellFormed,
 	ratchetedPreferSvelteReactivityRule,
 	ratchetedRequireEachKeyRule,
@@ -252,6 +253,22 @@ describe('assertRatchetBaselineWellFormed', () => {
 				'test',
 			),
 		).toThrow(/reason/);
+	});
+
+	it('accepts existing baselined files and rejects missing or deleted paths', () => {
+		expect(() =>
+			assertRatchetBaselineFilesExist(REQUIRE_EACH_KEY_BASELINE, webmailRoot, 'require-each-key'),
+		).not.toThrow();
+		expect(() =>
+			assertRatchetBaselineFilesExist(PREFER_SVELTE_REACTIVITY_BASELINE, webmailRoot, 'prefer-svelte-reactivity'),
+		).not.toThrow();
+		expect(() =>
+			assertRatchetBaselineFilesExist(
+				{ 'src/lib/__deleted_or_renamed__.svelte': { occurrences: ['x'], reason: 'stale entry' } },
+				webmailRoot,
+				'test',
+			),
+		).toThrow(/missing file/);
 	});
 });
 
