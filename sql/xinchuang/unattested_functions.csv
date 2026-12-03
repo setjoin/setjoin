@@ -49,6 +49,10 @@ agent_audit_record,agent_audit_record.sql
 agent_grant_create,agent_grant_create.sql
 agent_grant_revoke,agent_grant_revoke.sql
 agent_grant_widen,agent_grant_widen.sql
+agent_oauth_authorize_issue,agent_oauth_authorize_issue.sql
+agent_oauth_cimd_cache_upsert,agent_oauth_cimd_cache_upsert.sql
+agent_oauth_code_exchange,agent_oauth_code_exchange.sql
+agent_oauth_refresh_rotate,agent_oauth_refresh_rotate.sql
 app_notify,app_notify.sql
 app_notify_enqueue_intent,app_notify.sql
 append_change,append_change.sql

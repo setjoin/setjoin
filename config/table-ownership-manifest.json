@@ -386,6 +386,26 @@
       "rls_scope_column": "user_id",
       "read_contracts": []
     },
+    "agent_oauth_auth_requests": {
+      "owner": "agent",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
+    "agent_oauth_clients": {
+      "owner": "agent",
+      "security_class": "org_global",
+      "rls_posture": "not_applicable",
+      "read_contracts": []
+    },
+    "agent_oauth_refresh_tokens": {
+      "owner": "agent",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
     "agent_org_policies": {
       "owner": "agent",
       "security_class": "org_global",

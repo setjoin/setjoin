@@ -487,6 +487,9 @@ BEGIN
   IF to_regclass('public.agent_org_policies') IS NOT NULL THEN
     REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.agent_org_policies FROM PUBLIC, setjoin_app;
   END IF;
+  IF to_regclass('public.agent_oauth_clients') IS NOT NULL THEN
+    REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON TABLE public.agent_oauth_clients FROM PUBLIC, setjoin_app;
+  END IF;
 END $$;
 
 -- Durable WorkQueue tables and notify_intents (V290, #548) and worker_schedules (V291, #549)

@@ -1290,3 +1290,7 @@ agent_grant_create.sql	agent_grant_create	EXEMPT	-	agent access lifecycle reduce
 agent_grant_widen.sql	agent_grant_widen	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
 agent_grant_revoke.sql	agent_grant_revoke	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
 agent_audit_record.sql	agent_audit_record	EXEMPT	-	metadata-only agent_audit_log append sink under user_scoped FORCE RLS (#719)
+agent_oauth_cimd_cache_upsert.sql	agent_oauth_cimd_cache_upsert	EXEMPT	-	SSRF-checked CIMD metadata cache upsert into org_global agent_oauth_clients (#720)
+agent_oauth_authorize_issue.sql	agent_oauth_authorize_issue	EXEMPT	-	OAuth 2.1 authorize request issuer logs metadata-only oauth.authorize to agent_audit_log under user_scoped FORCE RLS (#720)
+agent_oauth_code_exchange.sql	agent_oauth_code_exchange	EXEMPT	-	OAuth 2.1 authorization code exchanger logs metadata-only oauth.token.code to agent_audit_log under user_scoped FORCE RLS (#720)
+agent_oauth_refresh_rotate.sql	agent_oauth_refresh_rotate	EXEMPT	-	OAuth 2.1 refresh token rotation and reuse family revocation logs metadata-only oauth.refresh* to agent_audit_log under user_scoped FORCE RLS (#720)
