@@ -690,7 +690,13 @@
       "security_class": "mailbox_scoped",
       "rls_posture": "enforced",
       "rls_scope_column": "calendar_id -> calendars.mailbox_id",
-      "read_contracts": []
+      "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent calendar event listing under CalendarCapability."
+        }
+      ]
     },
     "calendar_subscriptions": {
       "owner": "calendar",
@@ -705,6 +711,11 @@
       "rls_posture": "enforced",
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent calendar listing under CalendarCapability."
+        },
         {
           "consumer": "drive",
           "mode": "read_only",
@@ -2750,6 +2761,11 @@
       "rls_scope_column": "message_id -> messages.mailbox_id",
       "read_contracts": [
         {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent mail attachment metadata lookup excluding executables under ReadCapability."
+        },
+        {
           "consumer": "blobs",
           "mode": "read_only",
           "reason": "Attachment blob reference lookup."
@@ -2780,6 +2796,11 @@
       "rls_posture": "enforced",
       "rls_scope_column": "message_id -> messages.mailbox_id",
       "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent mail tag and Spam/Quarantine exclusion lookup under ReadCapability."
+        },
         {
           "consumer": "mail-security",
           "mode": "read_only",
@@ -2815,6 +2836,11 @@
       "rls_posture": "enforced",
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent mail search and thread retrieval under ReadCapability (Spam/Quarantined excluded)."
+        },
         {
           "consumer": "blobs",
           "mode": "read_only",
@@ -3547,6 +3573,11 @@
       "rls_posture": "enforced",
       "rls_scope_column": "mailbox_id",
       "read_contracts": [
+        {
+          "consumer": "agent",
+          "mode": "read_only",
+          "reason": "Read-only agent mail folder and Spam/Quarantine tag lookup under ReadCapability."
+        },
         {
           "consumer": "mail-security",
           "mode": "read_only",

@@ -1,19 +1,26 @@
 //! Agent Access Door domain crate (`#719`, ARCH-039).
 #![forbid(unsafe_code)]
 
+pub mod calendar;
+pub mod framing;
 pub mod grants;
+pub mod mail;
 pub mod mcp;
 pub mod sql;
 
-pub use setjoin_edge_contract::generated::{CreateAgentGrantRequest, UpdateAgentGrantRequest};
+pub use setjoin_edge_contract::generated::{
+    AgentCalendarFreeBusyRequest, AgentMailSearchRequest, CreateAgentGrantRequest,
+    UpdateAgentGrantRequest,
+};
 pub use sql::SQL_CONTRACTS;
 
 use serde_json::{json, Value};
-use setjoin_authz::principals::{AgentPrincipal, TxFactory, UserPrincipal};
+use setjoin_authz::principals::{AgentPrincipal, PrincipalError, TxFactory, UserPrincipal};
 use setjoin_contracts::{
     authority::{AuthorityKey, ResourceScope},
     command::CommandEnvelope,
     ids::{ActorId, Digest, Generation, OperationId},
+    rfc3339::parse_strict,
 };
 use setjoin_pg::{CommandOutcome, Rejection, StatementFailure};
 use sha2::{Digest as _, Sha256};
@@ -212,6 +219,53 @@ pub async fn record_agent_audit(
 
 #[allow(dead_code)]
 fn _require_user(_: &UserPrincipal) {}
+
+pub(crate) fn map_principal_error(err: PrincipalError) -> AgentError {
+    match err {
+        PrincipalError::InvalidTarget => {
+            AgentError::InvalidArgument("invalid target mailbox".into())
+        }
+        PrincipalError::GuestRefused
+        | PrincipalError::Forbidden(_)
+        | PrincipalError::MailboxBlocked
+        | PrincipalError::ImpersonationRefused
+        | PrincipalError::SodViolation(_) => AgentError::Forbidden("mailbox access denied".into()),
+        PrincipalError::Unavailable(msg) => AgentError::Unavailable(msg),
+    }
+}
+
+pub(crate) fn validate_rfc3339_arg(
+    raw: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, AgentError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if parse_strict(s).is_none() {
+        return Err(AgentError::InvalidArgument(format!(
+            "{field} must be a valid RFC 3339 timestamp"
+        )));
+    }
+    Ok(Some(s.to_owned()))
+}
+
+pub(crate) fn parse_strict_utc_secs(raw: &str) -> Option<i64> {
+    let p = parse_strict(raw)?;
+    let y = i64::from(p.year);
+    let m = i64::from(p.month);
+    let d = i64::from(p.day);
+    // Howard Hinnant civil-from-days / days-from-civil algorithm.
+    let y_adj = y - if m <= 2 { 1 } else { 0 };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs =
+        days * 86_400 + i64::from(p.hour) * 3_600 + i64::from(p.minute) * 60 + i64::from(p.second)
+            - i64::from(p.offset_secs);
+    Some(secs)
+}
 
 #[cfg(test)]
 mod tests {

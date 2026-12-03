@@ -388,7 +388,10 @@ GET /user/security-score	requireAuth
 GET /user/sessions	requireAuth
 GET /user/vip-senders	requireAuth
 GET /v1/agent/audit	requireAuth
+GET /v1/agent/calendar/events/{eventId}	(none)
+GET /v1/agent/calendar/list	(none)
 GET /v1/agent/grants	requireAuth
+GET /v1/agent/mail/threads/{threadId}	(none)
 GET /v1/agent/me	(none)
 PATCH /v1/agent/grants/{grantId}	requireAuth
 POST /admin/access-reviews	adminLimit > requireAuth > requireRolesManage
@@ -634,7 +637,9 @@ POST /terms/accept	authLimit
 POST /user/profile	requireAuth
 POST /user/sessions/revoke-all	requireAuth
 POST /user/sign-ins/secure-account	requireAuth
+POST /v1/agent/calendar/freebusy	(none)
 POST /v1/agent/grants	requireAuth
+POST /v1/agent/mail/search	(none)
 PUT /admin/access-reviews/{id}/items	adminLimit > requireAuth > requireRolesManage
 PUT /admin/access-reviews/{id}/items/{itemId}	adminLimit > requireAuth > requireRolesManage
 PUT /admin/ad/config	adminLimit > requireAuth > requireIdentityWrite

@@ -46,6 +46,8 @@ admin_scope_within,admin_scope_within.sql
 admin_set_reaches,admin_set_reaches.sql
 admin_sod_precheck,admin_sod_precheck.sql
 agent_audit_record,agent_audit_record.sql
+agent_calendar_event_read,agent_calendar_read.sql
+agent_calendar_shared_owner,agent_calendar_read.sql
 agent_grant_create,agent_grant_create.sql
 agent_grant_revoke,agent_grant_revoke.sql
 agent_grant_widen,agent_grant_widen.sql

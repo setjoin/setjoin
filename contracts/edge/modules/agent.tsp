@@ -96,6 +96,182 @@ model AgentMeResponse {
   allowDelegatedMailboxes: boolean;
 }
 
+@doc("Untrusted-content framing envelope wrapping sanitized plain-text body/description content.")
+model AgentUntrustedContent {
+  untrusted_content: boolean;
+  source: string;
+  truncated: boolean;
+  content: string;
+}
+
+model AgentMailAddress {
+  name: string | null;
+  email: string;
+}
+
+model AgentMailAttachmentMeta {
+  filename: string | null;
+  contentType: string;
+  disposition: string;
+  sizeBytes: int64;
+}
+
+@doc("Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded).")
+model AgentMailSearchRequest {
+  query?: string;
+  from?: string;
+  subject?: string;
+  folder?: string;
+  unreadOnly?: boolean;
+  hasAttachment?: boolean;
+  after?: string;
+  before?: string;
+  mailboxId?: int64;
+  limit?: int32;
+  offset?: int32;
+}
+
+model AgentMailSearchItem {
+  id: string;
+  threadId: string;
+  mailboxId: int64;
+  subject: string;
+  from: AgentMailAddress;
+  to: AgentMailAddress[];
+  receivedAt: string;
+  isRead: boolean;
+  isFlagged: boolean;
+  isDraft: boolean;
+  hasAttachment: boolean;
+  smimeEncrypted: boolean;
+  sizeBytes: int64;
+  tags: string[];
+}
+
+model AgentMailSearchResponse {
+  mailboxId: int64;
+  items: AgentMailSearchItem[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+model AgentMailThreadMessage {
+  id: string;
+  threadId: string;
+  mailboxId: int64;
+  subject: string;
+  from: AgentMailAddress;
+  to: AgentMailAddress[];
+  cc: AgentMailAddress[];
+  receivedAt: string;
+  isRead: boolean;
+  isFlagged: boolean;
+  isDraft: boolean;
+  smimeEncrypted: boolean;
+  attachments: AgentMailAttachmentMeta[];
+  body: AgentUntrustedContent;
+}
+
+model AgentMailThreadResponse {
+  threadId: string;
+  mailboxId: int64;
+  messages: AgentMailThreadMessage[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+model AgentCalendarSummary {
+  id: string;
+  name: string;
+  description: string | null;
+  timezone: string;
+  isDefault: boolean;
+  isShared: boolean;
+  isReadOnly: boolean;
+}
+
+model AgentCalendarEventSummary {
+  id: string;
+  calendarId: string;
+  uid: string | null;
+  title: string;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  timezone: string | null;
+  status: string;
+  freeBusyStatus: string;
+  privacy: string;
+  isMeeting: boolean;
+  isReadOnly: boolean;
+  redacted: boolean;
+}
+
+model AgentCalendarListResponse {
+  calendars: AgentCalendarSummary[];
+  events: AgentCalendarEventSummary[];
+  hasMore: boolean;
+  truncated: boolean;
+}
+
+model AgentCalendarAttendee {
+  name: string | null;
+  email: string;
+  role: string | null;
+  participationStatus: string | null;
+}
+
+model AgentCalendarEventResponse {
+  id: string;
+  calendarId: string;
+  uid: string | null;
+  title: string;
+  location: string | null;
+  start: string | null;
+  end: string | null;
+  allDay: boolean;
+  timezone: string | null;
+  status: string;
+  freeBusyStatus: string;
+  privacy: string;
+  recurrenceRule: string | null;
+  isMeeting: boolean;
+  meetingUrl: string | null;
+  isReadOnly: boolean;
+  redacted: boolean;
+  organizer: AgentMailAddress | null;
+  attendees: AgentCalendarAttendee[];
+  body: AgentUntrustedContent | null;
+}
+
+model AgentCalendarFreeBusyRequest {
+  start: string;
+  end: string;
+  emails?: string[];
+  calendarIds?: int64[];
+  mailboxId?: int64;
+}
+
+model AgentCalendarBusyInterval {
+  start: string;
+  end: string;
+  status: string;
+}
+
+model AgentCalendarFreeBusyEntry {
+  targetType: string;
+  targetId: string;
+  email: string | null;
+  intervals: AgentCalendarBusyInterval[];
+}
+
+model AgentCalendarFreeBusyResponse {
+  start: string;
+  end: string;
+  entries: AgentCalendarFreeBusyEntry[];
+  truncated: boolean;
+}
+
 model AgentGrantsOkResponse {
   @statusCode statusCode: 200;
   @header("content-type") contentType: "application/json";
@@ -130,6 +306,36 @@ model AgentMeOkResponse {
   @statusCode statusCode: 200;
   @header("content-type") contentType: "application/json";
   @body body: AgentMeResponse;
+}
+
+model AgentMailSearchOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentMailSearchResponse;
+}
+
+model AgentMailThreadOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentMailThreadResponse;
+}
+
+model AgentCalendarListOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentCalendarListResponse;
+}
+
+model AgentCalendarEventOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentCalendarEventResponse;
+}
+
+model AgentCalendarFreeBusyOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentCalendarFreeBusyResponse;
 }
 
 @tag("Agent")
@@ -209,6 +415,89 @@ interface AgentOperations {
   @summary("Inspect the authenticated AgentGrant and live intersected scopes (ProtocolSurface::Agent)")
   getAgentMe():
     | AgentMeOkResponse
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/mail/search")
+  @summary("Search mail metadata (Spam/Quarantined excluded, max 25 items, ProtocolSurface::Agent)")
+  searchAgentMail(
+    @body body: AgentMailSearchRequest,
+  ):
+    | AgentMailSearchOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/mail/threads/{threadId}")
+  @summary("Read a mail thread with untrusted-content framing (ProtocolSurface::Agent)")
+  getAgentMailThread(
+    @path threadId: string,
+    @query mailboxId?: int64,
+  ):
+    | AgentMailThreadOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/calendar/list")
+  @summary("List calendars and metadata-first events (max 25 items, ProtocolSurface::Agent)")
+  listAgentCalendar(
+    @query calendarId?: int64,
+    @query ownerEmail?: string,
+    @query mailboxId?: int64,
+    @query after?: string,
+    @query before?: string,
+    @query query?: string,
+    @query limit?: int32,
+    @query offset?: int32,
+  ):
+    | AgentCalendarListOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/calendar/events/{eventId}")
+  @summary("Get a calendar event with ACL redaction and untrusted-content framing (ProtocolSurface::Agent)")
+  getAgentCalendarEvent(
+    @path eventId: string,
+    @query ownerEmail?: string,
+    @query mailboxId?: int64,
+  ):
+    | AgentCalendarEventOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/calendar/freebusy")
+  @summary("Query free/busy intervals honoring calendar_effective_acl (ProtocolSurface::Agent)")
+  queryAgentCalendarFreeBusy(
+    @body body: AgentCalendarFreeBusyRequest,
+  ):
+    | AgentCalendarFreeBusyOkResponse
+    | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
     | TooManyRequestsProblem

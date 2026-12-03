@@ -1591,6 +1591,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent/calendar/events/{eventId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get a calendar event with ACL redaction and untrusted-content framing (ProtocolSurface::Agent) */
+        get: operations["AgentOperations_getAgentCalendarEvent"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/calendar/freebusy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Query free/busy intervals honoring calendar_effective_acl (ProtocolSurface::Agent) */
+        post: operations["AgentOperations_queryAgentCalendarFreeBusy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/calendar/list": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List calendars and metadata-first events (max 25 items, ProtocolSurface::Agent) */
+        get: operations["AgentOperations_listAgentCalendar"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agent/grants": {
         parameters: {
             query?: never;
@@ -1625,6 +1676,40 @@ export interface paths {
         head?: never;
         /** Update or widen an owned AgentGrant (widening requires step-up) */
         patch: operations["AgentOperations_updateAgentGrant"];
+        trace?: never;
+    };
+    "/api/v1/agent/mail/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Search mail metadata (Spam/Quarantined excluded, max 25 items, ProtocolSurface::Agent) */
+        post: operations["AgentOperations_searchAgentMail"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent/mail/threads/{threadId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Read a mail thread with untrusted-content framing (ProtocolSurface::Agent) */
+        get: operations["AgentOperations_getAgentMailThread"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/agent/me": {
@@ -2479,6 +2564,90 @@ export interface components {
         "Agent.AgentAuditListResponse": {
             entries: components["schemas"]["Agent.AgentAuditEntry"][];
         };
+        "Agent.AgentCalendarAttendee": {
+            name: string | null;
+            email: string;
+            role: string | null;
+            participationStatus: string | null;
+        };
+        "Agent.AgentCalendarBusyInterval": {
+            start: string;
+            end: string;
+            status: string;
+        };
+        "Agent.AgentCalendarEventResponse": {
+            id: string;
+            calendarId: string;
+            uid: string | null;
+            title: string;
+            location: string | null;
+            start: string | null;
+            end: string | null;
+            allDay: boolean;
+            timezone: string | null;
+            status: string;
+            freeBusyStatus: string;
+            privacy: string;
+            recurrenceRule: string | null;
+            isMeeting: boolean;
+            meetingUrl: string | null;
+            isReadOnly: boolean;
+            redacted: boolean;
+            organizer: components["schemas"]["Agent.AgentMailAddress"] | null;
+            attendees: components["schemas"]["Agent.AgentCalendarAttendee"][];
+            body: components["schemas"]["Agent.AgentUntrustedContent"] | null;
+        };
+        "Agent.AgentCalendarEventSummary": {
+            id: string;
+            calendarId: string;
+            uid: string | null;
+            title: string;
+            start: string | null;
+            end: string | null;
+            allDay: boolean;
+            timezone: string | null;
+            status: string;
+            freeBusyStatus: string;
+            privacy: string;
+            isMeeting: boolean;
+            isReadOnly: boolean;
+            redacted: boolean;
+        };
+        "Agent.AgentCalendarFreeBusyEntry": {
+            targetType: string;
+            targetId: string;
+            email: string | null;
+            intervals: components["schemas"]["Agent.AgentCalendarBusyInterval"][];
+        };
+        "Agent.AgentCalendarFreeBusyRequest": {
+            start: string;
+            end: string;
+            emails?: string[];
+            calendarIds?: number[];
+            /** Format: int64 */
+            mailboxId?: number;
+        };
+        "Agent.AgentCalendarFreeBusyResponse": {
+            start: string;
+            end: string;
+            entries: components["schemas"]["Agent.AgentCalendarFreeBusyEntry"][];
+            truncated: boolean;
+        };
+        "Agent.AgentCalendarListResponse": {
+            calendars: components["schemas"]["Agent.AgentCalendarSummary"][];
+            events: components["schemas"]["Agent.AgentCalendarEventSummary"][];
+            hasMore: boolean;
+            truncated: boolean;
+        };
+        "Agent.AgentCalendarSummary": {
+            id: string;
+            name: string;
+            description: string | null;
+            timezone: string;
+            isDefault: boolean;
+            isShared: boolean;
+            isReadOnly: boolean;
+        };
         /** @description Summary of a personal or OAuth AgentGrant (token hash is never exposed). */
         "Agent.AgentGrantSummary": {
             id: string;
@@ -2498,6 +2667,84 @@ export interface components {
         "Agent.AgentGrantsListResponse": {
             grants: components["schemas"]["Agent.AgentGrantSummary"][];
             policy: components["schemas"]["Agent.AgentPolicySummary"];
+        };
+        "Agent.AgentMailAddress": {
+            name: string | null;
+            email: string;
+        };
+        "Agent.AgentMailAttachmentMeta": {
+            filename: string | null;
+            contentType: string;
+            disposition: string;
+            /** Format: int64 */
+            sizeBytes: number;
+        };
+        "Agent.AgentMailSearchItem": {
+            id: string;
+            threadId: string;
+            /** Format: int64 */
+            mailboxId: number;
+            subject: string;
+            from: components["schemas"]["Agent.AgentMailAddress"];
+            to: components["schemas"]["Agent.AgentMailAddress"][];
+            receivedAt: string;
+            isRead: boolean;
+            isFlagged: boolean;
+            isDraft: boolean;
+            hasAttachment: boolean;
+            smimeEncrypted: boolean;
+            /** Format: int64 */
+            sizeBytes: number;
+            tags: string[];
+        };
+        /** @description Metadata-first mail search request (list capped at 25 items; Spam and Quarantined always excluded). */
+        "Agent.AgentMailSearchRequest": {
+            query?: string;
+            from?: string;
+            subject?: string;
+            folder?: string;
+            unreadOnly?: boolean;
+            hasAttachment?: boolean;
+            after?: string;
+            before?: string;
+            /** Format: int64 */
+            mailboxId?: number;
+            /** Format: int32 */
+            limit?: number;
+            /** Format: int32 */
+            offset?: number;
+        };
+        "Agent.AgentMailSearchResponse": {
+            /** Format: int64 */
+            mailboxId: number;
+            items: components["schemas"]["Agent.AgentMailSearchItem"][];
+            hasMore: boolean;
+            truncated: boolean;
+        };
+        "Agent.AgentMailThreadMessage": {
+            id: string;
+            threadId: string;
+            /** Format: int64 */
+            mailboxId: number;
+            subject: string;
+            from: components["schemas"]["Agent.AgentMailAddress"];
+            to: components["schemas"]["Agent.AgentMailAddress"][];
+            cc: components["schemas"]["Agent.AgentMailAddress"][];
+            receivedAt: string;
+            isRead: boolean;
+            isFlagged: boolean;
+            isDraft: boolean;
+            smimeEncrypted: boolean;
+            attachments: components["schemas"]["Agent.AgentMailAttachmentMeta"][];
+            body: components["schemas"]["Agent.AgentUntrustedContent"];
+        };
+        "Agent.AgentMailThreadResponse": {
+            threadId: string;
+            /** Format: int64 */
+            mailboxId: number;
+            messages: components["schemas"]["Agent.AgentMailThreadMessage"][];
+            hasMore: boolean;
+            truncated: boolean;
         };
         /** @description Authenticated AgentGrant identity and live intersected scopes returned on ProtocolSurface::Agent. */
         "Agent.AgentMeResponse": {
@@ -2522,6 +2769,13 @@ export interface components {
             pendingActionDefaultTtlSeconds: number;
             /** Format: int32 */
             pendingActionMaxTtlSeconds: number;
+        };
+        /** @description Untrusted-content framing envelope wrapping sanitized plain-text body/description content. */
+        "Agent.AgentUntrustedContent": {
+            untrusted_content: boolean;
+            source: string;
+            truncated: boolean;
+            content: string;
         };
         /** @description Request to mint a new personal AgentGrant (defaults to read-only scopes; requires fresh interactive step-up). */
         "Agent.CreateAgentGrantRequest": {
@@ -12741,6 +12995,264 @@ export interface operations {
             };
         };
     };
+    AgentOperations_getAgentCalendarEvent: {
+        parameters: {
+            query?: {
+                ownerEmail?: string;
+                mailboxId?: number;
+            };
+            header?: never;
+            path: {
+                eventId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentCalendarEventResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_queryAgentCalendarFreeBusy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentCalendarFreeBusyRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentCalendarFreeBusyResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_listAgentCalendar: {
+        parameters: {
+            query?: {
+                calendarId?: number;
+                ownerEmail?: string;
+                mailboxId?: number;
+                after?: string;
+                before?: string;
+                query?: string;
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentCalendarListResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
     AgentOperations_listAgentGrants: {
         parameters: {
             query?: never;
@@ -12986,6 +13498,171 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Agent.AgentGrantSummary"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description The server cannot find the requested resource. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_searchAgentMail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Agent.AgentMailSearchRequest"];
+            };
+        };
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentMailSearchResponse"];
+                };
+            };
+            /** @description The server could not understand the request due to invalid syntax. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is unauthorized. */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Access is forbidden. */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Client error */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Server error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+            /** @description Service unavailable. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Common.ProblemDetails"];
+                };
+            };
+        };
+    };
+    AgentOperations_getAgentMailThread: {
+        parameters: {
+            query?: {
+                mailboxId?: number;
+            };
+            header?: never;
+            path: {
+                threadId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request has succeeded. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Agent.AgentMailThreadResponse"];
                 };
             };
             /** @description The server could not understand the request due to invalid syntax. */

@@ -16,6 +16,7 @@ use std::time::Duration;
 use tokio_postgres::NoTls;
 
 const JWT_SECRET: &str = common::TEST_JWT_SECRET;
+static E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn db_connect(dsn: &str) -> tokio_postgres::Client {
     let (client, conn) = tokio_postgres::connect(dsn, NoTls)
@@ -29,6 +30,7 @@ async fn db_connect(dsn: &str) -> tokio_postgres::Client {
 
 #[tokio::test]
 async fn agent_access_foundation_end_to_end() {
+    let _guard = E2E_LOCK.lock().await;
     let owner_dsn = common::test_db_dsn();
     let app_dsn = common::app_db_dsn();
     let worker_dsn = common::worker_db_dsn();
@@ -477,6 +479,891 @@ async fn agent_access_foundation_end_to_end() {
     owner
         .execute(
             "UPDATE feature_toggles SET enabled = FALSE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+}
+
+async fn login_and_mint_grant(
+    client: &reqwest::Client,
+    base: &str,
+    email: &str,
+    password: &str,
+    name: &str,
+    scopes: &[&str],
+    allow_delegated_mailboxes: bool,
+) -> (String, String, String) {
+    let login_resp = client
+        .post(format!("{base}/auth/login"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "email": email, "password": password }).to_string())
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login_resp.status(), 200);
+    let login_json: Value = login_resp.json().await.expect("login json");
+    let jwt = login_json["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned();
+
+    let reauth_resp = client
+        .post(format!("{base}/auth/mfa/reauth"))
+        .header("authorization", format!("Bearer {jwt}"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(json!({ "password": password, "operation": "agent.grant.create" }).to_string())
+        .send()
+        .await
+        .expect("mfa reauth");
+    assert_eq!(reauth_resp.status(), 200);
+    let stepup = reauth_resp.json::<Value>().await.unwrap()["reauth_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let created_resp = client
+        .post(format!("{base}/api/v1/agent/grants"))
+        .header("authorization", format!("Bearer {jwt}"))
+        .header("x-reauth-token", stepup)
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "same-origin")
+        .body(
+            json!({
+                "name": name,
+                "scopes": scopes,
+                "allowDelegatedMailboxes": allow_delegated_mailboxes
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("create grant");
+    assert_eq!(created_resp.status(), 201);
+    let created: Value = created_resp.json().await.unwrap();
+    let sja = created["token"].as_str().unwrap().to_owned();
+    let grant_id = created["grant"]["id"].as_str().unwrap().to_owned();
+    (jwt, sja, grant_id)
+}
+
+#[tokio::test]
+async fn agent_read_mail_and_calendar_end_to_end() {
+    let _guard = E2E_LOCK.lock().await;
+    let owner_dsn = common::test_db_dsn();
+    let app_dsn = common::app_db_dsn();
+    let worker_dsn = common::worker_db_dsn();
+
+    let alice_email = "alice721@example.test";
+    let bob_email = "bob721@example.test";
+    let carol_email = "carol721@example.test";
+    let password = "Agent721Password!";
+    let alice_uid = common::seed_test_user(&owner_dsn, alice_email, password).await;
+    let bob_uid = common::seed_test_user(&owner_dsn, bob_email, password).await;
+    let _carol_uid = common::seed_test_user(&owner_dsn, carol_email, password).await;
+
+    let owner = db_connect(&owner_dsn).await;
+    let alice_mb: i64 = owner
+        .query_one(
+            "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE",
+            &[&alice_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let bob_mb: i64 = owner
+        .query_one(
+            "SELECT id FROM mailboxes WHERE user_id = $1 AND is_primary = TRUE",
+            &[&bob_uid],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // Ensure clean mailbox data for Alice & Bob.
+    owner
+        .execute(
+            "DELETE FROM messages WHERE mailbox_id = ANY($1::bigint[])",
+            &[&vec![alice_mb, bob_mb]],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM calendars WHERE mailbox_id = ANY($1::bigint[])",
+            &[&vec![alice_mb, bob_mb]],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "DELETE FROM mailbox_delegates WHERE mailbox_id = $1",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap();
+
+    // Ensure Alice has an Inbox folder id.
+    let alice_folder_id: i64 = owner
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = $1 ORDER BY id LIMIT 1",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // Seed 28 normal Inbox messages for Alice (tests 25-item list cap).
+    for i in 0..28 {
+        let msg_id_hdr = format!("<msg721-cap-{i}@example.test>");
+        let subject = format!("Cap Message {i:02}");
+        let row = owner
+            .query_one(
+                "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, from_name, body_text, thread_id, raw_ref, size_bytes, received_at)
+                 VALUES ($1, $2, $3, $4, 'sender@example.test', 'Sender', 'Plain body', $5, $6, 128, now() - ($7::int * interval '1 minute'))
+                 RETURNING id, received_at::text",
+                &[
+                    &alice_mb,
+                    &alice_folder_id,
+                    &msg_id_hdr,
+                    &subject,
+                    &format!("thread-cap-{i}"),
+                    &format!("blob-cap-{i}"),
+                    &i,
+                ],
+            )
+            .await
+            .unwrap();
+        let mid: i64 = row.get(0);
+        let rec_str: String = row.get(1);
+        owner
+            .execute(
+                "SELECT tag_message($1, $2::text::timestamptz, 'Inbox', $3, 'test', TRUE)",
+                &[&mid, &rec_str, &alice_mb],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seed Spam and Quarantined messages (plus one normal message in the same thread).
+    let mixed_thread = "thread-mixed-721";
+    let clean_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, from_name, body_text, body_html, thread_id, raw_ref, size_bytes, has_attachments)
+             VALUES ($1, $2, '<clean@example.test>', 'Clean\u{202E}Subj', 'friend@example.test', 'Friend\u{200B}', NULL,
+                     '<style>p{display:none}</style><script>alert(1)</script><p>Safe\u{202E}Body\u{200B}\u{FEFF}&#x202E;Text</p>',
+                     $3, 'blob-clean', 512, TRUE)
+             RETURNING id, received_at::text",
+            &[&alice_mb, &alice_folder_id, &mixed_thread],
+        )
+        .await
+        .unwrap();
+    let clean_mid: i64 = clean_row.get(0);
+    let clean_rec: String = clean_row.get(1);
+    owner
+        .execute(
+            "SELECT tag_message($1, $2::text::timestamptz, 'Inbox', $3, 'test', TRUE)",
+            &[&clean_mid, &clean_rec, &alice_mb],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO blobs (sha256, minio_ref, size_bytes, content_type)
+             VALUES ('sha-pdf', 's3://test/sha-pdf', 1024, 'application/pdf'),
+                    ('sha-exe', 's3://test/sha-exe', 2048, 'application/x-msdownload')
+             ON CONFLICT (sha256) DO NOTHING",
+            &[],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO message_attachments (message_id, received_at, blob_sha256, filename, content_type, disposition, size_bytes)
+             VALUES ($1, $2::text::timestamptz, 'sha-pdf', 'report.pdf', 'application/pdf', 'attachment', 1024),
+                    ($1, $2::text::timestamptz, 'sha-exe', 'invoice.pdf.exe', 'application/x-msdownload', 'attachment', 2048)",
+            &[&clean_mid, &clean_rec],
+        )
+        .await
+        .unwrap();
+
+    // S/MIME encrypted message in the same thread (must fail closed / redact plaintext).
+    let smime_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, crypto_type, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, '<smime@example.test>', 'Encrypted', 'sec@example.test', 'TOP_SECRET_CIPHER_LEAK', 'smime-encrypted', $3, 'blob-smime', 256, now() + interval '1 second')
+             RETURNING id, received_at::text",
+            &[&alice_mb, &alice_folder_id, &mixed_thread],
+        )
+        .await
+        .unwrap();
+    let smime_mid: i64 = smime_row.get(0);
+    let smime_rec: String = smime_row.get(1);
+    owner
+        .execute(
+            "SELECT tag_message($1, $2::text::timestamptz, 'Inbox', $3, 'test', TRUE)",
+            &[&smime_mid, &smime_rec, &alice_mb],
+        )
+        .await
+        .unwrap();
+
+    // Spam message in the SAME thread.
+    let spam_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, '<spam@example.test>', 'SECRET_SPAM_99', 'spammer@evil.test', 'Buy now', $3, 'blob-spam', 100, now() + interval '2 seconds')
+             RETURNING id, received_at::text",
+            &[&alice_mb, &alice_folder_id, &mixed_thread],
+        )
+        .await
+        .unwrap();
+    let spam_mid: i64 = spam_row.get(0);
+    let spam_rec: String = spam_row.get(1);
+    owner
+        .execute(
+            "SELECT tag_message($1, $2::text::timestamptz, 'Spam', $3, 'test', TRUE)",
+            &[&spam_mid, &spam_rec, &alice_mb],
+        )
+        .await
+        .unwrap();
+
+    // Quarantined message in the SAME thread.
+    let quar_row = owner
+        .query_one(
+            "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+             VALUES ($1, $2, '<quar@example.test>', 'SECRET_QUARANTINE_99', 'malware@evil.test', 'Bad payload', $3, 'blob-quar', 100, now() + interval '3 seconds')
+             RETURNING id",
+            &[&alice_mb, &alice_folder_id, &mixed_thread],
+        )
+        .await
+        .unwrap();
+    let quar_mid: i64 = quar_row.get(0);
+    owner
+        .execute(
+            "SELECT quarantine_message($1, $2, 'malware detected', 'virus', 'EICAR', FALSE)",
+            &[&quar_mid, &alice_mb],
+        )
+        .await
+        .unwrap();
+
+    // Large thread testing 64 KiB/item UTF-8 boundary and 256 KiB/response caps.
+    let big_thread = "thread-big-721";
+    let huge_emoji = "🚀".repeat(20_000); // 80,000 bytes
+    for idx in 0..6 {
+        let r = owner
+            .query_one(
+                "INSERT INTO messages (mailbox_id, folder_id, message_id, subject, from_addr, body_text, thread_id, raw_ref, size_bytes, received_at)
+                 VALUES ($1, $2, $3, 'Big Msg', 'big@example.test', $4, $5, $6, 80000, now() + ($7::int * interval '1 second'))
+                 RETURNING id, received_at::text",
+                &[
+                    &alice_mb,
+                    &alice_folder_id,
+                    &format!("<big-{idx}@example.test>"),
+                    &huge_emoji,
+                    &big_thread,
+                    &format!("blob-big-{idx}"),
+                    &idx,
+                ],
+            )
+            .await
+            .unwrap();
+        let mid: i64 = r.get(0);
+        let rec: String = r.get(1);
+        owner
+            .execute(
+                "SELECT tag_message($1, $2::text::timestamptz, 'Inbox', $3, 'test', TRUE)",
+                &[&mid, &rec, &alice_mb],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Seed Alice calendar & events (PUBLIC, CONFIDENTIAL, PRIVATE, plus 27 extra for 25-item cap).
+    let alice_cal_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendars (mailbox_id, name, timezone, is_default)
+             VALUES ($1, 'Alice Calendar', 'UTC', TRUE)
+             RETURNING id",
+            &[&alice_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let _bob_cal_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendars (mailbox_id, name, timezone, is_default)
+             VALUES ($1, 'Bob Calendar', 'UTC', TRUE)
+             RETURNING id",
+            &[&bob_mb],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let _pub_ev_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendar_events (calendar_id, uid, title, description, location, start_at, end_at, classification)
+             VALUES ($1, 'uid-pub-1', 'Team Sync', '<script>evil()</script>Agenda\u{202E}One', 'Room A', '2026-12-05T10:00:00Z', '2026-12-05T11:00:00Z', 'PUBLIC')
+             RETURNING id",
+            &[&alice_cal_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let conf_ev_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendar_events (calendar_id, uid, title, description, location, start_at, end_at, classification)
+             VALUES ($1, 'uid-conf-1', 'Board M&A', 'Secret deal terms', 'Boardroom 9', '2026-12-05T12:00:00Z', '2026-12-05T13:00:00Z', 'CONFIDENTIAL')
+             RETURNING id",
+            &[&alice_cal_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let priv_ev_id: i64 = owner
+        .query_one(
+            "INSERT INTO calendar_events (calendar_id, uid, title, description, location, start_at, end_at, classification)
+             VALUES ($1, 'uid-priv-1', 'Doctor Visit', 'Clinic notes', 'Hospital', '2026-12-05T14:00:00Z', '2026-12-05T15:00:00Z', 'PRIVATE')
+             RETURNING id",
+            &[&alice_cal_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    for idx in 0..27 {
+        owner
+            .execute(
+                "INSERT INTO calendar_events (calendar_id, uid, title, start_at, end_at, classification)
+                 VALUES ($1, $2, $3, '2026-12-06T09:00:00Z'::timestamptz + ($4::int * interval '1 hour'), '2026-12-06T09:30:00Z'::timestamptz + ($4::int * interval '1 hour'), 'PUBLIC')",
+                &[&alice_cal_id, &format!("uid-extra-{idx}"), &format!("Extra {idx:02}"), &idx],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Grant Bob 'read' on Alice's calendar (for CONFIDENTIAL/PRIVATE redaction testing)
+    // and 'read' on Alice's mailbox (for mailbox_delegates opt-in testing).
+    owner
+        .execute(
+            "INSERT INTO calendar_acls (calendar_id, user_id, permission) VALUES ($1, $2, 'read')",
+            &[&alice_cal_id, &bob_uid],
+        )
+        .await
+        .unwrap();
+    owner
+        .execute(
+            "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES ($1, $2, 'read', $3)",
+            &[&alice_mb, &bob_uid, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    // Enable feature.agent_access and start setjoind.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'feature.agent_access'",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = common::temp_config_file(tmp.path());
+    let (notify_path, notify_sock) = common::bind_notify_socket(tmp.path());
+    let http_addr = common::free_addr();
+
+    let mut cmd = Command::new(common::setjoind_bin());
+    cmd.env_clear()
+        .arg("--subsystems=all")
+        .env("DB_DSN", &app_dsn)
+        .env("DB_WORKER_DSN", &worker_dsn)
+        .env("DB_OWNER_DSN", &owner_dsn)
+        .env("DB_DIRECT_DSN", &app_dsn)
+        .env("CONFIG_PATH", &cfg_path)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .env("GATEWAY_LISTEN", http_addr.to_string())
+        .env("LISTEN_ADDR", "0.0.0.0:1")
+        .env("JWT_SECRET", JWT_SECRET)
+        .env("JWT_SIGNING_ALG", "ES256")
+        .env("DB_ENCRYPTION_KEY", common::TEST_DB_ENC_KEY)
+        .env("INTERNAL_API_KEY", common::TEST_INTERNAL_KEY);
+
+    let mut proc = common::OwnedChild::spawn(&mut cmd);
+    common::wait_notify(&notify_sock, &mut proc, "READY=1", Duration::from_secs(20));
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("http client");
+    let base = format!("http://{http_addr}");
+
+    let (alice_jwt, alice_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        alice_email,
+        password,
+        "Alice Read",
+        &["mail:read", "calendar:read"],
+        false,
+    )
+    .await;
+    let (_, alice_cal_only_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        alice_email,
+        password,
+        "Alice Cal Only",
+        &["calendar:read"],
+        false,
+    )
+    .await;
+    let (_, bob_sja_no_del, _) = login_and_mint_grant(
+        &client,
+        &base,
+        bob_email,
+        password,
+        "Bob No Delegated",
+        &["mail:read", "calendar:read"],
+        false,
+    )
+    .await;
+    let (_, bob_sja_del, _) = login_and_mint_grant(
+        &client,
+        &base,
+        bob_email,
+        password,
+        "Bob Delegated",
+        &["mail:read", "calendar:read"],
+        true,
+    )
+    .await;
+    let (_, carol_sja, _) = login_and_mint_grant(
+        &client,
+        &base,
+        carol_email,
+        password,
+        "Carol Read",
+        &["mail:read", "calendar:read"],
+        true,
+    )
+    .await;
+    // Carol only has 'manage_calendar' delegate on Alice (not mail 'read'): must be denied mail_search.
+    owner
+        .execute(
+            "INSERT INTO mailbox_delegates (mailbox_id, user_id, permission, granted_by) VALUES ($1, $2, 'manage_calendar', $3)",
+            &[&alice_mb, &_carol_uid, &alice_uid],
+        )
+        .await
+        .unwrap();
+
+    // 1. Verify /mcp tools/list exposes all 5 new read tools with exact annotations.
+    let tools_resp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tools_resp.status(), 200);
+    let tools_json: Value = tools_resp.json().await.unwrap();
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    for name in [
+        "mail_search",
+        "mail_get_thread",
+        "calendar_list",
+        "calendar_get",
+        "calendar_freebusy",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name} in tools/list"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+        assert_eq!(tool["annotations"]["idempotentHint"], true, "{name}");
+        assert_eq!(tool["annotations"]["openWorldHint"], false, "{name}");
+    }
+
+    // 2. Scope enforcement & surface isolation.
+    let denied_rest = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {alice_cal_only_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_rest.status(), 403);
+
+    let denied_mcp = client
+        .post(format!("{base}/mcp"))
+        .header("authorization", format!("Bearer {alice_cal_only_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"mail_search","arguments":{}}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(denied_mcp["result"]["isError"], true);
+
+    let jwt_on_mail = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .header("content-type", "application/json")
+        .body(json!({}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(jwt_on_mail.status(), 401);
+
+    // 3. mail_search: 25-item cap, metadata-first, Spam & Quarantined hard-excluded.
+    let search_rest: Value = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"limit": 100}).to_string())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_rest["items"].as_array().unwrap().len(), 25);
+    assert_eq!(search_rest["hasMore"], true);
+    let search_text = search_rest.to_string();
+    assert!(!search_text.contains("SECRET_SPAM_99"));
+    assert!(!search_text.contains("SECRET_QUARANTINE_99"));
+    assert!(search_rest["items"][0].get("body").is_none());
+
+    for bad_q in ["SECRET_SPAM_99", "SECRET_QUARANTINE_99"] {
+        let r: Value = client
+            .post(format!("{base}/api/v1/agent/mail/search"))
+            .header("authorization", format!("Bearer {alice_sja}"))
+            .header("content-type", "application/json")
+            .body(json!({"query": bad_q}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["items"].as_array().unwrap().len(), 0, "{bad_q} leaked");
+    }
+    for bad_folder in ["Spam", "Quarantined"] {
+        let r: Value = client
+            .post(format!("{base}/api/v1/agent/mail/search"))
+            .header("authorization", format!("Bearer {alice_sja}"))
+            .header("content-type", "application/json")
+            .body(json!({"folder": bad_folder}).to_string())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            r["items"].as_array().unwrap().len(),
+            0,
+            "folder={bad_folder} leaked"
+        );
+    }
+
+    // 4. mail_get_thread: framing, HTML/script/bidi/zero-width stripping, executable exclusion,
+    //    S/MIME redaction, Spam/Quarantined exclusion.
+    let thread_resp: Value = client
+        .get(format!("{base}/api/v1/agent/mail/threads/{mixed_thread}"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let thread_msgs = thread_resp["messages"].as_array().unwrap();
+    assert_eq!(
+        thread_msgs.len(),
+        2,
+        "Spam and Quarantined must be excluded"
+    );
+    let m0 = &thread_msgs[0];
+    assert_eq!(m0["body"]["untrusted_content"], true);
+    assert_eq!(m0["body"]["source"], "mail");
+    let c0 = m0["body"]["content"].as_str().unwrap();
+    assert!(c0.contains("SafeBodyText"), "got {c0:?}");
+    assert!(!c0.contains("<script"));
+    assert!(!c0.contains("alert(1)"));
+    assert!(!c0.contains('\u{202E}'));
+    assert!(!c0.contains('\u{200B}'));
+    assert!(!c0.contains('\u{FEFF}'));
+    let atts = m0["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0]["filename"], "report.pdf");
+
+    let m1 = &thread_msgs[1];
+    assert_eq!(m1["smimeEncrypted"], true);
+    assert_eq!(m1["body"]["untrusted_content"], true);
+    assert_eq!(m1["body"]["source"], "mail:smime_encrypted");
+    assert!(!m1["body"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("TOP_SECRET_CIPHER_LEAK"));
+
+    // 5. 64 KiB/item & 256 KiB/response caps on big thread.
+    let big_resp = client
+        .get(format!("{base}/api/v1/agent/mail/threads/{big_thread}"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_resp.status(), 200);
+    let big_bytes = big_resp.bytes().await.unwrap();
+    assert!(
+        big_bytes.len() <= 256 * 1024,
+        "response exceeded 256 KiB: {}",
+        big_bytes.len()
+    );
+    let big_json: Value = serde_json::from_slice(&big_bytes).unwrap();
+    assert_eq!(big_json["truncated"], true);
+    for msg in big_json["messages"].as_array().unwrap() {
+        let content = msg["body"]["content"].as_str().unwrap();
+        assert!(content.len() <= 64 * 1024);
+    }
+
+    // 6. mailbox_delegates default-deny vs opt-in.
+    let del_denied = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {bob_sja_no_del}"))
+        .header("content-type", "application/json")
+        .body(json!({"mailboxId": alice_mb}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_denied.status(), 403);
+
+    let del_allowed = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {bob_sja_del}"))
+        .header("content-type", "application/json")
+        .body(json!({"mailboxId": alice_mb, "limit": 5}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_allowed.status(), 200);
+    let del_json: Value = del_allowed.json().await.unwrap();
+    assert_eq!(del_json["mailboxId"], alice_mb);
+    assert_eq!(del_json["items"].as_array().unwrap().len(), 5);
+
+    // manage_calendar alone on mailbox_delegates MUST still be denied mail_search even with opt-in!
+    let cal_delegate_mail_denied = client
+        .post(format!("{base}/api/v1/agent/mail/search"))
+        .header("authorization", format!("Bearer {carol_sja}"))
+        .header("content-type", "application/json")
+        .body(json!({"mailboxId": alice_mb}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cal_delegate_mail_denied.status(), 403);
+
+    // 7. Calendar: 25-item cap, owner vs CONFIDENTIAL/PRIVATE viewer redaction, freebusy.
+    let alice_cal_list: Value = client
+        .get(format!("{base}/api/v1/agent/calendar/list?limit=50"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alice_cal_list["events"].as_array().unwrap().len(), 25);
+    assert_eq!(alice_cal_list["hasMore"], true);
+
+    // Owner sees full CONFIDENTIAL event.
+    let owner_conf: Value = client
+        .get(format!("{base}/api/v1/agent/calendar/events/{conf_ev_id}"))
+        .header("authorization", format!("Bearer {alice_sja}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(owner_conf["title"], "Board M&A");
+    assert_eq!(owner_conf["location"], "Boardroom 9");
+    assert_eq!(owner_conf["redacted"], false);
+    assert_eq!(owner_conf["body"]["untrusted_content"], true);
+    assert_eq!(owner_conf["body"]["source"], "calendar");
+    assert_eq!(owner_conf["body"]["content"], "Secret deal terms");
+
+    // Bob (shared 'read' ACL) sees redacted 'Busy' for CONFIDENTIAL and PRIVATE in calendar_list + calendar_get.
+    let bob_shared_list: Value = client
+        .get(format!(
+            "{base}/api/v1/agent/calendar/list?ownerEmail={alice_email}&limit=25"
+        ))
+        .header("authorization", format!("Bearer {bob_sja_no_del}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bob_list_str = bob_shared_list.to_string();
+    assert!(bob_list_str.contains("Team Sync"));
+    assert!(!bob_list_str.contains("Board M&A"));
+    assert!(!bob_list_str.contains("Doctor Visit"));
+
+    // Oracle check: searching confidential title on shared calendar returns 0.
+    let bob_probe: Value = client
+        .get(format!(
+            "{base}/api/v1/agent/calendar/list?ownerEmail={alice_email}&query=Board"
+        ))
+        .header("authorization", format!("Bearer {bob_sja_no_del}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bob_probe["events"].as_array().unwrap().len(), 0);
+
+    for hidden_id in [conf_ev_id, priv_ev_id] {
+        // Test WITHOUT ownerEmail via MCP tools/call AND WITH ownerEmail via REST.
+        let mcp_ev = client
+            .post(format!("{base}/mcp"))
+            .header("authorization", format!("Bearer {bob_sja_no_del}"))
+            .header("content-type", "application/json")
+            .body(
+                json!({
+                    "jsonrpc":"2.0","id":10,"method":"tools/call",
+                    "params":{"name":"calendar_get","arguments":{"event_id": hidden_id.to_string()}}
+                })
+                .to_string(),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(mcp_ev["result"]["isError"], false);
+        let ev_text = mcp_ev["result"]["content"][0]["text"].as_str().unwrap();
+        let ev_json: Value = serde_json::from_str(ev_text).unwrap();
+        assert_eq!(ev_json["title"], "Busy");
+        assert_eq!(ev_json["redacted"], true);
+        assert!(ev_json["location"].is_null());
+        assert!(ev_json["body"].is_null());
+        assert!(!ev_text.contains("Secret deal terms"));
+        assert!(!ev_text.contains("Clinic notes"));
+    }
+
+    // Carol (no ACL) cannot read Alice's event (404).
+    let carol_denied = client
+        .get(format!("{base}/api/v1/agent/calendar/events/{conf_ev_id}"))
+        .header("authorization", format!("Bearer {carol_sja}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(carol_denied.status(), 404);
+
+    // Freebusy with sharing.defaults ON: Bob sees busy intervals, Carol ('none') gets empty intervals.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = TRUE WHERE key = 'sharing.defaults'",
+            &[],
+        )
+        .await
+        .unwrap();
+    let bob_fb: Value = client
+        .post(format!("{base}/api/v1/agent/calendar/freebusy"))
+        .header("authorization", format!("Bearer {bob_sja_no_del}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "start": "2026-12-05T00:00:00Z",
+                "end": "2026-12-05T23:59:59Z",
+                "emails": [alice_email]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!bob_fb["entries"][0]["intervals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let carol_fb: Value = client
+        .post(format!("{base}/api/v1/agent/calendar/freebusy"))
+        .header("authorization", format!("Bearer {carol_sja}"))
+        .header("content-type", "application/json")
+        .body(
+            json!({
+                "start": "2026-12-05T00:00:00Z",
+                "end": "2026-12-05T23:59:59Z",
+                "emails": [alice_email]
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(carol_fb["entries"][0]["intervals"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    // 8. Verify metadata-only agent_audit_log recorded every read and zero sensitive bodies leaked.
+    let alice_audit: Value = client
+        .get(format!("{base}/api/v1/agent/audit?limit=50"))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let audit_str = alice_audit.to_string();
+    assert!(!audit_str.contains("Secret deal terms"));
+    assert!(!audit_str.contains("TOP_SECRET_CIPHER_LEAK"));
+    assert!(!audit_str.contains("SafeBodyText"));
+    let tools_seen: Vec<&str> = alice_audit["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["toolOrAction"].as_str())
+        .collect();
+    for expected in [
+        "mail_search",
+        "mail_get_thread",
+        "calendar_list",
+        "calendar_get",
+    ] {
+        assert!(
+            tools_seen.contains(&expected),
+            "expected {expected} in Alice audit log: {tools_seen:?}"
+        );
+    }
+
+    // Restore toggles cleanly.
+    owner
+        .execute(
+            "UPDATE feature_toggles SET enabled = FALSE WHERE key IN ('feature.agent_access', 'sharing.defaults')",
             &[],
         )
         .await

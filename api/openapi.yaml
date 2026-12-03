@@ -10253,6 +10253,78 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
 
+  /api/v1/agent/mail/search:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Search mail metadata (Spam/Quarantined excluded, max 25 items)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Metadata-first mail search results, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/v1/agent/mail/threads/{threadId}:
+    x-visibility: public
+    parameters:
+      - { name: threadId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Read a mail thread with untrusted-content framing
+      responses:
+        "200": { description: Framed mail thread messages, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/list:
+    x-visibility: public
+    get:
+      tags: [agent]
+      summary: List calendars and metadata-first events (max 25 items)
+      responses:
+        "200": { description: Calendar and event summaries, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/events/{eventId}:
+    x-visibility: public
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string } }
+    get:
+      tags: [agent]
+      summary: Get a calendar event with ACL redaction and untrusted-content framing
+      responses:
+        "200": { description: Framed calendar event details, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/v1/agent/calendar/freebusy:
+    x-visibility: public
+    post:
+      tags: [agent]
+      summary: Query free/busy intervals honoring calendar_effective_acl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: true }
+      responses:
+        "200": { description: Free/busy intervals, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
 components:
   securitySchemes:
     bearerAuth:

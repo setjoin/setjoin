@@ -1290,3 +1290,5 @@ agent_grant_create.sql	agent_grant_create	EXEMPT	-	agent access lifecycle reduce
 agent_grant_widen.sql	agent_grant_widen	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
 agent_grant_revoke.sql	agent_grant_revoke	EXEMPT	-	agent access lifecycle reducer records metadata-only audit directly in agent_audit_log under user_scoped FORCE RLS (#719)
 agent_audit_record.sql	agent_audit_record	EXEMPT	-	metadata-only agent_audit_log append sink under user_scoped FORCE RLS (#719)
+agent_calendar_read.sql	agent_calendar_event_read	READ_ONLY	-	pure read path delegating to jmap_calendar_event_get / jmap_calendar_event_get_shared (#721)
+agent_calendar_read.sql	agent_calendar_shared_owner	READ_ONLY	-	pure read path resolving shared calendar owner email under calendar ACLs (#721)
