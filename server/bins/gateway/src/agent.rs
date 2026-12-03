@@ -492,9 +492,8 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                             ctx.identity.proto,
                         );
                     };
-                    let mut gate =
-                        PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
-                            .with_tx_factory(tx.clone());
+                    let mut gate = PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
+                        .with_tx_factory(tx.clone());
                     if let Some(dl) = denylist.clone() {
                         gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
                     }
@@ -538,10 +537,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                     };
                     if matches!(method, Method::GET | Method::HEAD) {
                         return match setjoin_agent::actions::confirm_preview(
-                            &tx,
-                            &gate,
-                            &admission,
-                            action_id,
+                            &tx, &gate, &admission, action_id,
                         )
                         .await
                         {
@@ -555,7 +551,7 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                                 Ok(p) => p,
                                 Err(resp) => return resp,
                             };
-                        return match setjoin_agent::actions::confirm_decide(
+                        let outcome = match setjoin_agent::actions::confirm_decide(
                             &tx,
                             &gate,
                             &admission,
@@ -566,18 +562,38 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                         )
                         .await
                         {
+                            Ok(setjoin_agent::actions::ConfirmExecution::Done(outcome)) => {
+                                Ok(outcome)
+                            }
+                            Ok(
+                                setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
+                                    action_id: clean_id,
+                                    submit_cap,
+                                },
+                            ) => {
+                                worker_claim_and_execute_mail_send(
+                                    &worker,
+                                    &submit_cap,
+                                    &clean_id,
+                                    &client_ip,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        return match outcome {
                             Ok(outcome) => {
                                 if let (Some(imip_val), Some(store)) =
                                     (outcome.imip_payload.as_ref(), drive_store.clone())
                                 {
                                     if let Ok(imip_str) = serde_json::to_string(imip_val) {
-                                    crate::jmap::family::calendar_event::spawn_invite_from_payload(
-                                        exec.clone(),
-                                        store,
-                                        admission.actor(),
-                                        admission.user_id(),
-                                        &imip_str,
-                                    );
+                                        crate::jmap::family::calendar_event::spawn_invite_from_payload(
+                                            exec.clone(),
+                                            store,
+                                            admission.actor(),
+                                            admission.user_id(),
+                                            &imip_str,
+                                        );
                                     }
                                 }
                                 json_ok(200, &outcome.response, ctx.identity.proto)
@@ -597,6 +613,46 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             json_error(404, "not_found", "Not found", ctx.identity.proto)
         })
     }
+}
+
+async fn worker_claim_and_execute_mail_send(
+    worker: &ScopedExecutor,
+    submit_cap: &setjoin_authz::principals::SubmitCapability,
+    action_id: &str,
+    client_ip: &str,
+) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
+    let Some(pool) = worker.try_worker_pool() else {
+        return Err(AgentError::Unavailable(
+            "worker database unavailable".into(),
+        ));
+    };
+    let mut wtx = pool
+        .begin_read_write()
+        .await
+        .map_err(AgentError::from_failure)?;
+    let uid = submit_cap.actor().get();
+    let rows = match wtx
+        .query_contract(
+            &setjoin_agent::sql::PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
+            &[&uid, &action_id, &client_ip],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    let res = match setjoin_agent::parse_reducer_json_owned(rows) {
+        Ok(v) => v,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    wtx.commit().await.map_err(AgentError::from_failure)?;
+    setjoin_agent::actions::map_decide_reducer_result(&res)
 }
 
 async fn handle_oauth_discovery(

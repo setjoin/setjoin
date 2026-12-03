@@ -694,6 +694,28 @@ pub const PENDING_ACTION_CLAIM_AND_EXECUTE: SqlContract = SqlContract {
     audit: SqlAuditPosture::Standard,
 };
 
+pub const PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX: SqlContract = SqlContract {
+    id: "agent.pending_action_claim_and_execute_mailbox",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::MailboxReadWrite,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
+pub const PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER: SqlContract = SqlContract {
+    id: "agent.pending_action_claim_and_execute_worker",
+    domain: "agent",
+    sql: "SELECT public.agent_pending_action_claim_and_execute($1, $2::text::uuid, NULLIF($3, '')::inet)::text",
+    params: &[Type::INT8, Type::TEXT, Type::TEXT],
+    columns: &[ColumnSpec::unnamed(Type::TEXT)],
+    scope: SqlScope::WorkerBypass,
+    rls_check: RlsCheck::PrepareAndExplain,
+    audit: SqlAuditPosture::Standard,
+};
+
 pub const MAIL_DRAFT_SNAPSHOT: SqlContract = SqlContract {
     id: "agent.mail_draft_snapshot",
     domain: "agent",
@@ -758,6 +780,8 @@ pub const SQL_CONTRACTS: &[SqlContract] = &[
     PENDING_ACTION_GET,
     PENDING_ACTION_REJECT,
     PENDING_ACTION_CLAIM_AND_EXECUTE,
+    PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+    PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
     MAIL_DRAFT_SNAPSHOT,
     MAIL_TRASH_PRECHECK,
 ];

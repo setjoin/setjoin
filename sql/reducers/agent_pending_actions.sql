@@ -860,6 +860,7 @@ BEGIN
         v_ev_id BIGINT := NULLIF(btrim(COALESCE(v_payload->>'eventId', '')), '')::BIGINT;
         v_delegated_from TEXT := NULLIF(btrim(COALESCE(v_payload->>'delegatedFrom', '')), '');
         v_cal_mb_id BIGINT := v_mb_id;
+        v_cal_audit_mb_id BIGINT := v_mb_id;
         v_cal_owner_uid BIGINT;
         v_org_email TEXT := COALESCE(v_delegated_from, v_user_email);
         v_org_name TEXT := COALESCE(v_user_name, '');
@@ -900,6 +901,12 @@ BEGIN
           v_cal_mb_id := v_ev_row.cal_mailbox_id;
           v_cal_owner_uid := v_ev_row.cal_owner_uid;
         END IF;
+
+        v_cal_audit_mb_id := CASE
+          WHEN public.rls_caller_is_privileged() OR public.rls_mailbox_in_scope(v_cal_mb_id)
+            THEN v_cal_mb_id
+          ELSE v_mb_id
+        END;
 
         -- Verify authorization on v_cal_mb_id / v_cal_id:
         -- either owner, delegated mailbox (with allow_delegated_mailboxes + permission),
@@ -971,11 +978,12 @@ BEGIN
 
           INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
           VALUES (
-            v_cal_mb_id, p_user_id, 'calendar_event_act', NULL,
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
             jsonb_strip_nulls(jsonb_build_object(
               'operation', 'agent_calendar_create',
               'event_id', v_created_id::TEXT,
               'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
               'agent_grant_id', v_grant_txt,
               'confirmation_id', v_act.id::TEXT
             ))
@@ -1039,11 +1047,12 @@ BEGIN
 
           INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
           VALUES (
-            v_cal_mb_id, p_user_id, 'calendar_event_act', NULL,
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
             jsonb_strip_nulls(jsonb_build_object(
               'operation', 'agent_calendar_update',
               'event_id', v_ev_id::TEXT,
               'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
               'agent_grant_id', v_grant_txt,
               'confirmation_id', v_act.id::TEXT
             ))
@@ -1080,11 +1089,12 @@ BEGIN
           );
           INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
           VALUES (
-            v_cal_mb_id, p_user_id, 'calendar_event_act', NULL,
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
             jsonb_strip_nulls(jsonb_build_object(
               'operation', 'agent_calendar_cancel',
               'event_id', v_ev_id::TEXT,
               'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
               'agent_grant_id', v_grant_txt,
               'confirmation_id', v_act.id::TEXT
             ))
@@ -1118,11 +1128,12 @@ BEGIN
           END IF;
           INSERT INTO public.mailbox_audit_log (mailbox_id, actor_user_id, action, message_id, details)
           VALUES (
-            v_cal_mb_id, p_user_id, 'calendar_event_act', NULL,
+            v_cal_audit_mb_id, p_user_id, 'calendar_event_act', NULL,
             jsonb_strip_nulls(jsonb_build_object(
               'operation', 'agent_calendar_delete',
               'event_id', v_ev_id::TEXT,
               'calendar_id', v_cal_id::TEXT,
+              'calendar_mailbox_id', CASE WHEN v_cal_audit_mb_id <> v_cal_mb_id THEN v_cal_mb_id ELSE NULL END,
               'agent_grant_id', v_grant_txt,
               'confirmation_id', v_act.id::TEXT
             ))

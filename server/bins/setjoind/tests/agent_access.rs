@@ -3406,8 +3406,14 @@ async fn agent_pending_action_confirmation_flow_724() {
         .expect("http client");
     let base = format!("http://{http_addr}");
 
-    owner.execute("DELETE FROM auth_attempts", &[]).await.unwrap();
-    owner.execute("DELETE FROM rate_limit_counters", &[]).await.unwrap();
+    owner
+        .execute("DELETE FROM auth_attempts", &[])
+        .await
+        .unwrap();
+    owner
+        .execute("DELETE FROM rate_limit_counters", &[])
+        .await
+        .unwrap();
 
     let (alice_jwt, alice_act_sja, alice_act_grant_id) = login_and_mint_grant(
         &client,
@@ -3738,7 +3744,10 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
     assert_eq!(cal_approve["status"], "executed");
-    let created_ev_id = cal_approve["resultSummary"]["eventId"].as_str().unwrap().to_owned();
+    let created_ev_id = cal_approve["resultSummary"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let cal_cancel_stage = client
         .post(format!("{base}/api/v1/agent/calendar/events"))
@@ -3751,7 +3760,10 @@ async fn agent_pending_action_confirmation_flow_724() {
     assert_eq!(cal_cancel_stage.status(), 202);
     let cancel_ticket: Value = cal_cancel_stage.json().await.unwrap();
     let cancel_approve: Value = client
-        .post(format!("{base}/api/v1/agent/confirm/{}", cancel_ticket["actionId"].as_str().unwrap()))
+        .post(format!(
+            "{base}/api/v1/agent/confirm/{}",
+            cancel_ticket["actionId"].as_str().unwrap()
+        ))
         .header("authorization", format!("Bearer {alice_jwt}"))
         .header("content-type", "application/json")
         .header("sec-fetch-site", "same-origin")
@@ -3790,7 +3802,9 @@ async fn agent_pending_action_confirmation_flow_724() {
         .post(format!("{base}/api/v1/agent/mail/send"))
         .header("authorization", format!("Bearer {alice_act_sja}"))
         .header("content-type", "application/json")
-        .body(json!({"to": [{"email": bob_email}], "subject": "Cap 11", "bodyText": "x"}).to_string())
+        .body(
+            json!({"to": [{"email": bob_email}], "subject": "Cap 11", "bodyText": "x"}).to_string(),
+        )
         .send()
         .await
         .unwrap();
@@ -3807,7 +3821,10 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap();
     let sweep_res: Value = serde_json::from_str(
         &worker
-            .query_one("SELECT public.expire_and_purge_agent_pending_actions()::text", &[])
+            .query_one(
+                "SELECT public.expire_and_purge_agent_pending_actions()::text",
+                &[],
+            )
             .await
             .unwrap()
             .get::<_, String>(0),
@@ -3833,6 +3850,17 @@ async fn agent_pending_action_confirmation_flow_724() {
         .unwrap()
         .get(0);
     assert_eq!(open_after_revoke, 0);
+    let cancelled_preview: Value = client
+        .get(format!("{base}/api/v1/agent/confirm/{}", staged_ids[1]))
+        .header("authorization", format!("Bearer {alice_jwt}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled_preview["status"], "cancelled");
+    assert_eq!(cancelled_preview["grantRevoked"], true);
 
     // Backdate decided_at > 30 days on rejected action and run sweep -> purged while audit survives.
     owner
@@ -3843,7 +3871,10 @@ async fn agent_pending_action_confirmation_flow_724() {
         .await
         .unwrap();
     worker
-        .execute("SELECT public.expire_and_purge_agent_pending_actions()", &[])
+        .execute(
+            "SELECT public.expire_and_purge_agent_pending_actions()",
+            &[],
+        )
         .await
         .unwrap();
     let purged_exists: bool = owner

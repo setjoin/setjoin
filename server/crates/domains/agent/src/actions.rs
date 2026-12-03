@@ -5,13 +5,14 @@
 //! or rejection strictly over `ProtocolSurface::Http`.
 
 use crate::{
-    deadline, map_principal_error, parse_reducer_json_owned, sha256_hex, sql, unwrap_user_outcome,
-    user_envelope, AgentError,
+    deadline, mailbox_envelope, map_principal_error, parse_reducer_json_owned, sha256_hex, sql,
+    unwrap_user_outcome, user_envelope, AgentError,
 };
 use serde_json::{Map, Value};
 use setjoin_authz::policy_gate::{GateAdmission, GateDenial, PolicyGate, ProtocolSurface};
-use setjoin_authz::principals::{AgentPrincipal, TxFactory, UserPrincipal};
+use setjoin_authz::principals::{AgentPrincipal, SubmitCapability, TxFactory, UserPrincipal};
 use setjoin_authz::token::KeySource;
+use setjoin_contracts::ids::MailboxId;
 use std::collections::BTreeMap;
 
 /// Canonical compact JSON serialization with recursively sorted object keys so
@@ -54,13 +55,10 @@ pub fn confirm_url_for(origin: &str, action_id: &str) -> String {
 pub fn validate_uuid_param(raw: &str, field: &str) -> Result<String, AgentError> {
     let trimmed = raw.trim();
     if trimmed.len() != 36
-        || !trimmed
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_hexdigit(),
-            })
+        || !trimmed.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
     {
         return Err(AgentError::InvalidArgument(format!(
             "{field} must be a valid UUID"
@@ -193,7 +191,11 @@ fn parse_action_response(
             grant_revoked: v
                 .get("grantRevoked")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or_else(|| {
+                    v.get("grantActive")
+                        .and_then(Value::as_bool)
+                        .is_some_and(|active| !active)
+                }),
             client_id: v
                 .get("clientId")
                 .and_then(Value::as_str)
@@ -259,7 +261,11 @@ pub async fn get_agent_action_status(
     let uid = agent.user().get();
     // PENDING_ACTION_GET may lazily transition expired 'pending' rows to 'expired',
     // so run it through read-write agent transaction.
-    let env = user_envelope(agent.user(), &format!("action-status:{clean_id}"), &clean_id);
+    let env = user_envelope(
+        agent.user(),
+        &format!("action-status:{clean_id}"),
+        &clean_id,
+    );
     let outcome = tx
         .run_agent_write_contract_pipelined(
             agent,
@@ -303,7 +309,11 @@ pub async fn confirm_preview<K: KeySource + 'static>(
 
     let user: UserPrincipal = admission.mint_user(tx).await.map_err(map_principal_error)?;
     let uid = user.user().get();
-    let env = user_envelope(user.user(), &format!("confirm-preview:{clean_id}"), &clean_id);
+    let env = user_envelope(
+        user.user(),
+        &format!("confirm-preview:{clean_id}"),
+        &clean_id,
+    );
     let outcome = tx
         .run_user_write_contract_pipelined(
             &user,
@@ -325,7 +335,21 @@ pub struct ConfirmDecisionOutcome {
     pub imip_payload: Option<Value>,
 }
 
+#[derive(Debug)]
+pub enum ConfirmExecution {
+    Done(ConfirmDecisionOutcome),
+    ExecuteMailSendWorker {
+        action_id: String,
+        submit_cap: SubmitCapability,
+    },
+}
+
 /// Human-only decision (`POST /api/v1/agent/confirm/{actionId}`, `ProtocolSurface::Http` ONLY).
+///
+/// For `mail_send`, local-recipient fan-out (`send()` -> `deliver()`) writes to recipient
+/// mailboxes across tenants, so after verifying `PolicyGate` + `SubmitCapability` on `AppPool`
+/// this returns [`ConfirmExecution::ExecuteMailSendWorker`] for `gateway` to execute atomically
+/// on `WorkerPool` (mirroring `jmap/submission.rs`).
 pub async fn confirm_decide<K: KeySource + 'static>(
     tx: &TxFactory,
     policy_gate: &PolicyGate<K>,
@@ -334,7 +358,7 @@ pub async fn confirm_decide<K: KeySource + 'static>(
     decision: &str,
     reason: Option<&str>,
     client_ip: &str,
-) -> Result<ConfirmDecisionOutcome, AgentError> {
+) -> Result<ConfirmExecution, AgentError> {
     if admission.surface() != ProtocolSurface::Http {
         return Err(AgentError::Forbidden(
             "human confirmation requires an interactive HTTP session".into(),
@@ -400,6 +424,12 @@ pub async fn confirm_decide<K: KeySource + 'static>(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let tool_name = preview_val
+        .get("toolName")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let target_mailbox_id = preview_val.get("targetMailboxId").and_then(Value::as_i64);
     let current_status = preview_val
         .get("actionStatus")
         .and_then(Value::as_str)
@@ -431,7 +461,7 @@ pub async fn confirm_decide<K: KeySource + 'static>(
             )
             .await;
         let res = unwrap_user_outcome(outcome)?;
-        return map_decide_reducer_result(&res);
+        return map_decide_reducer_result(&res).map(ConfirmExecution::Done);
     }
 
     // Live PolicyGate re-evaluation at approval time (feature.agent_access, user enabled,
@@ -467,32 +497,92 @@ pub async fn confirm_decide<K: KeySource + 'static>(
         }
     }
 
-    // Mint agent-attributed UserPrincipal so app.current_agent_grant_id is set on the DB connection.
-    let attributed_user = admission
-        .mint_user_for_agent_action(tx, &grant_id)
-        .await
-        .map_err(map_principal_error)?;
-    let env = user_envelope(
-        attributed_user.user(),
-        &format!("confirm-approve:{clean_id}"),
-        &clean_id,
-    );
-    let outcome = tx
-        .run_user_write_contract_pipelined(
-            &attributed_user,
-            &env,
-            deadline(),
-            &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
-            &[&uid, &clean_id, &client_ip],
-            None,
-            parse_reducer_json_owned,
-        )
-        .await;
+    // Mint the scoped principal with agent-grant attribution so both
+    // app.current_agent_grant_id and (for mail/calendar) app.current_mailbox_id
+    // are installed on the PostgreSQL transaction preamble.
+    let outcome = match tool_name.as_str() {
+        "mail_send" | "mail_trash" | "calendar_propose_mutate" => {
+            let raw_mb_id = target_mailbox_id
+                .or_else(|| admission.primary_mailbox().map(MailboxId::get))
+                .ok_or_else(|| AgentError::Forbidden("target mailbox unavailable".into()))?;
+            let mailbox_id = MailboxId::new(raw_mb_id)
+                .map_err(|_| AgentError::InvalidArgument("invalid target mailboxId".into()))?;
+            let mb_principal = admission
+                .mint_mailbox_for_agent_action(tx, mailbox_id, &grant_id)
+                .await
+                .map_err(map_principal_error)?;
+            let env = mailbox_envelope(
+                mb_principal.actor(),
+                mb_principal.mailbox(),
+                &format!("confirm-approve:{clean_id}"),
+                &clean_id,
+            );
+            match tool_name.as_str() {
+                "mail_send" => {
+                    let submit_cap = mb_principal.require_submit().map_err(map_principal_error)?;
+                    return Ok(ConfirmExecution::ExecuteMailSendWorker {
+                        action_id: clean_id,
+                        submit_cap,
+                    });
+                }
+                "mail_trash" => {
+                    let cap = mb_principal.require_mutate().map_err(map_principal_error)?;
+                    tx.run_mailbox_write_contract_pipelined(
+                        &cap,
+                        &env,
+                        deadline(),
+                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+                        &[&uid, &clean_id, &client_ip],
+                        None,
+                        parse_reducer_json_owned,
+                    )
+                    .await
+                }
+                "calendar_propose_mutate" => {
+                    let cap = mb_principal
+                        .require_manage_calendar()
+                        .map_err(map_principal_error)?;
+                    tx.run_calendar_write_contract_pipelined(
+                        &cap,
+                        &env,
+                        deadline(),
+                        &sql::PENDING_ACTION_CLAIM_AND_EXECUTE_MAILBOX,
+                        &[&uid, &clean_id, &client_ip],
+                        None,
+                        parse_reducer_json_owned,
+                    )
+                    .await
+                }
+                _ => unreachable!(),
+            }
+        }
+        _ => {
+            let attributed_user = admission
+                .mint_user_for_agent_action(tx, &grant_id)
+                .await
+                .map_err(map_principal_error)?;
+            let env = user_envelope(
+                attributed_user.user(),
+                &format!("confirm-approve:{clean_id}"),
+                &clean_id,
+            );
+            tx.run_user_write_contract_pipelined(
+                &attributed_user,
+                &env,
+                deadline(),
+                &sql::PENDING_ACTION_CLAIM_AND_EXECUTE,
+                &[&uid, &clean_id, &client_ip],
+                None,
+                parse_reducer_json_owned,
+            )
+            .await
+        }
+    };
     let res = unwrap_user_outcome(outcome)?;
-    map_decide_reducer_result(&res)
+    map_decide_reducer_result(&res).map(ConfirmExecution::Done)
 }
 
-fn map_decide_reducer_result(res: &Value) -> Result<ConfirmDecisionOutcome, AgentError> {
+pub fn map_decide_reducer_result(res: &Value) -> Result<ConfirmDecisionOutcome, AgentError> {
     let status = res.get("status").and_then(Value::as_str).unwrap_or("");
     match status {
         "not_found" => Err(AgentError::NotFound("pending action not found".into())),
@@ -528,29 +618,28 @@ fn map_decide_reducer_result(res: &Value) -> Result<ConfirmDecisionOutcome, Agen
                 Some(summary_obj.into_iter().collect())
             };
             Ok(ConfirmDecisionOutcome {
-                response:
-                    setjoin_edge_contract::generated::AgentConfirmDecisionResponse {
-                        action_id: res
-                            .get("actionId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        status: res
-                            .get("actionStatus")
-                            .and_then(Value::as_str)
-                            .unwrap_or(status)
-                            .to_owned(),
-                        decided_at: res
-                            .get("decidedAt")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned(),
-                        result_summary,
-                        error_detail: res
-                            .get("errorDetail")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                    },
+                response: setjoin_edge_contract::generated::AgentConfirmDecisionResponse {
+                    action_id: res
+                        .get("actionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    status: res
+                        .get("actionStatus")
+                        .and_then(Value::as_str)
+                        .unwrap_or(status)
+                        .to_owned(),
+                    decided_at: res
+                        .get("decidedAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    result_summary,
+                    error_detail: res
+                        .get("errorDetail")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                },
                 imip_payload,
             })
         }
@@ -577,5 +666,34 @@ mod tests {
     fn validates_uuid_params_strictly() {
         assert!(validate_uuid_param("91000100-0000-4000-8000-00000000A001", "actionId").is_ok());
         assert!(validate_uuid_param("not-a-uuid", "actionId").is_err());
+    }
+
+    #[test]
+    fn parse_action_response_derives_grant_revoked_from_grant_active() {
+        let inactive = json!({
+            "status": "ok",
+            "actionId": "91000100-0000-4000-8000-00000000A001",
+            "agentGrantId": "91000100-0000-4000-8000-00000000A002",
+            "actionStatus": "cancelled",
+            "grantActive": false
+        });
+        assert!(
+            parse_action_response(&inactive, Some(true))
+                .unwrap()
+                .grant_revoked
+        );
+
+        let active = json!({
+            "status": "ok",
+            "actionId": "91000100-0000-4000-8000-00000000A001",
+            "agentGrantId": "91000100-0000-4000-8000-00000000A002",
+            "actionStatus": "pending",
+            "grantActive": true
+        });
+        assert!(
+            !parse_action_response(&active, Some(true))
+                .unwrap()
+                .grant_revoked
+        );
     }
 }

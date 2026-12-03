@@ -184,9 +184,7 @@ pub(crate) fn parse_reducer_json(rows: &[setjoin_pg::Row]) -> Result<Value, Stat
         })
 }
 
-pub(crate) fn parse_reducer_json_owned(
-    rows: Vec<setjoin_pg::Row>,
-) -> Result<Value, StatementFailure> {
+pub fn parse_reducer_json_owned(rows: Vec<setjoin_pg::Row>) -> Result<Value, StatementFailure> {
     parse_reducer_json(&rows)
 }
 
