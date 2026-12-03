@@ -31,11 +31,12 @@ use setjoin_agent::oauth::{
     validate_resource_indicator, AuthorizeParams, OAuthError, ALL_SUPPORTED_SCOPES,
 };
 use setjoin_agent::{
-    calendar::CalendarListQuery,
+    calendar::{AgentCalendarMutateOutcome, CalendarListQuery},
     chat::{ChatChannelListQuery, ChatReadMessagesQuery},
     drive::{DriveBlobReader, DriveBlobWriter},
-    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentDriveSearchRequest,
-    AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest, AgentMailSearchRequest,
+    AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest, AgentConfirmDecisionRequest,
+    AgentDriveSearchRequest, AgentDriveWriteDraftRequest, AgentError, AgentMailOrganizeRequest,
+    AgentMailSearchRequest, AgentMailSendRequest, AgentMailTrashRequest,
     AgentMailUpsertDraftRequest, CreateAgentGrantRequest, UpdateAgentGrantRequest,
 };
 use setjoin_authz::{
@@ -156,6 +157,7 @@ impl DenylistView for AgentDenylistBridge {
 fn is_agent_surface_path(path: &str) -> bool {
     path == "/mcp"
         || path == "/api/v1/agent/me"
+        || path.starts_with("/api/v1/agent/actions/")
         || path.starts_with("/api/v1/agent/mail/")
         || path.starts_with("/api/v1/agent/calendar/")
         || path.starts_with("/api/v1/agent/drive/")
@@ -198,7 +200,12 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
             ("POST", "/api/v1/agent/mail/search"),
             ("POST", "/api/v1/agent/mail/drafts"),
             ("POST", "/api/v1/agent/mail/organize"),
+            ("POST", "/api/v1/agent/mail/send"),
+            ("POST", "/api/v1/agent/mail/trash"),
             ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+            ("GET", "/api/v1/agent/actions/{actionId}"),
+            ("GET", "/api/v1/agent/confirm/{actionId}"),
+            ("POST", "/api/v1/agent/confirm/{actionId}"),
             ("GET", "/api/v1/agent/calendar/list"),
             ("POST", "/api/v1/agent/calendar/events"),
             ("GET", "/api/v1/agent/calendar/events/{eventId}"),
@@ -474,9 +481,178 @@ impl<K: KeySource + 'static> Intercept for AgentRoute<K> {
                 };
             }
 
+            if let Some(action_id) = path.strip_prefix("/api/v1/agent/confirm/") {
+                if !action_id.is_empty() && !action_id.contains('/') {
+                    let from_cookie = !req.headers().contains_key(AUTHORIZATION);
+                    let Some(raw_token) = setjoin_authz::token::extract(req.headers()) else {
+                        return json_error(
+                            401,
+                            "unauthorized",
+                            "Human session required",
+                            ctx.identity.proto,
+                        );
+                    };
+                    let mut gate = PolicyGate::new(exec.clone(), keys.clone(), issuer.clone())
+                        .with_tx_factory(tx.clone());
+                    if let Some(dl) = denylist.clone() {
+                        gate = gate.with_denylist(Arc::new(AgentDenylistBridge(dl)));
+                    }
+                    let allowed_host = req
+                        .headers()
+                        .get(hyper::header::HOST)
+                        .and_then(|v| v.to_str().ok())
+                        .map(|h| h.split(':').next().unwrap_or(h).trim())
+                        .unwrap_or("");
+                    let ua = req
+                        .headers()
+                        .get(hyper::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    let gate_req = GateRequest {
+                        surface: ProtocolSurface::Http,
+                        credential: GateCredential::Jwt {
+                            token: &raw_token,
+                            from_cookie,
+                        },
+                        client_ip: ctx.identity.client_ip,
+                        user_agent: ua,
+                        scheme: ctx.identity.proto,
+                        method: method.as_str(),
+                        path: &path,
+                        headers: Some(req.headers()),
+                        body: b"",
+                        tls_active: ctx.identity.proto == "https" || !production,
+                        require_tls: production,
+                        production,
+                        allowed_origin_host: allowed_host,
+                        required_app: None,
+                        drive_path: false,
+                        now_secs: None,
+                    };
+                    let admission = match gate.admit(&gate_req).await {
+                        Ok(adm) => adm,
+                        Err(denial) => {
+                            return map_gate_denial(denial, ctx.identity.proto, &origin, false);
+                        }
+                    };
+                    if matches!(method, Method::GET | Method::HEAD) {
+                        return match setjoin_agent::actions::confirm_preview(
+                            &tx, &gate, &admission, action_id,
+                        )
+                        .await
+                        {
+                            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                            Err(e) => map_agent_error(e, ctx.identity.proto),
+                        };
+                    }
+                    if method == Method::POST {
+                        let payload: AgentConfirmDecisionRequest =
+                            match read_agent_json(&mut req, ctx.identity.proto).await {
+                                Ok(p) => p,
+                                Err(resp) => return resp,
+                            };
+                        let outcome = match setjoin_agent::actions::confirm_decide(
+                            &tx,
+                            &gate,
+                            &admission,
+                            action_id,
+                            &payload.decision,
+                            payload.reason.as_deref(),
+                            &client_ip,
+                        )
+                        .await
+                        {
+                            Ok(setjoin_agent::actions::ConfirmExecution::Done(outcome)) => {
+                                Ok(outcome)
+                            }
+                            Ok(
+                                setjoin_agent::actions::ConfirmExecution::ExecuteMailSendWorker {
+                                    action_id: clean_id,
+                                    submit_cap,
+                                },
+                            ) => {
+                                worker_claim_and_execute_mail_send(
+                                    &worker,
+                                    &submit_cap,
+                                    &clean_id,
+                                    &client_ip,
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        };
+                        return match outcome {
+                            Ok(outcome) => {
+                                if let (Some(imip_val), Some(store)) =
+                                    (outcome.imip_payload.as_ref(), drive_store.clone())
+                                {
+                                    if let Ok(imip_str) = serde_json::to_string(imip_val) {
+                                        crate::jmap::family::calendar_event::spawn_invite_from_payload(
+                                            exec.clone(),
+                                            store,
+                                            admission.actor(),
+                                            admission.user_id(),
+                                            &imip_str,
+                                        );
+                                    }
+                                }
+                                json_ok(200, &outcome.response, ctx.identity.proto)
+                            }
+                            Err(e) => map_agent_error(e, ctx.identity.proto),
+                        };
+                    }
+                    return json_error(
+                        405,
+                        "method_not_allowed",
+                        "Method not allowed",
+                        ctx.identity.proto,
+                    );
+                }
+            }
+
             json_error(404, "not_found", "Not found", ctx.identity.proto)
         })
     }
+}
+
+async fn worker_claim_and_execute_mail_send(
+    worker: &ScopedExecutor,
+    submit_cap: &setjoin_authz::principals::SubmitCapability,
+    action_id: &str,
+    client_ip: &str,
+) -> Result<setjoin_agent::actions::ConfirmDecisionOutcome, AgentError> {
+    let Some(pool) = worker.try_worker_pool() else {
+        return Err(AgentError::Unavailable(
+            "worker database unavailable".into(),
+        ));
+    };
+    let mut wtx = pool
+        .begin_read_write()
+        .await
+        .map_err(AgentError::from_failure)?;
+    let uid = submit_cap.actor().get();
+    let rows = match wtx
+        .query_contract(
+            &setjoin_agent::sql::PENDING_ACTION_CLAIM_AND_EXECUTE_WORKER,
+            &[&uid, &action_id, &client_ip],
+        )
+        .await
+    {
+        Ok(rows) => rows,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    let res = match setjoin_agent::parse_reducer_json_owned(rows) {
+        Ok(v) => v,
+        Err(failure) => {
+            let _ = wtx.rollback().await;
+            return Err(AgentError::from_failure(failure));
+        }
+    };
+    wtx.commit().await.map_err(AgentError::from_failure)?;
+    setjoin_agent::actions::map_decide_reducer_result(&res)
 }
 
 async fn handle_oauth_discovery(
@@ -1198,6 +1374,52 @@ async fn handle_agent_surface<K: KeySource + 'static>(
         };
     }
 
+    if path == "/api/v1/agent/mail/send" && *method == Method::POST {
+        let payload: AgentMailSendRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_send(
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if path == "/api/v1/agent/mail/trash" && *method == Method::POST {
+        let payload: AgentMailTrashRequest =
+            match read_agent_json(&mut req, ctx.identity.proto).await {
+                Ok(p) => p,
+                Err(resp) => return resp,
+            };
+        return match setjoin_agent::mail::mail_trash(
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
+        )
+        .await
+        {
+            Ok(ticket) => json_ok(202, &ticket, ctx.identity.proto),
+            Err(e) => map_agent_error(e, ctx.identity.proto),
+        };
+    }
+
+    if let Some(action_id) = path.strip_prefix("/api/v1/agent/actions/") {
+        if !action_id.is_empty()
+            && !action_id.contains('/')
+            && matches!(*method, Method::GET | Method::HEAD)
+        {
+            return match setjoin_agent::actions::get_agent_action_status(&tx, &agent, action_id)
+                .await
+            {
+                Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+                Err(e) => map_agent_error(e, ctx.identity.proto),
+            };
+        }
+    }
+
     if path == "/api/v1/agent/calendar/list" && matches!(*method, Method::GET | Method::HEAD) {
         let q = req.uri().query();
         let params = CalendarListQuery {
@@ -1227,11 +1449,16 @@ async fn handle_agent_surface<K: KeySource + 'static>(
                 Err(resp) => return resp,
             };
         return match setjoin_agent::calendar::calendar_propose_mutate(
-            &tx, &admission, &agent, client_ip, "rest", payload,
+            &tx, &admission, &agent, client_ip, "rest", origin, payload,
         )
         .await
         {
-            Ok(resp) => json_ok(200, &resp, ctx.identity.proto),
+            Ok(AgentCalendarMutateOutcome::Executed(resp)) => {
+                json_ok(200, &resp, ctx.identity.proto)
+            }
+            Ok(AgentCalendarMutateOutcome::ConfirmationRequired(ticket)) => {
+                json_ok(202, &ticket, ctx.identity.proto)
+            }
             Err(e) => map_agent_error(e, ctx.identity.proto),
         };
     }
@@ -1454,6 +1681,7 @@ async fn handle_agent_surface<K: KeySource + 'static>(
             drive_blobs,
             drive_writer,
             client_ip,
+            origin,
             &body_bytes,
         )
         .await
@@ -1675,6 +1903,7 @@ fn map_agent_error(err: setjoin_agent::AgentError, proto: &'static str) -> Respo
         AgentError::InvalidArgument(msg) => json_error(400, "invalid_arguments", &msg, proto),
         AgentError::Forbidden(msg) => json_error(403, "forbidden", &msg, proto),
         AgentError::NotFound(msg) => json_error(404, "not_found", &msg, proto),
+        AgentError::Conflict(msg) => json_error(409, "conflict", &msg, proto),
         AgentError::Unavailable(msg) => json_error(503, "unavailable", &msg, proto),
     }
 }

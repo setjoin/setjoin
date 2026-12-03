@@ -17499,6 +17499,76 @@
     },
     {
       "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/send",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/mail/trash",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/actions/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "GET",
+      "path": "/v1/agent/confirm/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
+      "method": "POST",
+      "path": "/v1/agent/confirm/{actionId}",
+      "family": "F22",
+      "slice": "agent",
+      "upstream": "local-rust",
+      "state": "ON",
+      "sources": [
+        "server/bins/gateway/src/agent.rs"
+      ],
+      "oracle_commands": [""],
+      "oracle_mutators": []
+    },
+    {
+      "listener": "gateway",
       "method": "GET",
       "path": "/v1/agent/mail/threads/{threadId}",
       "family": "F22",

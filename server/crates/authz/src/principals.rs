@@ -621,6 +621,7 @@ pub struct UserPrincipal {
     generation: Generation,
     impersonator: Option<ActorId>,
     audit_meta: AuditMeta,
+    agent_grant_id: Option<String>,
 }
 
 impl UserPrincipal {
@@ -644,7 +645,17 @@ impl UserPrincipal {
             generation,
             impersonator,
             audit_meta,
+            agent_grant_id: None,
         }
+    }
+
+    pub(crate) fn with_agent_grant_id(mut self, agent_grant_id: Option<String>) -> Self {
+        self.agent_grant_id = agent_grant_id;
+        self
+    }
+
+    pub fn agent_grant_id(&self) -> Option<&str> {
+        self.agent_grant_id.as_deref()
     }
 
     pub const fn user(&self) -> ActorId {
@@ -684,7 +695,10 @@ impl UserPrincipal {
     }
 
     pub(crate) fn verified_user(&self) -> VerifiedUser {
-        setjoin_pg::mint::user(self.user, self.generation)
+        match self.agent_grant_id.as_deref() {
+            Some(gid) => setjoin_pg::mint::agent_user(self.user, self.generation, gid.to_owned()),
+            None => setjoin_pg::mint::user(self.user, self.generation),
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Stateless Streamable HTTP MCP JSON-RPC shell (`ProtocolSurface::Agent` ONLY).
 use crate::{
-    calendar::{self, CalendarListQuery},
+    actions,
+    calendar::{self, AgentCalendarMutateOutcome, CalendarListQuery},
     chat::{self, ChatChannelListQuery, ChatReadMessagesQuery},
     drive::{self, DriveBlobReader, DriveBlobWriter},
     mail, record_agent_audit, AgentError,
@@ -12,8 +13,9 @@ use setjoin_authz::{
 };
 use setjoin_edge_contract::generated::{
     AgentCalendarAttendeeInput, AgentCalendarFreeBusyRequest, AgentCalendarMutateRequest,
-    AgentDriveSearchRequest, AgentDriveWriteDraftRequest, AgentMailAddressInput,
-    AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
+    AgentConfirmationRequiredPayload, AgentDriveSearchRequest, AgentDriveWriteDraftRequest,
+    AgentMailAddressInput, AgentMailOrganizeRequest, AgentMailSearchRequest, AgentMailSendRequest,
+    AgentMailTrashRequest, AgentMailUpsertDraftRequest, AgentMeResponse,
 };
 
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -35,6 +37,7 @@ pub fn agent_me(agent: &AgentPrincipal) -> AgentMeResponse {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_jsonrpc(
     tx: &TxFactory,
     admission: &GateAdmission,
@@ -42,6 +45,7 @@ pub async fn handle_jsonrpc(
     drive_blobs: Option<&dyn DriveBlobReader>,
     drive_writer: Option<&dyn DriveBlobWriter>,
     client_ip: &str,
+    origin: &str,
     body: &[u8],
 ) -> McpDispatch {
     let Ok(req) = serde_json::from_slice::<Value>(body) else {
@@ -161,6 +165,7 @@ pub async fn handle_jsonrpc(
                 drive_blobs,
                 drive_writer,
                 client_ip,
+                origin,
                 rpc_id,
                 tool_name,
                 args,
@@ -192,6 +197,7 @@ async fn dispatch_tool_call(
     drive_blobs: Option<&dyn DriveBlobReader>,
     drive_writer: Option<&dyn DriveBlobWriter>,
     client_ip: &str,
+    origin: &str,
     rpc_id: Value,
     tool_name: &str,
     args: Value,
@@ -463,10 +469,77 @@ async fn dispatch_tool_call(
                 privacy: arg_str(&args, &["privacy"]),
                 recurrence_rule: arg_str(&args, &["recurrenceRule", "recurrence_rule"]),
                 attendees,
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
             };
-            match calendar::calendar_propose_mutate(tx, admission, agent, client_ip, "mcp", req)
-                .await
+            match calendar::calendar_propose_mutate(
+                tx, admission, agent, client_ip, "mcp", origin, req,
+            )
+            .await
             {
+                Ok(AgentCalendarMutateOutcome::Executed(resp)) => tool_ok(rpc_id, &resp),
+                Ok(AgentCalendarMutateOutcome::ConfirmationRequired(ticket)) => {
+                    tool_elicitation(rpc_id, &ticket)
+                }
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "mail_send" => {
+            let to = match arg_addr_inputs(&args, &["to"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let cc = match arg_addr_inputs(&args, &["cc"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let bcc = match arg_addr_inputs(&args, &["bcc"]) {
+                Ok(v) => v,
+                Err(err) => return tool_err(rpc_id, err),
+            };
+            let req = AgentMailSendRequest {
+                draft_id: arg_str_or_int(&args, &["draftId", "draft_id"]),
+                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
+                from_email: arg_str(&args, &["fromEmail", "from_email", "from"]),
+                to,
+                cc,
+                bcc,
+                subject: arg_str(&args, &["subject"]),
+                body_text: arg_str(&args, &["bodyText", "body_text"]),
+                in_reply_to: arg_str(&args, &["inReplyTo", "in_reply_to"]),
+                references: arg_str(&args, &["references"]),
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
+            };
+            match mail::mail_send(tx, admission, agent, client_ip, "mcp", origin, req).await {
+                Ok(ticket) => tool_elicitation(rpc_id, &ticket),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "mail_trash" => {
+            let Some(message_ids) = arg_str_or_int_vec(&args, &["messageIds", "message_ids"])
+            else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("message_ids is required".into()),
+                );
+            };
+            let req = AgentMailTrashRequest {
+                message_ids,
+                mailbox_id: arg_i64(&args, &["mailboxId", "mailbox_id"]),
+                ttl_seconds: arg_i32(&args, &["ttlSeconds", "ttl_seconds"]),
+            };
+            match mail::mail_trash(tx, admission, agent, client_ip, "mcp", origin, req).await {
+                Ok(ticket) => tool_elicitation(rpc_id, &ticket),
+                Err(err) => tool_err(rpc_id, err),
+            }
+        }
+        "agent_action_status" => {
+            let Some(action_id) = arg_str(&args, &["actionId", "action_id"]) else {
+                return tool_err(
+                    rpc_id,
+                    AgentError::InvalidArgument("action_id is required".into()),
+                );
+            };
+            match actions::get_agent_action_status(tx, agent, &action_id).await {
                 Ok(resp) => tool_ok(rpc_id, &resp),
                 Err(err) => tool_err(rpc_id, err),
             }
@@ -521,6 +594,32 @@ fn tool_ok<T: serde::Serialize>(rpc_id: Value, val: &T) -> McpDispatch {
     ))
 }
 
+fn tool_elicitation(rpc_id: Value, ticket: &AgentConfirmationRequiredPayload) -> McpDispatch {
+    McpDispatch::JsonResponse(json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "error": {
+            "code": -32042,
+            "message": "This request requires human confirmation.",
+            "data": {
+                "elicitations": [{
+                    "mode": "url",
+                    "elicitationId": ticket.action_id,
+                    "url": ticket.confirm_url,
+                    "message": ticket.summary,
+                }],
+                "action_id": ticket.action_id,
+                "confirm_url": ticket.confirm_url,
+                "expires_at": ticket.expires_at,
+                "summary": ticket.summary,
+                "payload_sha256": ticket.payload_sha256,
+                "required_scope": ticket.required_scope,
+                "tool_name": ticket.tool_name,
+            }
+        }
+    }))
+}
+
 fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
     let (code, message) = match err {
         AgentError::FeatureDisabled => ("agent_access_disabled", "Agent access is disabled".into()),
@@ -528,6 +627,7 @@ fn tool_err(rpc_id: Value, err: AgentError) -> McpDispatch {
         AgentError::InvalidArgument(m) => ("invalid_arguments", m),
         AgentError::Forbidden(m) => ("forbidden", m),
         AgentError::NotFound(m) => ("not_found", m),
+        AgentError::Conflict(m) => ("conflict", m),
         AgentError::Unavailable(m) => ("unavailable", m),
     };
     let text = json!({ "error": code, "message": message }).to_string();
@@ -938,14 +1038,16 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
         }),
         json!({
             "name": "calendar_propose_mutate",
-            "description": "Create or update own non-attendee calendar events (hard-rejects attendee payloads, existing attendee events, shared calendars, and deletions).",
+            "description": "Create or update own non-attendee calendar events under calendar:write_local, or stage attendee/shared/delete/cancel mutations for human confirmation under calendar:act.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["create", "update"] },
+                    "action": { "type": "string", "enum": ["create", "update", "delete", "cancel"] },
                     "event_id": { "type": ["string", "integer"] },
                     "calendar_id": { "type": ["string", "integer"] },
+                    "mailbox_id": { "type": "integer" },
+                    "delegated_from": { "type": "string" },
                     "title": { "type": "string" },
                     "description": { "type": "string" },
                     "location": { "type": "string" },
@@ -956,13 +1058,90 @@ fn tool_definitions(active_scopes: &[&str]) -> Vec<Value> {
                     "status": { "type": "string" },
                     "free_busy_status": { "type": "string" },
                     "privacy": { "type": "string" },
-                    "recurrence_rule": { "type": "string" }
+                    "recurrence_rule": { "type": "string" },
+                    "attendees": { "type": "array", "items": { "type": "object" } },
+                    "ttl_seconds": { "type": "integer" }
                 },
                 "additionalProperties": true
             },
             "annotations": write_local_annotations(false),
             "_meta": {
-                "requiredScope": "calendar:write_local"
+                "requiredScope": "calendar:write_local",
+                "actScope": "calendar:act"
+            }
+        }),
+        json!({
+            "name": "mail_send",
+            "description": "Stage sending an email (from an existing draft or inline snapshot) for human out-of-band confirmation (-32042 URL elicitation). Requires mail:act.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "draft_id": { "type": ["string", "integer"] },
+                    "mailbox_id": { "type": "integer" },
+                    "from_email": { "type": "string" },
+                    "to": { "type": "array", "items": { "type": "object" } },
+                    "cc": { "type": "array", "items": { "type": "object" } },
+                    "bcc": { "type": "array", "items": { "type": "object" } },
+                    "subject": { "type": "string" },
+                    "body_text": { "type": "string" },
+                    "in_reply_to": { "type": "string" },
+                    "references": { "type": "string" },
+                    "ttl_seconds": { "type": "integer" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "_meta": {
+                "requiredScope": "mail:act"
+            }
+        }),
+        json!({
+            "name": "mail_trash",
+            "description": "Stage moving 1..25 messages to Trash for human out-of-band confirmation (-32042 URL elicitation). Requires mail:act; excludes Spam/Quarantined.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message_ids"],
+                "properties": {
+                    "message_ids": {
+                        "type": "array",
+                        "items": { "type": ["string", "integer"] },
+                        "minItems": 1,
+                        "maxItems": 25
+                    },
+                    "mailbox_id": { "type": "integer" },
+                    "ttl_seconds": { "type": "integer" }
+                },
+                "additionalProperties": true
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
+            "_meta": {
+                "requiredScope": "mail:act"
+            }
+        }),
+        json!({
+            "name": "agent_action_status",
+            "description": "Poll status and execution result of a staged PendingAgentAction confirmation request.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action_id"],
+                "properties": {
+                    "action_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": readonly_annotations(),
+            "_meta": {
+                "activeScopes": active_scopes
             }
         }),
         json!({
@@ -1081,5 +1260,54 @@ mod tests {
             assert_eq!(tool["_meta"]["requiredScope"], scope, "{name}");
             assert!(tool["inputSchema"]["properties"].is_object(), "{name}");
         }
+    }
+
+    #[test]
+    fn act_tools_and_elicitation_error_match_mcp_spec() {
+        let tools = tool_definitions(&["mail:act", "calendar:act"]);
+        let mail_send = tools.iter().find(|t| t["name"] == "mail_send").unwrap();
+        assert_eq!(mail_send["_meta"]["requiredScope"], "mail:act");
+        assert_eq!(mail_send["annotations"]["openWorldHint"], true);
+
+        let mail_trash = tools.iter().find(|t| t["name"] == "mail_trash").unwrap();
+        assert_eq!(mail_trash["_meta"]["requiredScope"], "mail:act");
+        assert_eq!(mail_trash["annotations"]["destructiveHint"], true);
+
+        let cal = tools
+            .iter()
+            .find(|t| t["name"] == "calendar_propose_mutate")
+            .unwrap();
+        assert_eq!(cal["_meta"]["actScope"], "calendar:act");
+
+        let status = tools
+            .iter()
+            .find(|t| t["name"] == "agent_action_status")
+            .unwrap();
+        assert_eq!(status["annotations"]["readOnlyHint"], true);
+
+        let ticket = AgentConfirmationRequiredPayload {
+            status: "confirmation_required".into(),
+            action_id: "91000100-0000-4000-8000-00000000e001".into(),
+            tool_name: "mail_send".into(),
+            required_scope: "mail:act".into(),
+            summary: "Send email \"Hello\" to bob@example.com".into(),
+            payload_sha256: "a".repeat(64),
+            expires_at: "2026-12-04T12:00:00Z".into(),
+            confirm_url: "https://mail.example/agent/confirm/91000100-0000-4000-8000-00000000e001"
+                .into(),
+        };
+        let McpDispatch::JsonResponse(rpc) = tool_elicitation(json!(9), &ticket) else {
+            panic!("expected jsonrpc error");
+        };
+        assert_eq!(rpc["error"]["code"], -32042);
+        assert_eq!(rpc["error"]["data"]["elicitations"][0]["mode"], "url");
+        assert_eq!(
+            rpc["error"]["data"]["elicitations"][0]["url"],
+            ticket.confirm_url
+        );
+        assert_eq!(rpc["error"]["data"]["action_id"], ticket.action_id);
+        assert_eq!(rpc["error"]["data"]["confirm_url"], ticket.confirm_url);
+        assert_eq!(rpc["error"]["data"]["expires_at"], ticket.expires_at);
+        assert_eq!(rpc["error"]["data"]["summary"], ticket.summary);
     }
 }

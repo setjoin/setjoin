@@ -147,6 +147,25 @@ pub fn wave2_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
     ]
 }
 
+/// Native Agent Access confirmation expiry and 30-day retention sweep (`#724`).
+/// Expires stale `pending` rows past `expires_at` and deletes terminal/expired
+/// rows older than 30 days while retaining append-only `agent_audit_log`.
+pub fn agent_maintenance_tasks(schedule_tz: &str) -> Vec<ScheduledTask> {
+    vec![ScheduledTask {
+        spec: ScheduleSpec {
+            task_name: "expire-agent-pending-actions".to_owned(),
+            schedule_spec: "@every 60s".to_owned(),
+            timeout_secs: 30,
+            schedule_tz: schedule_tz.to_owned(),
+            credential: ScheduleCredential::Worker,
+        },
+        handler: ScheduleHandler::Sql {
+            sql: "SELECT public.expire_and_purge_agent_pending_actions()",
+            credential: ScheduleCredential::Worker,
+        },
+    }]
+}
+
 /// Parse a schedule spec (`@every <N>s|m|h` or 5-field UTC cron `m h dom mon dow`)
 /// and compute the next strictly-future UTC instant after `now_utc`.
 pub fn next_due_utc(spec: &str, now_utc: Timestamp) -> Result<Timestamp, String> {

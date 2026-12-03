@@ -1,4 +1,4 @@
--- Revoke an owned AgentGrant and write a metadata-only agent_audit_log entry.
+-- Revoke an owned AgentGrant, cancel open pending actions, and write a metadata-only agent_audit_log entry.
 CREATE OR REPLACE FUNCTION agent_grant_revoke(
   p_user_id BIGINT,
   p_grant_id UUID,
@@ -12,6 +12,7 @@ AS $$
 DECLARE
   v_reason TEXT := COALESCE(NULLIF(btrim(p_reason), ''), 'user_revoked');
   v_grant public.agent_grants%ROWTYPE;
+  v_cancelled_actions INT := 0;
 BEGIN
   IF p_user_id IS NULL OR p_user_id <= 0 THEN
     RAISE EXCEPTION 'agent access unavailable'
@@ -38,6 +39,27 @@ BEGIN
      AND user_id = p_user_id
      AND revoked_at IS NULL;
 
+  UPDATE public.agent_pending_actions
+     SET status = 'cancelled',
+         decided_at = COALESCE(decided_at, v_grant.revoked_at),
+         error_detail = COALESCE(error_detail, 'grant_revoked')
+   WHERE agent_grant_id = v_grant.id
+     AND user_id = p_user_id
+     AND status = 'pending';
+  GET DIAGNOSTICS v_cancelled_actions = ROW_COUNT;
+
+  IF v_cancelled_actions > 0 THEN
+    PERFORM public.app_notify(
+      'agent_pending',
+      jsonb_build_object(
+        'event', 'grant_revoked',
+        'user_id', p_user_id,
+        'grant_id', v_grant.id::TEXT,
+        'cancelled', v_cancelled_actions
+      )::text
+    );
+  END IF;
+
   INSERT INTO public.agent_audit_log (
     user_id, agent_grant_id, client_id, surface, tool_or_action,
     target_type, target_ids, outcome, metadata, client_ip
@@ -51,14 +73,15 @@ BEGIN
     'agent_grant',
     ARRAY[v_grant.id::TEXT],
     'ok',
-    jsonb_build_object('reason', v_grant.revoked_reason),
+    jsonb_build_object('reason', v_grant.revoked_reason, 'cancelled_pending_actions', v_cancelled_actions),
     p_ip
   );
 
   RETURN jsonb_build_object(
     'status', 'revoked',
     'id', v_grant.id::TEXT,
-    'revokedAt', to_char(v_grant.revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+    'revokedAt', to_char(v_grant.revoked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
+    'cancelledPendingActions', v_cancelled_actions
   );
 END;
 $$;

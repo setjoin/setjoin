@@ -6897,6 +6897,67 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Offline
+  /api/v1/agent/actions/{actionId}:
+    get:
+      operationId: AgentOperations_getAgentActionStatus
+      summary: Poll status of an owned PendingAgentAction (ProtocolSurface::Agent)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
   /api/v1/agent/audit:
     get:
       operationId: AgentOperations_listAgentAudit
@@ -6951,7 +7012,7 @@ paths:
   /api/v1/agent/calendar/events:
     post:
       operationId: AgentOperations_mutateAgentCalendarEvent
-      summary: Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee inputs, existing attendee events, shared calendars, and deletions, ProtocolSurface::Agent)
+      summary: Create, update, or stage a calendar mutation (200 for local calendar:write_local, 202 confirmation_required for calendar:act, ProtocolSurface::Agent)
       parameters: []
       responses:
         '200':
@@ -6960,6 +7021,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Agent.AgentCalendarMutateResponse'
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
         '400':
           description: The server could not understand the request due to invalid syntax.
           content:
@@ -6980,6 +7047,12 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
         '404':
           description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
           content:
             application/problem+json:
               schema:
@@ -7400,6 +7473,139 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/confirm/{actionId}:
+    get:
+      operationId: AgentOperations_previewAgentConfirmAction
+      summary: Preview a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentPendingActionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+    post:
+      operationId: AgentOperations_decideAgentConfirmAction
+      summary: Approve or reject a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)
+      parameters:
+        - name: actionId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmDecisionResponse'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentConfirmDecisionRequest'
   /api/v1/agent/drive/drafts:
     post:
       operationId: AgentOperations_writeAgentDriveDraft
@@ -8002,6 +8208,74 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Agent.AgentMailSearchRequest'
+  /api/v1/agent/mail/send:
+    post:
+      operationId: AgentOperations_stageAgentMailSend
+      summary: Stage sending an email from a draft or immutable snapshot for human confirmation (requires mail:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailSendRequest'
   /api/v1/agent/mail/threads/{threadId}:
     get:
       operationId: AgentOperations_getAgentMailThread
@@ -8070,6 +8344,74 @@ paths:
                 $ref: '#/components/schemas/Common.ProblemDetails'
       tags:
         - Agent
+  /api/v1/agent/mail/trash:
+    post:
+      operationId: AgentOperations_stageAgentMailTrash
+      summary: Stage moving messages to Trash for human confirmation (requires mail:act, ProtocolSurface::Agent)
+      parameters: []
+      responses:
+        '202':
+          description: The request has been accepted for processing, but processing has not yet completed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent.AgentConfirmationRequiredPayload'
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '404':
+          description: The server cannot find the requested resource.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '409':
+          description: The request conflicts with the current state of the server.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '429':
+          description: Client error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - Agent
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Agent.AgentMailTrashRequest'
   /api/v1/agent/me:
     get:
       operationId: AgentOperations_getAgentMe
@@ -10929,7 +11271,10 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Agent.AgentCalendarAttendeeInput'
-      description: Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
     Agent.AgentCalendarMutateResponse:
       type: object
       required:
@@ -11199,6 +11544,75 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentConfirmDecisionRequest:
+      type: object
+      required:
+        - decision
+      properties:
+        decision:
+          type: string
+          enum:
+            - approve
+            - reject
+        reason:
+          type: string
+      description: Human confirmation decision on a PendingAgentAction (approve or reject).
+    Agent.AgentConfirmDecisionResponse:
+      type: object
+      required:
+        - actionId
+        - status
+        - decidedAt
+        - resultSummary
+        - errorDetail
+      properties:
+        actionId:
+          type: string
+        status:
+          type: string
+        decidedAt:
+          type: string
+        resultSummary:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: 'null'
+        errorDetail:
+          anyOf:
+            - type: string
+            - type: 'null'
+      description: Outcome of a human confirmation decision on a PendingAgentAction.
+    Agent.AgentConfirmationRequiredPayload:
+      type: object
+      required:
+        - status
+        - actionId
+        - toolName
+        - requiredScope
+        - summary
+        - payloadSha256
+        - expiresAt
+        - confirmUrl
+      properties:
+        status:
+          type: string
+          enum:
+            - confirmation_required
+        actionId:
+          type: string
+        toolName:
+          type: string
+        requiredScope:
+          type: string
+        summary:
+          type: string
+        payloadSha256:
+          type: string
+        expiresAt:
+          type: string
+        confirmUrl:
+          type: string
+      description: Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
     Agent.AgentDriveReadTextResponse:
       type: object
       required:
@@ -11609,6 +12023,40 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentMailSendRequest:
+      type: object
+      properties:
+        draftId:
+          type: string
+        mailboxId:
+          type: integer
+          format: int64
+        fromEmail:
+          type: string
+        to:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        cc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        bcc:
+          type: array
+          items:
+            $ref: '#/components/schemas/Agent.AgentMailAddressInput'
+        subject:
+          type: string
+        bodyText:
+          type: string
+        inReplyTo:
+          type: string
+        references:
+          type: string
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
     Agent.AgentMailThreadMessage:
       type: object
       required:
@@ -11684,6 +12132,22 @@ components:
           type: boolean
         truncated:
           type: boolean
+    Agent.AgentMailTrashRequest:
+      type: object
+      required:
+        - messageIds
+      properties:
+        messageIds:
+          type: array
+          items:
+            type: string
+        mailboxId:
+          type: integer
+          format: int64
+        ttlSeconds:
+          type: integer
+          format: int32
+      description: Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
     Agent.AgentMailUpsertDraftRequest:
       type: object
       properties:
@@ -11899,6 +12363,69 @@ components:
         scope:
           type: string
       description: OAuth 2.1 token response (15-min ES256 access JWT + rotating refresh token).
+    Agent.AgentPendingActionResponse:
+      type: object
+      required:
+        - actionId
+        - agentGrantId
+        - grantName
+        - grantRevoked
+        - clientId
+        - toolName
+        - requiredScope
+        - summary
+        - status
+        - payload
+        - payloadSha256
+        - expiresAt
+        - createdAt
+        - decidedAt
+        - resultSummary
+        - errorDetail
+      properties:
+        actionId:
+          type: string
+        agentGrantId:
+          type: string
+        grantName:
+          type: string
+        grantRevoked:
+          type: boolean
+        clientId:
+          type: string
+        toolName:
+          type: string
+        requiredScope:
+          type: string
+        summary:
+          type: string
+        status:
+          type: string
+        payload:
+          type: object
+          additionalProperties: {}
+        payloadSha256:
+          type: string
+        expiresAt:
+          type: string
+        createdAt:
+          type: string
+        decidedAt:
+          anyOf:
+            - type: string
+            - type: 'null'
+        resultSummary:
+          anyOf:
+            - type: object
+              additionalProperties: {}
+            - type: 'null'
+        errorDetail:
+          anyOf:
+            - type: string
+            - type: 'null'
+        agentAccessEnabled:
+          type: boolean
+      description: PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
     Agent.AgentPolicySummary:
       type: object
       required:

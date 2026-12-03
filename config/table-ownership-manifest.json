@@ -412,6 +412,13 @@
       "rls_posture": "not_applicable",
       "read_contracts": []
     },
+    "agent_pending_actions": {
+      "owner": "agent",
+      "security_class": "user_scoped",
+      "rls_posture": "enforced",
+      "rls_scope_column": "user_id",
+      "read_contracts": []
+    },
     "aliases": {
       "owner": "mailboxes",
       "security_class": "mailbox_scoped",

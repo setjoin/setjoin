@@ -516,12 +516,12 @@ impl AuthKind {
 }
 
 #[derive(Clone, Debug)]
-struct AgentAdmissionMeta {
-    grant_id: String,
-    client_id: String,
-    token_kind: String,
-    scopes: BTreeSet<String>,
-    allow_delegated_mailboxes: bool,
+pub struct AgentAdmissionMeta {
+    pub grant_id: String,
+    pub client_id: String,
+    pub token_kind: String,
+    pub scopes: BTreeSet<String>,
+    pub allow_delegated_mailboxes: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -648,6 +648,54 @@ impl GateAdmission {
                 self.impersonator,
                 self.entitlements.clone(),
                 self.audit_meta.clone(),
+            )
+            .await
+    }
+
+    /// Mint a sealed [`UserPrincipal`] with agent-grant attribution for HTTP
+    /// human-only confirmation execution (`POST /api/v1/agent/confirm/{actionId}`).
+    pub async fn mint_user_for_agent_action(
+        &self,
+        factory: &TxFactory,
+        agent_grant_id: &str,
+    ) -> Result<UserPrincipal, PrincipalError> {
+        if self.surface != ProtocolSurface::Http {
+            return Err(PrincipalError::Forbidden(
+                "human HTTP confirmation surface required",
+            ));
+        }
+        if self.is_guest {
+            return Err(PrincipalError::GuestRefused);
+        }
+        let user = self.mint_user(factory).await?;
+        Ok(user.with_agent_grant_id(Some(agent_grant_id.to_owned())))
+    }
+
+    /// Mint a sealed [`MailboxPrincipal`] with agent-grant attribution for HTTP
+    /// human-only confirmation side effects (e.g., outbound mail/calendar delivery).
+    pub async fn mint_mailbox_for_agent_action(
+        &self,
+        factory: &TxFactory,
+        target_mailbox: MailboxId,
+        agent_grant_id: &str,
+    ) -> Result<MailboxPrincipal, PrincipalError> {
+        if self.surface != ProtocolSurface::Http {
+            return Err(PrincipalError::Forbidden(
+                "human HTTP confirmation surface required",
+            ));
+        }
+        if self.is_guest {
+            return Err(PrincipalError::GuestRefused);
+        }
+        factory
+            .mint_mailbox_principal(
+                self.actor,
+                target_mailbox,
+                self.is_guest,
+                self.generation,
+                self.impersonator,
+                self.audit_meta.clone(),
+                Some(agent_grant_id.to_owned()),
             )
             .await
     }
@@ -1953,6 +2001,74 @@ impl<K: KeySource + 'static> PolicyGate<K> {
                 allow_delegated_mailboxes,
             }),
         })
+    }
+
+    /// Check live `feature.agent_access` runtime flag state.
+    pub async fn agent_access_enabled(&self) -> Result<bool, GateDenial> {
+        Ok(self.read_runtime_flags().await?.agent_access)
+    }
+
+    /// Re-evaluate live `PolicyGate` + `AgentGrant` + `AgentOrgPolicy` posture at
+    /// human confirmation approval time (`POST /api/v1/agent/confirm/{actionId}`).
+    pub async fn revalidate_agent_grant(
+        &self,
+        actor_user_id: i64,
+        grant_id: &str,
+        required_scope: &str,
+    ) -> Result<AgentAdmissionMeta, GateDenial> {
+        let flags = self.read_runtime_flags().await?;
+        if !flags.agent_access {
+            return Err(GateDenial::EntitlementDenied("feature.agent_access".into()));
+        }
+        if !is_uuid_syntax(grant_id) {
+            return Err(GateDenial::InvalidCredential);
+        }
+        const SQL: &str = "\
+            SELECT ag.id::text, ag.user_id, u.email, \
+                   (u.enabled AND NOT public.is_guest_account(u.id)) AS user_eligible, \
+                   ag.client_id, ag.token_kind, ag.scopes, ag.allow_delegated_mailboxes, \
+                   EXTRACT(EPOCH FROM ag.created_at)::bigint, \
+                   EXTRACT(EPOCH FROM ag.expires_at)::float8, \
+                   EXTRACT(EPOCH FROM ag.last_used_at)::float8, \
+                   ag.revoked_at IS NOT NULL, \
+                   p.max_scopes, \
+                   p.grant_idle_ttl_seconds \
+              FROM public.agent_grants ag \
+              JOIN public.users u ON u.id = ag.user_id \
+              CROSS JOIN public.agent_org_policies p \
+             WHERE p.id = 1 \
+               AND ag.id = $1::text::uuid \
+               AND ag.user_id = $2";
+        let rows = self
+            .run_agent_grant_query(SQL, &[(&grant_id, Type::TEXT), (&actor_user_id, Type::INT8)])
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(GateDenial::SessionRevoked);
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let created_at: i64 = row
+            .try_get(8)
+            .map_err(|e| GateDenial::Unavailable(e.to_string()))?;
+        let step = self.evaluate_agent_grant_row(
+            row,
+            now,
+            None,
+            None,
+            AuthKind::JwtBearer,
+            format!("confirm:{grant_id}"),
+            created_at,
+            None,
+        )?;
+        let Some(agent) = step.agent else {
+            return Err(GateDenial::SessionRevoked);
+        };
+        if !agent.scopes.contains(required_scope) {
+            return Err(GateDenial::EntitlementDenied(required_scope.to_owned()));
+        }
+        Ok(agent)
     }
 
     async fn read_runtime_flags(&self) -> Result<RuntimeFlags, GateDenial> {

@@ -719,12 +719,15 @@ pub async fn run_with_options(
     if let Some(sup) = supervisor.as_mut() {
         let mut wq_consumer_spawned = false;
         let configured_workers = std::env::var("RUST_WORKERS_ON").unwrap_or_default();
-        let scheduled_tasks = build_supervised_schedule_tasks(
+        let mut scheduled_tasks = build_supervised_schedule_tasks(
             options.use_schedule_leases,
             &configured_workers,
             work_queue.is_some(),
             blob_cleanup_store.clone(),
         )?;
+        if options.use_schedule_leases {
+            scheduled_tasks.extend(crate::supervisor::schedule::agent_maintenance_tasks("UTC"));
+        }
         if !scheduled_tasks.is_empty() {
             let runner = crate::supervisor::schedule::ScheduleRunner::new(
                 scheduled_tasks,

@@ -431,7 +431,7 @@ pub struct AgentCalendarListResponse {
     pub truncated: bool,
 }
 
-/// Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).
+/// Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCalendarMutateRequest {
     pub action: String,
@@ -483,6 +483,12 @@ pub struct AgentCalendarMutateRequest {
     pub recurrence_rule: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attendees: Option<Vec<AgentCalendarAttendeeInput>>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -652,6 +658,53 @@ pub struct AgentChatMessagesResponse {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
+}
+
+/// Human confirmation decision on a PendingAgentAction (approve or reject).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfirmDecisionRequest {
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Outcome of a human confirmation decision on a PendingAgentAction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentConfirmDecisionResponse {
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    pub status: String,
+    #[serde(rename = "decidedAt")]
+    pub decided_at: String,
+    #[serde(
+        rename = "resultSummary",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub result_summary: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(
+        rename = "errorDetail",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub error_detail: Option<String>,
+}
+
+/// Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentConfirmationRequiredPayload {
+    pub status: String,
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "requiredScope")]
+    pub required_scope: String,
+    pub summary: String,
+    #[serde(rename = "payloadSha256")]
+    pub payload_sha256: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(rename = "confirmUrl")]
+    pub confirm_url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,6 +1010,37 @@ pub struct AgentMailSearchResponse {
     pub truncated: bool,
 }
 
+/// Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailSendRequest {
+    #[serde(rename = "draftId", default, skip_serializing_if = "Option::is_none")]
+    pub draft_id: Option<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(rename = "fromEmail", default, skip_serializing_if = "Option::is_none")]
+    pub from_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bcc: Option<Vec<AgentMailAddressInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(rename = "bodyText", default, skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(rename = "inReplyTo", default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub references: Option<String>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMailThreadMessage {
     pub id: String,
@@ -992,6 +1076,21 @@ pub struct AgentMailThreadResponse {
     #[serde(rename = "hasMore")]
     pub has_more: bool,
     pub truncated: bool,
+}
+
+/// Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMailTrashRequest {
+    #[serde(rename = "messageIds")]
+    pub message_ids: Vec<String>,
+    #[serde(rename = "mailboxId", default, skip_serializing_if = "Option::is_none")]
+    pub mailbox_id: Option<i64>,
+    #[serde(
+        rename = "ttlSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ttl_seconds: Option<i32>,
 }
 
 /// Create or update a local mail draft (requires mail:write_local; honors grant.allowDelegatedMailboxes for shared mailboxes).
@@ -1137,6 +1236,55 @@ pub struct AgentOAuthTokenResponse {
     pub expires_in: i64,
     pub refresh_token: String,
     pub scope: String,
+}
+
+/// PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentPendingActionResponse {
+    #[serde(rename = "actionId")]
+    pub action_id: String,
+    #[serde(rename = "agentGrantId")]
+    pub agent_grant_id: String,
+    #[serde(rename = "grantName")]
+    pub grant_name: String,
+    #[serde(rename = "grantRevoked")]
+    pub grant_revoked: bool,
+    #[serde(rename = "clientId")]
+    pub client_id: String,
+    #[serde(rename = "toolName")]
+    pub tool_name: String,
+    #[serde(rename = "requiredScope")]
+    pub required_scope: String,
+    pub summary: String,
+    pub status: String,
+    pub payload: BTreeMap<String, serde_json::Value>,
+    #[serde(rename = "payloadSha256")]
+    pub payload_sha256: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(
+        rename = "decidedAt",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub decided_at: Option<String>,
+    #[serde(
+        rename = "resultSummary",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub result_summary: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(
+        rename = "errorDetail",
+        deserialize_with = "deserialize_required_nullable"
+    )]
+    pub error_detail: Option<String>,
+    #[serde(
+        rename = "agentAccessEnabled",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub agent_access_enabled: Option<bool>,
 }
 
 /// Org-wide Agent Access policy bounds exposed to grant management.
@@ -4432,6 +4580,7 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/settings/view"),
     ("PUT", "/api/settings/view"),
     ("GET", "/api/user/quota"),
+    ("GET", "/api/v1/agent/actions/{actionId}"),
     ("GET", "/api/v1/agent/audit"),
     ("POST", "/api/v1/agent/calendar/events"),
     ("GET", "/api/v1/agent/calendar/events/{eventId}"),
@@ -4439,6 +4588,8 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("GET", "/api/v1/agent/calendar/list"),
     ("GET", "/api/v1/agent/chat/channels"),
     ("GET", "/api/v1/agent/chat/channels/{channelId}/messages"),
+    ("GET", "/api/v1/agent/confirm/{actionId}"),
+    ("POST", "/api/v1/agent/confirm/{actionId}"),
     ("POST", "/api/v1/agent/drive/drafts"),
     ("GET", "/api/v1/agent/drive/files/{nodeId}/text"),
     ("POST", "/api/v1/agent/drive/search"),
@@ -4449,7 +4600,9 @@ pub const CONTRACTED_OPERATIONS: &[(&str, &str)] = &[
     ("POST", "/api/v1/agent/mail/drafts"),
     ("POST", "/api/v1/agent/mail/organize"),
     ("POST", "/api/v1/agent/mail/search"),
+    ("POST", "/api/v1/agent/mail/send"),
     ("GET", "/api/v1/agent/mail/threads/{threadId}"),
+    ("POST", "/api/v1/agent/mail/trash"),
     ("GET", "/api/v1/agent/me"),
     ("GET", "/api/v1/agent/oauth/authorize"),
     ("POST", "/api/v1/agent/oauth/authorize"),

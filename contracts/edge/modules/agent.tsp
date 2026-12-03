@@ -628,7 +628,7 @@ model AgentCalendarAttendeeInput {
   role?: string;
 }
 
-@doc("Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee payloads, existing attendee events, shared calendars, and deletions).")
+@doc("Create, update, or stage a calendar mutation (calendar:write_local for own non-attendee edits; calendar:act stages attendee/shared/delete/cancel mutations for human confirmation).")
 model AgentCalendarMutateRequest {
   action: string;
   eventId?: string;
@@ -647,6 +647,7 @@ model AgentCalendarMutateRequest {
   privacy?: string;
   recurrenceRule?: string;
   attendees?: AgentCalendarAttendeeInput[];
+  ttlSeconds?: int32;
 }
 
 model AgentCalendarMutateResponse {
@@ -690,6 +691,94 @@ model AgentDriveWriteDraftOkResponse {
   @statusCode statusCode: 200;
   @header("content-type") contentType: "application/json";
   @body body: AgentDriveWriteDraftResponse;
+}
+
+@doc("Out-of-band confirmation ticket returned when an agent calls a side-effecting *:act tool.")
+model AgentConfirmationRequiredPayload {
+  status: "confirmation_required";
+  actionId: string;
+  toolName: string;
+  requiredScope: string;
+  summary: string;
+  payloadSha256: string;
+  expiresAt: string;
+  confirmUrl: string;
+}
+
+model AgentConfirmationRequiredAcceptedResponse {
+  @statusCode statusCode: 202;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentConfirmationRequiredPayload;
+}
+
+@doc("Stage sending an email from an existing draft or immutable inline snapshot for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).")
+model AgentMailSendRequest {
+  draftId?: string;
+  mailboxId?: int64;
+  fromEmail?: string;
+  to?: AgentMailAddressInput[];
+  cc?: AgentMailAddressInput[];
+  bcc?: AgentMailAddressInput[];
+  subject?: string;
+  bodyText?: string;
+  inReplyTo?: string;
+  references?: string;
+  ttlSeconds?: int32;
+}
+
+@doc("Stage moving one or more non-Spam/non-Quarantined messages to Trash for out-of-band human confirmation (requires mail:act; honors allowDelegatedMailboxes).")
+model AgentMailTrashRequest {
+  messageIds: string[];
+  mailboxId?: int64;
+  ttlSeconds?: int32;
+}
+
+@doc("PendingAgentAction status and immutable snapshot projection for polling and human confirmation preview.")
+model AgentPendingActionResponse {
+  actionId: string;
+  agentGrantId: string;
+  grantName: string;
+  grantRevoked: boolean;
+  clientId: string;
+  toolName: string;
+  requiredScope: string;
+  summary: string;
+  status: string;
+  payload: Record<unknown>;
+  payloadSha256: string;
+  expiresAt: string;
+  createdAt: string;
+  decidedAt: string | null;
+  resultSummary: Record<unknown> | null;
+  errorDetail: string | null;
+  agentAccessEnabled?: boolean;
+}
+
+model AgentPendingActionOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentPendingActionResponse;
+}
+
+@doc("Human confirmation decision on a PendingAgentAction (approve or reject).")
+model AgentConfirmDecisionRequest {
+  decision: "approve" | "reject";
+  reason?: string;
+}
+
+@doc("Outcome of a human confirmation decision on a PendingAgentAction.")
+model AgentConfirmDecisionResponse {
+  actionId: string;
+  status: string;
+  decidedAt: string;
+  resultSummary: Record<unknown> | null;
+  errorDetail: string | null;
+}
+
+model AgentConfirmDecisionOkResponse {
+  @statusCode statusCode: 200;
+  @header("content-type") contentType: "application/json";
+  @body body: AgentConfirmDecisionResponse;
 }
 
 @tag("Agent")
@@ -1008,15 +1097,96 @@ interface AgentOperations {
 
   @post
   @route("/api/v1/agent/calendar/events")
-  @summary("Create or update an own non-attendee calendar event (requires calendar:write_local; rejects attendee inputs, existing attendee events, shared calendars, and deletions, ProtocolSurface::Agent)")
+  @summary("Create, update, or stage a calendar mutation (200 for local calendar:write_local, 202 confirmation_required for calendar:act, ProtocolSurface::Agent)")
   mutateAgentCalendarEvent(
     @body body: AgentCalendarMutateRequest,
   ):
     | AgentCalendarMutateOkResponse
+    | AgentConfirmationRequiredAcceptedResponse
     | BadRequestProblem
     | UnauthorizedProblem
     | ForbiddenProblem
     | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/mail/send")
+  @summary("Stage sending an email from a draft or immutable snapshot for human confirmation (requires mail:act, ProtocolSurface::Agent)")
+  stageAgentMailSend(
+    @body body: AgentMailSendRequest,
+  ):
+    | AgentConfirmationRequiredAcceptedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/mail/trash")
+  @summary("Stage moving messages to Trash for human confirmation (requires mail:act, ProtocolSurface::Agent)")
+  stageAgentMailTrash(
+    @body body: AgentMailTrashRequest,
+  ):
+    | AgentConfirmationRequiredAcceptedResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/actions/{actionId}")
+  @summary("Poll status of an owned PendingAgentAction (ProtocolSurface::Agent)")
+  getAgentActionStatus(
+    @path actionId: string,
+  ):
+    | AgentPendingActionOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @get
+  @route("/api/v1/agent/confirm/{actionId}")
+  @summary("Preview a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)")
+  previewAgentConfirmAction(
+    @path actionId: string,
+  ):
+    | AgentPendingActionOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | TooManyRequestsProblem
+    | InternalServerProblem
+    | ServiceUnavailableProblem;
+
+  @post
+  @route("/api/v1/agent/confirm/{actionId}")
+  @summary("Approve or reject a PendingAgentAction for human out-of-band confirmation (ProtocolSurface::Http ONLY)")
+  decideAgentConfirmAction(
+    @path actionId: string,
+    @body body: AgentConfirmDecisionRequest,
+  ):
+    | AgentConfirmDecisionOkResponse
+    | BadRequestProblem
+    | UnauthorizedProblem
+    | ForbiddenProblem
+    | NotFoundProblem
+    | ConflictProblem
     | TooManyRequestsProblem
     | InternalServerProblem
     | ServiceUnavailableProblem;

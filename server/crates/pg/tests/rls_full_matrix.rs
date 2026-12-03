@@ -1950,6 +1950,15 @@ const PROBES: &[TableProbe] = &[
         insert_a_sql: "INSERT INTO agent_audit_log (id, occurred_at, user_id, tool_or_action, outcome) VALUES (939417, now(), 910001, 'tools/list', 'ok')",
     },
     TableProbe {
+        table: "agent_pending_actions",
+        class: ManifestClass::UserScoped,
+        guc_mode: GucMode::UserOnly,
+        seed_sql: "INSERT INTO agent_pending_actions (id, user_id, agent_grant_id, tool_name, required_scope, summary, payload, payload_sha256, status, expires_at) VALUES ('91000100-0000-4000-8000-00000000e001'::uuid, 910001, '91000100-0000-4000-8000-00000000a001'::uuid, 'mail_trash', 'mail:act', 'Trash 1 message', '{\"mailbox_id\":920001,\"message_ids\":[1]}'::jsonb, repeat('1', 64), 'pending', now() + interval '15 minutes')",
+        where_a: "id = '91000100-0000-4000-8000-00000000e001'::uuid",
+        update_set: "summary = summary",
+        insert_a_sql: "INSERT INTO agent_pending_actions (id, user_id, agent_grant_id, tool_name, required_scope, summary, payload, payload_sha256, status, expires_at) VALUES ('91000100-0000-4000-8000-00000000e002'::uuid, 910001, '91000100-0000-4000-8000-00000000a001'::uuid, 'mail_trash', 'mail:act', 'Trash 1 message', '{\"mailbox_id\":920001,\"message_ids\":[2]}'::jsonb, repeat('2', 64), 'pending', now() + interval '15 minutes')",
+    },
+    TableProbe {
         table: "totp_counter_claims",
         class: ManifestClass::UserScoped,
         guc_mode: GucMode::UserOnly,
@@ -2799,8 +2808,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         }
     }
     assert_eq!(mailbox_count, 66, "expected 66 mailbox_scoped tables");
-    assert_eq!(user_count, 127, "expected 127 user_scoped tables");
-    assert_eq!(manifest_scoped.len(), 193, "expected 193 scoped tables");
+    assert_eq!(user_count, 128, "expected 128 user_scoped tables");
+    assert_eq!(manifest_scoped.len(), 194, "expected 194 scoped tables");
 
     // 2. Assert exact 1:1 coverage between manifest's 189 scoped tables and PROBES.
     let mut probe_set: BTreeSet<String> = BTreeSet::new();
@@ -2825,7 +2834,7 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         uncovered.is_empty(),
         "uncovered scoped tables in manifest (add live matrix probes): {uncovered:?}"
     );
-    assert_eq!(PROBES.len(), 193);
+    assert_eq!(PROBES.len(), 194);
 
     // 3. Connect to PostgreSQL (skip only when REQUIRE_DB unset and no DSN).
     let Some(owner_str) = owner_dsn() else {
@@ -2938,8 +2947,8 @@ async fn rls_full_matrix_187_scoped_tables_under_setjoin_app() {
         .expect("query pg_class RLS posture");
     assert_eq!(
         rls_rows.len(),
-        193,
-        "all 193 scoped tables must exist in pg_class"
+        194,
+        "all 194 scoped tables must exist in pg_class"
     );
     for row in &rls_rows {
         let relname: String = row.get(0);
@@ -3262,7 +3271,7 @@ async fn run_live_187_matrix(owner: &Client, app: &Client, app_unset: &Client) {
 
         verified_count += 1;
     }
-    assert_eq!(verified_count, 193, "must verify all 193 scoped tables");
+    assert_eq!(verified_count, 194, "must verify all 194 scoped tables");
 
     // Verify `app_unset` still has truly NULL GUCs after all 187 table probes.
     let still_unset: bool = app_unset
