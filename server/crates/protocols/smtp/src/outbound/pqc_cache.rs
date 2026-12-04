@@ -171,4 +171,22 @@ mod tests {
         assert!(cache.is_skipped_at("live10.example.test", t2));
         assert!(cache.is_skipped_at("fresh.example.test", t2));
     }
+
+    #[test]
+    fn empty_hosts_and_zero_ttl_are_not_retained() {
+        let mut cache = PqcNegativeCache::new(DEFAULT_TTL);
+        let t0 = Instant::now();
+        cache.record_at("", t0);
+        cache.record_at(".", t0);
+        assert!(!cache.is_skipped_at("", t0));
+        assert!(!cache.is_skipped_at(".", t0));
+        assert_eq!(cache.entries.len(), 0);
+
+        cache.record_at("mx.zero.test", t0);
+        assert!(cache.is_skipped("mx.zero.test"));
+        cache.set_ttl(Duration::ZERO);
+        cache.record("mx.zero.test");
+        assert!(!cache.is_skipped_at("mx.zero.test", t0));
+        assert_eq!(cache.entries.len(), 0);
+    }
 }

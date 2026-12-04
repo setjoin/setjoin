@@ -372,6 +372,7 @@ mod tests {
                 ca_path.display()
             ))
             .unwrap();
+            let _ = client_config(&parsed).unwrap();
             let cfg = client_config_with_pqc(&parsed, pqc).unwrap();
             let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
             let mut tls = tokio_rustls::TlsConnector::from(Arc::new(cfg))

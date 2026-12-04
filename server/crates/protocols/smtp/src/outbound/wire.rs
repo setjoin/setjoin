@@ -499,5 +499,147 @@ mod tests {
 
         let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
         assert!(!is_fallback_eligible_error(&denied, &clean));
+
+        let general = std::io::Error::other(RustlsError::General("other".into()));
+        assert!(!is_fallback_eligible_error(&general, &clean));
+    }
+
+    #[tokio::test]
+    async fn starttls_rejects_early_eof_non_220_and_invalid_server_name() {
+        let provider = setjoin_tls::client_provider_with_pqc(true);
+        let trust = Arc::new(dane::Trust::new(Vec::new()));
+
+        // Peer closes immediately after STARTTLS without a 220 reply.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sess = Session::new(tcp, Timeouts::default());
+        let err = match sess
+            .upgrade(
+                "mx.example.test",
+                "mail.example.test",
+                trust.clone(),
+                None,
+                provider.clone(),
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("expected EOF rejection"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, UpgradeError::StarttlsRejected(_)));
+        srv.await.unwrap();
+
+        // Peer replies 454 -> StarttlsRejected.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock.write_all(b"454 TLS not available\r\n").await;
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sess = Session::new(tcp, Timeouts::default());
+        let err = match sess
+            .upgrade(
+                "mx.example.test",
+                "mail.example.test",
+                trust.clone(),
+                None,
+                provider.clone(),
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("expected 454 rejection"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, UpgradeError::StarttlsRejected(_)));
+        srv.await.unwrap();
+
+        // Peer sends 220, invalid ServerName returns non-fallback Handshake error.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock.write_all(b"220 Ready\r\n").await;
+        });
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sess = Session::new(tcp, Timeouts::default());
+        let err = match sess
+            .upgrade("", "mail.example.test", trust, None, provider, None)
+            .await
+        {
+            Ok(_) => panic!("expected invalid ServerName failure"),
+            Err(e) => e,
+        };
+        assert!(matches!(
+            err,
+            UpgradeError::Handshake {
+                fallback_eligible: false,
+                ..
+            }
+        ));
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn starttls_reports_post_tls_ehlo_failure_when_peer_drops_after_handshake() {
+        use tokio_rustls::rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["mx.posttls.test".into()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+        let srv_cfg = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+            setjoin_tls::standard_server_provider_with_pqc(true),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock.write_all(b"220 Ready\r\n").await;
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let provider = setjoin_tls::client_provider_with_pqc(true);
+        let trust = Arc::new(dane::Trust::new(vec![cert.der().clone()]));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let sess = Session::new(tcp, Timeouts::default());
+        let err = match sess
+            .upgrade(
+                "mx.posttls.test",
+                "mail.example.test",
+                trust,
+                None,
+                provider,
+                None,
+            )
+            .await
+        {
+            Ok(_) => panic!("expected post-TLS EHLO failure"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, UpgradeError::PostTlsEhlo(_)));
+        srv.await.unwrap();
     }
 }

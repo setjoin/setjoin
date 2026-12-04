@@ -4973,6 +4973,12 @@ mod unit_binaries {
         });
 
         let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(
+            !rustls::client::danger::ServerCertVerifier::supported_verify_schemes(
+                &super::LoopbackVerifier
+            )
+            .is_empty()
+        );
         let mut client = super::tls(tcp).await.unwrap();
         client.write_all(b"ping").await.unwrap();
         let mut reply = [0u8; 4];

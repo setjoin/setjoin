@@ -2757,6 +2757,12 @@ mod unit_tests {
         let _ = stop2.send(true);
         let _ = srv2.await;
 
+        assert!(load_reloading_tls_config(
+            dir.join("missing.pem").to_str().unwrap(),
+            key_path.to_str().unwrap(),
+        )
+        .is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
