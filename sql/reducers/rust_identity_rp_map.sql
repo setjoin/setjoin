@@ -1,5 +1,6 @@
 -- #340: frozen applyGroupMappingsAtomic; the first-grant provenance gap is
 -- fixed (#530). No principal is selected from a request-owned identity.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider claims
 CREATE OR REPLACE FUNCTION rust_identity_rp_map(
     p_user_id bigint,p_provider_key text,p_groups jsonb,p_mappings jsonb,p_allow_super boolean
 ) RETURNS void LANGUAGE plpgsql VOLATILE SECURITY INVOKER AS $$

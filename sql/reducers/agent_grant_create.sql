@@ -1,6 +1,7 @@
 -- Create an AgentGrant for an authenticated non-guest user after consuming
 -- a fresh single-use step-up token from mfa_reauth_step_ups ('agent.grant.create').
 -- Defaults scopes to read-only and records a metadata-only agent_audit_log entry.
+-- audit: EXEMPT agent access lifecycle reducer records metadata-only audit directly in agent_audit_log (#719)
 CREATE OR REPLACE FUNCTION agent_grant_create(
   p_user_id BIGINT,
   p_claims JSONB,

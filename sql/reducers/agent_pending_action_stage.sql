@@ -1,4 +1,5 @@
 -- ── 1. Stage a PendingAgentAction under serialized FOR UPDATE grant lock ─────
+-- audit: EXEMPT stages pending action row with per-user advisory lock + FOR UPDATE cap and agent_audit_log attribution (#724)
 CREATE OR REPLACE FUNCTION agent_pending_action_stage(
   p_user_id BIGINT,
   p_grant_id UUID,

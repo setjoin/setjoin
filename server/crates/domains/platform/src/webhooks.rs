@@ -309,7 +309,8 @@ pub fn prepare_rotate_prev(
             }
         }
         (Some(_), None) => Err(Failure::Stored("stored secret has no key id")),
-        (None, _) => Ok(None),
+        (None, Some(_)) => Err(Failure::Stored("empty secret has stray key id")),
+        (None, None) => Ok(None),
     }
 }
 
@@ -376,9 +377,15 @@ mod tests {
             setjoin_config_secret::CryptoProfile::Standard,
         );
         assert_eq!(
-            prepare_rotate_prev(&codec, &StoredSecret { stored: None, key: None })
-                .ok()
-                .unwrap(),
+            prepare_rotate_prev(
+                &codec,
+                &StoredSecret {
+                    stored: None,
+                    key: None
+                }
+            )
+            .ok()
+            .unwrap(),
             None
         );
         assert!(matches!(
@@ -387,6 +394,16 @@ mod tests {
                 &StoredSecret {
                     stored: Some(b"ciphertext".to_vec()),
                     key: None
+                }
+            ),
+            Err(Failure::Stored(_))
+        ));
+        assert!(matches!(
+            prepare_rotate_prev(
+                &codec,
+                &StoredSecret {
+                    stored: None,
+                    key: Some("v1".into()),
                 }
             ),
             Err(Failure::Stored(_))

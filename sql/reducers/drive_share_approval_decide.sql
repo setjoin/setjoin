@@ -8,6 +8,7 @@
 -- approval_decide's SoD/approver-auth (BZ106/107/108); every statement is
 -- scoped by the request row's own payload.
 -- Apply = upsert the member row from the payload {space_id, grantee, role}.
+-- audit: EXEMPT ACL mutation on owned Drive objects; carries drive_access_audit trail
 CREATE OR REPLACE FUNCTION drive_share_approval_decide(
   p_request_id bigint,
   p_actor      bigint,

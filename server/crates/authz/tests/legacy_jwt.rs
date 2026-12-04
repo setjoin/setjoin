@@ -107,18 +107,21 @@ async fn shared_access_admission_verifies_sm2_and_scoped_drive_native_while_reje
 
     // Drive-native with scp: "drive" succeeds on verify_drive, fails off-Drive.
     let drive_scoped = sign_hmac_with_kid(secret, "mailserver-drive-native-1", DRIVE_CLAIMS);
-    assert!(
-        setjoin_authz::token::verify_drive(&drive_scoped, "mailserver", 1_800_000_000.0, &keys)
-            .await
-            .is_some()
-    );
+    assert!(setjoin_authz::token::verify_drive(
+        &drive_scoped,
+        "mailserver",
+        1_800_000_000.0,
+        &keys
+    )
+    .await
+    .is_some());
     assert!(
         setjoin_authz::token::verify(&drive_scoped, "mailserver", 1_800_000_000.0, &keys)
             .await
             .is_none()
     );
 
-    // Drive-native WITHOUT scp: "drive" fails even on verify_drive.
+    // Drive-native without exact scp: "drive" fails even on verify_drive.
     let drive_unscoped = sign_hmac_with_kid(secret, "mailserver-drive-native-1", PUSH_CLAIMS);
     assert!(setjoin_authz::token::verify_drive(
         &drive_unscoped,
@@ -128,6 +131,14 @@ async fn shared_access_admission_verifies_sm2_and_scoped_drive_native_while_reje
     )
     .await
     .is_none());
+    for bad_claims in [DRIVE_MULTI_SCOPE_CLAIMS, DRIVE_ARRAY_SCOPE_CLAIMS] {
+        let bad_tok = sign_hmac_with_kid(secret, "mailserver-drive-native-1", bad_claims);
+        assert!(
+            setjoin_authz::token::verify_drive(&bad_tok, "mailserver", 1_800_000_000.0, &keys)
+                .await
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -152,7 +163,13 @@ fn postgres_key_recording_sm2_pem_and_rust_issuance() {
     )
     .unwrap();
     assert!(keys
-        .validate(&signed, "mailserver", "mailserver-gateway", 1_800_000_000.0, false)
+        .validate(
+            &signed,
+            "mailserver",
+            "mailserver-gateway",
+            1_800_000_000.0,
+            false
+        )
         .is_some());
     if let Ok(path) = std::env::var("GOFREE_RUST_SM2_TOKEN") {
         std::fs::write(path, signed).unwrap();
@@ -161,6 +178,8 @@ fn postgres_key_recording_sm2_pem_and_rust_issuance() {
 
 const PUSH_CLAIMS: &str = r#"{"uid":42,"typ":"access","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
 const DRIVE_CLAIMS: &str = r#"{"uid":42,"typ":"access","scp":"drive","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
+const DRIVE_MULTI_SCOPE_CLAIMS: &str = r#"{"uid":42,"typ":"access","scp":"drive admin","iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
+const DRIVE_ARRAY_SCOPE_CLAIMS: &str = r#"{"uid":42,"typ":"access","scp":["drive"],"iat":1700000000,"exp":4102444800,"iss":"mailserver","aud":["mailserver-gateway"]}"#;
 
 fn fixture_keys() -> Value {
     serde_json::from_str(include_str!(
@@ -240,13 +259,21 @@ fn profile_signature_layer_fails_closed_on_confusion_and_empty_keys() {
     assert!(keys.verify_signature(&drive_tok, true).is_some());
     assert!(keys.verify_signature(&drive_tok, false).is_none());
 
-    // Drive-native without scp="drive" MUST fail even when allow_drive_native=true.
+    // Drive-native without exact scp="drive" MUST fail even when allow_drive_native=true.
     let drive_unscoped = hmac_with(
         secret,
         r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
         PUSH_CLAIMS,
     );
     assert!(keys.verify_signature(&drive_unscoped, true).is_none());
+    for bad_claims in [DRIVE_MULTI_SCOPE_CLAIMS, DRIVE_ARRAY_SCOPE_CLAIMS] {
+        let bad_drive = hmac_with(
+            secret,
+            r#"{"alg":"HS256","kid":"mailserver-drive-native-1"}"#,
+            bad_claims,
+        );
+        assert!(keys.verify_signature(&bad_drive, true).is_none());
+    }
 
     let sm2 = setjoin_authz::profile_jwt::sign_sm2(pem, PUSH_CLAIMS).unwrap();
     assert!(keys.verify_signature(&sm2, false).is_some());
@@ -314,7 +341,11 @@ fn profile_signature_layer_fails_closed_on_confusion_and_empty_keys() {
     // An HMAC tag presented as SM2; an SM2 signature under an HMAC kid.
     assert!(keys
         .verify_signature(
-            &hmac_with(secret, r#"{"alg":"SM2","kid":"authserver-sm2-1"}"#, PUSH_CLAIMS),
+            &hmac_with(
+                secret,
+                r#"{"alg":"SM2","kid":"authserver-sm2-1"}"#,
+                PUSH_CLAIMS
+            ),
             true
         )
         .is_none());
@@ -373,7 +404,9 @@ fn profile_signature_layer_fails_closed_on_confusion_and_empty_keys() {
     let foreign_token = setjoin_authz::profile_jwt::sign_sm2(&foreign, PUSH_CLAIMS).unwrap();
     assert!(keys.verify_signature(&foreign_token, false).is_none());
     let foreign_keys = ProfileKeys::from_pem(Some(&foreign), None).unwrap();
-    assert!(foreign_keys.verify_signature(&foreign_token, false).is_some());
+    assert!(foreign_keys
+        .verify_signature(&foreign_token, false)
+        .is_some());
 
     // Wrong secret and an extra segment.
     assert!(keys
@@ -488,6 +521,10 @@ fn drive_native_secret_isolation_and_empty_rejection() {
     // Empty override is ignored and never allows verifying with empty secret.
     let keys_after_empty = keys.with_drive_native(b"");
     let empty_drive = sign_hmac_with_kid(b"", "mailserver-drive-native-1", DRIVE_CLAIMS);
-    assert!(keys_after_empty.verify_signature(&empty_drive, true).is_none());
-    assert!(keys_after_empty.verify_signature(&drive_tok, true).is_some());
+    assert!(keys_after_empty
+        .verify_signature(&empty_drive, true)
+        .is_none());
+    assert!(keys_after_empty
+        .verify_signature(&drive_tok, true)
+        .is_some());
 }

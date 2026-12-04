@@ -2,6 +2,7 @@
 -- Shared by admin_role_activate (non-approval path) and rbac_approval_decide (apply path).
 -- Duration clamped to policy max (or global default) and capped at the grant's expires_at.
 -- Returns the activated_until timestamp written to admin_role_assignments.
+-- audit: EXEMPT user-content/window mutation outside WP3 MUST classes; ownership-scoped
 CREATE OR REPLACE FUNCTION admin_role_window_open(
   p_user_id          bigint,
   p_role_group_id    bigint,

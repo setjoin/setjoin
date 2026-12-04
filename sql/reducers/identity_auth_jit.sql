@@ -1,5 +1,6 @@
 -- Atomically create a local-lifecycle person plus one authentication-only
 -- source link. Soft address collision is a review fact, never linking proof.
+-- audit: EXEMPT IdP-sync/JIT machine flow keyed to external provider events
 CREATE OR REPLACE FUNCTION identity_auth_jit(
     p_kind TEXT,
     p_provider TEXT,

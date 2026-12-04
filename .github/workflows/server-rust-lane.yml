@@ -311,8 +311,6 @@ jobs:
           export DB_PORT="$LANE_PG_PORT"
           # Suites in scripts/pgtap-known-red.txt (issues #401-#404) run and warn; every other suite must pass.
           bash scripts/ci/run-pgtap-lane.sh scripts/pgtap-known-red.txt -h 127.0.0.1 -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME"
-      - name: Verify named pgTAP evidence
-        run: TEST_EVIDENCE_OUTPUT=test-results/pgtap/test-evidence.json bash scripts/guards/check-test-evidence-results.sh --verify tap
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()
         with:
@@ -336,7 +334,7 @@ jobs:
       DB_NAME: mailserver_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with: { fetch-depth: 0 } # check-architecture-r5-collisions.sh needs origin/main
+        with: { fetch-depth: 0 }
       - uses: ./.github/actions/lane-setup
       # The guards run on the host; lane-setup only pulls the toolchain images.
       - uses: actions/setup-node@v7

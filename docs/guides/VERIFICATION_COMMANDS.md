@@ -34,7 +34,6 @@ configuration error is an evidence failure, not a clean result.
 - Fresh test DB: `bash scripts/load-test-schema.sh`
 - Server archive staging (no publishing): `scripts/deploy/package-server-release.sh` (stages Rust `setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater` and webmail); contract test `python3 scripts/deploy/test-package-server-release.py`
 - Toolchain-upgrade smoke: `bash scripts/deploy/post-upgrade-smoke.sh`
-- Architecture R4 focused lanes: `bash scripts/ci/verify-architecture-r4.sh --doctor`; CLI/self-test contract: `bash scripts/ci/verify-architecture-r4.test.sh`
 - Three-stack deployment rehearsal: `RUN_PREFIX=<unique> bash scripts/deploy/unified-deployment-readiness.sh provision`; use `resume-provision` only for its guarded pre-install retry path.
 - Portable rewind after successful A/B provisioning and updater rehearsal: `RUN_PREFIX=<same> REWIND_ATTEMPT=<new> bash scripts/deploy/transactional-upgrade-rehearsal.sh rewind`.
 - Structural guards: `bash scripts/run-guards-selftest.sh && bash scripts/run-guards.sh --known-red scripts/guards-known-red.txt` (the lane's `guards` job; plain `run-guards.sh` treats every red guard as failure)
@@ -57,8 +56,6 @@ configuration error is an evidence failure, not a clean result.
   (unchanged unit name `setjoin-gateway.service` executing `setjoin-server`, Rust `*.prev` rollback; with a binary it runs the rendered config, and as
   root on systemd the rendered socket+service under `gofree-t13-*` names —
   `REQUIRE_SYSTEMD=1` makes that arm mandatory).
-- Architecture R3 focused front door: `bash scripts/ci/verify-architecture-r3.sh --doctor`; no arguments attempt all eight named lanes, and any unimplemented lane or escalation mode fails closed.
-- Security-boundary front door: `bash scripts/ci/verify-security-boundaries.sh --doctor`; `all` runs the eight source-bound G0-G4 lanes and `evidence` rejects stale or incomplete retained results.
 - Future-code test evidence: `docs/standards/AI_ASSISTED_TESTING.md`
 
 The canonical core lane retains Rust/nextest results, verbose pgTAP/TAP, Vitest JSON, and

@@ -8,8 +8,9 @@ revocation reconciliation and the Threat Gate's bounded worker pools
 (`WorkerPools::from_dsns`, `check` = 8 / `record` = 2); startup refuses to
 boot if the worker credential lacks lockout/spray privileges (`bins/auth/src/main.rs`). Startup
 checks the embedded schema version and loads the existing encrypted signing key
-snapshot. JWT_SIGNING_ALG selects ES256 or defaults to SM2 for `smx` (and
-`hybrid` with an SM2 key) and HS256 otherwise; `hybrid` with an SM2 key signs
+snapshot. JWT_SIGNING_ALG selects ES256 (default for `standard` and for `hybrid`
+without an SM2 key) or SM2 (default for `smx` and `hybrid` with an SM2 key);
+`HS256` is rejected fail-closed (`#758`), and `hybrid` with an SM2 key signs
 with SM2 (#268). No key rotation. JWT issuer/audience and access/refresh
 lifetimes remain compatible.
 

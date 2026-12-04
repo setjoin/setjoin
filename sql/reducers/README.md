@@ -1083,7 +1083,6 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_identity_oidc_revoke_target` | rust_identity_oidc_lookup.sql | #525 DEFINER owner of an unrevoked token (refresh hash or id) of the authenticated client, for the revocation UPDATE | presented credential + client (derives user) | none |
 | `rust_identity_oidc_reuse` | rust_identity_oidc_reuse.sql | #523 reuse of a rotated/revoked refresh hash revokes every live token of its family in one transaction under the per-family advisory lock | credential user/client/hash | none |
 | `rust_offline_devices_pending` | rust_offline_devices_pending.sql | Offline approval queue (same rows/order/JSON as `offline_devices_pending`) confined to devices of users in the caller's `mam.read` reach (#440). | verified actor | `jsonb` |
-| `rust_device_secret_reseal` | rust_device_secret_reseal.sql | SECURITY DEFINER (worker-owned) lazy re-seal of a legacy plaintext device HMAC secret, keyed on id and the exact plaintext; true when re-sealed (#513 item 1). | device id, sealed envelope, key id, proven plaintext | `boolean` |
 
 ### OIDC relying party (#340)
 
@@ -1094,7 +1093,6 @@ Workers use the established worker credential; these wrappers add no grants.
 | `rust_identity_rp_map` | rust_identity_rp_map.sql | Frozen strict exact-provider distribution/admin/department mapping; called inside settlement or authorized link transaction | sealed resolved/linked user, deployment mappings, verified bounded groups | provenance/assignments/department; first distribution grant records provenance (#530, two statements) |
 | `rust_identity_rp_link_begin` | rust_identity_rp_link_begin.sql | Frozen live-session one-use elevation before IdP redirect | verified fresh AAL2 principal and cookie-session binding | elevation; opaque receipt |
 | `rust_identity_rp_link_finish` | rust_identity_rp_link_finish.sql | Authorized link, strict mappings and normalized grants in one transaction | sealed flow, exact live session and verified IdP pair | link/events/identity_link notify, grants, consumed elevation; opaque receipt |
-| `rust_identity_rp_reseal` | rust_identity_rp_reseal.sql | Startup-only locked snapshot apply after audited EK01 verification/sealing; updates only client_secret and encrypted flag | deployment DB credential/master/profile, never request identity | atomic provider secret migration; original config notification trigger |
 
 | `rust_migration_apply_aux_object` | rust_migration_apply_aux_object.sql | Auxiliary source-object transaction (#446, #317): begin/replay decision, owned projection destroy/create via `jmap_calendar_event_set_create`/`jmap_contact_set_create`, completion; job-derived mailbox/user, worker-only credential. | p_job_id, p_operation_id, p_object_type, p_source_object_id, p_source_version, p_source_folder_id, p_source_change, p_content_hash, p_objects, p_parse_error | calendar/contact state and notify via existing projection reducers |
 
