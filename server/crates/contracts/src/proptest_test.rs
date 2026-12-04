@@ -202,3 +202,12 @@ proptest! {
         prop_assert!(rec.ends_with('\n'));
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn leap_second_and_non_utc_z_suffix_variants() {
+        assert_eq!(parse_strict("2026-12-04T23:59:60Z"), None);
+        assert!(parse_strict("2026-12-04T05:00:00Z").is_some());
+    }
+}

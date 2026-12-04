@@ -76,3 +76,12 @@ proptest! {
         prop_assert!(fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn truncated_der_and_empty_pem_fail_closed() {
+        assert!(certificate::parse(b"\x30\x00").is_err());
+        assert_eq!(parse_chain(b""), Err(ChainError::Invalid));
+    }
+}

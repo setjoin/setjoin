@@ -137,3 +137,13 @@ proptest! {
         prop_assert_eq!(parse_tlsrpt_txt(&bad_txt), None);
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn truncated_cms_der_and_unsigned_mime_fail_closed() {
+        assert!(!is_signed_message(b""));
+        assert!(decode_enveloped_der(b"").is_err());
+        assert!(crate::smime::decrypt_multi(b"\x30\x03\x02\x01\x00", &[]).is_err());
+    }
+}

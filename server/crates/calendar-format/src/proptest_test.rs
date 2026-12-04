@@ -98,3 +98,12 @@ proptest! {
         prop_assert_eq!(parse_itip(&dup).err(), Some("duplicate METHOD"));
     }
 }
+mod fuzz_regressions {
+    use super::*;
+
+    #[test]
+    fn empty_and_subday_rrule_fail_closed() {
+        assert!(parse_component("").is_err());
+        assert!(validate_rrule("RRULE:FREQ=DAILY;BYHOUR=1").is_err());
+    }
+}
