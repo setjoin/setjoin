@@ -545,7 +545,7 @@ jobs:
         if: always() && needs.plan.outputs.debug == 'false' && needs.plan.outputs.mode == 'full' && needs.build.result == 'success' && needs.shard.result == 'success'
         env:
           COVERAGE_BASE: ${{ github.event.merge_group.base_sha || github.event.before || 'origin/main' }}
-          RUST_COVERAGE_MODE: report
+          RUST_COVERAGE_MODE: ${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}
         run: |
           set -euo pipefail
           shopt -s nullglob
