@@ -14,7 +14,7 @@ setjoin-db = { path = "../../db" }
 setjoin-edge-contract = { path = "../../edge-contract" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider"] }
 ring = "=0.17.14"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.145", features = ["raw_value"] }
@@ -24,4 +24,5 @@ tokio = { version = "=1.54.1", features = ["macros", "net", "rt-multi-thread", "
 url = "=2.5.9"
 
 [dev-dependencies]
+setjoin-tls = { path = "../../tls", default-features = false }
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

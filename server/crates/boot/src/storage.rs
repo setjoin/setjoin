@@ -405,6 +405,7 @@ mod tests {
 
     #[test]
     fn from_lookup_matches_go_minio_precedence() {
+        setjoin_tls::install_default_provider();
         let lookup = |pairs: &[(&str, &str)]| {
             let entries: Vec<(String, String)> = pairs
                 .iter()

@@ -98,6 +98,7 @@ pub struct LdapClient {
     password: String,
     base_dn: String,
     subject_attribute: String,
+    pqc_enabled: Option<bool>,
 }
 
 /// Go `ldapAttributeName`: `^[A-Za-z][A-Za-z0-9-]{0,63}$`.
@@ -152,7 +153,14 @@ impl LdapClient {
             password: password.into(),
             base_dn: base_dn.into(),
             subject_attribute: String::new(),
+            pqc_enabled: None,
         }
+    }
+
+    /// Override `TLS_PQC` for deterministic tests without process-env races.
+    pub fn with_pqc_enabled(mut self, enabled: bool) -> Self {
+        self.pqc_enabled = Some(enabled);
+        self
     }
 
     /// Operator-approved immutable anchor; empty keeps normalized sync closed.
@@ -174,6 +182,21 @@ impl LdapClient {
         &self.base_dn
     }
 
+    fn tls_config(&self) -> Result<std::sync::Arc<rustls::ClientConfig>, ClientError> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in rustls_native_certs::load_native_certs().certs {
+            let _ = roots.add(cert);
+        }
+        let pqc = self.pqc_enabled.unwrap_or_else(setjoin_tls::pqc_enabled);
+        let config =
+            rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider_with_pqc(pqc))
+                .with_safe_default_protocol_versions()
+                .map_err(|e| ClientError::Connect(e.to_string()))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        Ok(std::sync::Arc::new(config))
+    }
+
     pub async fn connect(&self) -> Result<Ldap, ClientError> {
         if !(1..=65535).contains(&self.port) {
             return Err(ClientError::Connect(format!(
@@ -181,9 +204,11 @@ impl LdapClient {
                 self.port
             )));
         }
+        let tls_config = self.tls_config()?;
         let settings = LdapConnSettings::new()
             .set_conn_timeout(TIMEOUT)
-            .set_starttls(self.starttls);
+            .set_starttls(self.starttls)
+            .set_config(tls_config);
         let scheme = if self.starttls { "ldap" } else { "ldaps" };
         let host = if self.host.contains(':') && !self.host.starts_with('[') {
             format!("[{}]", self.host)

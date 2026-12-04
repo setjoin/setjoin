@@ -1,6 +1,6 @@
-# setjoin-tls (#413, #559, #560, #749)
+# setjoin-tls (#413, #559, #560, #749–#753)
 
-Slim pure-`rustls` (`aws-lc-rs`) TLS transport for all Setjoin listeners. Zero database access, zero business logic, zero `openssl` / `openssl-sys` / `setjoin-acme` dependencies, and standard semver `rustls = "0.23"` / `tokio-rustls = "0.26"` (no private exact `rustls` pin).
+Slim pure-`rustls` (`aws-lc-rs`) TLS transport and centralized policy for all Setjoin listeners and outbound TLS clients ([ARCH-040](../../../docs/adr/ARCH-040-pqc-tls-aws-lc-rs-and-smtp-fallback.md)). Zero database access, zero business logic, zero `openssl` / `openssl-sys` / `setjoin-acme` dependencies, and standard semver `rustls = "0.23"` / `tokio-rustls = "0.26"` (no private exact `rustls` pin).
 
 ## Certificate Loading & Atomic PEM Hot-Reload (`ReloadingPem`)
 
@@ -27,7 +27,10 @@ Slim pure-`rustls` (`aws-lc-rs`) TLS transport for all Setjoin listeners. Zero d
 - Built-in ACME (`crates/acme`, `DirCache`, `TlsAlpnStore`, `setjoin-acme.socket`) was retired in `#560`. Operators manage ACME at the edge (Caddy or certbot) exporting PEM files; see `docs/guides/EDGE_TLS_ACME_MIGRATION.md`.
 - `Frontend::from_env_with_client_verifier` (#468) installs the gateway's optional `aws-lc-rs`-backed rustls client verifier. The gateway exposes the connection's first verified peer leaf to HTTP requests as `PeerCertificate` request extensions; forwarded certificate headers never populate `PeerCertificate`.
 - `Frontend::served_chain` returns the live chain from `ReloadingPem` for `CertMonitor`.
-- TLS policy (`src/policy.rs`, #749) uses `aws-lc-rs` and enables hybrid post-quantum key exchange `[X25519MLKEM768, X25519, secp256r1]` by default (or classical `[X25519, secp256r1]` when `TLS_PQC=0` or `false`, case-insensitive, via `pqc_enabled_from` / `pqc_enabled`), plus the four configured TLS 1.2 ECDHE AES-GCM suites (TLS 1.2 ChaCha and P-384 are refused). TLS 1.3 cipher preference follows host AES-GCM hardware capability (`aes_gcm_hardware()`) and client preference. Centralized constructors (`server_provider*`, `standard_server_provider*`, `federation_provider*`, `hybrid_client_provider`, `classical_client_provider`, `client_provider*`, `signature_verification_algorithms`, `install_default_provider`) are re-exported at crate root.
+- TLS policy (`src/policy.rs`, #749–#753) uses `aws-lc-rs` and enables hybrid post-quantum key exchange `[X25519MLKEM768, X25519, secp256r1]` by default (or classical `[X25519, secp256r1]` when `TLS_PQC=0` or `false`, case-insensitive, via `pqc_enabled_from` / `pqc_enabled`), plus the four configured TLS 1.2 ECDHE AES-GCM suites (TLS 1.2 ChaCha and P-384 are refused). TLS 1.3 cipher preference follows host AES-GCM hardware capability (`aes_gcm_hardware()`) and client preference. Centralized constructors (`server_provider*`, `standard_server_provider*`, `federation_provider*`, `hybrid_client_provider`, `classical_client_provider`, `client_provider*`, `signature_verification_algorithms`, `install_default_provider`) are re-exported at crate root.
+- Outbound clients (`#750`–`#753`):
+  - `reqwest` across all 15 `server/` crates uses `rustls-tls-native-roots-no-provider` (zero `ring` TLS edge) and relies on `install_default_provider()` called once at startup in all six server binaries (`setjoin-server`, `setjoind`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`) and their library entrypoints (`Gateway::new`, `run_legacy_cli`, `run_with_options`, `setjoind::run_cli`, `AuthServer::new`/`load*`, `setjoin_mailctl::run`).
+  - Explicit `rustls::ClientConfig` outbound clients (`crates/protocols/smtp` outbound `STARTTLS` with 10 s bounded pre-cert fallback + 24 h negative cache, `crates/domains/directory-sync` LDAPS/STARTTLS via `LdapConnSettings::set_config`, `bins/asrbot` `wsdial`, `bins/updater` `dbtls`/`host::tls`, `bins/gateway` Office proof/IMAP migration) consume `client_provider*` / `hybrid_client_provider` / `classical_client_provider` / `signature_verification_algorithms` directly, honoring `TLS_PQC=0` without `ring`.
 
 ## Verification
 

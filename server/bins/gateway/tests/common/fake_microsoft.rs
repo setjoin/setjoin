@@ -54,6 +54,7 @@ impl Peer {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = tokio::net::TcpListener::bind(bind).await?;
         let address = listener.local_addr()?;
+        setjoin_tls::install_default_provider();
         let mut builder = reqwest::Client::builder()
             .no_proxy()
             .http1_only()

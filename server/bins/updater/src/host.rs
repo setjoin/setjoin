@@ -340,7 +340,7 @@ impl ServerCertVerifier for LoopbackVerifier {
             msg,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &setjoin_tls::signature_verification_algorithms(),
         )
     }
     fn verify_tls13_signature(
@@ -353,23 +353,19 @@ impl ServerCertVerifier for LoopbackVerifier {
             msg,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &setjoin_tls::signature_verification_algorithms(),
         )
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        setjoin_tls::signature_verification_algorithms().supported_schemes()
     }
 }
 async fn tls(tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(LoopbackVerifier))
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(LoopbackVerifier))
+        .with_no_client_auth();
     Ok(tokio_rustls::TlsConnector::from(Arc::new(config))
         .connect(ServerName::try_from("localhost")?, tcp)
         .await?)
@@ -4817,6 +4813,8 @@ mod unit_binaries {
             addr
         }
 
+        // Valid ready + JWKS passes.
+        setjoin_tls::install_default_provider();
         let ok_addr = spawn_mock(
             "200 OK",
             "200 OK",
@@ -4932,5 +4930,53 @@ mod unit_binaries {
         }
         let _ = std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn loopback_tls_negotiates_x25519mlkem768() {
+        use rustls::pki_types::{pem::PemObject, PrivateKeyDer};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(2037, 1, 1);
+        let cert = params.self_signed(&key).unwrap();
+        let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+        let srv_cfg = rustls::ServerConfig::builder_with_provider(
+            setjoin_tls::standard_server_provider_with_pqc(true),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key_der)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(srv_cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let kx = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            let mut buf = [0u8; 4];
+            tls.read_exact(&mut buf).await.unwrap();
+            tls.write_all(b"pong").await.unwrap();
+            let _ = tx.send(kx);
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut client = super::tls(tcp).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        let mut reply = [0u8; 4];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"pong");
+        assert_eq!(rx.await.unwrap(), Some(rustls::NamedGroup::X25519MLKEM768));
+        srv.await.unwrap();
     }
 }

@@ -76,6 +76,7 @@ struct State {
     bind_password: String,
     fail_search: bool,
     log: Vec<String>,
+    last_kx_group: Option<tokio_rustls::rustls::NamedGroup>,
 }
 
 /// Running fake directory. Dropping it stops accepting connections.
@@ -132,6 +133,9 @@ impl FakeLdap {
     pub fn clear_log(&self) {
         self.state.lock().unwrap().log.clear();
     }
+    pub fn last_kx_group(&self) -> Option<tokio_rustls::rustls::NamedGroup> {
+        self.state.lock().unwrap().last_kx_group
+    }
 }
 
 fn acceptor() -> TlsAcceptor {
@@ -161,6 +165,11 @@ async fn serve(
     match transport {
         Transport::Ldaps => {
             let tls = acceptor.accept(stream).await?;
+            state.lock().unwrap().last_kx_group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
             session(Box::new(tls), None, state).await
         }
         Transport::StartTls => session(Box::new(stream), Some(acceptor), state).await,
@@ -451,7 +460,13 @@ async fn session(
                         Some(acceptor) => {
                             io.write_all(&result(0x78, id, 0, "", &[], &[])).await?;
                             io.flush().await?;
-                            io = Box::new(acceptor.accept(io).await?);
+                            let tls = acceptor.accept(io).await?;
+                            state.lock().unwrap().last_kx_group = tls
+                                .get_ref()
+                                .1
+                                .negotiated_key_exchange_group()
+                                .map(|g| g.name());
+                            io = Box::new(tls);
                         }
                         None => {
                             io.write_all(&result(0x78, id, 2, "already secured", &[], &[]))

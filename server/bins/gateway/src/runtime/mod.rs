@@ -104,6 +104,7 @@ impl RuntimeOptions {
 /// Legacy `setjoin-server` binary entry point (preserves 100% of existing
 /// `bins/gateway` startup, validation, and CLI contracts).
 pub fn run_legacy_cli() -> ExitCode {
+    setjoin_tls::install_default_provider();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!("setjoin-server {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -233,6 +234,7 @@ pub async fn run_with_options(
     configuration: Arc<crate::configuration::Runtime>,
     mut options: RuntimeOptions,
 ) -> Result<(), String> {
+    setjoin_tls::install_default_provider();
     // Guard caller-provided extra_tasks (e.g. setjoind auth_runtime / standalone
     // auth listener) so any early boot failure cancels shutdown and aborts them
     // cleanly instead of leaving detached JoinHandles running.

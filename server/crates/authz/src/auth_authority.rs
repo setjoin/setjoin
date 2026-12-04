@@ -812,6 +812,7 @@ mod tests {
 
     #[test]
     fn remote_auth_authority_accepts_https_and_loopback_http_and_rejects_remote_http() {
+        setjoin_tls::install_default_provider();
         assert!(RemoteAuthAuthority::new("http://127.0.0.1:8443", None, "k", None).is_ok());
         assert!(RemoteAuthAuthority::new("http://[::1]:8443", None, "k", None).is_ok());
         assert!(RemoteAuthAuthority::new("http://localhost:8443", None, "k", None).is_ok());
@@ -841,6 +842,7 @@ mod tests {
     #[tokio::test]
     async fn remote_handle_http_strips_spoofed_headers_forwards_host_and_caps_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        setjoin_tls::install_default_provider();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -928,6 +930,7 @@ mod tests {
     #[tokio::test]
     async fn remote_handle_http_h2_ignores_spoofed_x_forwarded_host() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        setjoin_tls::install_default_provider();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
