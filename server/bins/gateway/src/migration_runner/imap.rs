@@ -986,4 +986,9 @@ mod tests {
         assert_eq!(items.len(), 6);
         assert_eq!(items[5], Token::Literal(b"Subject: x\r\n\r\nhi".to_vec()));
     }
+
+    #[test]
+    fn tls_connector_builds_with_explicit_provider() {
+        let _ = tls_connector();
+    }
 }

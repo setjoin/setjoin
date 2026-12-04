@@ -1190,3 +1190,298 @@ async fn blocked_h2_response_retains_write_deadline_through_flow_control() {
         }
     }
 }
+
+struct PeerProbe;
+impl setjoin_gateway::Intercept for PeerProbe {
+    fn matches(&self, req: &Request<setjoin_gateway::Body>) -> bool {
+        req.uri().path() == "/mtls-probe"
+    }
+    fn handle(
+        &self,
+        req: Request<setjoin_gateway::Body>,
+        _: setjoin_gateway::RequestContext,
+    ) -> setjoin_gateway::BoxFuture<hyper::Response<setjoin_gateway::Body>> {
+        use http_body_util::Full;
+        let has_peer = req
+            .extensions()
+            .get::<setjoin_tls::PeerCertificate>()
+            .map(|p| p.0.len())
+            .unwrap_or(0);
+        let body = serde_json::json!({ "peer_cert_len": has_peer }).to_string();
+        Box::pin(async move {
+            hyper::Response::new(
+                Full::new(Bytes::from(body))
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        })
+    }
+}
+
+struct EmptyNativeRoots(Vec<(&'static str, Option<std::ffi::OsString>)>);
+impl EmptyNativeRoots {
+    fn install(dir: &std::path::Path) -> Self {
+        let file = dir.join("empty-roots.pem");
+        let empty_dir = dir.join("empty-roots");
+        std::fs::write(&file, "").unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let mut saved = Vec::new();
+        for (name, val) in [("SSL_CERT_FILE", file), ("SSL_CERT_DIR", empty_dir)] {
+            saved.push((name, std::env::var_os(name)));
+            std::env::set_var(name, val);
+        }
+        Self(saved)
+    }
+}
+impl Drop for EmptyNativeRoots {
+    fn drop(&mut self) {
+        for (name, val) in self.0.drain(..) {
+            match val {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
+    use tokio_rustls::rustls::{
+        self,
+        pki_types::{PrivatePkcs8KeyDer, ServerName},
+        NamedGroup, ProtocolVersion,
+    };
+
+    let files = TlsFixture::new("mtls-pqc");
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "gateway-mtls-client");
+    params.extended_key_usages = vec![
+        rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+        rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+    ];
+    let cert = params.self_signed(&key).unwrap();
+    std::fs::write(files.0.join("cert.pem"), cert.pem()).unwrap();
+    std::fs::write(files.0.join("key.pem"), key.serialize_pem()).unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone()).unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        std::sync::Arc::new(roots.clone()),
+        setjoin_tls::standard_server_provider(),
+    )
+    .allow_unauthenticated()
+    .build()
+    .unwrap();
+    let frontend = setjoin_tls::Frontend::from_env_with_client_verifier(
+        &|name| match name {
+            "TLS_CERT_FILE" => Some(files.0.join("cert.pem").display().to_string()),
+            "TLS_KEY_FILE" => Some(files.0.join("key.pem").display().to_string()),
+            _ => None,
+        },
+        verifier,
+    )
+    .unwrap()
+    .unwrap();
+
+    let gw = Gateway::new(
+        Config {
+            upstream: None,
+            upstream_header_timeout: Duration::from_secs(5),
+            trusted_proxies: TrustedProxies::default(),
+            edge_limit: None,
+        },
+        RouteTable::proxy_all().with(PeerProbe),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(gw.clone().serve_tls_until(listener, frontend, async {
+        let _ = stopped.await;
+    }));
+
+    // 1. Hybrid client with valid client cert -> X25519MLKEM768 + PeerCertificate populated.
+    let mut cfg_with_cert =
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_client_auth_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+    cfg_with_cert.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg_with_cert))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.protocol_version(),
+        Some(ProtocolVersion::TLSv1_3)
+    );
+    assert_eq!(
+        tls.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768)
+    );
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    let driver = tokio::spawn(conn);
+    let resp = sender
+        .send_request(
+            Request::get("/mtls-probe")
+                .header("host", "localhost")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body: serde_json::Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["peer_cert_len"], cert.der().len());
+    drop(sender);
+    driver.await.unwrap().unwrap();
+
+    // 2. Classical client without client cert -> X25519 + PeerCertificate absent.
+    let mut cfg_no_cert =
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::classical_client_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth();
+    cfg_no_cert.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let tls2 = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg_no_cert))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls2.get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|g| g.name()),
+        Some(NamedGroup::X25519)
+    );
+    let (mut sender2, conn2) = hyper::client::conn::http1::handshake(TokioIo::new(tls2))
+        .await
+        .unwrap();
+    let driver2 = tokio::spawn(conn2);
+    let resp2 = sender2
+        .send_request(
+            Request::get("/mtls-probe")
+                .header("host", "localhost")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body2: serde_json::Value =
+        serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body2["peer_cert_len"], 0);
+    drop(sender2);
+    driver2.await.unwrap().unwrap();
+    let _ = stop.send(());
+    server.await.unwrap();
+
+    // 3. NoClientRoots (empty trust pool from client_verifier) rejects presented client certs fail-closed
+    //    while allowing unauthenticated requests.
+    let no_roots_verifier = {
+        let _guard = EmptyNativeRoots::install(&files.0);
+        setjoin_gateway::tls_runtime::client_verifier(None)
+            .await
+            .unwrap()
+    };
+    let no_roots_frontend = setjoin_tls::Frontend::from_env_with_client_verifier(
+        &|name| match name {
+            "TLS_CERT_FILE" => Some(files.0.join("cert.pem").display().to_string()),
+            "TLS_KEY_FILE" => Some(files.0.join("key.pem").display().to_string()),
+            _ => None,
+        },
+        no_roots_verifier,
+    )
+    .unwrap()
+    .unwrap();
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = l2.local_addr().unwrap();
+    let (stop2, stopped2) = tokio::sync::oneshot::channel();
+    let srv2 = tokio::spawn(gw.serve_tls_until(l2, no_roots_frontend, async {
+        let _ = stopped2.await;
+    }));
+
+    // 3a. Client presenting a certificate is rejected fail-closed.
+    let mut cfg_presented =
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_client_auth_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+    cfg_presented.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp3 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let presented_res = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg_presented))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp3)
+        .await;
+    if let Ok(tls3) = presented_res {
+        let (mut sender3, conn3) = hyper::client::conn::http1::handshake(TokioIo::new(tls3))
+            .await
+            .unwrap();
+        let driver3 = tokio::spawn(conn3);
+        let resp3 = sender3
+            .send_request(
+                Request::get("/mtls-probe")
+                    .header("host", "localhost")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap(),
+            )
+            .await;
+        assert!(resp3.is_err(), "NoClientRoots must reject presented client cert");
+        drop(sender3);
+        let _ = driver3.await;
+    }
+
+    // 3b. Unauthenticated client succeeds with PeerCertificate absent.
+    let mut cfg_anon =
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    cfg_anon.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let tcp4 = tokio::net::TcpStream::connect(addr2).await.unwrap();
+    let tls4 = tokio_rustls::TlsConnector::from(std::sync::Arc::new(cfg_anon))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp4)
+        .await
+        .unwrap();
+    let (mut sender4, conn4) = hyper::client::conn::http1::handshake(TokioIo::new(tls4))
+        .await
+        .unwrap();
+    let driver4 = tokio::spawn(conn4);
+    let resp4 = sender4
+        .send_request(
+            Request::get("/mtls-probe")
+                .header("host", "localhost")
+                .body(Empty::<Bytes>::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body4: serde_json::Value =
+        serde_json::from_slice(&resp4.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body4["peer_cert_len"], 0);
+    drop(sender4);
+    driver4.await.unwrap().unwrap();
+
+    let _ = stop2.send(());
+    srv2.await.unwrap();
+}
