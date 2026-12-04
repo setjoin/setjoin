@@ -219,8 +219,7 @@ async fn negotiations_and_resumption_match_go_policy() {
     );
     std::fs::create_dir_all(work.0.join("cache")).unwrap();
     let fixture: Value = serde_json::from_slice(
-        &std::fs::read(root.join("server/tests/conformance/tlsfront/tls13-resumed.json"))
-            .unwrap(),
+        &std::fs::read(root.join("server/tests/conformance/tlsfront/tls13-resumed.json")).unwrap(),
     )
     .unwrap();
     std::fs::write(
@@ -327,7 +326,10 @@ fn pqc_enabled_from_parses_kill_switch_values() {
     };
     assert!(get(None), "unset TLS_PQC must default to enabled");
     assert!(get(Some("")), "empty TLS_PQC must default to enabled");
-    assert!(get(Some("   ")), "whitespace TLS_PQC must default to enabled");
+    assert!(
+        get(Some("   ")),
+        "whitespace TLS_PQC must default to enabled"
+    );
     assert!(get(Some("1")));
     assert!(get(Some("true")));
     assert!(get(Some("TRUE")));

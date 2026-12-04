@@ -1,4 +1,5 @@
-//! Frozen tlsutil's TLS 1.2 suite/curve floor and crypto/tls' TLS 1.3 ordering.
+//! Centralized `aws-lc-rs` TLS policy: hybrid PQC key exchange (`TLS_PQC`),
+//! TLS 1.2 suite/curve floor, and TLS 1.3 cipher ordering.
 use rustls::{
     crypto::{
         aws_lc_rs::{cipher_suite as cs, kx_group as kx},
