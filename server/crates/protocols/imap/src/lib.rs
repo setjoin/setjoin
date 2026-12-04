@@ -24,7 +24,7 @@ pub use hooks::{
     AuthWebhooks, ConnectionMeta, ThreatAction, ThreatGate, ThreatPolicy, WebhookPolicy,
 };
 pub use registry::{ProtocolSessionRegistry, RevocationRow};
-pub use tls::server_config as production_tls;
+pub use tls::{server_config as production_tls, server_config_with_pqc as production_tls_with_pqc};
 
 use std::{io, path::PathBuf, sync::Arc};
 use tokio::{net::TcpListener, sync::watch};
