@@ -2,10 +2,11 @@
 use rustls::{
     crypto::{
         aws_lc_rs::{cipher_suite as cs, kx_group as kx},
-        CryptoProvider,
+        CryptoProvider, SupportedKxGroup, WebPkiSupportedAlgorithms,
     },
-    CipherSuite,
+    CipherSuite, SupportedCipherSuite,
 };
+use std::sync::{Arc, Once};
 /// Go's AES-GCM hardware predicate for the three release architectures.
 pub fn aes_gcm_hardware() -> bool {
     #[cfg(target_arch = "x86_64")]
@@ -53,10 +54,16 @@ pub fn pqc_enabled_from(get: &dyn Fn(&str) -> Option<String>) -> bool {
 pub fn pqc_enabled() -> bool {
     pqc_enabled_from(&|key| std::env::var(key).ok())
 }
-pub(crate) fn provider(chacha: bool) -> CryptoProvider {
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = vec![kx::X25519, kx::SECP256R1];
-    provider.cipher_suites = if chacha {
+fn kx_groups(pqc: bool) -> Vec<&'static dyn SupportedKxGroup> {
+    if pqc {
+        vec![kx::X25519MLKEM768, kx::X25519, kx::SECP256R1]
+    } else {
+        vec![kx::X25519, kx::SECP256R1]
+    }
+}
+
+fn tls13_suites(chacha: bool) -> Vec<SupportedCipherSuite> {
+    if chacha {
         vec![
             cs::TLS13_CHACHA20_POLY1305_SHA256,
             cs::TLS13_AES_128_GCM_SHA256,
@@ -68,14 +75,101 @@ pub(crate) fn provider(chacha: bool) -> CryptoProvider {
             cs::TLS13_AES_256_GCM_SHA384,
             cs::TLS13_CHACHA20_POLY1305_SHA256,
         ]
-    };
+    }
+}
+
+fn client_provider_raw(pqc: bool) -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups(pqc);
+    provider
+}
+
+/// Build the server `CryptoProvider` enforcing Setjoin's cipher suite policy
+/// (TLS 1.3 ordered by `chacha`, plus strictly the four TLS 1.2 ECDHE-AES-GCM
+/// suites) and key exchange groups (`[X25519MLKEM768, X25519, secp256r1]` when
+/// `pqc` is true, otherwise `[X25519, secp256r1]`).
+pub fn server_provider_with_pqc(chacha: bool, pqc: bool) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups(pqc);
+    provider.cipher_suites = tls13_suites(chacha);
     provider.cipher_suites.extend([
         cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
         cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
     ]);
-    provider
+    Arc::new(provider)
+}
+
+/// Build the server `CryptoProvider` using `TLS_PQC` from process environment.
+pub fn server_provider(chacha: bool) -> Arc<CryptoProvider> {
+    server_provider_with_pqc(chacha, pqc_enabled())
+}
+
+/// Build the standard listener `CryptoProvider` with explicit PQC toggle and
+/// host hardware AES-GCM cipher ordering.
+pub fn standard_server_provider_with_pqc(pqc: bool) -> Arc<CryptoProvider> {
+    server_provider_with_pqc(!aes_gcm_hardware(), pqc)
+}
+
+/// Build the standard listener `CryptoProvider` honoring `TLS_PQC` and host
+/// hardware AES-GCM cipher ordering.
+pub fn standard_server_provider() -> Arc<CryptoProvider> {
+    standard_server_provider_with_pqc(pqc_enabled())
+}
+
+/// Build the Federation TLS 1.3-only `CryptoProvider` with explicit PQC toggle.
+pub fn federation_provider_with_pqc(pqc: bool) -> Arc<CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = kx_groups(pqc);
+    provider.cipher_suites = tls13_suites(!aes_gcm_hardware());
+    Arc::new(provider)
+}
+
+/// Build the Federation TLS 1.3-only `CryptoProvider` honoring `TLS_PQC`.
+pub fn federation_provider() -> Arc<CryptoProvider> {
+    federation_provider_with_pqc(pqc_enabled())
+}
+
+/// Build the hybrid post-quantum client `CryptoProvider` offering
+/// `[X25519MLKEM768, X25519, secp256r1]`.
+pub fn hybrid_client_provider() -> Arc<CryptoProvider> {
+    Arc::new(client_provider_raw(true))
+}
+
+/// Build the classical-only client `CryptoProvider` offering
+/// `[X25519, secp256r1]`.
+pub fn classical_client_provider() -> Arc<CryptoProvider> {
+    Arc::new(client_provider_raw(false))
+}
+
+/// Build the client `CryptoProvider` with explicit PQC toggle.
+pub fn client_provider_with_pqc(pqc: bool) -> Arc<CryptoProvider> {
+    if pqc {
+        hybrid_client_provider()
+    } else {
+        classical_client_provider()
+    }
+}
+
+/// Build the client `CryptoProvider` honoring `TLS_PQC`.
+pub fn client_provider() -> Arc<CryptoProvider> {
+    client_provider_with_pqc(pqc_enabled())
+}
+
+/// Supported WebPKI certificate signature verification algorithms from
+/// `aws-lc-rs`.
+pub fn signature_verification_algorithms() -> WebPkiSupportedAlgorithms {
+    rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms
+}
+
+/// Idempotently install the centralized `aws-lc-rs` `CryptoProvider` as the
+/// process default for callers such as `reqwest`.
+pub fn install_default_provider() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let _ = client_provider_raw(pqc_enabled()).install_default();
+    });
 }
 pub(crate) fn client_prefers_aes(ciphers: &[CipherSuite]) -> bool {
     use CipherSuite::*;
