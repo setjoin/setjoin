@@ -1,6 +1,6 @@
 //! Executable F14 registration, both rollback switches and proxy metrics.
-use crate::common::boot::CommandBootExt;
 use crate::common::boot::Child;
+use crate::common::boot::CommandBootExt;
 mod common;
 use common::BoxError;
 use http_body_util::BodyExt;
@@ -41,6 +41,10 @@ impl Drop for Owned {
                 if self.0.try_wait().ok().flatten().is_some() {
                     return;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = self.0.kill();

@@ -212,7 +212,9 @@ pub async fn legacy() -> Result<(), BoxError> {
             let response = common::send(
                 address,
                 Request::builder()
-                    .uri(format!("http://{address}/jmap/eventsource?closeafter=state"))
+                    .uri(format!(
+                        "http://{address}/jmap/eventsource?closeafter=state"
+                    ))
                     .header("authorization", format!("Bearer {legacy}"))
                     .header(
                         "cookie",
@@ -224,7 +226,9 @@ pub async fn legacy() -> Result<(), BoxError> {
             let status = response.status();
             let body = response.into_body().collect().await?.to_bytes();
             if status != 401 || body.as_ref() != b"invalid token\n" {
-                return Err(format!("forged legacy Bearer was not refused natively: {status}").into());
+                return Err(
+                    format!("forged legacy Bearer was not refused natively: {status}").into(),
+                );
             }
             // An unused legacy cookie cannot redirect an ordinary verified Bearer stream.
             let response = common::send(
@@ -291,6 +295,10 @@ pub async fn executable() -> Result<(), BoxError> {
                     let _ = self.0.kill();
                     break;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(10));
             }
             let _ = self.0.wait();

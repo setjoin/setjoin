@@ -8,3 +8,10 @@ version = "0.0.0"
 edition = "2021"
 rust-version = "1.97.1"
 publish = false
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

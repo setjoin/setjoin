@@ -12,3 +12,6 @@ setjoin-sql-catalog = { path = "../../sql-catalog" }
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
+
+[lints]
+workspace = true

@@ -692,12 +692,12 @@ impl Session {
             self.reply(tag, "NO Server error");
             return;
         };
-        let selected_principal = if self
+        let selected_principal = if let Some(p) = self
             .principal
             .as_ref()
-            .is_some_and(|p| p.mailbox().get() == mailbox_id)
+            .filter(|p| p.mailbox().get() == mailbox_id)
         {
-            self.principal.clone().unwrap()
+            p.clone()
         } else {
             let Ok(minted) = tx_factory
                 .mint_capability_mailbox(actor, mb, &self.user_email, &self.client_ip)

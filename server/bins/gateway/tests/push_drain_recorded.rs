@@ -21,7 +21,7 @@ use setjoin_pg::workers::WorkerDatabase;
 use std::{collections::BTreeMap, sync::Arc};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const KEY: &str = "gofree-drain-encryption-key";
 const HMAC: &str = "gofree-drain-audit-hmac-key";
 const NAMES: [&str; 16] = [
@@ -190,9 +190,7 @@ impl Fixture {
 // Multi-threaded: the blocking Go container run must not stall the fake S3.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn push_drain_seed_plus_one_tick() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("push-drain-tick") else {
         return Ok(());
     };

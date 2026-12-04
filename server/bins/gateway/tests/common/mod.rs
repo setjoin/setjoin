@@ -348,18 +348,26 @@ pub fn security_expected(
     assert_eq!(entry["reviewed"], true);
     let reason = entry["reason"].as_str().unwrap();
     assert!(
-        ["2026-11-05", "2026-11-06", "2026-11-07", "2026-11-26", "2026-11-28"]
-            .iter()
-            .any(|day| {
-                reason.contains(&format!("owner-approved security fix {day}"))
-                    || reason.contains(&format!("owner-approved functional fix {day}"))
-                    || reason.contains(&format!("owner-approved post-parity fix {day}"))
-            })
-            || reason.contains("post-Go fix 2026-11-28"),
+        [
+            "2026-11-05",
+            "2026-11-06",
+            "2026-11-07",
+            "2026-11-26",
+            "2026-11-28"
+        ]
+        .iter()
+        .any(|day| {
+            reason.contains(&format!("owner-approved security fix {day}"))
+                || reason.contains(&format!("owner-approved functional fix {day}"))
+                || reason.contains(&format!("owner-approved post-parity fix {day}"))
+        }) || reason.contains("post-Go fix 2026-11-28"),
         "unreviewed divergence reason: {reason}"
     );
     let raw_baseline = std::fs::read(baseline).unwrap();
-    assert_eq!(entry["sha256"], format!("{:x}", Sha256::digest(&raw_baseline)));
+    assert_eq!(
+        entry["sha256"],
+        format!("{:x}", Sha256::digest(&raw_baseline))
+    );
     if let Some(expectation) = entry.get("expectation").and_then(|v| v.as_str()) {
         return serde_json::from_str(&std::fs::read_to_string(family.join(expectation)).unwrap())
             .unwrap();

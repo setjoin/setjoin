@@ -237,6 +237,10 @@ async fn wave19_gateway_refuses_privileged_and_drifted_rls_and_boots_cleanly_on_
         use std::io::{Read, Write};
         while !s3_stop_clone.load(std::sync::atomic::Ordering::Acquire) {
             let Ok((mut stream, _)) = s3_listener.accept() else {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 continue;
             };

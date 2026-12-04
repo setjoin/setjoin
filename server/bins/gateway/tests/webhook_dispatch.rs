@@ -17,7 +17,7 @@ use std::sync::{
 };
 
 const SECRET: &str = "4444444444444444444444444444444444444444444444444444444444444444";
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn codec() -> Option<SecretCodec> {
     Some(SecretCodec::new(
@@ -55,9 +55,7 @@ async fn rows(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn guarded_client_refuses_internal_addresses_without_sending() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("webhook-dispatch-guard") else {
         return Ok(());
     };
@@ -127,9 +125,7 @@ async fn guarded_client_refuses_internal_addresses_without_sending() -> Result<(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scoped_dispatch_and_durable_enqueue_follow_the_matching_rules() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("webhook-dispatch-scope") else {
         return Ok(());
     };
@@ -251,9 +247,7 @@ async fn scoped_dispatch_and_durable_enqueue_follow_the_matching_rules() -> Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_subscription_whose_secret_cannot_be_opened_is_skipped() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("webhook-dispatch-secret") else {
         return Ok(());
     };
@@ -306,9 +300,7 @@ async fn a_subscription_whose_secret_cannot_be_opened_is_skipped() -> Result<(),
 /// sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_claim_rolls_back_instead_of_leasing_the_row() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("webhook-dispatch-claim-timeout") else {
         return Ok(());
     };
@@ -440,9 +432,7 @@ async fn multi_chunk_error_body_is_accumulated_up_to_limit() -> Result<(), BoxEr
         }
     }
 
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("webhook-dispatch-multichunk") else {
         return Ok(());
     };

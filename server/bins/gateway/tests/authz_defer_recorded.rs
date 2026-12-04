@@ -1,7 +1,7 @@
 //! #406: terminal admission answers through the real front-door HTTP seam.
+use crate::common;
 use crate::common::boot::Child;
 use crate::common::boot::CommandBootExt;
-use crate::common;
 use common::{body_bytes, full, send};
 use hyper::Request;
 use setjoin_gateway::jmap::limit::{EdgeLimit, Limiter};
@@ -68,6 +68,10 @@ impl Drop for Process {
                 if self.child.try_wait().ok().flatten().is_some() {
                     break;
                 }
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "synchronous test harness polling/teardown"
+                )]
                 std::thread::sleep(Duration::from_millis(20));
             }
             if self.child.try_wait().ok().flatten().is_none() {
@@ -1556,9 +1560,12 @@ async fn cold_denylist_with_cae_matches_go() -> Result<(), BoxError> {
          REVOKE SELECT ON session_revocations FROM {tmp_worker_role};"
     ))
     .await?;
-    let tmp_worker_dsn =
-        setjoin_pg::rls_preflight::rewrite_dsn_credentials(&db.dsn, &tmp_worker_role, tmp_worker_pw)
-            .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
+    let tmp_worker_dsn = setjoin_pg::rls_preflight::rewrite_dsn_credentials(
+        &db.dsn,
+        &tmp_worker_role,
+        tmp_worker_pw,
+    )
+    .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
     c.execute(
         "UPDATE feature_toggles SET enabled=true WHERE key='feature.cae_runtime'",
         &[],
@@ -1671,9 +1678,12 @@ async fn unreadable_revocations_with_cae_off_is_503_without_go() -> Result<(), B
          REVOKE SELECT ON session_revocations FROM {tmp_worker_role};"
     ))
     .await?;
-    let tmp_worker_dsn =
-        setjoin_pg::rls_preflight::rewrite_dsn_credentials(&db.dsn, &tmp_worker_role, tmp_worker_pw)
-            .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
+    let tmp_worker_dsn = setjoin_pg::rls_preflight::rewrite_dsn_credentials(
+        &db.dsn,
+        &tmp_worker_role,
+        tmp_worker_pw,
+    )
+    .map_err(|e| format!("rewrite throwaway worker dsn: {e}"))?;
     let result = std::panic::AssertUnwindSafe(async {
         // Session admission reads revocations on DB_WORKER_DSN: prove our
         // distinct throwaway worker credential cannot read session_revocations.

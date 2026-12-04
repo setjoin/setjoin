@@ -166,8 +166,10 @@ impl<K: KeySource> JmapCommands<K> {
         authorized: &setjoin_authz::Authorized,
         id: &str,
     ) -> Response<Body> {
-        let services = self.services.as_ref().unwrap();
         let fail = |s, d| problem(s, d, ctx, id);
+        let Some(services) = self.services.as_ref() else {
+            return fail(500, "attachment transfer unavailable");
+        };
         if req.uri().path() != "/api/mail/attachment-transfer-token" {
             return plain404(ctx, id);
         }
@@ -301,6 +303,9 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(jti) = super::http::uuid() else {
             return fail(500, "attachment transfer unavailable");
         };
+        let Some(account_id) = account else {
+            return fail(403, "forbidden");
+        };
         let claims = Claims {
             uid: auth.actor().get(),
             email: authorized.context().email(),
@@ -312,7 +317,7 @@ impl<K: KeySource> JmapCommands<K> {
             scp: "mail-attachment",
             attachment: Binding {
                 sha256: &args.hash,
-                account_id: account.unwrap(),
+                account_id,
                 mailbox_id: auth.mailbox().get(),
                 device_id,
                 device_fingerprint: &device.id,
@@ -328,10 +333,12 @@ impl<K: KeySource> JmapCommands<K> {
         let Some(token) = signer.sign(&claims) else {
             return fail(500, "attachment transfer unavailable");
         };
+        let Ok(exp_ts) = jiff::Timestamp::from_second(exp) else {
+            return fail(500, "attachment transfer unavailable");
+        };
         let result = Reply {
             token,
-            expires_at: jiff::Timestamp::from_second(exp)
-                .unwrap()
+            expires_at: exp_ts
                 .to_zoned(jiff::tz::TimeZone::UTC)
                 .strftime("%Y-%m-%dT%H:%M:%SZ")
                 .to_string(),
@@ -340,13 +347,17 @@ impl<K: KeySource> JmapCommands<K> {
             sha256: args.hash,
             size: size.to_string(),
         };
-        let mut r = reply::response(
-            reply::go_compact(&serde_json::to_string(&result).unwrap()).unwrap() + "\n",
-            ctx.identity.proto,
-            id.into(),
+        let Some(json_body) = serde_json::to_string(&result)
+            .ok()
+            .and_then(|s| reply::go_compact(&s))
+        else {
+            return fail(500, "attachment transfer unavailable");
+        };
+        let mut r = reply::response(json_body + "\n", ctx.identity.proto, id.into());
+        r.headers_mut().insert(
+            "pragma",
+            hyper::header::HeaderValue::from_static("no-cache"),
         );
-        r.headers_mut()
-            .insert("pragma", "no-cache".parse().unwrap());
         r
     }
 }
@@ -356,15 +367,21 @@ fn problem(status: u16, detail: &str, ctx: &RequestContext, id: &str) -> Respons
         ctx.identity.proto,
         id.into(),
     );
-    *r.status_mut() = hyper::StatusCode::from_u16(status).unwrap();
-    r.headers_mut()
-        .insert("content-type", "application/problem+json".parse().unwrap());
+    if let Ok(code) = hyper::StatusCode::from_u16(status) {
+        *r.status_mut() = code;
+    }
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("application/problem+json"),
+    );
     r
 }
 fn plain404(ctx: &RequestContext, id: &str) -> Response<Body> {
     let mut r = reply::response("404 page not found\n".into(), ctx.identity.proto, id.into());
     *r.status_mut() = hyper::StatusCode::NOT_FOUND;
-    r.headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    r.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     r
 }

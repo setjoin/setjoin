@@ -62,7 +62,10 @@ impl<K: KeySource + 'static> Intercept for ChatRoute<K> {
             let id = if is_list {
                 Ok(0)
             } else {
-                channel(r.uri().path(), action).unwrap().parse::<i64>()
+                channel(r.uri().path(), action)
+                    .as_deref()
+                    .unwrap_or("")
+                    .parse::<i64>()
             };
             let mut nonce = [0; 16];
             if getrandom::getrandom(&mut nonce).is_err() {

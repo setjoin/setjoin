@@ -1507,6 +1507,10 @@ impl SharedState {
             let _permit = permit;
             #[cfg(test)]
             if inject_delay_ms > 0 {
+                #[allow(
+                    clippy::disallowed_methods,
+                    reason = "test-only delay inside spawn_blocking thread simulating blocking Tantivy latency"
+                )]
                 std::thread::sleep(std::time::Duration::from_millis(inject_delay_ms));
             }
             let result = catch_unwind(AssertUnwindSafe(

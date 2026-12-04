@@ -15,7 +15,7 @@ use setjoin_gateway::{Config, Gateway, RouteTable, TrustedProxies};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 
-static SERIAL: Mutex<()> = Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 include!("static_oracle/cases.rs");
 
 #[derive(Clone, Copy, PartialEq)]
@@ -341,9 +341,7 @@ fn oracle_key_material() {
 
 async fn run_inner(name: &str, mutant: Mutant) -> Result<(), BoxError> {
     oracle_key_material();
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let record = recording();
     if mutant != Mutant::None && record {
         return Err("mutants never record".into());
