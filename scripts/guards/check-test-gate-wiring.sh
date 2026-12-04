@@ -127,6 +127,7 @@ run_check() {
   require_job_literal "$LANE_WORKFLOW" 'aggregate' 'fetch-depth: 0' 'server-rust lane aggregate merge-base checkout history' || failed=1
   require_literal "$LANE_WORKFLOW" '--verify-rust-coverage' 'server-rust lane aggregate verifies shard Rust coverage exports' || failed=1
   require_job_literal "$LANE_WORKFLOW" 'aggregate' 'report-rust-changed-coverage.py' 'server-rust lane aggregate runs Rust changed-line coverage gate' || failed=1
+  require_job_literal "$LANE_WORKFLOW" 'aggregate' "RUST_COVERAGE_MODE: \${{ github.event_name == 'merge_group' && 'enforce' || 'report' }}" 'server-rust lane aggregate enforces Rust changed-line coverage on merge_group' || failed=1
   require_literal "$ROOT/scripts/ci/lane-job-gate.py" '"roots", "pgtap", "guards", "shard"' 'server-rust lane aggregate requires the guards job' || failed=1
   require_literal "$LANE_WORKFLOW" 'python3 scripts/ci/lane-job-gate.py verdict' 'server-rust lane aggregate runs the gate verdict' || failed=1
   require_literal "$LANE_WORKFLOW" 'python3 scripts/ci/test-lane-job-gate.py' 'server-rust lane aggregate runs the gate tests first' || failed=1
@@ -217,6 +218,13 @@ if [[ "${1:-}" == "--self-test" ]]; then
   LANE_WORKFLOW="$tmp/lane-no-rust-changed-cov.yml"
   if run_check >/dev/null 2>&1; then
     echo "test-gate-wiring self-test: lane aggregate without Rust changed-line coverage was accepted" >&2
+    exit 1
+  fi
+  LANE_WORKFLOW="$original_lane"
+  sed 's/RUST_COVERAGE_MODE:.*/RUST_COVERAGE_MODE: report/' "$original_lane" >"$tmp/lane-rust-cov-report-only.yml"
+  LANE_WORKFLOW="$tmp/lane-rust-cov-report-only.yml"
+  if run_check >/dev/null 2>&1; then
+    echo "test-gate-wiring self-test: lane aggregate with report-only Rust coverage was accepted" >&2
     exit 1
   fi
   LANE_WORKFLOW="$original_lane"
