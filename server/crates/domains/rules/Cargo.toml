@@ -17,3 +17,6 @@ setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
 sha2 = "=0.10.9"
 serde = { version = "=1.0.229", features = ["derive"] }
+
+[lints]
+workspace = true

@@ -183,6 +183,10 @@ fn invalid_crypto_profile_is_rejected_before_serving() {
             assert!(stderr.contains("CRYPTO_ALGORITHM_PROFILE"), "{stderr}");
             return;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous test harness polling/teardown"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("invalid crypto profile reached the serving process");
@@ -230,6 +234,10 @@ fn weak_database_encryption_key_is_rejected_before_listening() {
             );
             return;
         }
+        #[allow(
+            clippy::disallowed_methods,
+            reason = "synchronous test harness polling/teardown"
+        )]
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("weak configured encryption key was accepted");

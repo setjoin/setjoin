@@ -492,9 +492,7 @@ pub(super) async fn threat_reply(
     if !delay.is_zero() {
         reply = reply.header("x-threat-delay", go_duration(delay));
     }
-    reply
-        .body(body(Value::Object(doc).to_string() + "\n"))
-        .unwrap()
+    finish_response(reply, body(Value::Object(doc).to_string() + "\n"))
 }
 
 /// Go `writeResult`. `Reject + "captcha_needed"` is Go's ActionCaptchaNeeded; the

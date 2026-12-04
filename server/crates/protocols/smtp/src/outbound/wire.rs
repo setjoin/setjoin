@@ -219,14 +219,20 @@ impl Session {
         let upgraded = match handshake {
             Ok(upgraded) => upgraded,
             Err(error) => {
-                if outcome.lock().expect("dane outcome").mismatch {
+                if outcome
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mismatch
+                {
                     return Err(format!("DANE: certificate does not match the authenticated TLSA records for {host} — delivery rejected per RFC 7672 §2.2").into());
                 }
                 return Err(format!("tls handshake: {error}").into());
             }
         };
         {
-            let outcome = outcome.lock().expect("dane outcome");
+            let outcome = outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.dane = outcome.matched || crate::mutants::on("dane-pool-trusts-label");
             self.peer = outcome.chain.clone();
         }

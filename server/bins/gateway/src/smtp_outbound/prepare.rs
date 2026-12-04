@@ -337,16 +337,12 @@ impl ForwardPreparation {
             return Ok(None);
         }
         Ok(Some(match cte.as_str() {
-            "base64" => {
-                let encoded = base64_engine().encode(output);
-                encoded
-                    .as_bytes()
-                    .chunks(76)
-                    .map(|chunk| std::str::from_utf8(chunk).unwrap())
-                    .collect::<Vec<_>>()
-                    .join("\r\n")
-                    .into_bytes()
-            }
+            "base64" => base64_engine()
+                .encode(output)
+                .as_bytes()
+                .chunks(76)
+                .collect::<Vec<_>>()
+                .join(&b"\r\n"[..]),
             "quoted-printable" => quoted_printable::encode(output),
             _ => output,
         }))
@@ -399,7 +395,8 @@ impl ForwardPreparation {
         }
         match self.leaf(headers, body, &ct)? {
             Some(body) => {
-                let (end, sep) = rebuild_end(raw).unwrap();
+                let (end, sep) =
+                    rebuild_end(raw).ok_or_else(|| "invalid header separator".to_owned())?;
                 let mut output = raw[..end + sep].to_vec();
                 output.extend(body);
                 Ok(output)

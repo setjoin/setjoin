@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const TOKEN: &str = "plat7-setup-token";
 
 /// In-memory path-style S3 for the primary bucket (`mailblobs`) and the backup bucket (`backup-bk`).
@@ -533,9 +533,7 @@ fn record(case: &str, method: &str, path: &str, mut observation: Value) -> Resul
 
 #[tokio::test(flavor = "multi_thread")]
 async fn control_socket_matches_recorded_go() -> Result<(), BoxError> {
-    let _serial = SERIAL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _serial = SERIAL.lock().await;
     let Some(db) = Db::for_case("setup-control") else {
         return Ok(());
     };

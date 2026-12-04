@@ -58,9 +58,8 @@ setjoin-conformance = { path = "../../../tests/conformance" }
 tokio-postgres = "0.7.18"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "macros", "test-util"] }
 
-[lints.rust]
-unsafe_code = "forbid"
-
+[lints]
+workspace = true
 [[test]]
 name = "interop"
 path = "tests/interop.rs"

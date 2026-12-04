@@ -602,7 +602,9 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
                         i += 1;
                         break;
                     } else {
-                        let ch = args[i..].chars().next().unwrap();
+                        let Some(ch) = args[i..].chars().next() else {
+                            break;
+                        };
                         s.push(ch);
                         i += ch.len_utf8();
                     }
@@ -812,7 +814,7 @@ impl SearchParser {
             return Err("BAD Empty SEARCH criteria");
         }
         if clauses.len() == 1 {
-            Ok(clauses.pop().unwrap())
+            clauses.pop().ok_or("BAD Empty SEARCH criteria")
         } else {
             Ok(clauses.join(" AND "))
         }

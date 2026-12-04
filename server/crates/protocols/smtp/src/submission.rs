@@ -530,9 +530,9 @@ impl Submission {
         // #393 item 1: route credential verification through the shared
         // `setjoin_authz::basic::verify_with_dummy` check with TOTP refusal
         // and constant-time dummy hashing (F7/N3).
-        let policy = ProtocolSurface::SmtpSubmission
-            .basic_policy()
-            .expect("smtp submission basic policy");
+        let Some(policy) = ProtocolSurface::SmtpSubmission.basic_policy() else {
+            return c.reply(454, "4.7.0 Temporary authentication failure").await;
+        };
         let run_dummy = !crate::mutants::on("smtp-no-dummy-hash");
         let verdict = match self.auth_exec.as_ref().or(self.app_exec.as_ref()) {
             Some(exec) => {
@@ -1138,10 +1138,14 @@ impl State {
         sql: &str,
         params: &[setjoin_pg::Param<'_>],
     ) -> Result<Vec<setjoin_pg::Row>, String> {
-        if self.db.is_none() {
-            self.db = Some(db.connect_session().await.map_err(|e| e.to_string())?);
-        }
-        let result = self.db.as_ref().unwrap().query(sql, params).await;
+        let conn = match self.db.as_ref() {
+            Some(conn) => conn,
+            None => {
+                let connected = db.connect_session().await.map_err(|e| e.to_string())?;
+                self.db.insert(connected)
+            }
+        };
+        let result = conn.query(sql, params).await;
         if result.is_err() {
             self.db = None;
         }

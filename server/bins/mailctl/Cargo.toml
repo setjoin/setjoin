@@ -53,3 +53,6 @@ path = "tests/suite_misc.rs"
 [[test]]
 name = "suite_serial_mailctl"
 path = "tests/suite_serial_mailctl.rs"
+
+[lints]
+workspace = true

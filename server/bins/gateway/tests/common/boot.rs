@@ -179,7 +179,7 @@ impl Fixture {
             let stop = fixture.stop.clone();
             fixture.server=Some(std::thread::Builder::new().name(format!("gofree-boot-s3-{id}")).spawn(move|| {
                 while !stop.load(Ordering::Acquire) {
-                    let (mut stream,_)=match listener.accept() { Ok(value)=>value, Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{std::thread::sleep(Duration::from_millis(5));continue;},Err(_)=>break };
+                    let (mut stream,_)=match listener.accept() { Ok(value)=>value, Err(e) if e.kind()==io::ErrorKind::WouldBlock=>{#[allow(clippy::disallowed_methods, reason = "synchronous mock S3 accept loop in std::thread")] std::thread::sleep(Duration::from_millis(5));continue;},Err(_)=>break };
                     let _=stream.set_nonblocking(false);
                     let _=stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let _=stream.set_write_timeout(Some(Duration::from_secs(2)));

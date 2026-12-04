@@ -223,7 +223,12 @@ impl Service {
 
     /// Peer domains with a tracked live stream.
     pub fn live_streams(&self) -> Vec<String> {
-        self.streams.lock().unwrap().keys().cloned().collect()
+        self.streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
     /// Bind the configured address, then run until `ctx` ends.
@@ -416,7 +421,10 @@ impl Service {
         }
         let (mut started, mut stopped) = (Vec::new(), Vec::new());
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for d in desired_dial.keys() {
                 if !st.dialers.contains_key(d) {
                     let dctx = ctx.child_token();
@@ -490,14 +498,24 @@ impl Service {
     }
 
     fn wake_sender(&self, peer: &str) {
-        let s = self.senders.lock().unwrap().get(peer).cloned();
+        let s = self
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .cloned();
         if let Some(s) = s {
             s.wake();
         }
     }
 
     fn close_stream(&self, peer: &str) -> bool {
-        let s = self.streams.lock().unwrap().get(peer).cloned();
+        let s = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .cloned();
         match s {
             Some(s) => {
                 s.close();
@@ -510,7 +528,10 @@ impl Service {
     /// feature.federation flipped OFF: tear everything down.
     fn drop_all(&self) {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (_, c) in st.dialers.drain() {
                 c.cancel();
             }
@@ -609,7 +630,10 @@ impl Service {
     }
 
     fn register_stream(&self, peer: &str, stream: &Arc<PeerStream>) {
-        let mut m = self.streams.lock().unwrap();
+        let mut m = self
+            .streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Supersede-and-close: a peer may open a new stream while the old
         // one is live; the old reader unwinds and cannot evict this one.
         if let Some(old) = m.insert(peer.to_string(), stream.clone()) {
@@ -658,7 +682,7 @@ impl Service {
         }));
         self.senders
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(peer.clone(), sender.clone());
         let r = if stream.is_closed() {
             Err(FedError::other("federation: stream closed before run"))
@@ -666,13 +690,19 @@ impl Service {
             sender.clone().run(ctx.clone()).await
         };
         {
-            let mut s = self.senders.lock().unwrap();
+            let mut s = self
+                .senders
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if s.get(&peer).is_some_and(|x| same(x, &sender)) {
                 s.remove(&peer);
             }
         }
         {
-            let mut m = self.streams.lock().unwrap();
+            let mut m = self
+                .streams
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if m.get(&peer).is_some_and(|x| same(x, &stream)) {
                 m.remove(&peer);
             }
@@ -762,7 +792,10 @@ impl Service {
 
     async fn send_ephemeral_to(&self, peer: &str, payload: Vec<u8>) {
         let bucket = {
-            let mut m = self.ephemeral_out.lock().unwrap();
+            let mut m = self
+                .ephemeral_out
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             m.entry(peer.to_string())
                 .or_insert_with(|| Arc::new(TokenBucket::new(EPHEMERAL_BUCKET, EPHEMERAL_REFILL)))
                 .clone()
@@ -770,7 +803,12 @@ impl Service {
         if !bucket.allow() {
             return;
         }
-        let sender = self.senders.lock().unwrap().get(peer).cloned();
+        let sender = self
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(peer)
+            .cloned();
         let Some(sender) = sender else {
             return;
         };

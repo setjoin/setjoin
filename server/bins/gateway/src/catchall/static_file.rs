@@ -55,13 +55,15 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         format!("\"sha256-{}\"", selected.hash)
     };
     if !etag.is_empty() {
-        reply.headers_mut().insert("etag", etag.parse().unwrap());
+        if let Ok(v) = etag.parse() {
+            reply.headers_mut().insert("etag", v);
+        }
     }
     let ext_type = website::content_type(&path);
     if let Some(mime) = &ext_type {
-        reply
-            .headers_mut()
-            .insert("content-type", mime.parse().unwrap());
+        if let Ok(v) = mime.parse() {
+            reply.headers_mut().insert("content-type", v);
+        }
     }
     let file = site.root.join(selected.path.trim_start_matches('/'));
     let Ok(mut file) = tokio::fs::File::open(file).await else {
@@ -77,10 +79,9 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
             .unwrap_or(0)
     };
     if modified != UNIX_EPOCH {
-        reply.headers_mut().insert(
-            "last-modified",
-            httpdate::fmt_http_date(modified).parse().unwrap(),
-        );
+        if let Ok(v) = httpdate::fmt_http_date(modified).parse() {
+            reply.headers_mut().insert("last-modified", v);
+        }
     }
     let date = |name: &str| httpdate::parse_http_date(header(name)).ok();
     let tags = |name: &str, weak: bool| {
@@ -111,10 +112,9 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         if !etag.is_empty() {
             reply.headers_mut().remove("last-modified");
         }
-        reply.headers_mut().insert(
-            "cache-control",
-            website::request_cache(&decoded, &path).parse().unwrap(),
-        );
+        if let Ok(v) = website::request_cache(&decoded, &path).parse() {
+            reply.headers_mut().insert("cache-control", v);
+        }
         return reply;
     }
     if ext_type.is_none() {
@@ -130,9 +130,10 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         } else {
             "text/plain; charset=utf-8"
         };
-        reply
-            .headers_mut()
-            .insert("content-type", mime.parse().unwrap());
+        reply.headers_mut().insert(
+            "content-type",
+            hyper::header::HeaderValue::from_static(mime),
+        );
     }
     let total = meta.len();
     let mut range = header("range");
@@ -147,9 +148,9 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         Err(true) if total == 0 => vec![],
         Err(overlap) => {
             if overlap {
-                reply
-                    .headers_mut()
-                    .insert("content-range", format!("bytes */{total}").parse().unwrap());
+                if let Ok(v) = format!("bytes */{total}").parse() {
+                    reply.headers_mut().insert("content-range", v);
+                }
             }
             return error(
                 reply,
@@ -174,12 +175,11 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
         1 => {
             let (start, len) = ranges[0];
             *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
-            reply.headers_mut().insert(
-                "content-range",
-                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1)
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(v) =
+                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1).parse()
+            {
+                reply.headers_mut().insert("content-range", v);
+            }
             pieces.push_back(Piece::Range(start, len));
             len
         }
@@ -199,12 +199,9 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
                 .unwrap_or("application/octet-stream")
                 .to_owned();
             *reply.status_mut() = StatusCode::PARTIAL_CONTENT;
-            reply.headers_mut().insert(
-                "content-type",
-                format!("multipart/byteranges; boundary={boundary}")
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(v) = format!("multipart/byteranges; boundary={boundary}").parse() {
+                reply.headers_mut().insert("content-type", v);
+            }
             let mut size = 0;
             for (start, len) in ranges {
                 let head=format!("--{boundary}\r\nContent-Range: bytes {start}-{}/{total}\r\nContent-Type: {mime}\r\n\r\n",start as i128+len as i128-1);
@@ -219,20 +216,20 @@ pub(super) async fn serve(site: &Website, r: &Request<Body>, c: &RequestContext)
             size
         }
     };
-    reply
-        .headers_mut()
-        .insert("accept-ranges", "bytes".parse().unwrap());
     reply.headers_mut().insert(
-        "cache-control",
-        website::request_cache(&decoded, &path).parse().unwrap(),
+        "accept-ranges",
+        hyper::header::HeaderValue::from_static("bytes"),
     );
+    if let Ok(v) = website::request_cache(&decoded, &path).parse() {
+        reply.headers_mut().insert("cache-control", v);
+    }
     if selected.coding == "identity"
         || reply.status() == StatusCode::PARTIAL_CONTENT
         || (r.method() != Method::HEAD && length <= 2048)
     {
-        reply
-            .headers_mut()
-            .insert("content-length", length.to_string().parse().unwrap());
+        if let Ok(v) = length.to_string().parse() {
+            reply.headers_mut().insert("content-length", v);
+        }
     }
     if r.method() == Method::HEAD {
         return reply;
@@ -283,7 +280,9 @@ enum Piece {
 }
 
 fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
-    *reply.status_mut() = StatusCode::from_u16(status).unwrap();
+    if let Ok(code) = StatusCode::from_u16(status) {
+        *reply.status_mut() = code;
+    }
     for name in [
         "etag",
         "last-modified",
@@ -292,12 +291,14 @@ fn error(mut reply: Response<Body>, status: u16, text: &str) -> Response<Body> {
     ] {
         reply.headers_mut().remove(name);
     }
-    reply
-        .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
-    reply
-        .headers_mut()
-        .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+    reply.headers_mut().insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    reply.headers_mut().insert(
+        "content-type",
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
     crate::problem::set_body(&mut reply, text.into());
     reply
 }

@@ -11,3 +11,6 @@ path = "src/lib.rs"
 
 [dependencies]
 tokio-postgres = "0.7.18"
+
+[lints]
+workspace = true

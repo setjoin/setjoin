@@ -82,3 +82,6 @@ path = "tests/suite_serial_auth_2.rs"
 [[test]]
 name = "suite_serial_auth_3"
 path = "tests/suite_serial_auth_3.rs"
+
+[lints]
+workspace = true

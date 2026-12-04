@@ -6,3 +6,6 @@ publish.workspace = true
 [dependencies]
 setjoin-contracts = { path = "../../contracts" }
 setjoin-db = { path = "../../db" }
+
+[lints]
+workspace = true

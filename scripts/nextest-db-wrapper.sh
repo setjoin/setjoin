@@ -175,24 +175,30 @@ for name in $(compgen -e); do
 done
 export LANE_TEST_DB="$db" PGDATABASE="$db"
 
-if [ -z "${LANE_COVERAGE_MAP:-}" ] || [ -z "${LANE_COVERAGE_PROF_DIR:-}" ]; then
+want_shard_cov=0
+if [ -n "${LANE_SHARD_COVERAGE_PROF_DIR:-}" ] && [ -n "${NEXTEST_RUN_ID:-}" ]; then
+  want_shard_cov=1
+fi
+
+if { [ -z "${LANE_COVERAGE_MAP:-}" ] || [ -z "${LANE_COVERAGE_PROF_DIR:-}" ]; } && [ "$want_shard_cov" != 1 ]; then
   rc=0
   "$@" || rc=$?
   test_rc="$rc"
   exit "$rc"
 fi
 
-if [ ! -f "$LANE_COVERAGE_MAP" ]; then
-  echo "LANE-COVERAGE-FAIL: LANE_COVERAGE_MAP does not exist: $LANE_COVERAGE_MAP" >&2
-  exit 98
-fi
-
 entry_ids=""
-if [ -n "${NEXTEST_BINARY_ID:-}" ] && [ -n "${NEXTEST_TEST_NAME:-}" ]; then
-  entry_ids="$(awk -F'\t' -v b="$NEXTEST_BINARY_ID" -v t="$NEXTEST_TEST_NAME" '$1 == b && $2 == t { print $3; exit }' "$LANE_COVERAGE_MAP")"
+if [ -n "${LANE_COVERAGE_MAP:-}" ] && [ -n "${LANE_COVERAGE_PROF_DIR:-}" ]; then
+  if [ ! -f "$LANE_COVERAGE_MAP" ]; then
+    echo "LANE-COVERAGE-FAIL: LANE_COVERAGE_MAP does not exist: $LANE_COVERAGE_MAP" >&2
+    exit 98
+  fi
+  if [ -n "${NEXTEST_BINARY_ID:-}" ] && [ -n "${NEXTEST_TEST_NAME:-}" ]; then
+    entry_ids="$(awk -F'\t' -v b="$NEXTEST_BINARY_ID" -v t="$NEXTEST_TEST_NAME" '$1 == b && $2 == t { print $3; exit }' "$LANE_COVERAGE_MAP")"
+  fi
 fi
 
-if [ -z "$entry_ids" ]; then
+if [ -z "$entry_ids" ] && [ "$want_shard_cov" != 1 ]; then
   rc=0
   LLVM_PROFILE_FILE=/dev/null "$@" || rc=$?
   test_rc="$rc"
@@ -292,6 +298,35 @@ if [ "$rc" -eq 0 ]; then
       exit 98
     fi
   done
+  if [ "$want_shard_cov" = 1 ]; then
+    shard_tmp="$LANE_SHARD_COVERAGE_PROF_DIR/$case_key.profdata.tmp.$$"
+    if ! mkdir -p "$LANE_SHARD_COVERAGE_PROF_DIR"; then
+      echo "LANE-COVERAGE-FAIL: failed creating $LANE_SHARD_COVERAGE_PROF_DIR" >&2
+      rm -rf "$prof_tmp"
+      prof_tmp=""
+      exit 98
+    fi
+    if [ -n "$first_prof" ] && ln "$first_prof" "$shard_tmp" 2>/dev/null; then
+      :
+    elif ln "$prof_tmp/case.profdata" "$shard_tmp" 2>/dev/null; then
+      :
+    elif cp "$prof_tmp/case.profdata" "$shard_tmp"; then
+      :
+    else
+      rm -f "$shard_tmp" 2>/dev/null || true
+      echo "LANE-COVERAGE-FAIL: failed staging shard profdata for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
+      rm -rf "$prof_tmp"
+      prof_tmp=""
+      exit 98
+    fi
+    if ! mv -f "$shard_tmp" "$LANE_SHARD_COVERAGE_PROF_DIR/$case_key.profdata"; then
+      rm -f "$shard_tmp" 2>/dev/null || true
+      echo "LANE-COVERAGE-FAIL: failed publishing shard profdata for ${NEXTEST_BINARY_ID}::${NEXTEST_TEST_NAME}" >&2
+      rm -rf "$prof_tmp"
+      prof_tmp=""
+      exit 98
+    fi
+  fi
 fi
 
 rm -rf "$prof_tmp"

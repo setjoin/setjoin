@@ -272,7 +272,7 @@ pub(crate) async fn process(
 }
 fn timestamp(value: Option<i64>) -> String {
     jiff::Timestamp::from_second(value.unwrap_or(-62_135_596_800))
-        .unwrap()
+        .unwrap_or(jiff::Timestamp::UNIX_EPOCH)
         .to_zoned(jiff::tz::TimeZone::UTC)
         .strftime("%Y-%m-%dT%H:%M:%SZ")
         .to_string()

@@ -284,5 +284,43 @@ class MergeLaneShards(unittest.TestCase):
         self.assertIn("selector", out)
 
 
-if __name__ == "__main__":
-    unittest.main()
+    def test_verify_rust_coverage_accepts_valid_shard_exports(self):
+        for name in ("lane-result-shard-1", "lane-result-shard-2"):
+            (self.results / name / "rust-coverage.json").write_text(
+                json.dumps({"data": [{"files": [{"filename": "server/crates/a/src/lib.rs", "segments": []}]}]})
+            )
+        argv = [
+            "merge-lane-shards.py", "--list", str(self.list), "--results", str(self.results),
+            "--shards", "2", "--coverage-shards", "2", "--verify-rust-coverage",
+        ]
+        out, code = io.StringIO(), 0
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            self.module, "manifest", lambda: {"replays": REPLAYS, "coverage": COVERAGE, "hash": HASH}
+        ), contextlib.redirect_stdout(out):
+            try:
+                self.module.main()
+            except SystemExit as error:
+                code = error.code if isinstance(error.code, int) else 1
+        self.assertEqual(code, 0, out.getvalue())
+
+    def test_verify_rust_coverage_missing_shard_export_is_red(self):
+        (self.results / "lane-result-shard-1" / "rust-coverage.json").write_text(
+            json.dumps({"data": [{"files": []}]})
+        )
+        argv = [
+            "merge-lane-shards.py", "--list", str(self.list), "--results", str(self.results),
+            "--shards", "2", "--coverage-shards", "2", "--verify-rust-coverage",
+        ]
+        out, code = io.StringIO(), 0
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(
+            self.module, "manifest", lambda: {"replays": REPLAYS, "coverage": COVERAGE, "hash": HASH}
+        ), contextlib.redirect_stdout(out):
+            try:
+                self.module.main()
+            except SystemExit as error:
+                code = error.code if isinstance(error.code, int) else 1
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("rust-coverage.json", out.getvalue())
+
+
+if __name__ == "__main__":    unittest.main()

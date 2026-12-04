@@ -30,9 +30,9 @@ pub(crate) async fn serve_ranges(
         Err(true) if total == 0 => vec![],
         Err(overlap) => {
             if overlap {
-                response
-                    .headers_mut()
-                    .insert("content-range", format!("bytes */{total}").parse().unwrap());
+                if let Ok(v) = format!("bytes */{total}").parse() {
+                    response.headers_mut().insert("content-range", v);
+                }
             }
             let text = if overlap {
                 "invalid range: failed to overlap\n"
@@ -49,12 +49,14 @@ pub(crate) async fn serve_ranges(
             ] {
                 response.headers_mut().remove(name);
             }
-            response
-                .headers_mut()
-                .insert("cache-control", "no-store".parse().unwrap());
-            response
-                .headers_mut()
-                .insert("content-type", "text/plain; charset=utf-8".parse().unwrap());
+            response.headers_mut().insert(
+                "cache-control",
+                hyper::header::HeaderValue::from_static("no-store"),
+            );
+            response.headers_mut().insert(
+                "content-type",
+                hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
             response
                 .headers_mut()
                 .insert("content-length", text.len().into());
@@ -79,12 +81,11 @@ pub(crate) async fn serve_ranges(
         1 => {
             let (start, len) = ranges[0];
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
-            response.headers_mut().insert(
-                "content-range",
-                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1)
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(v) =
+                format!("bytes {start}-{}/{total}", start as i128 + len as i128 - 1).parse()
+            {
+                response.headers_mut().insert("content-range", v);
+            }
             pieces.push(Piece::Object(Some(start), len));
             len
         }
@@ -102,12 +103,9 @@ pub(crate) async fn serve_ranges(
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("")
                 .to_owned();
-            response.headers_mut().insert(
-                "content-type",
-                format!("multipart/byteranges; boundary={boundary}")
-                    .parse()
-                    .unwrap(),
-            );
+            if let Ok(v) = format!("multipart/byteranges; boundary={boundary}").parse() {
+                response.headers_mut().insert("content-type", v);
+            }
             *response.status_mut() = StatusCode::PARTIAL_CONTENT;
             let mut length = 0;
             for (index, (start, len)) in ranges.into_iter().enumerate() {
@@ -129,9 +127,10 @@ pub(crate) async fn serve_ranges(
     response
         .headers_mut()
         .insert("content-length", length.into());
-    response
-        .headers_mut()
-        .insert("accept-ranges", "bytes".parse().unwrap());
+    response.headers_mut().insert(
+        "accept-ranges",
+        hyper::header::HeaderValue::from_static("bytes"),
+    );
     if req.method() == Method::HEAD {
         *response.body_mut() = full(Bytes::new());
         return Ok(response);
@@ -180,7 +179,11 @@ impl hyper::body::Body for LockedBody {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
-        self.0.lock().unwrap().as_mut().poll_next(cx)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .poll_next(cx)
     }
 }
 fn full(bytes: Bytes) -> Body {
@@ -266,9 +269,10 @@ pub(crate) fn preconditions(req: &Request<Body>, response: &mut Response<Body>) 
     if failed {
         *response.status_mut() = StatusCode::PRECONDITION_FAILED;
         response.headers_mut().remove("content-length");
-        response
-            .headers_mut()
-            .insert("cache-control", "no-store".parse().unwrap());
+        response.headers_mut().insert(
+            "cache-control",
+            hyper::header::HeaderValue::from_static("no-store"),
+        );
         *response.body_mut() = full(Bytes::new());
         return None;
     }

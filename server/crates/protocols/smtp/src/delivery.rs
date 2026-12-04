@@ -644,9 +644,9 @@ impl Delivery {
         let raw_ref = format!("inbound/{}", hex(&Sha256::digest(&data)));
         let mut params = json!({
          "p_raw_ref":raw_ref,"p_message_id":message_id,"p_from_addr":sender,"p_from_name":sender_name,"p_rcpt_addr":to,
-         "p_to_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"To"))).unwrap(),
-         "p_cc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Cc"))).unwrap(),
-         "p_bcc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Bcc"))).unwrap(),
+         "p_to_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"To"))).unwrap_or_else(|_|json!([])),
+         "p_cc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Cc"))).unwrap_or_else(|_|json!([])),
+         "p_bcc_addrs":serde_json::from_str::<Value>(&mime::parse_address_list(&mime::extract_header(&message,"Bcc"))).unwrap_or_else(|_|json!([])),
          "p_subject":h("Subject"),"p_in_reply_to":h("In-Reply-To"),"p_references_hdr":h("References"),
          "p_body_text":mime::go_lossy(&mime::extract_body_text(&body_message)),"p_body_html":mime::go_lossy(&mime::extract_body_html(&body_message)),
          "p_size_bytes":data.len(),"p_has_attachments":message.windows(31).any(|w|w==b"Content-Disposition: attachment"),"p_sent_at":now.timestamp().to_string(),
