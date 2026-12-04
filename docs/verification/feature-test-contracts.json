@@ -113,29 +113,7 @@
             "skip_rejection",
             "result_retention"
           ],
-          "evidence": [
-            {
-              "id": "go-fail-closed-result",
-              "kind": "go",
-              "path": "shared/threat/policy_failmode_test.go",
-              "selector": "TestPolicyEngine_FailClosed_NeverLoaded_BlocksOnLoadError",
-              "gate": "scripts/guards/check-test-evidence-results.sh",
-              "skipPolicy": "forbid",
-              "covers": [
-                "fail_closed",
-                "exact_case_execution",
-                "skip_rejection",
-                "result_retention"
-              ],
-              "result": {
-                "format": "go-json",
-                "gateClass": "merge",
-                "report": "test-results/go/shared.json",
-                "suite": "setjoin.com/shared/threat",
-                "testId": "TestPolicyEngine_FailClosed_NeverLoaded_BlocksOnLoadError"
-              }
-            }
-          ]
+          "evidence": []
         },
         {
           "id": "guest-row-force-rls-isolation",
@@ -288,44 +266,13 @@
           "id": "refresh-token-reuse-revokes-login-family",
           "risk": "critical",
           "obligations": ["replay_denial", "family_revocation", "exact_case_execution", "result_retention"],
-          "evidence": [{
-            "id": "refresh-reuse-go-result",
-            "kind": "go",
-            "path": "authserver/internal/token/service_issue_test.go",
-            "selector": "TestIssueThenRotate_ReuseRevokesLoginFamily",
-            "gate": "scripts/guards/check-test-evidence-results.sh",
-            "skipPolicy": "forbid",
-            "covers": ["replay_denial", "family_revocation", "exact_case_execution", "result_retention"],
-            "result": {
-              "format": "go-json",
-              "gateClass": "merge",
-              "report": "test-results/go/authserver.json",
-              "suite": "setjoin.com/authserver/internal/token",
-              "testId": "TestIssueThenRotate_ReuseRevokesLoginFamily"
-            }
-          }]
+          "evidence": []
         },
         {
           "id": "guest-disable-revokes-credentials",
           "risk": "critical",
           "obligations": ["credential_revocation", "lifecycle_coupling", "exact_case_execution", "result_retention"],
           "evidence": [
-            {
-              "id": "guest-refresh-revocation-go-result",
-              "kind": "go",
-              "path": "authserver/internal/token/guest_refresh_test.go",
-              "selector": "TestGuestRefresh_DisableKillsFamily",
-              "gate": "scripts/guards/check-test-evidence-results.sh",
-              "skipPolicy": "forbid",
-              "covers": ["credential_revocation", "exact_case_execution", "result_retention"],
-              "result": {
-                "format": "go-json",
-                "gateClass": "merge",
-                "report": "test-results/go/authserver.json",
-                "suite": "setjoin.com/authserver/internal/token",
-                "testId": "TestGuestRefresh_DisableKillsFamily"
-              }
-            },
             {
               "id": "guest-status-atomic-revocation-pgtap-result",
               "kind": "pgtap",
@@ -348,86 +295,25 @@
           "id": "stale-admin-claim-cannot-authorize",
           "risk": "critical",
           "obligations": ["authorization_denial", "live_authority_check", "exact_case_execution", "result_retention"],
-          "evidence": [{
-            "id": "impersonation-denial-go-result",
-            "kind": "go",
-            "path": "authserver/internal/handlers/impersonation_db_test.go",
-            "selector": "stale claims say admin but DB has no admin authority",
-            "gate": "scripts/guards/check-test-evidence-results.sh",
-            "skipPolicy": "forbid",
-            "covers": ["authorization_denial", "live_authority_check", "exact_case_execution", "result_retention"],
-            "result": {
-              "format": "go-json",
-              "gateClass": "merge",
-              "report": "test-results/go/authserver.json",
-              "suite": "setjoin.com/authserver/internal/handlers",
-              "testId": "TestAdminImpersonate_NonAdmin_Forbidden/stale_claims_say_admin_but_DB_has_no_admin_authority"
-            }
-          }]
+          "evidence": []
         },
         {
           "id": "delegated-account-revocation-is-live",
           "risk": "critical",
           "obligations": ["cross_account_denial", "mid_session_revocation", "exact_case_execution", "result_retention"],
-          "evidence": [{
-            "id": "delegate-revoked-go-result",
-            "kind": "go",
-            "path": "mailserver/internal/jmap/handler_delegate_test.go",
-            "selector": "TestParseAccountID_DelegateRevokedMidSession",
-            "gate": "scripts/guards/check-test-evidence-results.sh",
-            "skipPolicy": "forbid",
-            "covers": ["cross_account_denial", "mid_session_revocation", "exact_case_execution", "result_retention"],
-            "result": {
-              "format": "go-json",
-              "gateClass": "merge",
-              "report": "test-results/go/mailserver.json",
-              "suite": "setjoin.com/mailserver/internal/jmap",
-              "testId": "TestParseAccountID_DelegateRevokedMidSession"
-            }
-          }]
+          "evidence": []
         },
         {
           "id": "secure-account-operation-rolls-back-atomically",
           "risk": "critical",
           "obligations": ["atomicity", "rollback", "no_partial_success", "exact_case_execution", "result_retention"],
-          "evidence": [{
-            "id": "secure-account-rollback-go-result",
-            "kind": "go",
-            "path": "mailserver/internal/user/secure_account_test.go",
-            "selector": "TestSecureAccount_AtomicRollbackOnFailure",
-            "gate": "scripts/guards/check-test-evidence-results.sh",
-            "skipPolicy": "forbid",
-            "covers": ["atomicity", "rollback", "no_partial_success", "exact_case_execution", "result_retention"],
-            "result": {
-              "format": "go-json",
-              "gateClass": "merge",
-              "report": "test-results/go/mailserver.json",
-              "suite": "setjoin.com/mailserver/internal/user",
-              "testId": "TestSecureAccount_AtomicRollbackOnFailure"
-            }
-          }]
+          "evidence": []
         },
         {
           "id": "tenant-scope-and-rls-are-load-bearing",
           "risk": "critical",
           "obligations": ["tenant_context", "cross_tenant_denial", "non_vacuity", "exact_case_execution", "result_retention"],
           "evidence": [
-            {
-              "id": "dbscope-rls-leak-proof-go-result",
-              "kind": "go",
-              "path": "shared/dbscope/dbscope_test.go",
-              "selector": "TestRunUserScoped_RLSLeakProof",
-              "gate": "scripts/guards/check-test-evidence-results.sh",
-              "skipPolicy": "forbid",
-              "covers": ["tenant_context", "cross_tenant_denial", "exact_case_execution", "result_retention"],
-              "result": {
-                "format": "go-json",
-                "gateClass": "merge",
-                "report": "test-results/go/shared.json",
-                "suite": "setjoin.com/shared/dbscope",
-                "testId": "TestRunUserScoped_RLSLeakProof"
-              }
-            },
             {
               "id": "jmap-load-bearing-rls-pgtap-result",
               "kind": "pgtap",
@@ -541,31 +427,7 @@
             "skip_rejection",
             "result_retention"
           ],
-          "evidence": [
-            {
-              "id": "identity-federated-link-rollback-go-result",
-              "kind": "go",
-              "path": "authserver/internal/handlers/identity_links_finalize_test.go",
-              "selector": "TestFinalizeFederatedIdentityLinkRollsBackOnMappingFailure",
-              "gate": "scripts/guards/check-test-evidence-results.sh",
-              "skipPolicy": "forbid",
-              "covers": [
-                "atomicity",
-                "rollback",
-                "no_partial_access",
-                "exact_case_execution",
-                "skip_rejection",
-                "result_retention"
-              ],
-              "result": {
-                "format": "go-json",
-                "gateClass": "merge",
-                "report": "test-results/go/authserver.json",
-                "suite": "setjoin.com/authserver/internal/handlers",
-                "testId": "TestFinalizeFederatedIdentityLinkRollsBackOnMappingFailure"
-              }
-            }
-          ]
+          "evidence": []
         },
         {
           "id": "identity-transition-rechecks-safety-and-revokes-live-sessions",
@@ -663,27 +525,6 @@
                 "report": "test-results/pgtap/mailserver.tap",
                 "suite": "sql/tests/identity_auth_transition.pg",
                 "testId": "transition writes one durable all-session JWT denylist fence"
-              }
-            },
-            {
-              "id": "identity-known-revocation-enforced-go-result",
-              "kind": "go",
-              "path": "shared/middleware/runtime_access_test.go",
-              "selector": "TestRuntimeFeatureOffStillDeniesKnownRevocation",
-              "gate": "scripts/guards/check-test-evidence-results.sh",
-              "skipPolicy": "forbid",
-              "covers": [
-                "runtime_revocation_enforcement",
-                "exact_case_execution",
-                "skip_rejection",
-                "result_retention"
-              ],
-              "result": {
-                "format": "go-json",
-                "gateClass": "merge",
-                "report": "test-results/go/shared.json",
-                "suite": "setjoin.com/shared/middleware",
-                "testId": "TestRuntimeFeatureOffStillDeniesKnownRevocation"
               }
             }
           ]

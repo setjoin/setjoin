@@ -10,7 +10,7 @@ case "$mode" in
   *) echo "usage: $0 [quick|full]" >&2; exit 2 ;;
 esac
 
-go test ./mailserver/internal/migration ./mailserver/internal/imap
+(cd "$ROOT/server" && cargo test --locked -p setjoin-directory-sync -p setjoin-imap --lib)
 bash scripts/load-test-schema.sh
 pg_prove -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-5432}" \
   -U "${PGUSER:-mail}" -d "${PGDATABASE:-mailserver_test}" \
@@ -18,7 +18,7 @@ pg_prove -h "${PGHOST:-127.0.0.1}" -p "${PGPORT:-5432}" \
   sql/tests/imap_membership_uid.pg
 
 if [[ "$mode" == full ]]; then
-  go test -race ./mailserver/internal/migration ./mailserver/internal/imap
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-directory-sync -p setjoin-imap)
   bash scripts/dev/e2e.sh imap
 fi
 

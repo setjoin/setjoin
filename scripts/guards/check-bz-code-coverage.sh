@@ -19,7 +19,6 @@
 # LEDGER. A code not yet covered must be on the checked-in allowlist
 # (scripts/guards/bz-coverage-pending.txt: one "BZxxx<TAB>reducer1.sql[,reducer2.sql]"
 # per line, blank/#-comment lines ignored) — same shape as
-# api/openapi-pending.txt (check-openapi-coverage.sh) and
 # scripts/http-error-allowlist.txt (check-http-error-shape.sh). This is a
 # fail-closed, TWO-DIRECTION guard, so the ledger can only shrink:
 #   · uncovered code, NOT on the ledger        → FAIL (new gap; write a test or ledger it)

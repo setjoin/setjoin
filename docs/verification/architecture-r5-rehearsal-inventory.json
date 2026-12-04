@@ -14,7 +14,7 @@
     },
     {
       "path": "scripts/deploy/unified-deployment-d3.sh",
-      "sha256": "2f6537a94a9b522bdce82ed6af68c52d83967ca2c8b06f400df64a1dd4e8c550"
+      "sha256": "dd330e4da28f2521d8d6222fb8504b6567dc23f322ce9cec5e0ba62bf2187fb2"
     },
     {
       "path": "scripts/deploy/unified-deployment-d4.sh",
@@ -34,11 +34,11 @@
     },
     {
       "path": "scripts/deploy/transactional-upgrade-rehearsal.sh",
-      "sha256": "fce798cff024382bc11267dc7faf754d38673bf172fef49339c3e543b9bab46a"
+      "sha256": "398606989c1318c6b40e7b080474ad20da405fa3b2a24b61b53be9bb6991da18"
     },
     {
       "path": "scripts/deploy/transactional-updater-rehearsal.sh",
-      "sha256": "4506b2f044884723d9c28d8bc59044537dff8142b301335914c2baca11d2a5c3"
+      "sha256": "428c5be8f62800ff2eef54bb3d2652c4b4bd0c2fdfff5fac037ded69d78c55be"
     },
     {
       "path": "scripts/deploy/transactional-continuity-rewind.sh",

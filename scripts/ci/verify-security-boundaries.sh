@@ -314,38 +314,34 @@ pg_cases() {
 run_lane_command() {
   case "$1" in
     bootstrap)
-      (cd "$ROOT/mailctl" && go test ./... -run 'BootstrapAdmin|Restore' -count=1)
-      (cd "$ROOT/mailserver" && go test ./cmd/mailserverd ./internal/admin -run 'Setup|Admin|RouteInventory' -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-mailctl && cargo test --locked -p setjoin-gateway --test suite_admin)
       pg_cases "$ROOT/sql/tests/ensure_admin.pg"
       ;;
     recovery)
-      (cd "$ROOT/mailserver" && go test ./internal/backup ./internal/restore -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-backup --lib && cargo test --locked -p setjoin-gateway --test suite_recovery)
       pg_cases "$ROOT/sql/tests/restore_config_policy.pg"
       ;;
     push)
-      (cd "$ROOT/authserver" && go test ./internal/authn ./internal/handlers -run 'Push|MFAApprove|Device' -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-push -p setjoin-identity)
       cargo test --manifest-path "$ROOT/clients/Cargo.toml" -p guard-core push_approval -- --nocapture
       ;;
     migration)
-      (cd "$ROOT/shared" && go test ./ssrf -count=1)
-      (cd "$ROOT/mailserver" && go test ./internal/migration -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-directory-sync -p setjoin-imap)
       pg_cases "$ROOT/sql/tests/migration_orchestrate.pg"
       ;;
     ingress)
-      (cd "$ROOT/shared" && go test ./httputil ./threat -count=1)
-      (cd "$ROOT/mailserver" && go test ./internal/admin ./internal/caldav ./internal/carddav -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-threat -p setjoin-authz -p setjoin-calendar)
       ;;
     audit)
-      (cd "$ROOT/shared" && go test ./pgxutil -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-pg)
       pg_cases "$ROOT/sql/tests/audit_chain_cutover.pg"
       ;;
     updates)
-      (cd "$ROOT/shared" && go test ./release -count=1)
-      (cd "$ROOT/mailserver" && go test ./internal/updates -count=1)
+      (cd "$ROOT/server" && cargo test --locked -p setjoin-release-format -p setjoin-updater)
       ;;
     contracts)
-      bash "$ROOT/scripts/guards/check-openapi-coverage.sh" --self-test
-      bash "$ROOT/scripts/guards/check-openapi-visibility.sh" --self-test
+      bash "$ROOT/scripts/guards/check-edge-contract-drift-selftest.sh"
+      bash "$ROOT/scripts/guards/check-edge-contract-ratchet-selftest.sh"
       bash "$ROOT/scripts/guards/check-agent-context-budget.sh"
       bash "$ROOT/scripts/guards/check-quality-tool-catalog.sh" --self-test
       ;;

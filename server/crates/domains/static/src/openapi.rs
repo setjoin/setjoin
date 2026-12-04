@@ -9,7 +9,7 @@
 pub const PUBLIC_YAML: &[u8] = include_bytes!("../assets/openapi.public.yaml");
 pub const PUBLIC_JSON: &[u8] = include_bytes!("../assets/openapi.public.json");
 pub const FULL_JSON: &[u8] = include_bytes!("../assets/openapi.full.json");
-pub const FULL_YAML: &[u8] = include_bytes!("../../../../../api/openapi.yaml");
+pub const FULL_YAML: &[u8] = include_bytes!("../assets/openapi.full.yaml");
 pub const REDOC_JS: &[u8] = include_bytes!("../../../../../api/redoc.standalone.js");
 pub const LOGO_SVG: &[u8] = include_bytes!("../../../../../api/logo.svg");
 pub const FONT_REGULAR: &[u8] =

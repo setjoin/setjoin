@@ -269,15 +269,8 @@ focused_run() {
   run_fake_contract "$fake_result"
   CORE_TEST_STATUS="not_run"
   if [[ "$mode" == "core" ]]; then
-    if [[ -f "$ROOT/mailserver/internal/office/handler_test.go" || -f "$ROOT/mailctl/office_test.go" ]]; then
-      if {
-        if [[ -f "$ROOT/mailserver/internal/office/handler_test.go" ]]; then
-          (cd "$ROOT/mailserver" && go test ./internal/office -count=1)
-        fi
-        if [[ -f "$ROOT/mailctl/office_test.go" ]]; then
-          (cd "$ROOT/mailctl" && go test ./... -run '^TestOffice' -count=1)
-        fi
-      } >"$result_dir/office-core.log" 2>&1; then
+    if [[ -d "$ROOT/server/crates/domains/office" ]]; then
+      if (cd "$ROOT/server" && cargo test --locked -p setjoin-office) >"$result_dir/office-core.log" 2>&1; then
         CORE_TEST_STATUS="pass"
       else
         CORE_TEST_STATUS="fail"

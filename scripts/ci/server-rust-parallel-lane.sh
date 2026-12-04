@@ -5,7 +5,7 @@
 #   LANE_MODE=serial              the reference lane: plain `cargo test` on one database
 #
 # Both modes run scripts/guards/check-server-rust.sh unchanged otherwise (family isolation,
-# cargo-deny, pilot, schema-simulation, bench-mark-read, adequacy), so a missing, ignored
+# cargo-deny, bench-mark-read, adequacy), so a missing, ignored
 # or skipped case is red in both.
 #
 # Inputs (the workflow exports them; a dev host sets them by hand):

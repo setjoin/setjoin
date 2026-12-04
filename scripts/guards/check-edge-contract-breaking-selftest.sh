@@ -97,6 +97,11 @@ del m8["components"]["schemas"]["Offline.MailboxQuota"]["properties"]["usedBytes
 m8["components"]["schemas"]["Offline.MailboxQuota"]["required"].remove("usedBytes")
 dump("neg_removed_used_bytes", m8)
 
+# Negative 9: non-3.1.x OpenAPI head spec (must fail even when compat window is suspended)
+m9 = copy.deepcopy(base)
+m9["openapi"] = "3.0.3"
+dump("neg_non_31_head", m9)
+
 # Positive 1: new optional response field
 p1 = copy.deepcopy(base)
 p1["components"]["schemas"]["Rules.UserRule"]["properties"]["displayHint"] = {"type": "string"}
@@ -231,53 +236,77 @@ dump("pos_new_endpoint", p2)
 )
 PY
 
-expect_fail() {
+expect_strict_fail() {
   local label="$1"
   shift
-  if bash "$GUARD" "$@" >/dev/null 2>&1; then
+  if EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 bash "$GUARD" "$@" >/dev/null 2>&1; then
     echo "SELF-TEST FAIL: $label was NOT rejected" >&2
     exit 1
   fi
 }
 
-expect_pass() {
+expect_strict_pass() {
   local label="$1"
   shift
-  if ! bash "$GUARD" "$@" >/dev/null 2>&1; then
+  if ! EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 bash "$GUARD" "$@" >/dev/null 2>&1; then
     echo "SELF-TEST FAIL: $label was unexpectedly rejected" >&2
-    bash "$GUARD" "$@" >&2 || true
+    EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 bash "$GUARD" "$@" >&2 || true
     exit 1
   fi
 }
 
-expect_fail "negative 1: removed path" --base "$BASE" --head "$tmp/neg_removed_path.json"
-expect_fail "negative 2: removed response property" --base "$BASE" --head "$tmp/neg_removed_resp_field.json"
-expect_fail "negative 3: newly required request property" --base "$BASE" --head "$tmp/neg_new_req_field.json"
-expect_fail "negative 4: incompatible type change" --base "$BASE" --head "$tmp/neg_incompatible_type.json"
-expect_fail "negative 5: removed 401 error response" --base "$BASE" --head "$tmp/neg_removed_401.json"
-expect_fail "negative 6: map additionalProperties type change" --base "$BASE" --head "$tmp/neg_addl_props_type.json"
-expect_fail "negative 7: narrowed unrestricted request additionalProperties" --base "$BASE" --head "$tmp/neg_narrowed_req_addl_props.json"
-expect_fail "negative 8: waiver < 12 months" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_short.json" --today 2026-11-27
-expect_fail "negative 9: waiver without prior base deprecation" --base "$BASE" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --today 2026-11-27
-expect_fail "negative 10: unrelated component deprecated property spoofing" --base "$tmp/base_unrelated_deprecated.json" --head "$tmp/neg_removed_used_bytes.json" --waivers "$tmp/waiver_spoof_used_bytes.json" --today 2026-11-27
+expect_prega_fail() {
+  local label="$1"
+  shift
+  if EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=0 bash "$GUARD" "$@" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL (pre-GA): $label was NOT rejected" >&2
+    exit 1
+  fi
+}
+
+expect_prega_pass() {
+  local label="$1"
+  shift
+  if ! EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=0 bash "$GUARD" "$@" >/dev/null 2>&1; then
+    echo "SELF-TEST FAIL (pre-GA): $label was unexpectedly rejected" >&2
+    EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=0 bash "$GUARD" "$@" >&2 || true
+    exit 1
+  fi
+}
+
+expect_strict_fail "negative 1: removed path" --base "$BASE" --head "$tmp/neg_removed_path.json"
+expect_strict_fail "negative 2: removed response property" --base "$BASE" --head "$tmp/neg_removed_resp_field.json"
+expect_strict_fail "negative 3: newly required request property" --base "$BASE" --head "$tmp/neg_new_req_field.json"
+expect_strict_fail "negative 4: incompatible type change" --base "$BASE" --head "$tmp/neg_incompatible_type.json"
+expect_strict_fail "negative 5: removed 401 error response" --base "$BASE" --head "$tmp/neg_removed_401.json"
+expect_strict_fail "negative 6: map additionalProperties type change" --base "$BASE" --head "$tmp/neg_addl_props_type.json"
+expect_strict_fail "negative 7: narrowed unrestricted request additionalProperties" --base "$BASE" --head "$tmp/neg_narrowed_req_addl_props.json"
+expect_strict_fail "negative 8: waiver < 12 months" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_short.json" --today 2026-11-27
+expect_strict_fail "negative 9: waiver without prior base deprecation" --base "$BASE" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --today 2026-11-27
+expect_strict_fail "negative 10: unrelated component deprecated property spoofing" --base "$tmp/base_unrelated_deprecated.json" --head "$tmp/neg_removed_used_bytes.json" --waivers "$tmp/waiver_spoof_used_bytes.json" --today 2026-11-27
 
 if EDGE_CONTRACT_BASE_REF="nonexistent-ref-selftest-561" bash "$GUARD" >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: invalid EDGE_CONTRACT_BASE_REF did not fail closed" >&2
   exit 1
 fi
 
-if python3 "$PY" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --oasdiff-json "$tmp/oasdiff_unwaived_num3.json" --today 2026-11-27 >/dev/null 2>&1; then
+if EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 python3 "$PY" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --oasdiff-json "$tmp/oasdiff_unwaived_num3.json" --today 2026-11-27 >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: unwaived oasdiff numeric level=3 ERR was not caught" >&2
   exit 1
 fi
 
-if python3 "$PY" --base "$tmp/base_401_deprecated.json" --head "$tmp/neg_removed_401.json" --waivers "$tmp/waiver_narrow_401.json" --oasdiff-json "$tmp/oasdiff_same_op_unrelated_err.json" --today 2026-11-27 >/dev/null 2>&1; then
+if EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1 python3 "$PY" --base "$tmp/base_401_deprecated.json" --head "$tmp/neg_removed_401.json" --waivers "$tmp/waiver_narrow_401.json" --oasdiff-json "$tmp/oasdiff_same_op_unrelated_err.json" --today 2026-11-27 >/dev/null 2>&1; then
   echo "SELF-TEST FAIL: narrow 401 waiver silenced unrelated same-operation oasdiff ERR" >&2
   exit 1
 fi
 
-expect_pass "positive 1: new optional response field" --base "$BASE" --head "$tmp/pos_optional_resp_field.json"
-expect_pass "positive 2: new endpoint" --base "$BASE" --head "$tmp/pos_new_endpoint.json"
-expect_pass "positive 3: valid pre-deprecated >=12-month sunset waiver" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --today 2026-11-27
+expect_strict_pass "positive 1: new optional response field" --base "$BASE" --head "$tmp/pos_optional_resp_field.json"
+expect_strict_pass "positive 2: new endpoint" --base "$BASE" --head "$tmp/pos_new_endpoint.json"
+expect_strict_pass "positive 3: valid pre-deprecated >=12-month sunset waiver" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_valid.json" --today 2026-11-27
 
-echo "check-edge-contract-breaking self-test: PASS (all breaking mutants, narrowed request map, numeric oasdiff level=3, narrow waiver scoping, and unrelated-component deprecation spoof rejected; additive evolutions + valid waiver passed)"
+# Pre-GA default suspension assertions (EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=0 / unset)
+expect_prega_pass "pre-GA suspended: breaking path removal permitted" --base "$BASE" --head "$tmp/neg_removed_path.json"
+expect_prega_pass "pre-GA suspended: short waiver skipped" --base "$tmp/base_deprecated.json" --head "$tmp/neg_removed_path.json" --waivers "$tmp/waiver_short.json" --today 2026-11-27
+expect_prega_fail "pre-GA suspended: non-3.1.x head spec still rejected" --base "$BASE" --head "$tmp/neg_non_31_head.json"
+
+echo "check-edge-contract-breaking self-test: PASS (strict mode rejects all breaking mutants/waivers, pre-GA default permits breaking diffs while enforcing OpenAPI 3.1.x)"

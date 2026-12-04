@@ -33,7 +33,7 @@ name: server-rust lane
 #                   later entry is queued, see above); every other run prints head without any network call
 #   plan            decides debug, full, cache, skip or gone, and the shard list
 #   build           one instrumented nextest archive of every workspace test binary + the expected test list
-#   roots           static guards, cargo-deny, doc tests, pilot, schema-simulation, bench-mark-read
+#   roots           static guards, cargo-deny, doc tests, bench-mark-read
 #   pgtap           reducer pgTAP suites (mailserver + authserver) on the lane Postgres
 #   guards          every scripts/check-*.sh structural/security guard via run-guards.sh, self-tests first
 #   shard 1..N      route-aligned shard k/N (lane-shard-plan.py): nextest tests + JUnit replay/mutant verification
@@ -272,7 +272,7 @@ jobs:
           workspaces: server -> ../../../../lane-build/target
           shared-key: lane
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Static guards, cargo-deny, pilot, schema-simulation, bench-mark-read, doc tests, SAML ACS mutants
+      - name: Static guards, cargo-deny, bench-mark-read, doc tests, SAML ACS mutants
         run: bash scripts/ci/lane-container.sh bash scripts/ci/server-rust-parallel-lane.sh
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: always()

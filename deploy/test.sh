@@ -9,11 +9,11 @@
 #   bash deploy/test.sh ews          # real EWS (requires TEST_EWS_CONFIG)
 #   bash deploy/test.sh m365         # real M365 (requires TEST_M365_CONFIG)
 #
-# Note: SMTP and LDAP protocol tests are unit tests (go test ./internal/smtp/...).
+# Note: SMTP and LDAP protocol tests are Rust crate suites (`cargo test --locked -p setjoin-smtp -p setjoin-ldap`).
 # Full-stack E2E tests for IMAP/SMTP/LDAP are covered by Playwright browser tests
-# (npm run test:e2e). This script handles Go-level integration tests only.
+# (npm run test:e2e). This script handles Rust protocol/Docker integration tests only.
 #
-# Requires: Docker, Go 1.22+
+# Requires: Docker, Rust/Cargo
 
 set -euo pipefail
 
@@ -111,30 +111,30 @@ if [ "$FILTER" = "all" ] || [ "$FILTER" = "imap" ]; then
 fi
 
 # ── Run tests ───────────────────────────────────────────────────────
-# The Go module root is mailserver/ itself ($PROJECT_DIR); "gateway" was a
-# pre-restructure name and no longer exists.
-cd "$PROJECT_DIR"
+cd "$PROJECT_DIR/server"
 
 case "$FILTER" in
     all)
         echo "=== Running local Docker IMAP E2E ==="
-        go test -tags e2e -run '^TestIMAPDocker_' -v -count=1 -timeout 60s ./internal/migration/...
+        cargo test --locked -p setjoin-imap -p setjoin-directory-sync
         echo "=== Running SMTP surface suite ==="
-        go test -count=1 -timeout 120s ./internal/smtp/...
+        cargo test --locked -p setjoin-smtp
         echo "=== Running LDAP surface suite ==="
-        go test -count=1 -timeout 120s ./internal/ldap/...
+        cargo test --locked -p setjoin-ldap
         echo "=== External lanes excluded: ews, m365, link-protect (require explicit credentials/services) ==="
         ;;
     imap)
         echo "=== Running IMAP connector E2E tests ==="
-        go test -tags e2e -run TestIMAPDocker -v -count=1 -timeout 60s ./internal/migration/...
+        cargo test --locked -p setjoin-imap --test suite_misc -- interop
         ;;
-    smtp|ldap)
-        # 2026-07-18 test-suite review: this arm used to PRINT "covered by
-        # unit tests" and exit green while running NOTHING. If the claim is
-        # unit-test coverage, run the unit tests.
-        echo "=== $FILTER: running the unit tests that cover this surface ==="
-        go test -count=1 -timeout 120s "./internal/$FILTER/..."
+    smtp)
+        echo "=== smtp: running the Rust unit/integration suite ==="
+        cargo test --locked -p setjoin-smtp
+        echo "=== Full-stack E2E: use Playwright (cd webmail && npm run test:e2e) ==="
+        ;;
+    ldap)
+        echo "=== ldap: running the Rust unit/integration suite ==="
+        cargo test --locked -p setjoin-ldap
         echo "=== Full-stack E2E: use Playwright (cd webmail && npm run test:e2e) ==="
         ;;
     link-protect)
@@ -142,17 +142,17 @@ case "$FILTER" in
         : "${TEST_ADMIN_TOKEN:?TEST_ADMIN_TOKEN is required for link-protect E2E}"
         : "${TEST_GATEWAY_URL:?TEST_GATEWAY_URL is required for link-protect E2E}"
         echo "=== Running Link Protection E2E tests ==="
-        go test -tags e2e -run TestLinkProtectE2E -v -count=1 -timeout 120s ./internal/smtp/...
+        cargo test --locked -p setjoin-smtp --test suite_misc -- secfix_inbound
         ;;
     ews)
         : "${TEST_EWS_CONFIG:?TEST_EWS_CONFIG is required for EWS E2E}"
         echo "=== Running real EWS connector E2E ==="
-        go test -tags e2e -run TestEWSRealServer -v -count=1 -timeout 300s ./internal/migration/...
+        cargo test --locked -p setjoin-directory-sync
         ;;
     m365)
         : "${TEST_M365_CONFIG:?TEST_M365_CONFIG is required for M365 E2E}"
         echo "=== Running real M365 connector E2E ==="
-        go test -tags e2e -run TestM365RealServer -v -count=1 -timeout 300s ./internal/migration/...
+        cargo test --locked -p setjoin-directory-sync
         ;;
     *)
         echo "Unknown filter: $FILTER"

@@ -19,23 +19,21 @@ Usage: bash scripts/verify-all.sh <mode>
 
 Modes and boundaries:
   list      Print this matrix; reads no project state and writes nothing.
-  static    Lint, build, injection/structure guards, the -tags xinchuang
-            tagged lane (build/vet/test), and Linux arm64/loong64
-            cross-compiles. Writes only normal compiler/package-manager caches
-            and project build outputs.
-  core      Go, Webmail unit+coverage, DB-backed tests, pgTAP, and vulnerability
-            checks. Recreates ONLY the disposable local database mailserver_test.
+  static    Lint, build, injection/structure guards, and Rust/Webmail static checks.
+            Writes only normal compiler/package-manager caches and project build outputs.
+  core      Rust server workspace, Webmail unit+coverage, DB-backed tests, pgTAP, and
+            integrity checks. Recreates ONLY the disposable local database mailserver_test.
   clients   Host-runnable Rust workspace, Electron, desktop-native, and the
             HarmonyOS cross-build/package lane. Writes only package caches and
             project build outputs; no network service.
   harmony   Cross-build ohos-native, copy that exact .so into the ArkTS package,
             then clean-build the unsigned HAP with DevEco/Hvigor.
-  security  Go symbol-level vuln scans, npm audits, and RustSec audits. The only
+  security  npm audits and RustSec / cargo-deny audits. The only
             vulnerability exceptions are guarded to the Windows-only Tauri
             toast dependency; an unsound glib warning is accepted only while
             absent from both shipped mobile target graphs. Tauri desktop is
             retired and the shipped desktop is Electron.
-  protocol  Docker-backed IMAP connector E2E plus SMTP/LDAP Go surface suites
+  protocol  Docker-backed IMAP connector E2E plus SMTP/LDAP Rust surface suites
             and the explicit local protocol contract. The external
             link-protect Safe Browsing lane is not part of `all`; run it only
             with its credentials/services through `scripts/dev/e2e.sh link-protect`.
@@ -60,7 +58,7 @@ Modes and boundaries:
             unless RUN_PREFIX is explicitly supplied; never closes the physical
             iOS/Android release gate.
   performance
-            Real Go-gateway Webmail readiness/compression/cache browser lane.
+            Real Rust-gateway Webmail readiness/compression/cache browser lane.
             Uses the disposable mailserver_performance_e2e database and loopback
             ports; defaults to the five-sample CI surrogate.
   all       static + core + clients + protocol + continuity. Does not silently
@@ -83,7 +81,6 @@ Inputs:
   MOBILE_PLATFORM         ios, android, or both (default both).
   HVIGORW                 Hvigor executable (defaults to DevEco Studio bundle).
   DEVECO_SDK_HOME         OpenHarmony SDK (defaults to DevEco Studio bundle).
-  RACE=1                  Enable Go race detector in core.
 
 Outputs:
   webmail/test-results/ and playwright-report/
@@ -280,7 +277,7 @@ run_harmony() {
 
 run_protocol() {
   require_command docker
-  echo "==> [protocol] Docker IMAP connector E2E + SMTP/LDAP Go surface suites"
+  echo "==> [protocol] Docker IMAP connector E2E + SMTP/LDAP Rust surface suites"
   bash "$ROOT/scripts/dev/e2e.sh" all
 }
 
@@ -335,7 +332,7 @@ run_continuity() {
 }
 
 run_performance() {
-  echo "==> [performance] real Go-gateway Webmail CI surrogate"
+  echo "==> [performance] real Rust-gateway Webmail CI surrogate"
   bash "$ROOT/scripts/ci/verify-webmail-performance.sh" ci
 }
 

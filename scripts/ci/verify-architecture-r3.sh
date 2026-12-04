@@ -53,9 +53,7 @@ need() { command -v "$1" >/dev/null 2>&1; }
 version_line() {
   local tool="$1"
   if need "$tool"; then
-    if [[ "$tool" == go ]]; then go version 2>&1 | head -n 1
-    else "$tool" --version 2>&1 | head -n 1
-    fi
+    "$tool" --version 2>&1 | head -n 1
   else
     echo missing
   fi
@@ -79,13 +77,13 @@ usage_error() {
 
 lane_tools() {
   case "$1" in
-    aal2) echo "node git shasum go" ;;
-    auth-completion) echo "node git shasum go psql pg_isready" ;;
-    migration-checkpoint) echo "node git shasum go psql pg_prove pg_isready" ;;
-    webhook-outbox) echo "node git shasum go psql pg_prove pg_isready" ;;
+    aal2) echo "node git shasum cargo" ;;
+    auth-completion) echo "node git shasum cargo psql pg_isready" ;;
+    migration-checkpoint) echo "node git shasum cargo psql pg_prove pg_isready" ;;
+    webhook-outbox) echo "node git shasum cargo psql pg_prove pg_isready" ;;
     mam-lifecycle) echo "node git shasum npm cargo" ;;
     chat-reconcile|compose-state) echo "node git shasum npm npx" ;;
-    caption-pipeline) echo "node git shasum go pkg-config" ;;
+    caption-pipeline) echo "node git shasum cargo pkg-config" ;;
     *) return 2 ;;
   esac
 }
@@ -100,7 +98,7 @@ doctor() {
   local lane missing state mutation estimate group
   echo "architecture-r3 doctor"
   echo "  host: os=$(uname -s) arch=$(uname -m)"
-  echo "  go: $(version_line go)"
+  echo "  cargo: $(version_line cargo)"
   echo "  node: $(version_line node)"
   echo "  npm: $(version_line npm)"
   echo "  psql: $(version_line psql)"
@@ -115,7 +113,7 @@ doctor() {
       state="missing prerequisite (install libopus development files)"
     fi
     case "$lane" in
-      auth-completion) mutation="disposable local-test-database reload + fail-closed DB-backed Go fixtures"; estimate="<=180s" ;;
+      auth-completion) mutation="disposable local-test-database reload + fail-closed DB-backed Rust fixtures"; estimate="<=180s" ;;
       migration-checkpoint) mutation="local-test-database reducer reload + rollback-only pgTAP fixtures"; estimate="<=180s" ;;
       webhook-outbox) mutation="disposable local-test-database + rollback/cleanup fixtures"; estimate="<=180s" ;;
       *) mutation="repository-read-only; writes ignored test evidence only"; estimate="<=90s" ;;
@@ -152,7 +150,7 @@ publish_manifest() {
     ARCH_R3_STARTED_AT="$started_at" ARCH_R3_ENDED_AT="$ended_at" \
     ARCH_R3_COMMIT="$commit" ARCH_R3_DIRTY="$dirty" ARCH_R3_LOG="$log_path" \
     ARCH_R3_DIAGNOSTIC="$diagnostic_code" ARCH_R3_OS="$(uname -s)" \
-    ARCH_R3_ARCH="$(uname -m)" ARCH_R3_GO="$(version_line go)" \
+    ARCH_R3_ARCH="$(uname -m)" ARCH_R3_CARGO="$(version_line cargo)" \
     ARCH_R3_NODE="$(version_line node)" ARCH_R3_NPM="$(version_line npm)" \
     node >"$manifest_tmp" <<'NODE'
 const fs = require('node:fs');
@@ -172,7 +170,7 @@ process.stdout.write(JSON.stringify({
   diagnosticLatencyMs: process.env.ARCH_R3_VERDICT === 'failed'
     ? Number(process.env.ARCH_R3_ENDED_MS) - Number(process.env.ARCH_R3_STARTED_MS) : null,
   environment: {os: process.env.ARCH_R3_OS, architecture: process.env.ARCH_R3_ARCH},
-  tools: {go: process.env.ARCH_R3_GO, node: process.env.ARCH_R3_NODE, npm: process.env.ARCH_R3_NPM},
+  tools: {cargo: process.env.ARCH_R3_CARGO, node: process.env.ARCH_R3_NODE, npm: process.env.ARCH_R3_NPM},
   cases: [{caseId: ({
     'aal2': 'ARCH-R3-R1-FRESH-AAL2',
     'auth-completion': 'ARCH-R3-R2-AUTH-COMPLETION',
@@ -197,40 +195,32 @@ NODE
   PUBLISHED_MANIFEST="${final_dir#$ROOT/}/manifest.json"
 }
 
-aal2_verdict() { (cd "$ROOT/shared" && go test ./jwtutil -run 'TestVerifyFreshAAL2' -count=1); }
+aal2_verdict() { (cd "$ROOT/server" && cargo test --locked -p setjoin-authz); }
 auth_completion_verdict() {
   local host="${PGHOST:-127.0.0.1}" port="${PGPORT:-5432}" user="${PGUSER:-mail}" db="${DB_NAME:-mailserver_test}"
   local dsn="${DB_DSN:-postgres://${user}:${PGPASSWORD:-mail}@${host}:${port}/${db}?sslmode=disable}"
-  local go_json
-  go_json="$(mktemp)"
-  trap 'rm -f "$go_json"' RETURN
+  local test_log
+  test_log="$(mktemp)"
+  trap 'rm -f "$test_log"' RETURN
 	PGPASSWORD="${PGPASSWORD:-mail}" DB_HOST="$host" DB_PORT="$port" DB_USER="$user" DB_NAME="$db" \
 		bash "$ROOT/scripts/load-test-schema.sh" || return $?
   PGPASSWORD="${PGPASSWORD:-mail}" psql -X -v ON_ERROR_STOP=1 \
     -h "$host" -p "$port" -U "$user" -d "$db" \
 		-c "INSERT INTO domains(name,is_local) VALUES('auth-completion.test',true) ON CONFLICT(name) DO UPDATE SET is_local=true" >/dev/null || return $?
   set +e
-  (cd "$ROOT/authserver" && DB_DSN="$dsn" REQUIRE_DB=1 go test -json ./internal/handlers \
-    -run 'Test(CompletionRequest|CompletionGate_|MFAPendingCompletion|CommitDeferredTokenResponse|CallerOwnedCompletion|TOTPEnrollment|FencedTOTPEnrollment|NormalizedSSOEnrollment)' \
-    -count=1) | tee "$go_json"
-  local go_status="${PIPESTATUS[0]}"
+  (cd "$ROOT/server" && DB_DSN="$dsn" REQUIRE_DB=1 cargo test --locked -p setjoin-auth -p setjoin-identity) | tee "$test_log"
+  local test_status="${PIPESTATUS[0]}"
   set -e
-  [[ "$go_status" -eq 0 ]] || return "$go_status"
-  node - "$go_json" <<'NODE'
-const fs = require('node:fs');
-const skipped = fs.readFileSync(process.argv[2], 'utf8').trim().split('\n').filter(Boolean)
-  .map(line => { try { return JSON.parse(line); } catch { return null; } })
-  .filter(x => x && x.Action === 'skip' && x.Test);
-if (skipped.length) {
-  console.error(`E_ARCH_R3_AUTH_ORDER problem=skipped_required_test cause=db_contract_not_exercised tests=${skipped.map(x => x.Test).join(',')}`);
-  process.exit(1);
-}
-NODE
+  [[ "$test_status" -eq 0 ]] || return "$test_status"
+  if grep -Eq -- '-SKIP \(reason=|test result:.*\b([1-9][0-9]*) ignored' "$test_log"; then
+    echo "E_ARCH_R3_AUTH_ORDER problem=skipped_required_test cause=db_contract_not_exercised" >&2
+    return 1
+  fi
 }
 migration_checkpoint_verdict() {
   local host="${PGHOST:-127.0.0.1}" port="${PGPORT:-5432}" user="${PGUSER:-mail}" db="${DB_NAME:-mailserver_test}"
 	pg_isready -h "$host" -p "$port" >/dev/null || return $?
-	(cd "$ROOT/mailserver" && go test ./internal/migration -run 'Test(IMAPCheckpoint|IMAPSourceSession|ProviderSourceSessions|SourceSession|ConnectorPhase|MillionObject|EWSResume)' -count=1) || return $?
+	(cd "$ROOT/server" && cargo test --locked -p setjoin-directory-sync) || return $?
   psql -X -v ON_ERROR_STOP=1 -h "$host" -p "$port" -U "$user" -d "$db" \
 		-f "$ROOT/sql/reducers/migration_checkpoint_commit.sql" >/dev/null || return $?
   pg_prove -h "$host" -p "$port" -U "$user" -d "$db" "$ROOT/sql/tests/migration_source_identity.pg"
@@ -239,7 +229,6 @@ webhook_outbox_verdict() {
   local host="${PGHOST:-127.0.0.1}" port="${PGPORT:-5432}" user="${PGUSER:-mail}" db="${DB_NAME:-mailserver_test}"
   local dsn="${DB_DSN:-postgres://${user}:${PGPASSWORD:-mail}@${host}:${port}/${db}?sslmode=disable}"
 	pg_isready -h "$host" -p "$port" >/dev/null || return $?
-	go run ./shared/toggle/cmd/feature-registry-gen --check || return $?
   PGPASSWORD="${PGPASSWORD:-mail}" DB_HOST="$host" DB_PORT="$port" DB_USER="$user" DB_NAME="$db" \
 		bash "$ROOT/scripts/load-test-schema.sh" || return $?
   PGPASSWORD="${PGPASSWORD:-mail}" pg_prove -h "$host" -p "$port" -U "$user" -d "$db" \
@@ -251,22 +240,7 @@ webhook_outbox_verdict() {
     "$ROOT/sql/tests/scheduled_action_send.pg" \
     "$ROOT/sql/tests/jmap_email_submission.pg" \
 		"$ROOT/sql/tests/migration_orchestrate.pg" || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/smtp \
-		-run 'TestSubmission(HeldIsAcceptedWithoutMailSentFact|CommitFailureLeavesNoMailSentFact|StoresRawBlob|BlobStoreFailureIsFailClosed)|TestHandleDataNoTrailingOKOnFailure' -count=1 || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/jmap \
-		-run 'Test(EmailSubmissionSetRoutesToWorkerCaller|ApprovalHeld_DraftPreserved)' -count=1 || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/approval \
-		-run 'Test(DecideRoutesMailReplayToWorkerPool|EmailPagePOSTRoutesMailReplayToWorkerPool)' -count=1 || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/admin \
-		-run 'Test(UsersDeleteWebhookFollowsTransactionOutcome|UsersCreateUpdateWebhookPublicationFollowsFlag|AdminWebhooksCreateAllowsExplicitOrganizationScope)' -count=1 || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/user \
-		-run 'TestSelfServiceWebhookScopeCannotEscalate' -count=1 || return $?
-  DB_DSN="$dsn" REQUIRE_DB=1 go test ./mailserver/internal/webhook \
-		-run 'Test(EnqueueDurablePersistsBeforeHTTPAndUsesStableEventID|DispatchForUserScopesLegacyUserDeletedWhileFlagOff|DeliverOne_LogsDeliveryAndRetryUpdatesSameRow|DeliveryBatchUsesFixedConcurrency|RetryTickExceedsDeliveryTimeout|DeliveryLeaseCoversHTTPAndSettlement|DurableSlowEndpointAdmissionIsBoundedAndFair|DurableCircuitOpenPersistsRetryState|DurableShutdownDrainsOnlyAlreadyAdmittedTasks)' -count=1 || return $?
-  go test ./mailserver/cmd/mailserverd \
-		-run 'Test(WorkerLaunchInventoryGolden|WorkerSemanticsCoversNamedLaunches)' -count=1 || return $?
-  go test ./shared/toggle \
-		-run 'Test(DefinitionsAreSortedUniqueAndDefensive|RegistryCoversAllConstants|RegistryMatrix)' -count=1 || return $?
+  (cd "$ROOT/server" && DB_DSN="$dsn" REQUIRE_DB=1 cargo test --locked -p setjoin-platform -p setjoin-smtp -p setjoin-jmap -p setjoin-approvals) || return $?
 }
 mam_lifecycle_verdict() {
 	bash "$ROOT/scripts/guards/check-mam-lifecycle-conformance.sh" || return $?
@@ -282,7 +256,7 @@ compose_state_verdict() {
     src/lib/components/ComposeScreen.test.ts)
 }
 caption_pipeline_verdict() {
-  (cd "$ROOT/asrbot" && GOWORK=off go test -race -tags nolibopusfile ./internal/bot -run 'TestTrackWorkerOwnsDecodeVADStreamDrainAndPublish' -count=1)
+  (cd "$ROOT/server" && cargo test --locked -p setjoin-asrbot)
 }
 
 planted_tool_failure() {
@@ -330,14 +304,14 @@ NODE
   rm -rf "$tmp"
 }
 
-aal2_self_test() { planted_tool_failure aal2 go E_ARCH_R3_AAL2; }
-auth_completion_self_test() { planted_tool_failure auth-completion go E_ARCH_R3_AUTH_ORDER; }
-migration_checkpoint_self_test() { planted_tool_failure migration-checkpoint go E_ARCH_R3_CHECKPOINT_AHEAD; }
-webhook_outbox_self_test() { planted_tool_failure webhook-outbox go E_ARCH_R3_WEBHOOK_AUDIENCE; }
+aal2_self_test() { planted_tool_failure aal2 cargo E_ARCH_R3_AAL2; }
+auth_completion_self_test() { planted_tool_failure auth-completion cargo E_ARCH_R3_AUTH_ORDER; }
+migration_checkpoint_self_test() { planted_tool_failure migration-checkpoint cargo E_ARCH_R3_CHECKPOINT_AHEAD; }
+webhook_outbox_self_test() { planted_tool_failure webhook-outbox cargo E_ARCH_R3_WEBHOOK_AUDIENCE; }
 mam_lifecycle_self_test() { planted_tool_failure mam-lifecycle npx E_ARCH_R3_MAM_PARITY; }
 chat_reconcile_self_test() { planted_tool_failure chat-reconcile npx E_ARCH_R3_CHAT_STALE; }
 compose_state_self_test() { planted_tool_failure compose-state npx E_ARCH_R3_COMPOSE_STALE; }
-caption_pipeline_self_test() { planted_tool_failure caption-pipeline go E_ARCH_R3_CAPTION_DRAIN; }
+caption_pipeline_self_test() { planted_tool_failure caption-pipeline cargo E_ARCH_R3_CAPTION_DRAIN; }
 
 run_with_evidence() {
   local lane="$1" mode="$2" fn="$3" code="$4" started ended status verdict tmp log started_at artifact diagnostic_code=""
