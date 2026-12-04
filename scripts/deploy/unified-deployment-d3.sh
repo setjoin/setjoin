@@ -106,15 +106,17 @@ stage_current_build() {
 set -Eeuo pipefail
 cp -a /mnt/repo-src/. /root/setjoin/
 rm -rf /root/setjoin/.git
-cd /root/setjoin/mailserver/webmail
+cd /root/setjoin/webmail
 npm run build
-cd /root/setjoin/mailserver
-CGO_ENABLED=0 go build -o /tmp/mailserverd.d3 -ldflags="-s -w" ./cmd/mailserverd
-cd /root/setjoin/mailctl
-CGO_ENABLED=0 go build -o /tmp/mailctl.d3 .
+cd /root/setjoin/server
+cargo build --release --locked -p setjoind -p setjoin-mailctl
+install -m 0755 target/release/setjoin-server-shim /tmp/setjoin-server.d3
+install -m 0755 target/release/setjoin-auth-shim /tmp/setjoin-auth.d3
+install -m 0755 target/release/setjoind /tmp/setjoind.d3
+install -m 0755 target/release/mailctl /tmp/mailctl.d3
 cd /root/setjoin
-bash deploy/scripts/upgrade.sh /tmp/mailserverd.d3 /tmp/mailctl.d3 \
-  /root/setjoin/webmail/build
+bash deploy/scripts/upgrade.sh /tmp/setjoin-server.d3 /tmp/mailctl.d3 \
+  /root/setjoin/webmail/build /tmp/setjoin-auth.d3 /tmp/setjoind.d3
 curl -skf --max-time 5 https://127.0.0.1/ready >/dev/null
 INNER
   printf 'current_build_upgrade=PASS\n' | tee "$EVIDENCE_DIR/build.txt"

@@ -4,11 +4,9 @@ source "$(dirname "$0")/../_base.sh"
 echo "==> Starting full local stack (PostgreSQL, PgBouncer, SeaweedFS, gateway)"
 
 # ── Build ────────────────────────────────────────
-echo "  Building authserver..."
-(cd "$ROOT/authserver" && go build -o authserverd ./cmd/authserverd)
-
-echo "  Building mailserver..."
-(cd "$ROOT/mailserver" && go build -o mailserverd ./cmd/mailserverd)
+echo "  Building setjoin-auth and setjoin-server..."
+(cd "$ROOT/server" && cargo build --locked -p setjoin-auth -p setjoin-gateway)
+rust_target="${CARGO_TARGET_DIR:-$ROOT/server/target}"
 
 # ── Check prerequisites ──────────────────────────
 if ! pg_isready -h 127.0.0.1 -p 5433 -U mail >/dev/null 2>&1; then
@@ -52,8 +50,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-echo "  Starting authserver on :8443..."
-"$ROOT/authserver/authserverd" &
+echo "  Starting setjoin-auth on :8443..."
+"$rust_target/debug/setjoin-auth" &
 AUTH_PID=$!
 sleep 1
 
@@ -61,7 +59,7 @@ echo "  Loading reducers..."
 bash "$ROOT/scripts/reload-reducers.sh"
 echo ""
 echo "  Starting gateway on :80..."
-"$ROOT/mailserver/mailserverd" &
+"$rust_target/debug/setjoin-server" &
 GW_PID=$!
 sleep 1
 

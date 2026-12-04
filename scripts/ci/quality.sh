@@ -134,12 +134,10 @@ run_database_static_guards() {
   local -a names=(
     check-account-scope
     check-reducer-error-codes
-    check-rls-coverage
-    check-rls-scope-wrap
   )
   for name in "${names[@]}"; do
-    guard="$ROOT/scripts/$name.sh"
-    companion="$ROOT/scripts/$name-selftest.sh"
+    guard="$ROOT/scripts/guards/$name.sh"
+    companion="$ROOT/scripts/guards/$name-selftest.sh"
     if [[ -f "$companion" ]]; then
       bash "$companion"
     elif grep -q -- '--self-test' "$guard"; then

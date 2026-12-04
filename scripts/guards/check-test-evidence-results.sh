@@ -2,7 +2,7 @@
 # CONTRACT: future-code-test-gates
 # Validates result bindings during structural guards and verifies that exact
 # named tests executed (not merely that a test file exists) when called with
-# --verify. The self-test covers Vitest, Go JSON, TAP, and Playwright JSON plus
+# --verify. The self-test covers Vitest, TAP, and Playwright JSON plus
 # missing/skipped-result failures.
 source "$(dirname "$0")/../_base.sh"
 set -euo pipefail
@@ -29,10 +29,6 @@ if [[ "${1:-}" == "--self-test" ]]; then
   cat > "$tmp/results/vitest.json" <<JSON
 {"testResults":[{"name":"$tmp/tests/ui.test.ts","assertionResults":[{"fullName":"ui suite renders safely","status":"passed"}]}]}
 JSON
-  cat > "$tmp/results/go.json" <<'JSON'
-{"Action":"run","Package":"example/pkg","Test":"TestBoundary"}
-{"Action":"pass","Package":"example/pkg","Test":"TestBoundary"}
-JSON
   cat > "$tmp/results/pgtap.txt" <<TAP
 $tmp/sql/example.pg ..........
 ok 1 - cross tenant access is denied
@@ -44,7 +40,6 @@ JSON
   cat > "$tmp/manifest.json" <<'JSON'
 {"contracts":[{"id":"fixture","requirements":[{"id":"formats","evidence":[
 {"id":"vitest","skipPolicy":"forbid","result":{"format":"vitest-json","report":"results/vitest.json","suite":"tests/ui.test.ts","testId":"ui suite renders safely"}},
-{"id":"go","skipPolicy":"forbid","result":{"format":"go-json","report":"results/go.json","suite":"example/pkg","testId":"TestBoundary"}},
 {"id":"tap","skipPolicy":"forbid","result":{"format":"tap","report":"results/pgtap.txt","suite":"sql/example.pg","testId":"cross tenant access is denied"}},
 {"id":"playwright","skipPolicy":"forbid","result":{"format":"playwright-json","report":"results/playwright.json","suite":"e2e/example.spec.ts#chromium","testId":"suite works"}}
 ]}]}]}
@@ -59,9 +54,9 @@ JSON
     exit 1
   fi
 
-  sed 's/TestBoundary/TestMissing/' "$tmp/manifest.json" > "$tmp/missing-case-manifest.json"
-  if run_fixture "$tmp/missing-case-manifest.json" --verify --format go-json >/dev/null 2>&1; then
-    echo "test-evidence self-test: missing Go case was accepted" >&2
+  sed 's/cross tenant access is denied/missing tap case/' "$tmp/manifest.json" > "$tmp/missing-case-manifest.json"
+  if run_fixture "$tmp/missing-case-manifest.json" --verify --format tap >/dev/null 2>&1; then
+    echo "test-evidence self-test: missing TAP case was accepted" >&2
     exit 1
   fi
 
@@ -79,7 +74,7 @@ JSON
     exit 1
   fi
 
-  echo "test-evidence self-test: PASS (Vitest, Go JSON, TAP, Playwright JSON; skipped/missing/flaky fail closed)"
+  echo "test-evidence self-test: PASS (Vitest, TAP, Playwright JSON; skipped/missing/flaky fail closed)"
   exit 0
 fi
 

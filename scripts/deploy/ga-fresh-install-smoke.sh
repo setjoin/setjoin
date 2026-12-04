@@ -340,7 +340,7 @@ done
 say "Staging repo into the container"
 # Drop .git from the in-container copy: Go 1.24+ stamps VCS info by default, and
 # a repo whose .git is owned by the host runner user (CI checkout) but built as
-# container-root trips git's dubious-ownership guard → `go build` fails with
+# container-root trips git's dubious-ownership guard → `cargo build` fails with
 # "error obtaining VCS status: exit status 128". A throwaway build copy needs no
 # git history; removing it makes buildvcs=auto skip stamping. (Matches the manual
 # rsync --exclude .git path that already passed.)
@@ -526,15 +526,21 @@ docker exec -i "$C" bash -s <<'INNER'
 set -euo pipefail
 cd /root/setjoin
 
-echo ">> build a fresh mailserverd + mailctl (same commit — see header's honest scope note)"
-( cd mailserver && CGO_ENABLED=0 go build -o /tmp/mailserverd.new -ldflags="-s -w" ./cmd/mailserverd )
-( cd mailctl && CGO_ENABLED=0 go build -o /tmp/mailctl.new . )
+echo ">> build fresh setjoin-server + setjoin-auth + setjoind + mailctl (same commit — see header's honest scope note)"
+(
+  cd server
+  cargo build --release --locked -p setjoind -p setjoin-mailctl
+  install -m 0755 target/release/setjoin-server-shim /tmp/setjoin-server.new
+  install -m 0755 target/release/setjoin-auth-shim /tmp/setjoin-auth.new
+  install -m 0755 target/release/setjoind /tmp/setjoind.new
+  install -m 0755 target/release/mailctl /tmp/mailctl.new
+)
 
 echo ">> run upgrade.sh"
 if [ -L /opt/setjoin/current ]; then
   before="$(readlink /opt/setjoin/current)"
-  if output="$(bash deploy/scripts/upgrade.sh /tmp/mailserverd.new /tmp/mailctl.new \
-      /root/setjoin/webmail/build 2>&1)"; then
+  if output="$(bash deploy/scripts/upgrade.sh /tmp/setjoin-server.new /tmp/mailctl.new \
+      /root/setjoin/webmail/build /tmp/setjoin-auth.new /tmp/setjoind.new 2>&1)"; then
     echo "IMMUTABLE_LAYOUT_FAIL — retired positional upgrade unexpectedly succeeded"
     exit 1
   fi
@@ -549,8 +555,8 @@ if [ -L /opt/setjoin/current ]; then
   printf '%s\n' "$before" > /tmp/setjoin-immutable-current
   echo "Retired positional upgrade refused without changing current: OK"
 else
-bash deploy/scripts/upgrade.sh /tmp/mailserverd.new /tmp/mailctl.new \
-  /root/setjoin/webmail/build
+bash deploy/scripts/upgrade.sh /tmp/setjoin-server.new /tmp/mailctl.new \
+  /root/setjoin/webmail/build /tmp/setjoin-auth.new /tmp/setjoind.new
 fi
 
 echo ">> assert /ready after upgrade"

@@ -14,38 +14,25 @@
 #
 # WHAT IT DOES. Scans:
 #   · sql/reducers/*.sql          — PL/pgSQL reducers
-#   · sql/dbschema/V019__dengbao_sod.sql
-#   · sql/dbschema/V024__sod_exclusion_perm_span.sql
-#   · shared/permissions/resolver.go
-#   · authserver/internal/handlers/auth.go
-#   · authserver/internal/handlers/session.go
-#   · authserver/internal/handlers/impersonation.go
-#   · authserver/internal/token/refresh.go
-#   · mailserver/internal/admin/admin_roles.go
-#   · mailserver/internal/admin/admin_users.go
-#   · mailserver/internal/jmap/handler.go
-# For each site (SQL file = whole file; Go file = each backtick SQL literal)
-# that touches admin_role_assignments AND carries the expires_at active-filter,
-# the site must EITHER also contain admin_assignment_active( (WRAPPED), OR be
-# in scripts/guards/jit-coverage-allowlist.txt with a CLASS and reason. Unclassified
-# unwrapped sites → FAIL naming file:line.
+#   · sql/dbschema/V0*.sql        — schema migrations / triggers
+# For each SQL file that touches admin_role_assignments AND carries the
+# expires_at active-filter, the file must EITHER also contain
+# admin_assignment_active( (WRAPPED), OR be in
+# scripts/guards/jit-coverage-allowlist.txt with a CLASS and reason.
+# Unclassified unwrapped sites → FAIL naming file.
 #
 # ALLOWLIST FORMAT (jit-coverage-allowlist.txt):
 #   <basename>TAB<CLASS>TAB<unique lowercase substring>TABreason
-#   CLASS ∈ WRAPPED | IS-ADMIN | POTENTIAL | INCLUDES-ELIGIBLE | SOD | HINT
+#   CLASS ∈ WRAPPED | POTENTIAL | INCLUDES-ELIGIBLE | SOD
 #   Blank lines and #-comment lines are ignored.
-#   For SQL files: basename = the .sql filename; substring found in lowercased file.
-#   For Go files:  basename = the .go filename; substring found in lowercased literal.
+#   basename = the .sql filename; substring found in lowercased file.
 #
 # CLASS SEMANTICS:
 #   WRAPPED          — contains admin_assignment_active( (detected automatically).
-#   IS-ADMIN         — is_admin claim derivation: intentionally counts eligible so
-#                      chain.go runs Resolve; JIT gate lives in admin_effective_authority.
 #   POTENTIAL        — target-side or structural: reads eligible assignments to protect
 #                      dormant admins or route to a WRAPPED enforcement function.
 #   INCLUDES-ELIGIBLE— recertification / audit: deliberately includes eligible rows.
 #   SOD              — SoD trigger or precheck: bites on eligible-or-active by design.
-#   HINT             — UI manageable-hint only; not enforcement; expires-only acceptable.
 #
 # SELF-TEST. -selftest builds wrapped + unwrapped SQL fixtures and asserts:
 #   (A) wrapped-only + empty allowlist → guard PASSES
@@ -110,7 +97,7 @@ SQL
 
   # (A) Only the wrapped SQL file, empty allowlist → guard PASSES.
   rc_wrapped=0
-  out_wrapped="$(JIT_SCAN_SQL_FILES="$SELF_WORK/wrapped.sql" JIT_SCAN_GO_FILES="" \
+  out_wrapped="$(JIT_SCAN_SQL_FILES="$SELF_WORK/wrapped.sql" \
     JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)" || rc_wrapped=$?
   if [ "$rc_wrapped" -eq 0 ]; then
     ok "(A) wrapped SQL — guard passes"
@@ -121,7 +108,7 @@ SQL
 
   # (B) Only the unwrapped SQL file, empty allowlist → guard FAILS naming it.
   rc_unwrapped=0
-  out_unwrapped="$(JIT_SCAN_SQL_FILES="$SELF_WORK/unwrapped.sql" JIT_SCAN_GO_FILES="" \
+  out_unwrapped="$(JIT_SCAN_SQL_FILES="$SELF_WORK/unwrapped.sql" \
     JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)" || rc_unwrapped=$?
   if [ "$rc_unwrapped" -ne 0 ]; then
     ok "(B) unwrapped SQL — guard fires (exit $rc_unwrapped)"
@@ -136,7 +123,7 @@ SQL
 
   # (C) Unwrapped SQL + classified allowlist → guard PASSES.
   rc_classified=0
-  out_classified="$(JIT_SCAN_SQL_FILES="$SELF_WORK/unwrapped.sql" JIT_SCAN_GO_FILES="" \
+  out_classified="$(JIT_SCAN_SQL_FILES="$SELF_WORK/unwrapped.sql" \
     JIT_ALLOWLIST_FILE="$ALLOW_CLASSIFIED" bash "$SELF_GUARD" 2>&1)" || rc_classified=$?
   if [ "$rc_classified" -eq 0 ]; then
     ok "(C) unwrapped + classified allowlist — guard passes"
@@ -148,7 +135,7 @@ SQL
   # (D) Both files + empty allowlist → guard fires on unwrapped, not on wrapped.
   rc_both=0
   out_both="$(JIT_SCAN_SQL_FILES="$SELF_WORK/wrapped.sql $SELF_WORK/unwrapped.sql" \
-    JIT_SCAN_GO_FILES="" JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)" \
+    JIT_ALLOWLIST_FILE="$ALLOW_EMPTY" bash "$SELF_GUARD" 2>&1)" \
     || rc_both=$?
   if [ "$rc_both" -ne 0 ]; then
     ok "(D) both files, empty allowlist — guard fires"
@@ -171,7 +158,7 @@ SQL
 fi
 # ── End self-test ──────────────────────────────────────────────────────────
 
-# JIT_SCAN_SQL_FILES / JIT_SCAN_GO_FILES / JIT_ALLOWLIST_FILE may be overridden
+# JIT_SCAN_SQL_FILES / JIT_ALLOWLIST_FILE may be overridden
 # (used by -selftest above and integration tests). Defaults point at the real tree.
 
 if [ -n "${JIT_ALLOWLIST_FILE+x}" ]; then
@@ -224,13 +211,6 @@ else
     | LC_ALL=C sort | tr '\n' ' ')"
 fi
 
-if [ -n "${JIT_SCAN_GO_FILES+x}" ]; then
-  # Selftest override: caller supplies explicit space-separated list (may be empty).
-  GO_FILES="$JIT_SCAN_GO_FILES"
-else
-  GO_FILES=""
-fi
-
 # ── SQL file scan ──────────────────────────────────────────────────────────
 # For SQL files the whole file is one logical site (one PL/pgSQL function / trigger).
 # A site triggers when the lowercased file contains BOTH:
@@ -253,61 +233,6 @@ for f in $SQL_FILES; do
   report "      admin_role_assignments active-filter without admin_assignment_active( and not in allowlist."
   report "      → add admin_assignment_active() to the query, or classify in scripts/guards/jit-coverage-allowlist.txt."
 done
-
-# ── Go file scan (backtick SQL literals) ──────────────────────────────────
-# Extracts every backtick-quoted SQL string literal from the named Go files.
-# For each literal that has admin_role_assignments AND the active-filter:
-#   WRAPPED: literal also has admin_assignment_active( → skip.
-#   Otherwise: check allowlist; fail if missing.
-# ponytail: handles backtick literals only (raw string literals); double-quoted
-#   strings are short identifiers in Go SQL — all real SQL uses backticks here.
-#   Upgrade to full AST parse if a backtick-less SQL path is ever added.
-TMP_HITS="$(mktemp)"
-trap 'rm -f "$TMP_HITS"' EXIT
-
-# shellcheck disable=SC2086
-if [ -n "$GO_FILES" ]; then
-  awk '
-    BEGIN { mode=0; buf=""; startline=0 }
-    FNR==1 { fname=FILENAME; mode=0; buf="" }
-    {
-      line=$0; i=1; n=length(line)
-      while (i<=n) {
-        c=substr(line,i,1)
-        if (mode==1) {
-          if (c=="`") { mode=0; emit() }
-          else { buf=buf c }
-          i++
-        } else {
-          if (c=="`") { mode=1; buf=""; startline=FNR; i++ }
-          else i++
-        }
-      }
-      if (mode==1) buf=buf " "
-    }
-    function emit(   s, l) {
-      s=buf; gsub(/[ \t\r\n]+/," ",s); sub(/^ /,"",s)
-      if (s=="") return
-      l=tolower(s)
-      if (l !~ /admin_role_assignments/) return
-      # Active-filter: both halves required; alias prefix means they are not contiguous.
-      if (l !~ /expires_at is null/) return
-      if (l !~ /expires_at > now\(\)/) return
-      print fname ":" startline "\t" l
-    }
-  ' $GO_FILES > "$TMP_HITS"
-fi
-
-while IFS=$'\t' read -r loc body_low; do
-  [ -z "$body_low" ] && continue
-  base="${loc##*/}"; base="${base%%:*}"
-  # WRAPPED — literal contains the JIT gate call.
-  case "$body_low" in *"admin_assignment_active("*) continue ;; esac
-  if is_allowlisted "$base" "$body_low"; then continue; fi
-  report "[JIT] ${loc}"
-  report "      admin_role_assignments active-filter in Go SQL literal — not wrapped and not allowlisted."
-  report "      → add admin_assignment_active() inside the literal, or classify in scripts/guards/jit-coverage-allowlist.txt."
-done < "$TMP_HITS"
 
 if [ "$fail" -ne 0 ]; then
   echo ""

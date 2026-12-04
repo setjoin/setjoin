@@ -1,0 +1,25 @@
+# Harness Ledger (Cold, Forward-Only)
+
+Cold ledger for agent prompt heuristics, graduated CI guards, and retired workflow rules. This file is excluded from hot `AGENTS.md` context-budget ceilings (`scripts/guards/check-agent-context-budget.py`) while its relative links are verified fail-closed by `scripts/guards/check-agent-docs.sh`.
+
+## Maintenance & 1–2 Retro-Cycle Rule
+
+- **Forward-only seed:** append new unguarded heuristics or status transitions here rather than bloating hot `AGENTS.md` rails.
+- **1–2 retro-cycle deletion/graduation rule:** review every `Live` row within **1–2 retro cycles** and take one of three actions:
+  1. **Graduated** — encode the invariant as a deterministic CI guard/lint and link the enforcing guard script.
+  2. **Retired** — mark superseded rules with the ticket/ADR that removed the underlying mechanism, then prune in the following cycle.
+  3. **Deleted** — delete non-actionable or obsolete prompt heuristics after 1–2 retro cycles so the ledger never becomes stale lore.
+
+## Ledger Entries
+
+| ID | Rule / Heuristic | Status | Enforcing Guard / Authority | Cycle / Ticket |
+|---|---|---|---|---|
+| HL-01 | Run affected no-DB guards locally before opening a PR because `pr-precheck.yml` omits merge-queue `guards` | Live | [subagent-workflow.md](subagent-workflow.md#builds-guards--tests) | `#757` |
+| HL-02 | Format only added/touched Rust files via `fmt-added.sh`; never run workspace-wide `cargo fmt` | Live | [fmt-added.sh](../../scripts/ci/fmt-added.sh) | `#757` |
+| HL-03 | Never repeat an unchanged review to seek a better score; stop after at most 2 correction cycles per stage (`HOLD`) | Live | [subagent-workflow.md](subagent-workflow.md#risk-areas--stop-rule) | `#757` |
+| HL-04 | Search open issues and branches before fixing a failing test; never push `main` or force-push | Live | [AGENTS.md](../../AGENTS.md#conventions-and-verification) | `#757` |
+| HL-05 | Audit all callers (`git grep` / `git ls-tree -r`) before any delete ticket and treat `"bounded"` / `"unlikely"` caveats as defects | Live | [subagent-workflow.md](subagent-workflow.md#pre-report-checklist--review-gate) | `#757` |
+| HL-06 | Deleted crate/path references in `server/**/*.md` must be removed or marked retired | Graduated | [check-dox-deleted-crates.sh](../../scripts/guards/check-dox-deleted-crates.sh) | `#757` |
+| HL-07 | DOX hot-rail byte ceilings and markdown link/anchor integrity | Graduated | [check-agent-context-budget.sh](../../scripts/guards/check-agent-context-budget.sh), [check-agent-docs.sh](../../scripts/guards/check-agent-docs.sh) | `#757` |
+| HL-08 | Ban OpenAPI proc-macros in server crates and ratchet non-test `.unwrap()` / `.expect()` / `panic!()` | Graduated | [check-openapi-proc-macro-ban.sh](../../scripts/guards/check-openapi-proc-macro-ban.sh), [check-rust-unwrap-ratchet.sh](../../scripts/guards/check-rust-unwrap-ratchet.sh) | `#561` / `#757` |
+| HL-09 | `Go-only checks skipped by native routes` and Go route-coverage debt (`check-openapi-coverage.sh`) | Retired | Retired in `#757` ([ARCH-031](../adr/ARCH-031-go-is-deleted.md), `ARCH-041` Wave 1) | `#757` |

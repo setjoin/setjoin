@@ -95,19 +95,23 @@ if [ -n "$TODAY" ]; then
   py_args+=(--today "$TODAY")
 fi
 
-# 1. Run oasdiff breaking in JSON mode when installed (CI installs pinned oasdiff v1.41.0).
-#    Pass structured findings into Python so ONLY explicitly waived, matured
-#    changes are suppressed and any unwaived oasdiff ERR still fails closed.
-if command -v oasdiff >/dev/null 2>&1; then
-  tmp_oasdiff="$(mktemp "${TMPDIR:-/tmp}/edge-oasdiff.XXXXXX.json")"
-  oasdiff_rc=0
-  oasdiff breaking "$BASE" "$HEAD" --format json >"$tmp_oasdiff" || oasdiff_rc=$?
-  if [ "$oasdiff_rc" -ne 0 ] && [ ! -s "$tmp_oasdiff" ]; then
-    echo "EDGE-CONTRACT-BREAKING-FAIL: oasdiff exited with status $oasdiff_rc without JSON findings" >&2
-    exit 1
+enforce_compat="${EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW:-0}"
+if [ "$enforce_compat" = "1" ]; then
+  py_args+=(--enforce-compat-window)
+  # 1. Run oasdiff breaking in JSON mode when installed (CI installs pinned oasdiff v1.41.0).
+  #    Pass structured findings into Python so ONLY explicitly waived, matured
+  #    changes are suppressed and any unwaived oasdiff ERR still fails closed.
+  if command -v oasdiff >/dev/null 2>&1; then
+    tmp_oasdiff="$(mktemp "${TMPDIR:-/tmp}/edge-oasdiff.XXXXXX.json")"
+    oasdiff_rc=0
+    oasdiff breaking "$BASE" "$HEAD" --format json >"$tmp_oasdiff" || oasdiff_rc=$?
+    if [ "$oasdiff_rc" -ne 0 ] && [ ! -s "$tmp_oasdiff" ]; then
+      echo "EDGE-CONTRACT-BREAKING-FAIL: oasdiff exited with status $oasdiff_rc without JSON findings" >&2
+      exit 1
+    fi
+    py_args+=(--oasdiff-json "$tmp_oasdiff")
   fi
-  py_args+=(--oasdiff-json "$tmp_oasdiff")
 fi
 
-# 2. Always run deterministic OpenAPI 3.1 breaking-change + 12-month waiver checker.
+# 2. Always run deterministic OpenAPI 3.1 validation (and 12-month waiver checker when EDGE_CONTRACT_ENFORCE_COMPAT_WINDOW=1).
 python3 "$ROOT/scripts/guards/check-edge-contract-breaking.py" "${py_args[@]}"

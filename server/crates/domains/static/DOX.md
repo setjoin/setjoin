@@ -70,7 +70,7 @@ empty; Rust reports `email` and no hint (recorded by #414).
 - OpenAPI documents: `assets/openapi.{public.yaml,public.json,full.json}` are
   Go's startup-derived outputs, recorded from the frozen binary (Go's YAML
   emitter cannot be reproduced byte for byte elsewhere); the golden bodies
-  prove them by SHA-256. Regenerate from a Go binary if `api/openapi.yaml` changes.
+  prove them by SHA-256. Regenerate if `assets/openapi.full.yaml` changes.
 - Assist JSON decoding reuses the Chat decoder (Go field folding, null and
   duplicate-key rules, one invalid byte per U+FFFD). Provider calls use
   `reqwest` (rustls, system roots, 30 s, 1 MiB response cap) like Go's client.

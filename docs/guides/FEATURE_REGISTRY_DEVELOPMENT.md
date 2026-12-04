@@ -66,18 +66,14 @@ not resurrected by rollback.
 
 ### Add a route
 
-Register it through an existing reviewed middleware wrapper, update the owning
-runtime inventory test/golden, and either document the exact operation in
-`api/openapi.yaml` or add a reviewer-approved exact pending entry.
+Register it through `server/bins/gateway` route inventory (`server/bins/gateway/route-inventory.json`), and for contractable edge HTTP routes update `contracts/edge/` TypeSpec sources (`npm run build` in `contracts/edge/`) so `contracts/edge/openapi/edge.v1.yaml` and generated TS/Rust DTOs stay aligned:
 
 ```bash
 bash scripts/ci/verify-architecture-r2.sh route
 bash scripts/ci/verify-architecture-r2.sh route --self-test
 ```
 
-Expected: an exact-operation count followed by `route-inventory: PASS`. The
-self-test prints the caught `E_ROUTE_UNDOCUMENTED` problem, cause, fix, and
-rerun command, then exits successfully.
+Expected: byte-identical TypeSpec/OpenAPI 3.1/DTO alignment (`edge-contract-drift: PASS`) and monotonic coverage ratchet (`edge-contract-ratchet: PASS`). The self-test rejects drifted artifacts and uncovered contractable routes, then exits successfully.
 
 ### Add an app prefix
 

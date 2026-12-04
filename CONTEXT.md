@@ -91,7 +91,7 @@ A **constrained external user inside our tenant**: a real, mailbox-less `users` 
 
 ## Reducer
 
-A PL/pgSQL function in `sql/reducers/` or `sql/auth/reducers/` that holds business logic ("logic where the data is"). The Rust server (`setjoin-server`, `setjoin-auth`, `mailctl`, `asrbotd`, `setjoin-updater`; Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md)) is a thin protocol translator and orchestrator that calls reducers. Mutating reducers bump `jmap_*_state` in-transaction and `pg_notify`.
+A PL/pgSQL function in `sql/reducers/` that holds business logic ("logic where the data is"; [ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) folds `sql/auth/reducers/` into `sql/reducers/`). The Rust server (`setjoind`, `mailctl`, and optional `asrbotd`; Go deleted in `#142`, [ARCH-031](docs/adr/ARCH-031-go-is-deleted.md); `setjoin-updater` and split server shims retired per `ARCH-042`) is a thin protocol translator and orchestrator that calls reducers. Mutating reducers bump `jmap_*_state` in-transaction and `pg_notify`.
 - _Avoid_: "service", "stored proc" (it's the architecture's load-bearing unit, not an incidental DB detail).
 
 ## Location / Snooze tag groups
@@ -155,21 +155,18 @@ The database is **one shared cluster** (ARCH-002) with **one connected FK graph*
 - _The same move as predicate-vs-projection._ Merging a shared artifact must not silently transfer ownership of its parts — but neither should you split ownership that has only one owner.
 - _Avoid_: "one baseline ⇒ one tree owns all migrations" (smuggles authority into an artifact decision); paying the per-module-authority cost (CODEOWNERS, split dirs, timestamp versions) when there is only one maintainer.
 
-## Upgrade intent, execution, and recovery evidence
+## Package/OCI upgrade and recovery evidence
 
-An **upgrade intent** is the authenticated, audited request an authorized administrator creates from the Admin Portal: select an approved release, accept its declared effects, and ask the host to begin. It is **not** permission for the gateway to replace its own binary. **Upgrade execution** belongs to a separate root-owned `setjoin-updater` coordinator outside the gateway process. The coordinator verifies the approved release, persists progress across process and host restarts, controls service lifecycle and schema sequencing, evaluates health gates, and commits or rolls back the executable deployment. The Admin Portal and gateway may authorize, enqueue, observe, and cancel only at declared safe boundaries; they never copy installed binaries, invoke arbitrary shell commands, or own systemd/root credentials.
-- _Artifact/startup invariant_: transport downloads only missing signed artifact digests, but the updater materializes and atomically activates a complete immutable compatibility group. System startup may resume or trigger an already-approved transaction; only `setjoin-updater` may use the distinct owner credential to apply migrations before starting business processes. Gateway/auth processes only read-check their declared schema/contract range and fail closed; they never auto-migrate.
-- _Dependency-coordination invariant_: one signed Release Manifest v2 is the transaction root for Core plus PostgreSQL/PgBouncer, SeaweedFS and optional Collabora. Managed installs accept only receipted platform digests, reuse an installed accepted build unless compatibility/security/format policy requires movement, and checkpoint compatibility groups behind whole-release admission. Customer-managed dependencies are inspect-only; the first implementation accepts PostgreSQL only on the local host.
-- **Recovery point created** means the application-level database dump, blob/config manifest, and required protected-config evidence completed their declared integrity checks. It does not mean a restore has been proven.
+Upgrades are delivered through standard OS packages (`.deb`/`.rpm` + signed offline bundles) and OCI / Docker Compose images orchestrated by `setjoinctl` / package hooks and `mailctl schema apply --yes` over `DB_OWNER_DSN` ([ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)). On single-node `.deb`/`.rpm` installs, `systemd` socket activation (`setjoind.socket` owning `LISTEN_FDS` across HTTP/HTTPS/IMAP/SMTP/Federation, paired with `sd_notify` `READY=1`/`STOPPING=1` and a 30 s drain) provides ~`100–300 ms` queued restart handoffs with zero `Connection refused` on `apt`/`dnf upgrade` (`AUTO_RESTART_ON_UPGRADE=true` by default; opt-out `false` defers restart to an operator maintenance window). Additive/online migrations run automatically; explicitly flagged major/destructive boundaries gate on a fresh verified `mailctl backup` (`Recovery point created` within 24 h) and abort cleanly before stopping `setjoind` if absent. `setjoind` only read-checks exact schema version at startup and fails closed; the Admin Portal displays read-only version and release-advisory status.
+- **Recovery point created** means the application-level `mailctl backup` (`setjoin-backup`) database dump, blob/config manifest, and required protected-config evidence completed their declared integrity checks. It does not mean a restore has been proven.
 - **Restore proven** records a separate, bounded isolated restore drill and its evidence timestamp. The UI must not collapse it into "backup succeeded."
 - **Platform snapshot** means an external Proxmox/VMware/cloud or host LVM/ZFS/Btrfs snapshot. Unless an explicit provider integration can query and validate its state, Setjoin records only operator attestation and never claims the snapshot is verified.
-- _Authority invariant_: compromising the tenant-facing gateway must not grant a general root command surface. The updater accepts only a closed, versioned upgrade-intent schema over a local authenticated transport and resolves artifacts from an approved release manifest rather than caller-supplied filesystem paths.
-- _Avoid_: self-modifying gateway handlers; treating an HTTP 200 from a binary copy as a completed upgrade; exposing script/path arguments through the web API; or calling an inaccessible hypervisor snapshot "verified."
+- _Avoid_: Web-Portal-triggered root binary updaters (`setjoin-updater`, `upgrade_intent_*`), treating unsynchronized hypervisor DB VM snapshot rollback as recoverable via client raw-MIME re-ingestion (`mail_recovery_*`), self-migrating `setjoind` startup, or calling an inaccessible hypervisor snapshot "verified."
 
 ## Community and Enterprise release channels
 
-**Community** and **Enterprise** are promotion and assurance channels over one forward-only signed build lineage, not separate customer-data formats or long-lived forks. Community receives a current build first after its required automated gates; Enterprise receives the same lineage after its additional integration, real-environment and soak gates, with signed offline delivery, certified upgrade/recovery evidence and accountable support. Ordinary fixes and features move forward without routine old-build backports or an Enterprise LTS branch; critical security fixes are never intentionally withheld from Community and may use a declared fast-track. Every artifact remains immutable and identifiable by build ID, source commit, digest, schema/API levels and compatibility manifest. Normal production rollout targets 14–30 days with 90 days as the maximum supported drift; older builds keep running but may need signed bridge checkpoints. An administrator requests the latest approved build once, and the updater chooses a direct same-epoch path or the minimum automatic bridge path across contract/irreversible boundaries. On-premise administrators schedule feature-update maintenance rather than receiving silent forced updates. Switching eligibility never requires reinstalling or migrating customer content. Entitlement expiry must never stop mail delivery, login, ordinary data access, export, or restore, and never delete customer data.
-- _Avoid_: using authentication JWT signing keys for commercial entitlement; making Community artifacts unsigned; remotely disabling an expired on-premise deployment; or treating the channel name as permission to bypass manifest compatibility rules.
+**Community** and **Enterprise** are promotion and assurance channels over one signed **named `YYYY.MM.PATCH` release** lineage (e.g., `2027.1.0`; [ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)), not separate customer-data formats or forked codebases. Community receives the latest signed release after automated gates pass; Enterprise receives soaked/certified releases, signed offline mirrors, LTS security backports, and contracted support without an unnamed 90-day drift cliff or multi-epoch automatic bridge solver. Critical security fixes are never intentionally withheld from Community. Switching eligibility never requires reinstalling or migrating customer content. Entitlement expiry must never stop mail delivery, login, ordinary data access, export, or restore, and never delete customer data.
+- _Avoid_: using authentication JWT signing keys for commercial entitlement; making Community artifacts unsigned; unnamed rolling-only versionless artifacts with 90-day support cliffs; or remotely disabling an expired on-premise deployment.
 
 ## KeySet / signing keystore (token signing currency)
 
@@ -303,7 +300,7 @@ Before extracting a "shared" abstraction from N call sites, **measure the actual
 
 ## Subsystem (setjoind)
 
-A selectable runtime unit of the unified `setjoind` server binary (`--subsystems=...`, default `all`). The four coarse subsystems are **`http`** (webmail/JMAP/DAV/Drive/Chat/Meet/Admin HTTP surface), **`auth`** (identity/IdP/OIDC/SAML/MFA/SCIM routes and JWT signing-key custody), **`protocols`** (SMTP, IMAP, LDAP, and Federation listeners), and **`workers`** (background cron, outbox, and drain execution). `asrbotd`, `updater`, `mailctl`, and `release` are separate binaries, not subsystems of `setjoind`.
+A selectable runtime unit of the unified `setjoind` server binary (`--subsystems=...`, default `all`). The four coarse subsystems are **`http`** (webmail/JMAP/DAV/Drive/Chat/Meet/Admin HTTP surface), **`auth`** (identity/IdP/OIDC/SAML/MFA/SCIM routes and JWT signing-key custody), **`protocols`** (SMTP, IMAP, LDAP, and Federation listeners), and **`workers`** (background cron, outbox, and drain execution). `mailctl` and optional `asrbotd` are separate binaries, not subsystems of `setjoind` ([ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) retires `setjoin-updater` and standalone `setjoin-server`/`setjoin-auth` shims).
 
 - _Avoid_: **role** (collides with RBAC `admin_roles`, `role_groups`, and `mailbox_roles`), **service** or **microservice** (implies separate deployments by default).
 
@@ -327,7 +324,7 @@ A content-free, scope-keyed realtime notification (`{scopeKind, scopeId, seq}`) 
 
 ## SyncCoordinator
 
-The single thin TypeScript delta-sync substrate shared by online webmail (in-memory stores) and native shells (`offline-core` SQLCipher stores). Multiplexes one WS/SSE connection across subscribed scopes, applies server-returned `created`/`updated`/`destroyed` IDs and revocation reconciles as pure cache coordination (never re-deriving server filters/sorts), obeys `ARCH-023` bounded steps, and falls back to full resync on `cannotCalculateChanges` (`BZ011`).
+The single thin, always-on TypeScript delta-sync substrate shared by online webmail (in-memory stores) and Electron desktop (`offline-core` SQLCipher stores). Multiplexes one WS/SSE connection across subscribed scopes, applies server-returned `created`/`updated`/`destroyed` IDs and revocation reconciles as pure cache coordination (never re-deriving server filters/sorts), enforces bounded pages (`64` records / `2 MiB` / `5 s`), `CriticalActivity` preemption, and plain MDM `background_sync_allowed` / `attachment_prefetch_max` policy (superseding `ARCH-023`'s `off`/`observe`/`execute` modes and `8/4/1` deficit scheduler per [ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)), and falls back to full resync on `cannotCalculateChanges` (`BZ011`).
 
 - _Avoid_: **sync ledger** (retired `ARCH-008` name), **collection-store factory** (prohibited by `ARCH-009` — per-app CRUD/forms stay per-app).
 
@@ -359,7 +356,7 @@ The schema-first HTTP API contract for Setjoin's non-JMAP/non-DAV routes (`ARCH-
 
 A single-user, revocable delegated credential binding an AI assistant or CLI client to one human user (`sub` = user, `act` = `{ grant_id, client_id }` per RFC 8693) under `ProtocolSurface::Agent` ([ARCH-039](docs/adr/ARCH-039-agent-access-door.md)). Effective rights are bounded live through [[PolicyGate]] by `user_permissions ∩ grant_scopes ∩ org_policy`, minted only by human step-up auth, defaulting to `read`-only, and excluding [[Guest account]]s and Org Admin in v1.
 
-- _Avoid_: **user impersonation** (masks agent vs. human attribution), **cross-user service accounts**, or conflating with Drive `drive_acl_grants` / `drive_export_grants` or `identity_entitlement_grants`.
+- _Avoid_: **user impersonation** (masks agent vs. human attribution), **cross-user service accounts**, conflating with Drive `drive_acl_grants` / `drive_export_grants` or `identity_entitlement_grants`, or storing **free-form agent memory / unconfirmed standing instructions** on `ProtocolSurface::Agent` (agents may propose deterministic Mail Rules only via [[PendingAgentAction]] human confirmation; see `ARCH-039`).
 
 ## PendingAgentAction
 
@@ -367,9 +364,15 @@ A server-enforced, out-of-band human confirmation checkpoint created when an age
 
 - _Avoid_: client-side or LLM-trusted confirmation prompts, or conflating with [[ScheduledAction]] (user-scheduled deferred intent).
 
+## Harness ledger
+
+The cold, off-context rationale record (`docs/agents/harness-ledger.md`) tracking why non-obvious prompt heuristics exist in `AGENTS.md`, `subagent-workflow.md`, or `SKILL.md`, which model family exhibited the failure class, and what compile-time capability or `scripts/guards/check-*.sh` guard owns or retires each rule. Consulted only when editing DOX rails, skills, or guards so hot `AGENTS.md` context budgets stay lean without cross-model amnesia.
+
+- _Avoid_: **autonomous harness self-editing** (all DOX, skill, and guard changes remain human/root-curated), stuffing historical model-quirk rationales into hot `AGENTS.md` rails, or adding harness skills / keeping the ledger if periodic retro-to-guard graduation proves sufficient on its own (apply the deletion test after 1–2 retro cycles).
+
 ## Design contract
 
-Binding visual, token, accessibility, and interaction specification owned by Setjoin (`webmail/DESIGN.md` and `webmail/DESIGN_PATTERNS.md`) for the single UI shared across web, Electron, Tauri mobile, and HarmonyOS ArkWeb. Always takes precedence over any upstream [[Reference spec]] (see [ADR DES-013](docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
+Binding visual, token, accessibility, and interaction specification owned by Setjoin (`webmail/DESIGN.md` and `webmail/DESIGN_PATTERNS.md`) for the single UI shared across web and Electron desktop (native mobile shells deferred out of `main` pre-GA per [ARCH-042](docs/adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) / `#336`). Always takes precedence over any upstream [[Reference spec]] (see [ADR DES-013](docs/adr/DES-013-setjoin-design-system-and-reference-authority.md)).
 
 - _Avoid_: **style guide** or **guideline** when referring to binding rules.
 
@@ -384,3 +387,21 @@ Curated, license-attributed external design-system documentation (`docs/ref/desi
 Same-organization user availability status (`available`, `busy`, `dnd`, `away`, `offline`) displayed on intra-org Directory, local Chat, and Meet surfaces using color plus a distinct shape/glyph. Strictly intra-org: presence UI is structurally omitted (never rendered even as "offline" or "unknown") on [[Federated DM]]s, [[Federated room]]s, and external email identities; cross-org activity remains [[Federated room]]'s non-attributed federated typing only.
 
 - _Avoid_: bare **presence** in federated/cross-org contexts, **federated presence**.
+
+## HURT collision
+
+A candidate Mail Rule or Admin DLP/Transport Rule replay match where a hiding or destructive action (`archive`, `move_to` outside `Inbox`, `delete`→`Trash`, `discard`, `mute_thread`, or DLP `block`/`quarantine`) hits a protected message (replied-to thread, flagged/pinned message, Safe Sender or Personal Contact, or previously rescued message). Surfaced during read-only historical replay with a 1-click narrowing exception rather than blocking deliberate human saves.
+
+- _Avoid_: treating every historical dry-run match as benign, silently blocking intentional human rule edits.
+
+## Rule rescue
+
+A user moving a rule-organized message back to `Inbox` or replying to it within 7 days of delivery, recorded as negative outcome evidence against the acting rule so high-regret rules are flagged for human-confirmed narrowing.
+
+- _Avoid_: **silent rule auto-editing** or disabling user rules in the background without confirmation.
+
+## Admin surface switch
+
+An organization-level administrative control governing an external protocol (`imap`, `caldav`, `agent_access`), an optional workload or sidecar (`drive`, `chat`, `meet`, `office`), or a security/compliance policy (`device_lockdown`, `disable_basic_auth`, `dengbao.sod_mode`).
+
+- _Avoid_: **SaaS dark-launch feature flags** or developer rollout toggles (`feature_toggles` micro-flags) for internal UX sub-features, code migrations, or per-handler debug logging.

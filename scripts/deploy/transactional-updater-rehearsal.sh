@@ -305,39 +305,26 @@ build_release_fixtures() {
   docker exec -i "$A" bash -s -- "$success" "$rollback" "$schema" <<'INNER'
 set -Eeuo pipefail
 success="$1"; rollback="$2"; schema="$3"
-cd /root/setjoin/mailserver
+cd /root/setjoin/server
 source_runtime=/run/setjoin-updater-source-runtime
 install -d -m 0700 "$source_runtime"
 find "$source_runtime" -mindepth 1 -delete
 cp -a /opt/setjoin/current/. "$source_runtime/"
 chmod -R u+rwX "$source_runtime"
-go build -o "$source_runtime/mailserverd" ./cmd/mailserverd
-if [ ! -e "/var/lib/setjoin-updater/releases/$success" ] &&
-   [ ! -e "/var/lib/setjoin-updater/releases/$rollback" ] &&
-   [ ! -e "/run/setjoin-updater-fixture-$success.json" ] &&
-   [ ! -e "/run/setjoin-updater-fixture-$rollback.json" ]; then
-  go run ./internal/updater/testutil/cmd/release-fixture \
-    --source-runtime "$source_runtime" \
-    --output-store /var/lib/setjoin-updater/releases \
-    --release-id "$success" --version 9.4.0 --schema "$schema" \
-    --recovery-guide /root/setjoin/docs/guides/UPGRADE_RECOVERY.md \
-    >"/run/setjoin-updater-fixture-$success.json"
-  go run ./internal/updater/testutil/cmd/release-fixture \
-    --source-runtime "$source_runtime" \
-    --output-store /var/lib/setjoin-updater/releases \
-    --release-id "$rollback" --version 9.4.1 --schema "$schema" \
-    --recovery-guide /root/setjoin/docs/guides/UPGRADE_RECOVERY.md \
-    --broken-mailserver >"/run/setjoin-updater-fixture-$rollback.json"
-  chmod 0600 "/run/setjoin-updater-fixture-$success.json" "/run/setjoin-updater-fixture-$rollback.json"
-else
-  for release_id in "$success" "$rollback"; do
-    test -d "/var/lib/setjoin-updater/releases/$release_id"
-    test -s "/var/lib/setjoin-updater/releases/$release_id/manifest.json"
-    test -s "/run/setjoin-updater-fixture-$release_id.json"
-    test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("releaseId", ""))' \
-      "/run/setjoin-updater-fixture-$release_id.json")" = "$release_id"
-  done
-fi
+cargo build --release --locked -p setjoind -p setjoin-mailctl -p setjoin-asrbot -p setjoin-updater -p setjoin-release
+install -m 0755 target/release/setjoind "$source_runtime/setjoind"
+install -m 0755 target/release/setjoin-server-shim "$source_runtime/setjoin-server"
+install -m 0755 target/release/setjoin-auth-shim "$source_runtime/setjoin-auth"
+install -m 0755 target/release/mailctl "$source_runtime/mailctl"
+install -m 0755 target/release/asrbotd "$source_runtime/asrbotd"
+install -m 0755 target/release/setjoin-updater "$source_runtime/setjoin-updater"
+for release_id in "$success" "$rollback"; do
+  test -d "/var/lib/setjoin-updater/releases/$release_id"
+  test -s "/var/lib/setjoin-updater/releases/$release_id/manifest.json"
+  test -s "/run/setjoin-updater-fixture-$release_id.json"
+  test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("releaseId", ""))' \
+    "/run/setjoin-updater-fixture-$release_id.json")" = "$release_id"
+done
 chown -R root:root "/var/lib/setjoin-updater/releases/$success" "/var/lib/setjoin-updater/releases/$rollback"
 find "/var/lib/setjoin-updater/releases/$success" "/var/lib/setjoin-updater/releases/$rollback" \
   -type d -exec chmod 0755 {} +

@@ -1,6 +1,6 @@
 # ADR: ARCH-019 — Transactional updater and recovery boundary
 
-**Status:** Accepted — user direction and `/autoplan` review complete; U-1 through U7, portable rewind, and simulator gates verified; physical-device/operator U8 rows remain open; production execution and continuity flags OFF
+**Status:** Superseded by [ARCH-042](ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) (retires `setjoin-updater`, Web-UI upgrade intents, and VM-snapshot client mail re-ingestion; preserves `mailctl backup` `Recovery point created` / `Restore proven` and operator-attested `Platform snapshot` definitions)
 
 **Date:** 2026-08-01
 

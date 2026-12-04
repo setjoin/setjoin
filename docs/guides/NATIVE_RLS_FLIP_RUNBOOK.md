@@ -111,12 +111,12 @@ Do not proceed unless every one of these is true:
 2. **All isolation tests are green** — the full test suite (`bash
    scripts/test.sh`), including the dual-tenant isolation proofs. If your
    vendor build didn't ship these green, do not flip.
-3. **The coverage guard is green.** `scripts/guards/check-rls-coverage.sh` must exit
-   0. This is a machine check that every code path touching an RLS-protected
-   table is either scoped to one mailbox, routed onto the worker (bypass)
-   pool, or explicitly reviewed and allow-listed. If it fails, the flip is
-   not ready — a red guard means some code path will return empty results
-   (or silently stop working) the moment you flip, not a security hole.
+3. **The RLS and scope guards are green.** `scripts/guards/check-rls-fail-closed.sh`,
+   `scripts/guards/check-rls-allow.sh`, `scripts/guards/check-rls-denial.sh`, and
+   `scripts/guards/check-account-scope.sh` must exit 0. This is a machine check
+   that every RLS-protected table and account-scoped query fails closed, denies
+   cross-tenant reads, and preserves mailbox/user isolation. If any guard fails,
+   the flip is not ready.
 4. **You (the operator) have reviewed what this does.** This isn't a box to
    check — read §1–§2 above so you understand what you're authorizing.
 5. **You have a maintenance window.** Turning RLS on takes a brief exclusive
@@ -215,7 +215,8 @@ Do not proceed unless every one of these is true:
   of scope for this program.
 - Not a replacement for the application-layer checks and CI guards
   (`scripts/guards/check-account-scope.sh`,
-  `scripts/guards/check-rls-coverage.sh`). Those stay load-bearing — RLS is a second,
+  `scripts/guards/check-rls-fail-closed.sh`, `scripts/guards/check-rls-allow.sh`,
+  `scripts/guards/check-rls-denial.sh`). Those stay load-bearing — RLS is a second,
   independent layer, not a reason to relax the first one.
 - Not something you do as part of a routine code deploy. This is a
   deliberate, hand-authorized operational change with its own maintenance

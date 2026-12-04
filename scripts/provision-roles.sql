@@ -48,7 +48,7 @@
 --       owner-bypass); setjoin_worker has BYPASSRLS; setjoin_owner owns the
 --       user-data tables. (rls_role_model.pg asserts this.)
 --   (b) ALL isolation tests green — especially the IMAP streaming dual-tenant proof
---       (go test ./internal/imap -run TestIMAPIsolation, DB_DSN set + V004 applied)
+--       (cd server && DB_DSN=... cargo test --locked -p setjoin-imap)
 --       + the JMAP/SMTP pgTAP proofs + the full pgTAP suite under FORCE.
 --   (b2) ⚠️ THE COVERAGE GUARD IS GREEN (W7). The isolation proofs cover the
 --       WRAPPED paths only; they do NOT prove the whole Go surface is wrapped.

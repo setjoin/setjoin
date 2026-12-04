@@ -1,90 +1,28 @@
-# Setjoin: a composable workplace
+# Setjoin: self-hosted workplace and Exchange replacement
 
-Status: approved product direction, 2026-09-06. This document separates positioning
-from delivered capability. It does not grant implementation, rollout, certification,
-license or compatibility claims.
+Status: updated 2026-12-04 per [ARCH-041](adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) and [ARCH-042](adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md). This document separates product direction from delivered capability and release evidence gates.
 
 ## Selling point
 
-**A composable workplace. Choose your apps and providers. Keep control of your data.**
+**Self-hosted Exchange replacement and workplace suite. Open standards, MCP agent access, and complete custody of your data.**
 
-**集合：可组合的企业办公平台。应用按需选，服务可替换，数据自主掌控。**
+**集合：自主可控的企业邮件与协同办公平台。面向 Exchange 替代，原生支持开放标准与受控 AI Agent 接入，数据完全留存本地。**
 
-Setjoin's direction is a self-hosted workplace whose substantial capabilities have
-explicit interfaces, dependencies and lifecycle rules. Organizations can extend
-their workflows through designated extension points while protected system apps
-retain authority over identity, permissions and business records. The intended
-benefit is provider choice and community development without requiring customers
-to replace their workplace or surrender control of its data.
+Setjoin's First-GA focus is a high-reliability, self-hosted single-organization (`300–10k` seats) **Exchange replacement** (`Mail`, `Calendar`, `Contacts`, `Tasks`, `Drive`, `Admin/Compliance`, and optional `Chat`/`Meet`/`Collabora Office`). Organizations integrate and extend workflows through **Open Protocols (IMAP, SMTP, JMAP, CalDAV, CardDAV, LDAP, OIDC/SAML, SCIM)**, the **[Agent Access Door / MCP](adr/ARCH-039-agent-access-door.md)**, **Webhooks**, and typed **Admin Surface Switches** ([ARCH-041](adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md))—without waiting on a proprietary third-party plugin runtime or Marketplace control plane (deferred post-GA per [ARCH-042](adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)).
 
-Use this copy with the **planned platform capability** qualifier until the evidence
-below exists. Do not describe the general extension platform as available today.
+## What customers gain at First GA
 
-## What customers should gain
-
-| Promise | Concrete customer outcome | Current status / claim gate |
+| Promise | Concrete customer outcome | Authority / gate |
 |---|---|---|
-| Choose what fits | Install approved apps and select qualified Office, AI, ASR and other providers through one workplace | Planned general platform; existing provider-neutral Office and closed CODE installation are foundations, not a generic app store |
-| Extend without forking | First-party and community apps use documented commands, queries, events and UI contributions | Planned; public contract and independent-developer qualification required |
-| Keep data ownership clear | Mail, files, versions, ACLs and audit records stay with their owning system apps when an integration is disabled | Existing domain ownership; generalized disable/remove continuity must be tested |
-| Understand changes before applying them | Admin UI shows dependencies, permissions, version compatibility, affected work, restart needs and recovery progress | Planned lifecycle UI; existing Apps/Sources/Updates screens are reused |
-| Evolve at a controlled pace | Qualified providers can be replaced through a documented drain/restart or approved live-switch procedure | Planned generalized lifecycle; no universal hot reload or zero-downtime promise |
-| Build an open ecosystem | A small manifest, permissively licensed developer tooling subject to legal review, local validator and automated community submission path | Planned; existing license, ICLA/CCLA and publishing decisions remain authoritative |
-
-## Engineering meaning of “plugin”
-
-“Everything is a plugin” is inspiration, not a literal customer guarantee.
-
-- **Trusted platform modules:** identity/tenant enforcement, reducer authorization,
-  audit integrity, key custody and privileged upgrade authority remain Setjoin-controlled.
-- **Protected system apps:** Mail, Drive, Calendar, Contacts and Tasks expose public
-  contracts but are not ordinary uninstallable data authorities.
-- **Optional apps and providers:** Office, eligible AI/ASR/search adapters and
-  integrations can vary at explicitly supported extension points.
-- **UI contributions:** approved slots and isolated rich surfaces share the design
-  system; a store app does not receive arbitrary same-origin JavaScript execution.
-
-An advertised stable public capability must have a real first-party consumer through
-the same supported contract, alongside the independent external qualification gates.
-That does not confer internal privileges on community code. Modularity does not require
-one process, container, database or downloadable package per module. Startup-time
-composition is the default; hot replacement is a separately qualified capability.
+| Replace Exchange cleanly | Rock-solid Mail, Calendar, Contacts, Tasks, Drive, GAL/AD sync, DLP/Retention/eDiscovery, and standards-compliant clients (Webmail, Electron desktop, IMAP/SMTP/CalDAV/CardDAV) | Core GA gate ([release maturity](design/release-maturity-and-first-ga-boundary.md)) |
+| Integrate without forking | Connect external apps and AI assistants via JMAP/IMAP/SMTP/CalDAV/CardDAV, OIDC/SAML/SCIM, Webhooks, and scoped `AgentGrant` + `PendingAgentAction` MCP tools | [ARCH-039](adr/ARCH-039-agent-access-door.md) |
+| Toggle workloads honestly | Enable core protocols or optional sidecar workloads (`meet`, `office`) via typed Admin Surface Switches; Exchange-only installs run zero media/office sidecars | [ARCH-041](adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md) |
+| Upgrade like standard Linux/OCI infrastructure | Named `YYYY.MM.PATCH` `.deb`/`.rpm` and OCI/Compose releases with `mailctl` backup/schema verification and `systemd` socket-activated restarts | [ARCH-042](adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md) |
+| Keep data ownership clear | Mail, Drive files, versions, ACLs, and compliance/audit records always stay in PostgreSQL + content-addressed object storage owned by the deployment | Core GA gate |
 
 ## Claims we will not make without evidence
 
-- “Every function is a plugin,” “all apps are uninstallable,” or “replace any core.”
-- “Any WPS/MS Office/provider version works” or “all updates are zero downtime.”
-- “Disabling an app reverses sent mail, user edits or external deliveries.”
-- “Plugins are safe because they declare permissions” without runtime isolation
-  and authoritative per-request enforcement.
-- “Plugin architecture improves database throughput” without a measured workload.
-- “Fully open source,” “free commercial redistribution,” “certified,” or “production
-  ready” solely because an upstream framework has those attributes or a permissive license.
-
-Existing feature completion and GA/Beta/Experimental labels remain separate. New
-claims need exact source-bound evidence, supported platform/provider combinations,
-known limitations and an accountable release decision. See [feature inventory](features.md)
-and [release maturity](design/release-maturity-and-first-ga-boundary.md).
-
-## Delivery and comparison material
-
-The Composable Platform Refactor
-owns delivery sequencing; its reconciliation ledger
-maps existing plans rather than replacing their domain tests. Sales material and
-Exchange comparisons must link these claim gates and distinguish tested replacement
-outcomes from future ecosystem flexibility. No competitor inferiority claim follows
-from choosing this architecture.
-
-## Sources and limits
-
-- User-supplied *A Programming Paradigm for Spatiotemporal Composability*, Yifan Shi,
-  Wei Zhang and Tianyi Cui, 2026: §§3 and 5 for tracked effects/dependency lifecycle;
-  §§6.1, 6.3 and 6.6 for irreversible effects, external sandboxing and versioning limits.
-- [DeepSeek Harness architecture](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/architecture.md),
-  inspected 2026-09-06: plugin composition, profiles, stable capability interfaces,
-  and startup-only composition for shipped headless/SDK profiles.
-- [DeepSeek Harness safety notice](https://github.com/deepseek-ai/deepseek-harness/blob/master/SAFETY.md),
-  inspected 2026-09-06: developer-preview and isolation limitations. Its architecture
-  is a reference, not Setjoin certification or a production-security proof.
-- [Setjoin Extension Control Plane](design/extension-control-plane-public-system-apps.md)
-  remains the detailed product/trust contract.
+- "Complete Exchange MAPI/EWS-server/ActiveSync drop-in parity" without an explicit protocol/feature matrix and qualification run.
+- "Any third-party plugin marketplace or hot-reload app ecosystem" before First GA (deferred post-GA per `ARCH-042`).
+- "Any Office/Meet/HA topology is supported" beyond the exact single-node profile and tested matrix in [release maturity](design/release-maturity-and-first-ga-boundary.md).
+- "Production ready" or "certified" solely from build or unit-test completion; see [feature inventory](features.md) and [release maturity](design/release-maturity-and-first-ga-boundary.md).
