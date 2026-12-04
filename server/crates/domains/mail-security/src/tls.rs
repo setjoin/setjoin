@@ -173,19 +173,23 @@ fn encode_policy_inputs(
     skip: &[String],
     mode: &str,
     pqc_enabled: Option<bool>,
-) -> (String, String, String, Option<String>, &'static str) {
+) -> (String, String, String, Option<String>, String) {
     let list = |items: &[String]| {
         format!(
             "[{}]",
             items.iter().map(|d| s(d)).collect::<Vec<_>>().join(",")
         )
     };
+    let enforce_json = list(enforce);
+    let skip_json = list(skip);
+    let mode_json = s(mode);
     let (pqc_json, pqc_marker) = match pqc_enabled {
         Some(true) => (Some("true".to_owned()), "true"),
         Some(false) => (Some("false".to_owned()), "false"),
         None => (None, "omit"),
     };
-    (list(enforce), list(skip), s(mode), pqc_json, pqc_marker)
+    let fingerprint = format!("tls.policy.put:{enforce_json}:{skip_json}:{mode_json}:{pqc_marker}");
+    (enforce_json, skip_json, mode_json, pqc_json, fingerprint)
 }
 
 /// Build the idempotency fingerprint for `PUT /admin/outbound-tls-policy`.
@@ -195,9 +199,7 @@ pub fn policy_put_fingerprint(
     mode: &str,
     pqc_enabled: Option<bool>,
 ) -> String {
-    let (enforce_json, skip_json, mode_json, _, pqc_marker) =
-        encode_policy_inputs(enforce, skip, mode, pqc_enabled);
-    format!("tls.policy.put:{enforce_json}:{skip_json}:{mode_json}:{pqc_marker}")
+    encode_policy_inputs(enforce, skip, mode, pqc_enabled).4
 }
 
 /// `PUT /admin/outbound-tls-policy` after validation: the upserts and the notification.
@@ -210,14 +212,9 @@ pub async fn policy_put(
     pqc_enabled: Option<bool>,
     operation: [u8; 16],
 ) -> CommandOutcome<(), StatementFailure> {
-    let (enforce_json, skip_json, mode_json, pqc_json, pqc_marker) =
+    let (enforce_json, skip_json, mode_json, pqc_json, fingerprint) =
         encode_policy_inputs(enforce, skip, mode, pqc_enabled);
-    let env = envelope(
-        user.user(),
-        user.generation(),
-        operation,
-        &format!("tls.policy.put:{enforce_json}:{skip_json}:{mode_json}:{pqc_marker}"),
-    );
+    let env = envelope(user.user(), user.generation(), operation, &fingerprint);
     factory
         .run_user_write_contract_pipelined(
             user,

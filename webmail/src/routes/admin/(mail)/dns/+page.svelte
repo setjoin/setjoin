@@ -99,7 +99,7 @@
 		tlsPolicy = { ...tlsPolicy, skip_domains: tlsPolicy.skip_domains.filter(v => v !== d) };
 	}
 
-	function setGlobalMode(mode: string) {
+	function setGlobalMode(mode: TLSPolicy['global_mode']) {
 		if (!tlsPolicy) return;
 		tlsPolicy = { ...tlsPolicy, global_mode: mode };
 	}
@@ -211,7 +211,7 @@
 						label="Post-Quantum Hybrid TLS (X25519MLKEM768)"
 						onchange={(e) => setPqcEnabled(e.currentTarget.checked)}
 					/>
-					<p class="sj-hint">
+					<p class="sj-pqc-hint">
 						Offer hybrid X25519MLKEM768 key exchange on outbound STARTTLS with automatic classical fallback when middleboxes stall or reject large ClientHello messages. Host environment variable <code>TLS_PQC=0</code> overrides this setting.
 					</p>
 				</div>
@@ -467,5 +467,10 @@
 		font-size: var(--text-xs);
 		color: var(--text-tertiary);
 		margin: 0;
+	}
+	.sj-pqc-hint {
+		font-size: var(--text-sm);
+		color: var(--text-caption);
+		margin: var(--space-1) 0 0;
 	}
 </style>

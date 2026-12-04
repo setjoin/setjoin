@@ -617,7 +617,7 @@ impl ImapConnector {
             .await
             .map_err(|e| format!("IMAP destination is not allowed: {e}"))?;
         let tls = |stream: Box<dyn Io>| async {
-            let connector = tls_connector();
+            let connector = tls_connector()?;
             let name =
                 tokio_rustls::rustls::pki_types::ServerName::try_from(self.config.host.clone())
                     .map_err(|e| format!("IMAP TLS handshake: {e}"))?;
@@ -913,19 +913,20 @@ async fn timed<T>(f: impl std::future::Future<Output = Result<T, String>>) -> Re
     }
 }
 
-fn tls_connector() -> tokio_rustls::TlsConnector {
+fn tls_connector() -> Result<tokio_rustls::TlsConnector, String> {
     use tokio_rustls::rustls;
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
     }
-    tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
-            .with_safe_default_protocol_versions()
-            .expect("TLS protocol versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    ))
+    let config = rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("IMAP TLS config: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(std::sync::Arc::new(
+        config,
+    )))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -991,6 +992,6 @@ mod tests {
 
     #[test]
     fn tls_connector_builds_with_explicit_provider() {
-        let _ = tls_connector();
+        assert!(tls_connector().is_ok());
     }
 }
