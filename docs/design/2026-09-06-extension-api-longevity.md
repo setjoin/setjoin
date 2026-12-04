@@ -1,8 +1,7 @@
 # Extension/API longevity: comparison and accepted Setjoin policy
 
 Checked: 2026-09-06, official documentation through gstack browse.
-Status: user accepted the successor/notice policy on 2026-09-06 with a 12-month
-successor window instead of the proposed 24 months. Planning policy, not implementation.
+Status: Third-party plugin/extension ABI commitments are deferred post-GA per [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md); the 12-month post-GA HTTP `EdgeContract` (`oasdiff`) successor/deprecation policy ([ARCH-035](../adr/ARCH-035-edge-tls-delegation-and-openapi-contract-strategy.md), active starting at First GA per [ARCH-041](../adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md)) remains in force.
 
 ## What established ecosystems actually promise
 

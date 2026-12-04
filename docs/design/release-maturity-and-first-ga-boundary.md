@@ -25,10 +25,12 @@ The target boundary for the first formal public release is:
 | Product area | Target maturity in first formal release |
 |---|---|
 | Mail, Calendar, Contacts and Drive core | Core GA |
-| Identity/authentication, administration, security/audit, backup/restore and transactional update/continuity needed by Core | Core GA |
-| Office editing and Drive History | Beta, after the real Collabora/Drive vertical closes its Beta gates |
-| Meet | Beta or Experimental according to the exact shipped milestone; absence or immaturity does not block Core GA |
-| Marketplace and public Extension Control Plane | Experimental until their own reference-app, security and compatibility gates pass; absence does not block Core GA |
+| Identity/authentication, administration, security/audit, `mailctl` backup/restore, and socket-activated package/OCI upgrades ([ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)) | Core GA |
+| Agent Access Door (MCP + `setjoin-agent`, [ARCH-039](../adr/ARCH-039-agent-access-door.md)) and Smart Rules (`#754`) | Core GA / gated by Admin Protocol Switch (`agent_access`) |
+| Office editing and Drive History | Beta, optional behind Admin Workload Switch (`office*` default OFF per [ARCH-041](../adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md)) |
+| Meet | Beta or Experimental, optional behind Admin Workload Switch (`meet*` default OFF); absence or immaturity does not block Core GA |
+
+Third-party Public Marketplace and Extension Control Plane work is deferred post-GA per [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md); First-GA extensibility uses Open Protocols, MCP (`ARCH-039`), Webhooks, and Admin Surface Switches (`ARCH-041`).
 
 This table is a target release contract, not a statement that those areas currently
 meet the named maturity. Existing default-OFF flags and release-evidence gates remain
@@ -91,19 +93,9 @@ after those gates pass; architecture diagrams and simulators cannot substitute.
 
 ## Client profiles
 
-The first Core GA includes the web application, standards-based SMTP/IMAP/CalDAV/
-CardDAV access within each protocol's retained conformance matrix, and desktop-client
-cells that pass their exact supported-OS install, authentication, synchronization,
-offline/reconnect, local-key, update/rollback and removal evidence. A passing web cell
-or simulator cannot promote a desktop operating-system cell.
+The first Core GA includes Webmail, Electron Desktop (`clients/desktop/electron/`), `setjoin-agent` CLI (`clients/rust/setjoin-agent/`), and standards-based SMTP/IMAP/CalDAV/CardDAV access (supporting Apple Mail, Thunderbird, and native iOS/Android mail, calendar, and contacts clients out of the box plus mobile web). Each shipped desktop OS cell requires its own install, authentication, synchronization, offline/reconnect (`SyncCoordinator` + `offline-core`), local-key, update/rollback, and removal evidence.
 
-Setjoin's native iOS, Android and HarmonyOS clients remain independently labeled Beta
-until each platform passes physical-device synchronization, process suspension and
-background recovery, protected key storage, Push MFA, revocation/offboarding,
-upgrade/rollback, loss/reinstall and accessibility evidence. Each platform may advance
-independently; a missing mobile GA cell does not block Core service GA. Standards-based
-third-party client support is stated per protocol and must not be expanded into an
-unsupported full-client compatibility claim.
+Native iOS/Android (`src-tauri`) and HarmonyOS shells are removed from `main` pre-GA (`#336`, [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)) and deferred to clean post-GA native mobile development so First Core GA does not carry mobile device-matrix bloat.
 
 ## Exchange-replacement claims
 
@@ -153,11 +145,13 @@ profiles.
 
 ## Data-service profiles
 
-The complete first Core GA default stack uses Setjoin-managed, manifest-pinned
-PostgreSQL 18, PgBouncer and the bundled local SeaweedFS profile. Setjoin owns their
-configuration schema, required extensions and roles, startup order, health, backup/
-restore integration, coordinated update and supported rollback boundary. “Managed”
-does not permit silent destructive database or filesystem operations.
+The complete first Core GA default stack uses standard OS-packaged or container-pinned
+PostgreSQL 18, PgBouncer and local SeaweedFS profiles, with schema migrations and backups
+managed cleanly through `mailctl` (`mailctl schema apply --yes`, `mailctl backup`; no
+custom PostgreSQL/SeaweedFS/Collabora binary package manager per [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)).
+Setjoin owns its database schema, required extensions and roles, startup schema check,
+backup/restore integration and supported rollback boundary. “Managed” does not permit
+silent destructive database or filesystem operations.
 
 External PostgreSQL remains Beta until an exact service/product and version proves
 extension availability, owner/worker roles, RLS and SECURITY DEFINER behavior,
@@ -172,133 +166,16 @@ never a blanket support promise. An unqualified custom endpoint remains availabl
 only with an honest Beta/unsupported profile and cannot inherit another provider's
 evidence.
 
-## Rolling release channels
+## Named releases and package/OCI upgrades
 
-Setjoin does not maintain annual product releases or long-lived feature branches.
-Community and Enterprise consume one forward-only code lineage through two promotion
-channels:
+Per [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md), Setjoin retires unnamed rolling builds, the 90-day drift cliff, Web-UI click-to-upgrade (`setjoin-updater`), VM-snapshot client raw-MIME re-ingestion (`mail_recovery_*`), and *Managed Dependency Coordination*:
 
-- Community receives each signed current build first after its required automated
-  gates pass.
-- Enterprise receives an artifact from the same lineage only after the declared
-  additional integration, real-environment and soak evidence passes. A critical
-  security correction may use an audited fast-track that bypasses ordinary soak but
-  not signature, compatibility or recovery gates.
-- Ordinary fixes and features move forward. Setjoin does not routinely backport them
-  to older builds or maintain a separate Enterprise LTS fork.
-- On-premise administrators choose an approved maintenance window. Feature updates
-  are never silently forced, and the offline bundle carries the same signed manifest
-  and evidence identity as the connected channel.
+- **Named releases:** Community and Enterprise consume one forward-only signed lineage versioned with explicit **`YYYY.MM.PATCH`** names (e.g., `2027.1.0`). Community receives the latest signed release after automated gates pass; Enterprise receives soaked/certified releases, signed offline mirrors, LTS security backports, and contracted support without an arbitrary 90-day support cliff. Critical security fixes are never intentionally withheld from Community. Entitlement expiry never stops mail flow, login, access, export, or restore, and never deletes customer data.
+- **Standard delivery (`.deb`/`.rpm` + OCI/Compose + offline bundle):** Standard OS packages and OCI images deliver `setjoind`, `mailctl`, optional `asrbotd`, Webmail, and migrations—plus standard OS/container PostgreSQL 18, PgBouncer, and SeaweedFS profiles without a custom binary dependency manager.
+- **Zero-`Connection-refused` `apt`/`dnf` upgrades:** On single-node `.deb`/`.rpm` installs, `postinst` unpacks new artifacts while the running `setjoind` keeps serving. For online/additive migrations, `postinst` runs `mailctl schema apply --yes` (advisory-locked over `DB_OWNER_DSN`) and `systemctl restart setjoind.service`. Because `systemd` (`setjoind.socket`) holds all listening TCP FDs across the ~`100–300 ms` binary handoff (`sd_notify` `READY=1`/`STOPPING=1` + 30 s drain), TCP handshakes queue cleanly and `SyncCoordinator` clients reconnect automatically.
+- **Major-boundary safety & opt-out windows:** Explicitly flagged major/destructive migrations verify a recent `mailctl backup` (`Recovery point created` within 24 h) and abort cleanly before stopping `setjoind` if absent. `/etc/setjoin/upgrade.env` exposes `AUTO_RESTART_ON_UPGRADE=true` (default `true`; set `false` for scheduled manual restarts via `setjoinctl upgrade`).
+- **Fail-closed startup & honest DR:** `setjoind` refuses schema mismatch on startup and never auto-migrates; the Admin Portal shows read-only version and release-advisory status only. Unsynchronized DB VM snapshot rollback is unsupported—operators use `mailctl backup create/verify/restore` and PostgreSQL WAL/PITR.
 
-“No named product versions” does not mean anonymous or mutable software. Every
-artifact still has an immutable monotonic build ID, source commit, digest, schema and
-API levels, compatibility range, migration prerequisites and recovery boundary. The
-update service and support UI always identify the exact installed build. Switching
-Community/Enterprise eligibility changes promotion timing and assurance, not data
-format, feature licensing or installed lineage. Entitlement expiry does not stop the
-installed service or block access, export or restore.
+### Confirmed pre-release baseline reset (2026-09-05, extended by ARCH-041/042)
 
-The normal production target is to deploy an approved build within 14–30 days. Ninety
-days is the maximum supported normal drift. After that boundary the installed service
-continues operating and customer data remains accessible, but the build is marked
-unsupported; admitted automatic routes may require declared bridges, while absence of an admitted route requires a separately reviewed recovery/migration procedure and support notice under the managed-dependency plan §25.5. A high-risk
-security correction targets seven days; an actively exploited emergency targets
-24–72 hours or an approved temporary Emergency Mitigation when immediate installation
-is unsafe.
-
-For an admitted automatic route, the administrator requests **upgrade to latest approved build** once. The
-reducer selects the signed path for display before confirmation; the updater executes only the approved order:
-
-- within one compatibility/schema epoch it installs the latest build directly and
-  executes only its ordered missing migrations;
-- across a `contract` or `irreversible` boundary it automatically traverses the
-  minimum declared bridge checkpoint set, rechecking recovery and health gates at
-  each boundary;
-- it never requires an administrator to discover or manually install every
-  intermediate release.
-
-Publisher conformance must prove every advertised source range and path. A bridge is
-a retained compatibility checkpoint, not a second maintained product branch.
-
-### Confirmed pre-release baseline reset (2026-09-05)
-
-The owner confirms there are no production installations and permits a clean first
-supported baseline for all first-party development version namespaces. This is a
-planning decision, not permission in this review to reset data or execute a migration.
-Product/build, API, schema/migration, manifest, updater/journal and component versions
-may be rebased together before formal release; they remain independently versioned
-contracts, not one forced numeric value. Concrete starting numbers and a complete
-old-to-new namespace map are frozen in the baseline implementation plan.
-
-The first supported installer must contain the qualified dependency profile, capable
-updater and prerequisite SQL/API contracts together. There is no required automatic
-upgrade path from unpublished development/test builds. Test environments may be
-reinstalled or explicitly migrated by a separately scoped, recoverable procedure after
-data/ownership inspection; nothing is silently wiped or marked compatible. Existing
-retained-version obligations need explicit disposition in each owning plan: replace
-obsolete pre-release compatibility cases with baseline-to-next-candidate cases, but
-preserve unrelated security, physical-device and independent recovery gates.
-
-Do not renumber upstream PostgreSQL/SeaweedFS/Collabora versions or digests, immutable
-Drive/file identities, customer data, old signatures or historical evidence. A numeric
-reset must use an explicit new release namespace/epoch, never reuse an existing signed
-identity or lower a trust counter in place. Any retained installation needs an explicit
-authenticated transition or a fresh installation identity; old artifacts fail closed
-outside their declared namespace. No global anti-rollback or signature bypass.
-
-Before calling the baseline supported, retain its signed artifacts and prove installation,
-baseline-to-next signed upgrade, updater replacement/reboot recovery, schema ordering,
-cross-epoch rejection and allowed rollback with data integrity. From that baseline
-onward the rolling-update support and compatibility obligations above apply normally.
-Implementation sequencing is owned by the
-managed dependency plan.
-
-### Artifact transport, compatibility groups and startup
-
-Release transport is artifact-granular and content-addressed. The updater downloads
-only digests absent from the local verified cache, then reuses unchanged bytes to
-materialize a complete immutable release directory. Partial download never means a
-partially defined installation: the signed manifest still proves the full target
-inventory, compatibility facts and recovery material.
-
-Activation is atomic per declared compatibility group. Core `mailserverd`,
-`authserverd`, matching Webmail, `mailctl`, migrations and recovery contract remain
-one group unless retained mixed-version evidence proves a smaller safe group.
-Provider/sidecar artifacts may activate independently only inside their signed core,
-protocol, configuration and data-format ranges. The updater never overwrites an
-executable in place; it verifies and syncs an immutable target before switching the
-group's release pointer and restarting or draining only the affected processes.
-
-An administrator may configure system startup to resume or begin an already approved
-upgrade automatically. This is orchestration, not migration authority for a business
-process. The root-owned `setjoin-updater` acquires the installation lock, verifies the
-manifest and recovery point, stages the compatibility group, drains/stops affected
-processes and applies signed migrations through its distinct owner credential before
-starting the target group. The gateway and other business processes perform only a
-read-only schema/contract check and fail closed when the database is behind, ahead or
-otherwise outside their declared range. They never hold DDL credentials, repair an
-upgrade journal or mutate schema during startup.
-
-The updater must resume idempotently after host restart and publish one bounded state
-for download, staging, migration, activation, readiness, commit, rollback or
-recovery-required. A systemd restart loop cannot create a second migration attempt;
-the durable updater journal and local/database installation locks remain the only
-execution authority.
-
-### External model check
-
-This resembles current subscription software, but Setjoin's on-premise boundary is
-stricter than a SaaS backend. Microsoft 365 cloud services progressively validate
-changes through Targeted and Standard release audiences. Teams desktop normally
-auto-updates twice each month through a staggered rollout and can fast-track a
-critical update. Microsoft 365 Apps uses Current and Monthly Enterprise channels,
-while still assigning exact version/build numbers and finite support/rollback
-windows. Setjoin adopts the shared-lineage and promotion-ring pattern, not the SaaS
-assumption that a vendor may silently force every customer host forward.
-
-Primary sources:
-
-- <https://learn.microsoft.com/en-us/microsoft-365/admin/manage/release-options-in-office-365>
-- <https://learn.microsoft.com/en-us/microsoftteams/teams-client-update>
-- <https://learn.microsoft.com/en-us/microsoft-365-apps/updates/overview-update-channels>
-- <https://learn.chatgpt.com/docs/enterprise/manage-app-updates>
+With zero production deployments prior to First GA ([ARCH-041](../adr/ARCH-041-pre-ga-zero-legacy-and-admin-surface-switches.md), [ARCH-042](../adr/ARCH-042-pre-ga-scope-packaging-and-runtime-simplification.md)), pre-GA development collapses cleanly to a single canonical `V001__baseline.sql` (`sql/auth/` folded into `sql/`) and a clean initial `YYYY.MM.0` supported release without preserving pre-GA bridge paths or migration compatibility shims. Before calling the initial baseline GA, prove clean `.deb`/`.rpm` + OCI installation, initial-to-patch upgrade, `mailctl schema apply` idempotency, socket-activated `setjoind` restart handoff, and `mailctl backup`/`restore` rehearsal.
