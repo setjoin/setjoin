@@ -164,15 +164,18 @@ async fn trusts_private_ca_from_the_system_certificate_file() {
         self,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     };
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    setjoin_tls::install_default_provider();
     let cert = CertificateDer::from(include_bytes!("fixtures/recovery_tls/server.der").to_vec());
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         include_bytes!("fixtures/recovery_tls/server-key.der").to_vec(),
     ));
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    let config =
+        rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("https://{}", listener.local_addr().unwrap());

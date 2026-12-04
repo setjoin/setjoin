@@ -920,7 +920,9 @@ fn tls_connector() -> tokio_rustls::TlsConnector {
         let _ = roots.add(cert);
     }
     tokio_rustls::TlsConnector::from(std::sync::Arc::new(
-        rustls::ClientConfig::builder()
+        rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     ))

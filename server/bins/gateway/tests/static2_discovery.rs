@@ -130,12 +130,14 @@ impl Peer {
             rcgen::generate_simple_self_signed(vec!["peer.static2.test".into()])?;
         let ca = cert.pem().into_bytes();
         std::fs::write(files.0.join("ca.pem"), &ca)?;
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-            )?;
+        let config =
+            rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+                )?;
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind(PEER).await?;
         let seen = Arc::new(Mutex::new(vec![]));

@@ -64,7 +64,7 @@ setjoin-config-secret = { path = "../../crates/config-secret" }
 setjoin-directory-sync = { path = "../../crates/domains/directory-sync" }
 flate2 = "=1.1.9"
 rustls-native-certs = "=0.8.5"
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 ipnet = "=2.12.2"
 setjoin-office = { path = "../../crates/domains/office" }
 setjoin-backup = { path = "../../crates/backup" }

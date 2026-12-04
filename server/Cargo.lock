@@ -5712,6 +5712,7 @@ dependencies = [
  "setjoin-db",
  "setjoin-jmap",
  "setjoin-pg",
+ "setjoin-tls",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",

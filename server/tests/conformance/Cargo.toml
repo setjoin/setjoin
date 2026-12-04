@@ -11,11 +11,12 @@ rust-version.workspace = true
 autotests = false
 [dependencies]
 setjoin-contracts = { path = "../../crates/contracts" }
+setjoin-tls = { path = "../../crates/tls", default-features = false }
 # Same requirements as setjoin-pg, so the workspace resolves one copy of each.
 tokio-postgres = "0.7.18"
 tokio = { version = "1.54", features = ["rt", "macros", "time", "sync", "net", "io-util"] }
 # In-process fake LDAP directory (#380), TLS server side only.
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde_json = "=1.0.145"
 

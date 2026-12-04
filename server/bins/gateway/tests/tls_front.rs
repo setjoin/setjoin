@@ -104,13 +104,12 @@ impl TlsFixture {
         roots
             .add(CertificateDer::from_pem_file(self.0.join("cert.pem")).unwrap())
             .unwrap();
-        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut config =
+            rustls::ClientConfig::builder_with_provider(setjoin_tls::client_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         config.alpn_protocols = vec![alpn.to_vec()];
         std::sync::Arc::new(config)
     }
@@ -1293,7 +1292,7 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
             trusted_proxies: TrustedProxies::default(),
             edge_limit: None,
         },
-        RouteTable::proxy_all().with(PeerProbe),
+        RouteTable::proxy_all().with_catchall(PeerProbe),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1445,7 +1444,10 @@ async fn gateway_https_negotiates_pqc_and_enforces_mtls_and_no_client_roots() {
                     .unwrap(),
             )
             .await;
-        assert!(resp3.is_err(), "NoClientRoots must reject presented client cert");
+        assert!(
+            resp3.is_err(),
+            "NoClientRoots must reject presented client cert"
+        );
         drop(sender3);
         let _ = driver3.await;
     }
