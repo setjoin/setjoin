@@ -594,9 +594,13 @@ fn tokenize_search(args: &str) -> Result<Vec<SearchTok>, &'static str> {
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        s.push(bytes[i + 1] as char);
-                        i += 2;
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        let Some(ch) = args[i..].chars().next() else {
+                            break;
+                        };
+                        s.push(ch);
+                        i += ch.len_utf8();
                     } else if bytes[i] == b'"' {
                         closed = true;
                         i += 1;
@@ -3240,5 +3244,47 @@ mod tests {
             compute_qresync_aligned_uid_floor(&[r(1, 2)], &[r(5, 5), r(10, 10)], &aligned_rows,),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod proptest_parser_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::RngSeed;
+
+    fn cfg() -> ProptestConfig {
+        ProptestConfig {
+            cases: 256,
+            max_shrink_iters: 1024,
+            failure_persistence: None,
+            rng_seed: RngSeed::Fixed(0x5E71_0713_0000_0015),
+            ..ProptestConfig::default()
+        }
+    }
+
+    #[test]
+    fn search_tokenizer_handles_escaped_multibyte_utf8_without_panic() {
+        // Regression from proptest shrunk counterexample: "\"\\\u{d81}" (byte-split panic).
+        assert!(parse_search_query("\"\\\u{d81}", 1).is_err());
+        let parsed = parse_search_query("SUBJECT \"\\\u{d81}\"", 1)
+            .expect("closed quoted UTF-8 escape must parse");
+        assert_eq!(parsed.params, vec!["%\u{d81}%".to_string()]);
+    }
+
+    proptest! {
+        #![proptest_config(cfg())]
+
+        #[test]
+        fn imap_message_command_parsers_never_panic_on_arbitrary_strings(
+            raw in "\\PC{0,256}",
+            is_uid in any::<bool>(),
+        ) {
+            let _ = parse_search_query(&raw, 1);
+            let _ = parse_fetch_args(&raw, is_uid);
+            let _ = parse_store_args(&raw);
+            let _ = parse_body_section(&raw);
+            let _ = parse_imap_date(&raw);
+        }
     }
 }

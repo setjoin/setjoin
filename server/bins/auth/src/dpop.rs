@@ -9,7 +9,7 @@ pub(super) enum AccessError {
     TokenBinding,
 }
 
-fn forwarded_proto_token(v: &str) -> Option<&'static str> {
+pub(super) fn forwarded_proto_token(v: &str) -> Option<&'static str> {
     let trimmed = v.trim();
     if trimmed.eq_ignore_ascii_case("http") {
         Some("http")
@@ -26,7 +26,7 @@ fn valid_port(port: &str) -> bool {
 
 /// Accepts a single sanitized host[:port] (hostname, IPv4, or bracketed IPv6);
 /// mirrors Go `authserver/internal/token.sanitizedForwardedHost`.
-fn sanitized_forwarded_host(v: &str) -> Option<&str> {
+pub(super) fn sanitized_forwarded_host(v: &str) -> Option<&str> {
     let v = v.trim();
     if v.is_empty()
         || v.chars()

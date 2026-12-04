@@ -206,3 +206,6 @@ impl Server {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod proptest_test;

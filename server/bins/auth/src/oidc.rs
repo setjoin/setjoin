@@ -2,7 +2,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use setjoin_identity::oidc;
-fn form_error(raw: &str) -> Option<String> {
+pub(super) fn form_error(raw: &str) -> Option<String> {
     for part in raw.split('&') {
         if part.contains(';') {
             return Some("invalid semicolon separator in query".into());
@@ -35,7 +35,7 @@ fn html_escape(raw: &str) -> String {
         .replace('"', "&#34;")
         .replace('\'', "&#39;")
 }
-fn valid_form(raw: &str) -> String {
+pub(super) fn valid_form(raw: &str) -> String {
     raw.split('&')
         .filter(|part| form_error(part).is_none())
         .collect::<Vec<_>>()

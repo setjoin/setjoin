@@ -62,3 +62,6 @@ pub mod identity_links;
 pub mod self_service;
 
 pub mod guest_invite;
+
+#[cfg(test)]
+mod proptest_test;

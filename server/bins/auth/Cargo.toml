@@ -43,6 +43,7 @@ form_urlencoded = "=1.2.3"
 ring = "=0.17.14"
 
 [dev-dependencies]
+proptest.workspace = true
 openssl = { version = "=0.10.82", features = ["vendored"] }
 bergshamra-c14n = "=0.11.1"
 bergshamra-xml = "=0.11.1"

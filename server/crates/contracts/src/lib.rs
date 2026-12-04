@@ -17,3 +17,6 @@ mod tests;
 
 pub mod go_quote;
 pub mod rfc3339;
+
+#[cfg(test)]
+mod proptest_test;

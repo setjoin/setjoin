@@ -253,3 +253,6 @@ pub fn validate_chain(text: &[u8], now: i64) -> Result<Vec<ParsedCert>, ChainErr
     }
     Ok(certs)
 }
+
+#[cfg(test)]
+mod proptest_test;

@@ -377,3 +377,6 @@ mod tests {
         assert_eq!(extract_body_text(&raw_latin1), "Café!".as_bytes());
     }
 }
+
+#[cfg(test)]
+mod proptest_test;
