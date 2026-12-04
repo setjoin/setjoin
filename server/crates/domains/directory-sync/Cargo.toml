@@ -13,14 +13,18 @@ setjoin-config-secret = { path = "../../config-secret" }
 setjoin-db = { path = "../../db" }
 setjoin-pg = { path = "../../pg" }
 setjoin-sql-catalog = { path = "../../sql-catalog" }
+setjoin-tls = { path = "../../tls", default-features = false }
 serde_json = { version = "=1.0.145", features = ["raw_value"] }
 sha2 = "=0.10.9"
 base64 = "=0.22.1"
 mailparse = "=0.16.1"
 getrandom = "=0.2.17"
-# LDAP wire client (#380): audited, MIT/Apache-2.0, rustls with the ring provider and
-# the platform root store (honours SSL_CERT_FILE like Go's crypto/tls).
-ldap3 = { version = "=0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+# LDAP wire client (#380, #753): audited, MIT/Apache-2.0, rustls with the aws-lc-rs
+# provider (via setjoin-tls) and the platform root store (honours SSL_CERT_FILE
+# like Go's crypto/tls).
+ldap3 = { version = "=0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "=0.8.5"
 # AD SRV discovery (#381): MIT/Apache-2.0, system resolv.conf like Go net.LookupSRV.
 hickory-resolver = { version = "=0.26.3", default-features = false, features = ["system-config", "tokio"] }
 tokio = { version = "=1.54.1", features = ["time", "rt", "sync", "macros"] }

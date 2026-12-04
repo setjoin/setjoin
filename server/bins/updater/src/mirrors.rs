@@ -1075,6 +1075,7 @@ mod tests {
 
     #[tokio::test]
     async fn from_sources_precedence_proxy_escapes_and_symlink_dest_refusal() {
+        setjoin_tls::install_default_provider();
         // Precedence: --mirrors > SETJOIN_RELEASE_MIRRORS > execution.json releaseMirrors.
         let cfg_mirrors = vec!["https://cfg.mirror.example/r".to_owned()];
         let from_cfg = MirrorList::from_sources(

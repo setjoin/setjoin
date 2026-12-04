@@ -118,6 +118,7 @@ fn verify(mut f: BTreeMap<String, String>) -> Result<()> {
 }
 #[tokio::main]
 async fn main() {
+    setjoin_tls::install_default_provider();
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = if args.first().is_some_and(|a| a == "recover") {
         recovery::execute(&args[1..]).await

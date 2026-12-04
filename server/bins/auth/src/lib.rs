@@ -229,6 +229,7 @@ impl AuthServer {
         reply
     }
     pub fn new(exec: setjoin_pg::ScopedExecutor) -> Self {
+        setjoin_tls::install_default_provider();
         let auth_db = setjoin_pg::AuthDb::from_executors(exec.clone(), exec.clone());
         let app_db = auth_db.clone();
         let pre_auth_pool = exec.try_worker_pool().map(|w| w.admin_pool());
@@ -275,6 +276,7 @@ impl AuthServer {
         &self.auth_db
     }
     pub async fn load(exec: setjoin_pg::ScopedExecutor, config: Config) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         Self::load_with_rp_http(
             exec,
             config,
@@ -289,6 +291,7 @@ impl AuthServer {
         config: Config,
         unified: bool,
     ) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         let http = Arc::new(setjoin_identity::rp::SafeHttp::new()?);
         boxed(|| Self::load_inner(exec, worker_exec, config, http, unified)).await
     }
@@ -298,6 +301,7 @@ impl AuthServer {
         config: Config,
         http: Arc<dyn setjoin_identity::rp::Http>,
     ) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         boxed(|| Self::load_inner(exec, None, config, http, false)).await
     }
     async fn load_inner(

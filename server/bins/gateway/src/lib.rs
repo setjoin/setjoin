@@ -147,6 +147,7 @@ pub struct Gateway {
 
 impl Gateway {
     pub fn new(config: Config, routes: RouteTable) -> Result<Self, String> {
+        setjoin_tls::install_default_provider();
         let upstream = match config.upstream {
             Some(uri) => Upstream::new(uri)?,
             None => Upstream::disabled(),
