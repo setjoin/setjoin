@@ -36,7 +36,7 @@ tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "net", "
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["deserialize"] }
 
 ipnet = "=2.12.2"
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 percent-encoding = "=2.3.2"
 form_urlencoded = "=1.2.3"

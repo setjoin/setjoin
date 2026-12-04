@@ -36,12 +36,11 @@ impl Idp {
         let certs = CertificateDer::pem_file_iter(corpus().join("idp-cert.pem"))?
             .collect::<Result<Vec<_>, _>>()?;
         let key = PrivateKeyDer::from_pem_file(corpus().join("idp-key.pem"))?;
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+        let tls =
+            rustls::ServerConfig::builder_with_provider(setjoin_tls::standard_server_provider())
+                .with_safe_default_protocol_versions()?
+                .with_no_client_auth()
+                .with_single_cert(certs, key)?;
         let tls = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:19440").await?;
         let addr = listener.local_addr()?;

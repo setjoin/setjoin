@@ -63,22 +63,34 @@ pub fn body(text: impl Into<Bytes>) -> Body {
         .boxed()
 }
 
+/// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`]
+/// with an explicit PQC toggle so certificate renewals take effect on new
+/// handshakes without restarting `setjoin-auth` or `setjoind` (#559, #750).
+pub fn load_reloading_tls_config_with_pqc(
+    cert_path: &str,
+    key_path: &str,
+    pqc: bool,
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let resolver = Arc::new(setjoin_tls::ReloadingPem::load(cert_path, key_path)?);
+    let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+        setjoin_tls::standard_server_provider_with_pqc(pqc),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("auth TLS protocol config: {e}"))?
+    .with_no_client_auth()
+    .with_cert_resolver(resolver);
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+}
+
 /// Build a pure-rustls TLS acceptor backed by [`setjoin_tls::ReloadingPem`] so
 /// certificate renewals take effect on new handshakes without restarting
-/// `setjoin-auth` or `setjoind` (#559).
+/// `setjoin-auth` or `setjoind` (#559, #750).
 pub fn load_reloading_tls_config(
     cert_path: &str,
     key_path: &str,
 ) -> Result<tokio_rustls::TlsAcceptor, String> {
-    let resolver = Arc::new(setjoin_tls::ReloadingPem::load(cert_path, key_path)?);
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let mut tls = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("auth TLS protocol config: {e}"))?
-        .with_no_client_auth()
-        .with_cert_resolver(resolver);
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(tls)))
+    load_reloading_tls_config_with_pqc(cert_path, key_path, setjoin_tls::pqc_enabled())
 }
 /// Request-body cap shared by every JSON route (the mutant restores Go's none for
 /// the owner-approved #491 fix test).
@@ -2459,7 +2471,13 @@ mod unit_tests {
         assert!(loaded.is_none());
     }
 
-    fn gen_ec_cert_pair(cn: &str) -> (String, String, tokio_rustls::rustls::pki_types::CertificateDer<'static>) {
+    fn gen_ec_cert_pair(
+        cn: &str,
+    ) -> (
+        String,
+        String,
+        tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+    ) {
         use openssl::{
             asn1::Asn1Time,
             ec::{EcGroup, EcKey},
@@ -2479,8 +2497,12 @@ mod unit_tests {
         builder.set_subject_name(&name).unwrap();
         builder.set_issuer_name(&name).unwrap();
         builder.set_pubkey(&pkey).unwrap();
-        builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-        builder.set_not_after(&Asn1Time::days_from_now(365).unwrap()).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
         let san = SubjectAlternativeName::new()
             .dns("localhost")
             .build(&builder.x509v3_context(None, None))
@@ -2490,7 +2512,8 @@ mod unit_tests {
         let cert = builder.build();
         let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
         let key_pem = String::from_utf8(pkey.private_key_to_pem_pkcs8().unwrap()).unwrap();
-        let cert_der = tokio_rustls::rustls::pki_types::CertificateDer::from(cert.to_der().unwrap());
+        let cert_der =
+            tokio_rustls::rustls::pki_types::CertificateDer::from(cert.to_der().unwrap());
         (cert_pem, key_pem, cert_der)
     }
 
@@ -2645,6 +2668,50 @@ mod unit_tests {
 
         let _ = stop_tx.send(true);
         let _ = srv.await;
+
+        // TLS_PQC=0 suppresses X25519MLKEM768 and falls back to X25519.
+        let acc_no_pqc = load_reloading_tls_config_with_pqc(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+            false,
+        )
+        .unwrap();
+        let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let (stop2, mut rx2) = tokio::sync::watch::channel(false);
+        let srv2 = tokio::spawn(async move {
+            tokio::select! {
+                _ = rx2.changed() => {}
+                res = l2.accept() => {
+                    if let Ok((tcp, _)) = res {
+                        let _ = acc_no_pqc.accept(tcp).await;
+                    }
+                }
+            }
+        });
+        let mut roots2 = rustls::RootCertStore::empty();
+        roots2.add(der2).unwrap();
+        let cfg2 =
+            rustls::ClientConfig::builder_with_provider(setjoin_tls::hybrid_client_provider())
+                .with_protocol_versions(TLS13_ONLY)
+                .unwrap()
+                .with_root_certificates(roots2)
+                .with_no_client_auth();
+        let tcp2 = tokio::net::TcpStream::connect(a2).await.unwrap();
+        let tls2 = tokio_rustls::TlsConnector::from(Arc::new(cfg2))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp2)
+            .await
+            .unwrap();
+        assert_eq!(
+            tls2.get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name()),
+            Some(NamedGroup::X25519)
+        );
+        let _ = stop2.send(true);
+        let _ = srv2.await;
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
