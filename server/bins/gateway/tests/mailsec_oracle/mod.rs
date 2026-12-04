@@ -448,11 +448,11 @@ async fn run_inner(
         Some("no-policy-notify") => {
             // The policy reducer's config_changed notification: rewrite it without one.
             let def: String = owner
-                .query_one("SELECT pg_get_functiondef('rust_mailsec_tls_policy_set(jsonb,jsonb,jsonb)'::regprocedure)", &[])
+                .query_one("SELECT pg_get_functiondef('rust_mailsec_tls_policy_set(jsonb,jsonb,jsonb,jsonb)'::regprocedure)", &[])
                 .await?
                 .get(0);
             owner
-                .batch_execute("CREATE OR REPLACE FUNCTION rust_mailsec_tls_policy_set(p_enforce jsonb, p_skip jsonb, p_mode jsonb) RETURNS boolean LANGUAGE sql AS $fault$ SELECT true $fault$")
+                .batch_execute("CREATE OR REPLACE FUNCTION rust_mailsec_tls_policy_set(p_enforce jsonb, p_skip jsonb, p_mode jsonb, p_pqc_enabled jsonb DEFAULT NULL) RETURNS boolean LANGUAGE sql AS $fault$ SELECT true $fault$")
                 .await?;
             undo.push(def);
         }
@@ -750,6 +750,7 @@ async fn run_inner(
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
                 tls::normalize_issue244_expected(action, label, &mut expected);
+                tls::normalize_issue752_expected(action, &mut expected);
             }
             if slice == "dlp" {
                 dlp::normalize_issue246_expected(action, label, &mut expected);
@@ -775,6 +776,7 @@ async fn run_inner(
             if slice == "tls" {
                 tls::normalize_issue322_expected(action, label, &mut expected);
                 tls::normalize_issue244_expected(action, label, &mut expected);
+                tls::normalize_issue752_expected(action, &mut expected);
             }
             golden::compare(&expected["effects"], &observation["effects"])?;
             eprintln!("GOLDEN-REPLAY: {route_name} :: {label}");

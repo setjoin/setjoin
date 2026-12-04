@@ -1,11 +1,25 @@
 -- pgTAP: rust_mailsec_tls.sql (F06 slice tls) -- outbound policy and tls_* config writes.
 BEGIN;
-SELECT plan(8);
+SELECT plan(22);
 SELECT is(rust_mailsec_tls_policy_set('["a.test"]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb), true, 'policy write runs');
 SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_enforce_domains'), '["a.test"]', 'enforce list stored');
 SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_global_mode'), '"enforce"', 'mode stored');
+SELECT is((SELECT count(*)::int FROM system_config WHERE key = 'outbound_tls_pqc_enabled'), 0, '3-arg call does not insert outbound_tls_pqc_enabled');
 SELECT lives_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '["b.test"]'::jsonb, '"opportunistic"'::jsonb)$$, 'a second write replaces the first');
 SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_skip_domains'), '["b.test"]', 'skip list replaced');
+SELECT is(rust_mailsec_tls_policy_set('["a.test"]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, 'false'::jsonb), true, '4-arg false write runs');
+SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_pqc_enabled'), 'false', 'pqc_enabled false stored');
+SELECT lives_ok($$SELECT rust_mailsec_tls_policy_set('["a.test"]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb)$$, '3-arg call succeeds when pqc_enabled is already set');
+SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_pqc_enabled'), 'false', '3-arg call preserves existing pqc_enabled false');
+SELECT lives_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"opportunistic"'::jsonb, NULL)$$, '4-arg NULL call runs');
+SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_pqc_enabled'), 'false', '4-arg NULL preserves existing pqc_enabled false');
+SELECT is(rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"opportunistic"'::jsonb, 'true'::jsonb), true, '4-arg true write runs');
+SELECT is((SELECT value::text FROM system_config WHERE key = 'outbound_tls_pqc_enabled'), 'true', 'pqc_enabled true stored');
+SELECT throws_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, 'null'::jsonb)$$, '22023', 'outbound_tls_pqc_enabled must be a JSON boolean', 'jsonb null rejected');
+SELECT throws_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, '123'::jsonb)$$, '22023', 'outbound_tls_pqc_enabled must be a JSON boolean', 'jsonb number rejected');
+SELECT throws_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, '"false"'::jsonb)$$, '22023', 'outbound_tls_pqc_enabled must be a JSON boolean', 'jsonb string rejected');
+SELECT throws_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, '[]'::jsonb)$$, '22023', 'outbound_tls_pqc_enabled must be a JSON boolean', 'jsonb array rejected');
+SELECT throws_ok($$SELECT rust_mailsec_tls_policy_set('[]'::jsonb, '[]'::jsonb, '"enforce"'::jsonb, '{}'::jsonb)$$, '22023', 'outbound_tls_pqc_enabled must be a JSON boolean', 'jsonb object rejected');
 SELECT is(rust_mailsec_tls_config_set(ARRAY['tls_x_test'], ARRAY['"v"'], ARRAY[false], NULL, '', '{"keys":["tls_x_test"]}'::jsonb, 'tls_x_test'), true, 'config write runs');
 SELECT is((SELECT value::text FROM system_config WHERE key = 'tls_x_test'), '"v"', 'config value stored');
 SELECT is((SELECT count(*)::int FROM admin_audit_log WHERE action = 'tls_config_set' AND notes = 'tls_x_test'), 1, 'one audit row');

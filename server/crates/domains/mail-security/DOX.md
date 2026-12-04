@@ -147,9 +147,11 @@ a verified token; ownership is the token's user in the same WHERE as each write.
   `setjoin_tls::validate_pem_pair`) before creating files or auditing; empty, malformed, or
   mismatched uploads return 400 with zero side effects (#322; divergence `D-322-1`).
 - `PUT /admin/outbound-tls-policy` decodes with `DecodeJSON` semantics (1 MiB, one value, nothing
-  after it), validates in Go's order and calls `rust_mailsec_tls_policy_set` (three upserts and the
+  after it), validates in Go's order and calls `rust_mailsec_tls_policy_set` (three policy upserts,
+  optional `outbound_tls_pqc_enabled` boolean upsert when `pqc_enabled` is supplied, and the
   `config_changed` notification in one transaction; Go commits them separately). `GET` degrades
-  per key to the defaults and decodes each list like `json.Unmarshal` with the error ignored.
+  per key to the defaults (`pqc_enabled` defaults to `true`) and decodes each list like `json.Unmarshal`
+  with the error ignored.
 - Oracle: `tests/mailsec_oracle/tls.rs`; each case stashes the `tls%`/`outbound_tls%` rows and a
   per-case host directory is mounted at the same path into Go's container
   (`go_oracle` `--volume` pseudo-variable). A seeded sealed value is compared by what it opens to.

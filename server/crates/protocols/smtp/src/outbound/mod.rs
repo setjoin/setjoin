@@ -269,6 +269,7 @@ impl OutboundWorker {
         raw: &[u8],
         require_tls: bool,
         skip_tls: bool,
+        policy_pqc_enabled: bool,
     ) -> Result<Reply, Failure> {
         let policy = if let Some(security) = &self.transport {
             security.dane_policy(host).await?
@@ -310,7 +311,7 @@ impl OutboundWorker {
         }
         let (mut session, has_tls) = self.connect_and_ehlo(host).await?;
         if has_tls && (!skip_tls || dane_required) {
-            let use_pqc = self.pqc_enabled && !self.is_pqc_skipped(host);
+            let use_pqc = self.pqc_enabled && policy_pqc_enabled && !self.is_pqc_skipped(host);
             let (provider, hs_timeout) = if use_pqc {
                 (
                     setjoin_tls::hybrid_client_provider(),
@@ -465,10 +466,41 @@ impl OutboundWorker {
         if Instant::now() < cached.0 {
             return;
         }
-        if let Ok(rows)=connection.query("SELECT key,value->>0 FROM system_config WHERE key IN ('outbound_tls_enforce_domains','outbound_tls_skip_domains','outbound_tls_global_mode')",&[]).await{
-            let mut policy=TlsPolicy::default();for row in rows{let (Ok(key),Ok(value))=(row.try_get::<_,String>(0),row.try_get::<_,String>(1))else{continue};match key.as_str(){"outbound_tls_enforce_domains"=>policy.enforce=serde_json::from_str(&value).unwrap_or_default(),"outbound_tls_skip_domains"=>policy.skip=serde_json::from_str(&value).unwrap_or_default(),"outbound_tls_global_mode"=>policy.global=value=="enforce",_=>{}}};cached.1=policy;
+        if let Ok(rows) = connection
+            .query(
+                "SELECT key, value::text FROM system_config WHERE key IN ('outbound_tls_enforce_domains','outbound_tls_skip_domains','outbound_tls_global_mode','outbound_tls_pqc_enabled')",
+                &[],
+            )
+            .await
+        {
+            let mut policy = TlsPolicy::default();
+            for row in rows {
+                let (Ok(key), Ok(raw)) = (row.try_get::<_, String>(0), row.try_get::<_, String>(1))
+                else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                match key.as_str() {
+                    "outbound_tls_enforce_domains" => policy.enforce = parse_domain_list(&value),
+                    "outbound_tls_skip_domains" => policy.skip = parse_domain_list(&value),
+                    "outbound_tls_global_mode" => {
+                        if let serde_json::Value::String(mode) = value {
+                            policy.global = mode == "enforce";
+                        }
+                    }
+                    "outbound_tls_pqc_enabled" => {
+                        if let serde_json::Value::Bool(enabled) = value {
+                            policy.pqc_enabled = enabled;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            cached.1 = policy;
+            cached.0 = Instant::now() + Duration::from_secs(300);
         }
-        cached.0 = Instant::now() + Duration::from_secs(300);
     }
     async fn raw(&self, connection: &Statements, item: &Item) -> Result<Vec<u8>, String> {
         let rows=connection.query("UPDATE outbound_queue SET status='sending' WHERE id=$1 RETURNING COALESCE(raw_ref,'')",&[(&item.id,Type::INT8)]).await.map_err(|e|format!("failed to read raw_ref: {e}"))?;
@@ -659,7 +691,11 @@ impl OutboundWorker {
             }
             let mut final_result = Err(Failure::from(String::new()));
             let mut final_host = String::new();
-            let (require_tls, skip_tls) = self.policy.lock().await.1.resolve(domain);
+            let (require_tls, skip_tls, policy_pqc_enabled) = {
+                let guard = self.policy.lock().await;
+                let (req, skip) = guard.1.resolve(domain);
+                (req, skip, guard.1.pqc_enabled)
+            };
             let mta_policy = if let Some(security) = &self.transport {
                 security.mta_policy(domain).await
             } else {
@@ -681,7 +717,15 @@ impl OutboundWorker {
                     continue;
                 }
                 final_result = self
-                    .deliver(&final_host, &item.from, address, raw, require_tls, skip_tls)
+                    .deliver(
+                        &final_host,
+                        &item.from,
+                        address,
+                        raw,
+                        require_tls,
+                        skip_tls,
+                        policy_pqc_enabled,
+                    )
                     .await;
                 if let Some(security) = &self.transport {
                     // An SMTP 4xx/5xx refusal after a successful TLS handshake is a
@@ -775,11 +819,32 @@ impl OutboundWorker {
     }
 }
 
-#[derive(Default)]
+fn parse_domain_list(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        serde_json::Value::String(encoded) => serde_json::from_str(encoded).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
 struct TlsPolicy {
     enforce: Vec<String>,
     skip: Vec<String>,
     global: bool,
+    pub pqc_enabled: bool,
+}
+impl Default for TlsPolicy {
+    fn default() -> Self {
+        Self {
+            enforce: Vec::new(),
+            skip: Vec::new(),
+            global: false,
+            pqc_enabled: true,
+        }
+    }
 }
 impl TlsPolicy {
     fn resolve(&self, domain: &str) -> (bool, bool) {

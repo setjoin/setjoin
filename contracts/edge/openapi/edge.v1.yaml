@@ -11,6 +11,7 @@ tags:
   - name: AdminRoles
   - name: AdminAccessReviews
   - name: AdminGuests
+  - name: AdminMailSecurity
   - name: Auth
   - name: Drive
   - name: Sharing
@@ -2198,6 +2199,88 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/Admin.GuestRevokeInviteRequest'
+  /api/admin/outbound-tls-policy:
+    get:
+      operationId: AdminOutboundTlsPolicyApi_getOutboundTlsPolicy
+      description: Read the global outbound SMTP TLS and hybrid PQC policy.
+      parameters: []
+      responses:
+        '200':
+          description: The request has succeeded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Admin.OutboundTlsPolicy'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminMailSecurity
+    put:
+      operationId: AdminOutboundTlsPolicyApi_putOutboundTlsPolicy
+      description: Update the global outbound SMTP TLS and hybrid PQC policy.
+      parameters: []
+      responses:
+        '204':
+          description: There is no content to send for this request, but the headers may be useful.
+        '400':
+          description: The server could not understand the request due to invalid syntax.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '401':
+          description: Access is unauthorized.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '403':
+          description: Access is forbidden.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '500':
+          description: Server error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+        '503':
+          description: Service unavailable.
+          headers:
+            X-Operation-ID:
+              required: false
+              schema:
+                type: string
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Common.ProblemDetails'
+      tags:
+        - AdminMailSecurity
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Admin.OutboundTlsPolicy'
   /api/admin/permissions:
     get:
       operationId: AdminRolesApi_listPermissions
@@ -11722,6 +11805,30 @@ components:
         driveSpacesTransferred:
           type: integer
           format: int64
+    Admin.OutboundTlsGlobalMode:
+      type: string
+      enum:
+        - opportunistic
+        - enforce
+    Admin.OutboundTlsPolicy:
+      type: object
+      required:
+        - enforce_domains
+        - skip_domains
+        - global_mode
+      properties:
+        enforce_domains:
+          type: array
+          items:
+            type: string
+        skip_domains:
+          type: array
+          items:
+            type: string
+        global_mode:
+          $ref: '#/components/schemas/Admin.OutboundTlsGlobalMode'
+        pqc_enabled:
+          type: boolean
     Admin.PermissionCatalogEntry:
       type: object
       required:

@@ -675,3 +675,23 @@ pub fn normalize_issue244_expected(action: &str, label: &str, expected: &mut Val
         _ => {}
     }
 }
+
+/// #752 divergence against immutable frozen-Go TLS goldens:
+/// `GET /admin/outbound-tls-policy` now emits `"pqc_enabled":true` when absent/default.
+/// Only patch `200` responses; never mutate `403` `denied` goldens.
+pub fn normalize_issue752_expected(action: &str, expected: &mut Value) {
+    if action != "policy-get" {
+        return;
+    }
+    let Some(obs) = expected.get_mut("observation") else {
+        return;
+    };
+    if obs["response"]["status"].as_u64() != Some(200) {
+        return;
+    }
+    if let Some(body) = obs["response"]["body"].as_str() {
+        let fixed = body.replace("}\n", ",\"pqc_enabled\":true}\n");
+        obs["response"]["headers"]["content-length"] = json!([fixed.len().to_string()]);
+        obs["response"]["body"] = json!(fixed);
+    }
+}
