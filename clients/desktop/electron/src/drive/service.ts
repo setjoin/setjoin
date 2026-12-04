@@ -112,7 +112,7 @@ interface SpaceRuntime {
 	verifyBeforeNextPass: boolean;
 	manualResyncRequested: boolean;
 	pendingFullRevocationVerify: ScopeRevokedEvent | null;
-	aclMode: 'legacy' | 'shadow' | 'acl';
+	aclMode: 'acl';
 	unmanagedAclRiskAccepted: boolean;
 }
 
@@ -291,10 +291,8 @@ export class MirrorService {
 				lastSyncMs: rt.lastSyncMs,
 				pendingUploads,
 				issues: spaceIssues.length,
-				...(rt.aclMode === 'acl' ? {
-					aclMode: 'acl' as const,
-					unmanagedAclRiskAccepted: rt.unmanagedAclRiskAccepted,
-				} : {}),
+				aclMode: 'acl' as const,
+				unmanagedAclRiskAccepted: rt.unmanagedAclRiskAccepted,
 			});
 			issues.push(...spaceIssues);
 		}
@@ -591,7 +589,7 @@ export class MirrorService {
 		if (!this.token) return; // can't resolve space names / auth engines yet
 
 		const probe = this.makeHttp();
-		let remote: Array<{ id: number; name: string; aclMode: 'legacy' | 'shadow' | 'acl' }>;
+		let remote: Array<{ id: number; name: string; aclMode: 'acl' }>;
 		try {
 			remote = await probe.spaces();
 		} catch {
@@ -602,7 +600,7 @@ export class MirrorService {
 		for (const cfg of this.pendingSpaces) {
 			const remoteSpace = remoteById.get(cfg.spaceId);
 			const name = remoteSpace?.name ?? `space-${cfg.spaceId}`;
-			if (remoteSpace?.aclMode === 'acl' && cfg.acceptUnmanagedAclRisk !== true) {
+			if (cfg.acceptUnmanagedAclRisk !== true) {
 				const active = this.spaces.get(cfg.spaceId);
 				if (active) {
 					this.adapterUnsubs.get(cfg.spaceId)?.();
@@ -645,7 +643,7 @@ export class MirrorService {
 				verifyBeforeNextPass: false,
 				manualResyncRequested: false,
 				pendingFullRevocationVerify: null,
-				aclMode: remoteSpace?.aclMode ?? 'legacy',
+				aclMode: 'acl',
 				unmanagedAclRiskAccepted: cfg.acceptUnmanagedAclRisk === true,
 			};
 			this.spaces.set(cfg.spaceId, runtime);

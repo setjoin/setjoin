@@ -7,8 +7,7 @@ vi.mock('$lib/jmap/client', () => ({
 }));
 vi.mock('./leader', () => ({ withSyncOwnership: (fn: () => Promise<unknown>) => fn() }));
 vi.mock('./reconcile', () => ({ resolveId: vi.fn(async (id: string) => id) }));
-vi.mock('$lib/db/offline', () => ({
-	getPendingActions: vi.fn(async () => []),
+vi.mock('$lib/offline/network', () => ({
 	isOnline: vi.fn(() => true),
 	onNetworkChange: vi.fn(() => () => {})
 }));

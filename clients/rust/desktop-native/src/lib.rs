@@ -14,7 +14,7 @@
 //!
 //! State (unlocked vault, offline engine) is process-global, matching Tauri's
 //! managed state — the Electron main process is one long-lived Node process, so
-//! `vaultIsUnlocked()` sees state a prior `vaultUnlock()` set.
+//! `vaultIsUnlocked()` sees state a prior `vaultOpen()` set.
 
 use napi_derive::napi;
 

@@ -7,12 +7,14 @@
 //! rendered from [`bridge::DESKTOP_CAPABILITIES`] so there is one source of
 //! truth (and the C0 parity test guards it).
 
-use crate::bridge::DESKTOP_CAPABILITIES;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+use crate::bridge::NATIVE_CAPABILITIES;
 
 /// Render the advertised capabilities as a JS array literal, e.g.
-/// `["secureStore","vault",...]`, sourced from [`DESKTOP_CAPABILITIES`].
+/// `["secureStore","vault",...]`, sourced from [`NATIVE_CAPABILITIES`].
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 fn capabilities_js_array() -> String {
-    let items: Vec<String> = DESKTOP_CAPABILITIES
+    let items: Vec<String> = NATIVE_CAPABILITIES
         .iter()
         .map(|c| format!("'{c}'"))
         .collect();
@@ -22,13 +24,12 @@ fn capabilities_js_array() -> String {
 /// Build the init script injected before first paint. Defines
 /// `window.setjoinNative` and fires a `setjoin-native-ready` event so the
 /// webmail facade can detect the shell. The capabilities array is filled in
-/// from [`DESKTOP_CAPABILITIES`] so Rust is the single source of truth.
+/// from [`NATIVE_CAPABILITIES`] so Rust is the single source of truth.
 ///
-/// The `push` / `biometric` / `share` method bodies are `#[cfg]`-selected: the
-/// mobile build wires them to real `invoke()`s of the mobile-only commands
-/// (`push_register`, `biometric_unlock`, `share`); the desktop build keeps the
-/// honest "unavailable" answers (push → null, biometric → false) and the
-/// mailto share fallback.
+/// Mobile targets wire real `invoke()` calls for mobile-only commands
+/// (`push_register`, `biometric_unlock`, `share`); host tests keep the test
+/// stubs so contract projection runs off-device.
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 pub fn bridge_init_js() -> String {
     BRIDGE_INIT_JS_TEMPLATE
         .replace("__CAPABILITIES__", &capabilities_js_array())
@@ -40,39 +41,37 @@ pub fn bridge_init_js() -> String {
         .replace("__SURFACE_ROUTE_WATCHER__", SURFACE_ROUTE_WATCHER_JS)
 }
 
-/// `window.setjoinNative.vault`'s own sub-shape version (C2 Task 2 Step 3b),
-/// independent of the whole-bridge `version` above — mirrors
+/// `window.setjoinNative.vault`'s own sub-shape version (Model M OS-keystore
+/// custody), independent of the whole-bridge `version` above — mirrors
 /// `webmail/src/lib/native/types.ts` VAULT_VERSION and the
 /// Electron `bridge.ts` VAULT_VERSION. Bump in lock-step with a vault contract
 /// change.
-const VAULT_VERSION: u32 = 1;
+#[cfg(any(target_os = "ios", target_os = "android", test))]
+const VAULT_VERSION: u32 = 2;
 
-// ── cfg-selected mobile vs desktop method bodies ────────────────────────────
-//
-// C2 cfg(mobile) — target-checked post-init: the mobile bodies invoke the
-// mobile-only commands; desktop keeps the honest unavailable / mailto answers.
+// ── cfg-selected mobile vs host-test method bodies ──────────────────────────
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const PUSH_REGISTER_JS: &str = "async pushRegister() { return invoke('push_register'); }";
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), test))]
 const PUSH_REGISTER_JS: &str = "async pushRegister() { return null; }";
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const BIOMETRIC_UNLOCK_JS: &str =
     "async biometricUnlock(reason) { return invoke('biometric_unlock', { reason }); }";
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), test))]
 const BIOMETRIC_UNLOCK_JS: &str = "async biometricUnlock(_reason) { return false; }";
 
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const SHARE_JS: &str = "share: (payload) => invoke('share', { path: payload && payload.path, mime: payload && payload.mime })";
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), test))]
 const SHARE_JS: &str = "share: (payload) => {\n      const text = [payload && payload.text, payload && payload.url].filter(Boolean).join(' ');\n      const subject = (payload && payload.title) || '';\n      const url = 'mailto:?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(text);\n      return invoke('open_external', { url });\n    }";
 
 /// `vault.isEnrolled()` — real on mobile (device biometric hardware + enrollment,
-/// via `biometric_status`); honest `false` on desktop (no platform biometric API).
+/// via `biometric_status`); host-test stub outside mobile.
 #[cfg(any(target_os = "ios", target_os = "android"))]
 const VAULT_IS_ENROLLED_JS: &str = "isEnrolled: () => invoke('biometric_status')";
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), test))]
 const VAULT_IS_ENROLLED_JS: &str = "isEnrolled: async () => false";
 
 /// DESKTOP-007, Android build only: a document-start watcher that reports every
@@ -120,9 +119,10 @@ const SURFACE_ROUTE_WATCHER_JS: &str = r#"
 
 /// Desktop/iOS: no route-driven FLAG_SECURE (desktop ships no capture-block
 /// API; iOS keeps the policy-level secure overlay).
-#[cfg(not(target_os = "android"))]
+#[cfg(all(not(target_os = "android"), any(target_os = "ios", test)))]
 const SURFACE_ROUTE_WATCHER_JS: &str = "";
 
+#[cfg(any(target_os = "ios", target_os = "android", test))]
 const BRIDGE_INIT_JS_TEMPLATE: &str = r#"
 (() => {
   const invoke = window.__TAURI__.core.invoke;
@@ -163,17 +163,10 @@ const BRIDGE_INIT_JS_TEMPLATE: &str = r#"
 
     vault: {
       version: __VAULT_VERSION__,
-      unlock: (passphrase) => invoke('vault_unlock', { passphrase }),
+      open: () => invoke('vault_open'),
       isUnlocked: () => invoke('vault_is_unlocked'),
       listTotp: () => invoke('vault_list_totp'),
       generateTotp: (id) => invoke('vault_generate_totp', { id }),
-      // Closed drift (C2 Task 2 Step 3b): unlockPassphrase aliases unlock (same
-      // as Electron's closure of this gap); isEnrolled is real on mobile,
-      // honest false on desktop; unlockBiometric stays honest false on EVERY
-      // platform — biometric_unlock only gates the OS prompt, there is no
-      // hardware-wrapped-key release path yet (ARCH-015 custody design is not
-      // wired into guard-core), so claiming success here would unlock nothing.
-      unlockPassphrase: (passphrase) => invoke('vault_unlock', { passphrase }),
       unlockBiometric: async () => false,
       __VAULT_IS_ENROLLED__,
     },
@@ -252,9 +245,9 @@ pub fn e2e_probe_js() -> &'static str {
     let ok = true;
     let error = null;
     try {
-      steps.push('vault.unlock');
-      const unlocked = await window.setjoinNative.vault.unlock('sj-e2e-probe-passphrase');
-      if (!unlocked) throw new Error('vault.unlock returned false');
+      steps.push('vault.open');
+      const unlocked = await window.setjoinNative.vault.open();
+      if (!unlocked) throw new Error('vault.open returned false');
       steps.push('db.open');
       await window.setjoinNative.db.open(APP, 'standard');
       steps.push('recoveryBlob.writeBegin');
@@ -468,7 +461,7 @@ mod tests {
             "secure_store_get",
             "secure_store_set",
             "secure_store_remove",
-            "vault_unlock",
+            "vault_open",
             "vault_is_unlocked",
             "vault_list_totp",
             "vault_generate_totp",
@@ -498,11 +491,11 @@ mod tests {
         }
     }
 
-    /// The advertised capabilities array in JS must list DESKTOP_CAPABILITIES.
+    /// The advertised capabilities array in JS must list NATIVE_CAPABILITIES.
     #[test]
     fn bridge_js_capabilities_match_rust() {
         let js = bridge_init_js();
-        for cap in DESKTOP_CAPABILITIES {
+        for cap in NATIVE_CAPABILITIES {
             assert!(
                 js.contains(&format!("'{cap}'")),
                 "bridge_init_js() capabilities array is missing {cap:?}"
@@ -577,14 +570,14 @@ mod tests {
         }
     }
 
-    /// C2 Task 2 Step 3b: `vault` carries its own version + the full closed-drift
-    /// member set (unlockPassphrase/unlockBiometric/isEnrolled), and no template
-    /// placeholder survives substitution.
+    /// `vault` carries its own version + the Model M OS-keystore member set
+    /// (open/unlockBiometric/isEnrolled), and no template placeholder survives
+    /// substitution.
     #[test]
     fn bridge_js_vault_subshape_is_versioned_and_complete() {
         let js = bridge_init_js();
         assert!(js.contains(&format!("version: {VAULT_VERSION}")));
-        for member in ["unlockPassphrase", "unlockBiometric", "isEnrolled"] {
+        for member in ["open", "unlockBiometric", "isEnrolled"] {
             assert!(js.contains(member), "vault is missing `{member}`");
         }
         for placeholder in ["__VAULT_IS_ENROLLED__", "__VAULT_VERSION__"] {

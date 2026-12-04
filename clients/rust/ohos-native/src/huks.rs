@@ -68,7 +68,7 @@
 //! # Wiring status (behavior remains OFF)
 //!
 //! This module is NOT wired into the vault path. The shell's vault still
-//! opens by passphrase (`GuardCore::new` in the shared
+//! opens via OS keystore (`GuardCore::new_with_keystore` in the shared
 //! `native_impl.rs`); `vault.unlockBiometric()` stays honestly `false`.
 //! Wiring means calling `GuardCore::new_with_keystore(db,
 //! &HuksSecureStore::new(), reason)` from the ohos vault-open seam — the

@@ -1,3 +1,5 @@
+import { typedFetch } from '$lib/http';
+
 export type CryptoProfile = 'standard' | 'SMx';
 
 // fetchCryptoProfile reads the server's crypto_profile from the
@@ -7,9 +9,10 @@ export type CryptoProfile = 'standard' | 'SMx';
 // unreachable well-known never blocks the offline bootstrap.
 export async function fetchCryptoProfile(): Promise<CryptoProfile> {
 	try {
-		const res = await fetch('/.well-known/setjoin', { credentials: 'same-origin' });
-		if (!res.ok) return 'standard';
-		const doc = await res.json();
+		const doc = await typedFetch<{ crypto_profile?: unknown }>('/.well-known/setjoin', {
+			credentials: 'same-origin',
+			loginRedirect: null,
+		});
 		const p = (doc?.crypto_profile ?? '').toString().toLowerCase();
 		return p === 'smx' ? 'SMx' : 'standard';
 	} catch {

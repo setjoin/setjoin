@@ -5,6 +5,7 @@
 	import { Avatar } from '$lib/components/ui';
 	import Icon from '$lib/components/Icon.svelte';
 	import { t } from '$lib/i18n';
+	import { typedFetch } from '$lib/http';
 
 	let { userId = '' } = $props();
 
@@ -22,9 +23,7 @@
 		error = '';
 		try {
 			const params = userIdParam ? `?userId=${encodeURIComponent(userIdParam)}` : '';
-			const res = await fetch(`/auth/me/org-chart${params}`, { credentials: 'include' });
-			if (!res.ok) throw new Error('Failed to load org chart');
-			const data = await res.json();
+			const data = await typedFetch<{ user?: any; managers?: any[]; reports?: any[] }>(`/auth/me/org-chart${params}`);
 			user = data.user;
 			managers = data.managers || [];
 			reports = data.reports || [];

@@ -27,6 +27,7 @@
 	import { effectiveCaps } from '$lib/stores/session';
 	import { e5ui } from '$lib/offline/e5ui.svelte';
 	import { e5TransferDisplay } from '$lib/offline/e5.uiProjection';
+	import { httpRequest, typedFetch } from '$lib/http';
 
 	/**
 	 * One message of a conversation, rendered as a collapsible card (Gmail/Outlook
@@ -116,15 +117,16 @@
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}
-			const blobRes = await fetch(inlineUrl(att));
-			if (!blobRes.ok) throw new Error(`download failed (${blobRes.status})`);
+			const blobRes = await httpRequest(inlineUrl(att));
 			const blob = await blobRes.blob();
 			const form = new FormData();
 			form.set('file', blob, att.name ?? 'contact.vcf');
 			form.set('addressBookId', String(books[0].id));
-			const res = await fetch('/api/contacts/import/vcf', { method: 'POST', body: form });
-			const result = await res.json();
-			if (!res.ok || result.imported === 0) {
+			const result = await typedFetch<{ imported?: number }>('/api/contacts/import/vcf', {
+				method: 'POST',
+				body: form,
+			});
+			if (result.imported === 0) {
 				showToast(t('inbox.add_to_contacts_failed'), { variant: 'danger' });
 				return;
 			}

@@ -192,28 +192,29 @@ fn locked_session_fails_closed() {
     );
 }
 
-/// `CapabilitySession::unlock` replaces the whole capability generation (its
-/// doc: a failed attempt is fail-closed and cannot leave an older unlocked
-/// core reachable). A wrong passphrase on an EXISTING vault returns `false` —
-/// never an error — and leaves NOTHING unlocked; a first open on a fresh path
-/// creates the vault under that passphrase.
+/// `CapabilitySession::open_keystore` replaces the whole capability generation
+/// (its doc: a failed attempt is fail-closed and cannot leave an older unlocked
+/// core reachable). Opening an existing vault with the wrong keystore key fails
+/// closed and leaves NOTHING unlocked.
 fn unlock_is_fail_closed_replacing(vault_path: &str) {
+    let store = guard_core::securestore::fake::FakeSecureStore::new();
+    let wrong_store = guard_core::securestore::fake::FakeSecureStore::new();
     assert!(
-        vault_unlock(vault_path.to_string(), "lane-passphrase".into()).unwrap(),
-        "first open on a fresh path must create + unlock"
+        vault_open_with_store(vault_path.to_string(), &store).unwrap(),
+        "first open on a fresh path must provision + unlock"
     );
     assert!(vault_is_unlocked().unwrap());
 
     assert!(
-        !vault_unlock(vault_path.to_string(), "wrong-passphrase".into()).unwrap(),
-        "wrong passphrase on an existing vault must return false"
+        vault_open_with_store(vault_path.to_string(), &wrong_store).is_err(),
+        "mismatched keystore key on an existing vault must fail closed"
     );
     assert!(
         !vault_is_unlocked().unwrap(),
-        "a failed unlock must not leave the old core reachable"
+        "a failed open must not leave the old core reachable"
     );
 
-    assert!(vault_unlock(vault_path.to_string(), "lane-passphrase".into()).unwrap());
+    assert!(vault_open_with_store(vault_path.to_string(), &store).unwrap());
     assert!(vault_is_unlocked().unwrap());
 }
 

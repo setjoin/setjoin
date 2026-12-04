@@ -74,7 +74,7 @@ interface SpaceWire {
 	classification: string;
 	role: string;
 	changeSeq: number;
-	aclMode: 'legacy' | 'shadow' | 'acl';
+	aclMode: 'acl';
 	aclEpoch: number;
 }
 interface TreeNodeWire {

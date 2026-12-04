@@ -57,18 +57,17 @@ pub struct TotpEntry {
 
 // ── Vault (guard-core) ──────────────────────────────────────────────────
 
-/// Open or create the vault with `passphrase`. Returns `true` on success,
-/// `false` on a wrong passphrase / locked vault (so the JS `unlock` resolves
-/// to a boolean rather than rejecting).
+/// Open or provision the Guard vault via the OS keystore (Model M `DeviceUnlock`).
 #[tauri::command]
-pub fn vault_unlock(
+pub fn vault_open(
     app: AppHandle,
     state: State<'_, CapabilityState>,
-    passphrase: String,
 ) -> Result<bool, String> {
     let path = vault_db_path(&app)?;
     let mut session = state.0.lock().map_err(|e| e.to_string())?;
-    Ok(session.unlock(path, passphrase))
+    session
+        .open(path, "Unlock Setjoin")
+        .map_err(|e| e.to_string())
 }
 
 /// Whether the vault is currently unlocked this session.
@@ -569,7 +568,7 @@ pub async fn push_register(app: AppHandle) -> Result<Option<String>, String> {
 ///
 /// C2 cfg(mobile) — target-checked post-init: the mobile build advertises the
 /// 10-cap superset (adds `push`, `biometric`); the desktop build keeps these 8.
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[cfg(all(not(any(target_os = "ios", target_os = "android")), test))]
 pub const NATIVE_CAPABILITIES: &[&str] = &[
     "secureStore",
     "vault",
@@ -582,7 +581,7 @@ pub const NATIVE_CAPABILITIES: &[&str] = &[
     "recoveryBlob",
 ];
 
-/// Mobile capability superset: the desktop 8 plus real `push` + `biometric`.
+/// Mobile capability superset.
 ///
 /// C2 cfg(mobile) — target-checked post-init.
 #[cfg(any(target_os = "ios", target_os = "android"))]
@@ -599,12 +598,6 @@ pub const NATIVE_CAPABILITIES: &[&str] = &[
     "deviceProof",
     "recoveryBlob",
 ];
-
-/// Back-compat alias for the desktop capability set name used by existing
-/// tests / call sites. On desktop this is the 8-cap list; on mobile it is the
-/// 10-cap superset. (Kept as `DESKTOP_CAPABILITIES` so the C0-parity test and
-/// `bridge_js` need no rename.)
-pub const DESKTOP_CAPABILITIES: &[&str] = NATIVE_CAPABILITIES;
 
 #[cfg(test)]
 mod tests {
@@ -630,17 +623,17 @@ mod tests {
 
     #[test]
     fn capabilities_are_a_subset_of_the_c0_contract() {
-        for cap in DESKTOP_CAPABILITIES {
+        for cap in NATIVE_CAPABILITIES {
             assert!(
                 C0_NATIVE_CAPABILITIES.contains(cap),
-                "DESKTOP_CAPABILITIES advertises {cap:?} which is not in C0's NATIVE_CAPABILITIES"
+                "NATIVE_CAPABILITIES advertises {cap:?} which is not in C0's NATIVE_CAPABILITIES"
             );
         }
     }
 
     #[test]
     fn capabilities_include_mail_db() {
-        assert!(DESKTOP_CAPABILITIES.contains(&"mailDb"));
+        assert!(NATIVE_CAPABILITIES.contains(&"mailDb"));
     }
 
     #[test]
@@ -680,7 +673,7 @@ mod tests {
     #[test]
     fn capabilities_have_no_duplicates() {
         let mut seen = std::collections::HashSet::new();
-        for cap in DESKTOP_CAPABILITIES {
+        for cap in NATIVE_CAPABILITIES {
             assert!(seen.insert(*cap), "duplicate capability {cap:?}");
         }
     }

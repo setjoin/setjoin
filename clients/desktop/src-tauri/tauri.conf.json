@@ -18,7 +18,6 @@
     "devUrl": "http://localhost:5173"
   },
   "app": {
-    "macOSPrivateApi": true,
     "windows": [],
     "withGlobalTauri": true
   }

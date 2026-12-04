@@ -4,7 +4,7 @@ import type { NativeBinding } from '../native';
 
 function fakeNative(over: Partial<NativeBinding> = {}): NativeBinding {
 	return {
-		vaultUnlock: () => true,
+		vaultOpen: () => true,
 		vaultIsUnlocked: () => true,
 		vaultListTotp: () => [],
 		vaultGenerateTotp: () => '000000',

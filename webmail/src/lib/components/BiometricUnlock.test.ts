@@ -16,13 +16,11 @@ vi.mock('$lib/offline/reconcile', () => ({
 }));
 vi.mock('$lib/offline/leader', () => ({ withSyncOwnership: vi.fn() }));
 vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]) }));
 
 // Mock biometric module — tests control what it resolves to.
 vi.mock('$lib/offline/biometric', () => ({
 	isBiometricEnrolled: vi.fn().mockResolvedValue(true),
 	unlockMail: vi.fn().mockResolvedValue('ok'),
-	unlockWithPassphrase: vi.fn().mockResolvedValue('ok'),
 	lockMail: vi.fn(),
 	installIdleRelock: vi.fn().mockReturnValue(() => {}),
 }));
@@ -36,7 +34,6 @@ beforeEach(() => {
 	// re-apply the module-level mocks after restoreAllMocks clears spies
 	vi.mocked(bio.isBiometricEnrolled).mockResolvedValue(true);
 	vi.mocked(bio.unlockMail).mockResolvedValue('ok');
-	vi.mocked(bio.unlockWithPassphrase).mockResolvedValue('ok');
 	// Reset offline state
 	offline.featureEnabled = true;
 	offline.capsAllowed = true;
@@ -144,39 +141,21 @@ describe('BiometricUnlock — assertive live region (AT announcements)', () => {
 	});
 });
 
-describe('BiometricUnlock — passphrase fallback', () => {
-	it('passphrase toggle link is visible in locked state', () => {
-		const { getByTestId } = renderWith('locked');
-		expect(getByTestId('bio-passphrase-toggle')).toBeTruthy();
+describe('BiometricUnlock — OS keystore unlock (no passphrase fallback)', () => {
+	it('does not render passphrase fallback controls', () => {
+		const { queryByTestId } = renderWith('locked');
+		expect(queryByTestId('bio-passphrase-toggle')).toBeNull();
+		expect(queryByTestId('bio-passphrase-input')).toBeNull();
 	});
 
-	it('wrong passphrase: shows the reassuring wrong-passphrase copy', async () => {
-		vi.mocked(bio.unlockWithPassphrase).mockResolvedValue('wrong');
-		const { getByTestId } = renderWith('locked');
-		// Click the toggle to open passphrase form
-		getByTestId('bio-passphrase-toggle').click();
-		await tick();
-		const input = getByTestId('bio-passphrase-input') as HTMLInputElement;
-		// Simulate entering a passphrase
-		input.value = 'wrongpass';
-		input.dispatchEvent(new Event('input'));
-		await tick();
-		// Submit the form directly
-		const form = input.closest('form')!;
-		form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-		// Wait for the async handler + DOM update
-		await new Promise((r) => setTimeout(r, 0));
-		await tick();
-		expect(getByTestId('bio-passphrase-wrong')).toBeTruthy();
-	});
-
-	it('falls back to passphrase form when no biometric enrolled', async () => {
+	it('triggers OS-keystore unlockMail when biometric is not enrolled', async () => {
 		vi.mocked(bio.isBiometricEnrolled).mockResolvedValue(false);
-		offline.enrolled = true; // offline on, but device has no biometric
-		const { getByTestId } = render(BiometricUnlock);
+		const { getByTestId, queryByTestId } = renderWith('locked');
 		await tick();
-		// Should show passphrase input as primary path
-		expect(getByTestId('bio-passphrase-input')).toBeTruthy();
+		expect(queryByTestId('bio-passphrase-input')).toBeNull();
+		getByTestId('bio-unlock-btn').click();
+		await tick();
+		expect(bio.unlockMail).toHaveBeenCalledOnce();
 	});
 });
 

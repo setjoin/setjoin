@@ -74,7 +74,7 @@ impl TempDir {
 /// public API the shell composition uses.
 fn core(dir: &TempDir) -> Arc<OfflineCore> {
     let vault = format!("{}/guard.db", dir.path());
-    let guard = GuardCore::new(vault, "pw".into()).expect("vault open");
+    let guard = GuardCore::new_with_key(vault, [0x42u8; 32]).expect("vault open");
     let c = OfflineCore::new(guard);
     let db = format!("{}/drive-vault.db", dir.path());
     c.open_store("drive".into(), db, "standard".into())

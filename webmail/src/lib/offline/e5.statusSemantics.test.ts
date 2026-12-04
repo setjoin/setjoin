@@ -32,7 +32,6 @@ vi.mock('$lib/offline/reconcile', () => ({
 }));
 vi.mock('$lib/offline/leader', () => ({ withSyncOwnership: vi.fn() }));
 vi.mock('$lib/jmap/client', () => ({ emailQuery: vi.fn(), emailGet: vi.fn() }));
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]) }));
 
 import {
 	auditE5NeverUnknown,

@@ -5,8 +5,9 @@ import path from "node:path";
 import process from "node:process";
 import vm from "node:vm";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const AUTHORITY = path.join(
   ROOT,
   "webmail/src/lib/native/types.ts",
@@ -74,7 +75,7 @@ function fail(message) {
 }
 
 function relative(file) {
-  return path.relative(ROOT, file);
+  return path.relative(ROOT, file).replace(/\\/g, "/");
 }
 
 function diagnosticText(diagnostic) {
@@ -350,7 +351,7 @@ function tauriProjection(contract, templateOverride) {
     ["__BIOMETRIC_UNLOCK__", "async biometricUnlock() { return false; }"],
     ["__SHARE__", "share: async function () {}"],
     ["__VAULT_IS_ENROLLED__", "isEnrolled: async function () { return false; }"],
-    ["__VAULT_VERSION__", "1"],
+    ["__VAULT_VERSION__", "2"],
     // DESKTOP-007 Android-only route watcher (drives the FLAG_SECURE window
     // flag). It is document-start side-channel injection, not a bridge method,
     // so the shape projection renders the non-Android variant: an empty
@@ -471,7 +472,7 @@ function selfTest(contract) {
   const electronSource = fs.readFileSync(ELECTRON_BRIDGE, "utf8");
   const diagnostics = [expectFailure(
     "Electron advertised absent group",
-    () => electronProjection(contract, electronSource.replace('"recoveryBlob",\n] as const', '"ghostCapability",\n  "recoveryBlob",\n] as const')),
+    () => electronProjection(contract, electronSource.replace(/"recoveryBlob",(\r?\n)\] as const/, '"ghostCapability",$1  "recoveryBlob",$1] as const')),
     "unsupported capability ghostCapability",
   )];
 

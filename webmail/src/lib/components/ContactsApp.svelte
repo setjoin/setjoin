@@ -8,6 +8,7 @@
 	import { getWebmailSyncCoordinator } from '$lib/sync/webmail/runtime.svelte';
 	import { createJmapRefreshAdapter, PIM_DEBOUNCE_MS } from '$lib/sync/webmail/adapters/jmapOnline';
 	import { parseError } from '$lib/errors';
+	import { httpRequest } from '$lib/http';
 	import { validate, required, maxLength, isEmail, normalize } from '$lib/validation';
 	import {
 		Dialog, Button, IconButton, Input, Select, Textarea,
@@ -412,8 +413,7 @@
 		error = '';
 		forwarding = true;
 		try {
-			const res = await fetch(`/api/contacts/export/vcf?contactId=${editingContact.id}`);
-			if (!res.ok) throw new Error(`export failed (${res.status})`);
+			const res = await httpRequest(`/api/contacts/export/vcf?contactId=${editingContact.id}`);
 			const text = await res.text();
 			const displayName = editingContact.displayName || 'contact';
 			const file = new File([text], `${displayName}.vcf`, { type: 'text/vcard' });

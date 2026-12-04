@@ -14,7 +14,7 @@
 //! on the Rust crate actually compiling.
 
 export interface NativeBinding {
-  vaultUnlock(dbPath: string, passphrase: string): boolean;
+  vaultOpen(dbPath: string): boolean;
   vaultIsUnlocked(): boolean;
   vaultListTotp(): Array<{ id: string; label: string; issuer: string }>;
   vaultGenerateTotp(id: string): string;

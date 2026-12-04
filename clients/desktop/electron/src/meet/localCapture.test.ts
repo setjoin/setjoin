@@ -24,7 +24,7 @@ import { DEFAULT_MEET_LOCAL_RECORDING_ROLLOUT_MODE } from './rollout';
 function fakeNative(over: Partial<NativeBinding> = {}): NativeBinding {
 	const store = new Map<string, string>();
 	return {
-		vaultUnlock: () => true,
+		vaultOpen: () => true,
 		vaultIsUnlocked: () => true,
 		vaultListTotp: () => [],
 		vaultGenerateTotp: () => '000000',

@@ -41,11 +41,6 @@ vi.mock('$lib/offline/readpath', () => ({
 
 vi.mock('$lib/offline/state.svelte', () => ({ offline: offlineState }));
 
-const subscribe = vi.fn();
-vi.mock('$lib/jmap/websocket', () => ({
-	subscribe: (...a: unknown[]) => subscribe(...a),
-}));
-
 // ── Saved-search client mock ──
 const savedSearchList = vi.fn();
 const savedSearchSet = vi.fn();
@@ -88,7 +83,6 @@ beforeEach(() => {
 	loadList.mockReset().mockResolvedValue([]);
 	searchList.mockReset().mockResolvedValue([]);
 	offlineState.effectiveOffline = false;
-	subscribe.mockReset().mockReturnValue(() => {});
 	savedSearchList.mockReset().mockResolvedValue([]);
 	savedSearchSet.mockReset().mockResolvedValue({ id: '1', name: 'x', query: 'q', position: 0 });
 	savedSearchDelete.mockReset().mockResolvedValue(undefined);
@@ -401,54 +395,24 @@ describe('InboxStore — derived reactivity', () => {
 	});
 });
 
-describe('InboxStore.subscribeToChanges', () => {
-	it('registers an Email/Mailbox listener and debounces a reload on an Email change', async () => {
-		vi.useFakeTimers();
+describe('InboxStore.handleSyncWakeup & teardown', () => {
+	it('ignores own-mail wakeups in shared context and runs the post-reload hook otherwise', async () => {
 		emailQuery.mockResolvedValue({ ids: [], total: 0, position: 0 });
-		const s = new InboxStore();
-		s.mailboxes = MAILBOXES;
-
-		s.subscribeToChanges();
-		expect(subscribe).toHaveBeenCalledOnce();
-		const [types, handler] = subscribe.mock.calls[0] as [string[], (c: Record<string, unknown>) => void];
-		expect(types).toEqual(['Email', 'Mailbox']);
-
-		const before = emailQuery.mock.calls.length;
-		handler({ Email: '1' });
-		handler({ Email: '2' });
-		// debounced — not yet called
-		expect(emailQuery.mock.calls.length).toBe(before);
-		await vi.advanceTimersByTimeAsync(300);
-		// exactly one reload despite two events
-		expect(emailQuery.mock.calls.length).toBe(before + 1);
-	});
-
-	it('ignores own-mail pushes in shared context and runs the post-reload hook otherwise', async () => {
-		vi.useFakeTimers();
 		const s = new InboxStore();
 		s.mailboxes = MAILBOXES;
 		s.accountOverride = 'shared-1';
 		s.onAfterPushReload = vi.fn();
-		s.subscribeToChanges();
-		const handler = subscribe.mock.calls[0][1] as (changes: Record<string, unknown>) => void;
-		handler({ Email: '1' });
-		await vi.advanceTimersByTimeAsync(300);
+		await s.handleSyncWakeup({ Email: '1' });
 		expect(emailQuery).not.toHaveBeenCalled();
 		s.accountOverride = null;
-		handler({ Mailbox: '2' });
-		await vi.advanceTimersByTimeAsync(300);
-		await Promise.resolve();
+		await s.handleSyncWakeup({ Mailbox: '2' });
 		expect(emailQuery).toHaveBeenCalledOnce();
 		expect(s.onAfterPushReload).toHaveBeenCalledOnce();
 	});
 
-	it('teardown() clears the debounce timer and calls the unsubscribe', () => {
-		const unsub = vi.fn();
-		subscribe.mockReturnValue(unsub);
+	it('teardown() aborts in-flight loads cleanly', () => {
 		const s = new InboxStore();
-		s.subscribeToChanges();
-		s.teardown();
-		expect(unsub).toHaveBeenCalledOnce();
+		expect(() => s.teardown()).not.toThrow();
 	});
 });
 

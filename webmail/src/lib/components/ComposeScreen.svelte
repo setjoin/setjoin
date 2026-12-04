@@ -8,6 +8,7 @@
 	import { composeStore } from '$lib/stores/compose';
 	import type { ComposeSession } from '$lib/stores/compose';
 	import { user } from '$lib/stores/auth';
+	import { typedFetch } from '$lib/http';
 	import { createEdgeClient } from '$lib/edge/client';
 	import { loadSession, mailboxGet, emailGet, FULL_EMAIL_PROPS, emailSubmissionCancel, assistComplete, calendarEventResourceList, getDelegatedAccounts } from '$lib/jmap/client';
 	import type { DelegatedAccount } from '$lib/jmap/client';
@@ -427,9 +428,8 @@
 		loadTemplates();
 		// F2: load S/MIME cert state so we can warn at toggle-time (not just at Send).
 		// Non-critical — a failure simply leaves hasDefaultCert false (no hint shown).
-		fetch('/auth/me/smime/certs', { credentials: 'include' })
-			.then((r) => r.json())
-			.then((data: { certs?: Array<{ isDefault: boolean }> }) => {
+		typedFetch<{ certs?: Array<{ isDefault: boolean }> }>('/auth/me/smime/certs', { loginRedirect: null })
+			.then((data) => {
 				hasDefaultCert = (data.certs ?? []).some((c) => c.isDefault);
 			})
 			.catch(() => {});
@@ -625,11 +625,8 @@
 
 	async function loadSignatures() {
 		try {
-			const res = await fetch('/api/settings/signatures-list', { credentials: 'include' });
-			if (res.ok) {
-				const data = await res.json();
-				compose.signatures = Array.isArray(data) ? data : [];
-			}
+			const data = await typedFetch<unknown>('/api/settings/signatures-list', { loginRedirect: null });
+			compose.signatures = Array.isArray(data) ? data : [];
 		} catch { /* unavailable */ }
 		// A1: auto-select the new-vs-reply default for the current From alias on a
 		// fresh compose. Skip when restoring a draft (the body is authoritative) —

@@ -11,7 +11,7 @@ pub mod db;
 pub mod ecdh;
 pub mod error;
 pub mod provider;
-mod securestore;
+pub mod securestore;
 pub mod totp;
 pub mod types;
 pub mod vault;
@@ -26,7 +26,7 @@ use p256::pkcs8::{DecodePrivateKey, EncodePublicKey};
 use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use vault::kdf::{derive_key, derive_subkey, KdfParams};
+use vault::kdf::derive_subkey;
 use zeroize::Zeroizing;
 
 /// In-memory device/MAM state, not persisted to the vault SQLite DB.
@@ -49,190 +49,8 @@ pub struct GuardCore {
 
 // ── UniFFI-exported methods (TOTP + ECDH) ──────────────────────────────
 
-/// A2 legacy-vault follow-up (see `GuardCore::new`): probe whatever
-/// already-encrypted data the vault might hold and confirm `key` decrypts it.
-/// AES-256-GCM authentication makes a wrong key fail decryption, so this is
-/// exactly as strong a check as the `kek_check` sentinel itself. Returns
-/// `Ok(())` with no check performed only if the vault holds none of these (a
-/// genuinely empty, first-run vault).
-///
-/// `ecdh_sk_enc`, secure-store (`ss:`) rows, `totp_accounts.seed_enc` and
-/// `vault_items.data_enc` are raw/base64 AES-256-GCM ciphertext from the
-/// moment they're first written, so they're safe to probe unconditionally.
-/// D-CLIENTS-RUST-GUARD-CORE-P1-001: skipping the seed/item probes on a
-/// pre-migration vault let a sentinel-less vault whose ONLY ciphertext was
-/// TOTP seeds / vault items "verify" unchecked, and `new` then provisioned
-/// `kek_check` under a WRONG passphrase — permanently locking out the right
-/// one. `totp_accounts.label` / `vault_items.kind` are only ciphertext (base64
-/// via `enc_text`) *after* `migrate_plaintext_metadata` has run
-/// (`metadata_enc='1'`) — before that they're legacy cleartext (or, in test
-/// fixtures, placeholder bytes) and not a valid probe.
-///
-/// med-shard3-004 r2: every probe distinguishes an ABSENT row
-/// (`QueryReturnedNoRows` → the probe doesn't apply, move on) from a real
-/// query/column-type error (`Err` → fail-closed refusal). The old
-/// `if let Ok(blob)` swallowed ciphertext-query/type errors into "absent", so
-/// a sentinel-less TOTP row stored with TEXT in `seed_enc` (unrecognized or
-/// corrupt shape — real writes always store a raw AES-256-GCM blob) beside an
-/// intact encrypted `uri_enc` was treated as an EMPTY vault and got a
-/// wrong-key sentinel baked in. Emptiness must be PROVEN; an unrecognized
-/// shape refuses provisioning for every key.
-fn probe_blob_ciphertext(conn: &Connection, sql: &str, key: &[u8; 32]) -> Result<bool, GuardError> {
-    match conn.query_row(sql, [], |r| r.get::<_, Vec<u8>>(0)) {
-        Ok(blob) => {
-            db::store::decrypt(key, &blob)?;
-            Ok(true)
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(GuardError::Database(format!(
-            "vault ciphertext probe failed: {e} — refusing to treat the vault as empty"
-        ))),
-    }
-}
-
-/// TEXT-column twin of `probe_blob_ciphertext` (base64 `enc_text` ciphertext).
-fn probe_text_ciphertext(conn: &Connection, sql: &str, key: &[u8; 32]) -> Result<bool, GuardError> {
-    match conn.query_row(sql, [], |r| r.get::<_, String>(0)) {
-        Ok(ct) => {
-            db::store::dec_text(key, &ct)?;
-            Ok(true)
-        }
-        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(false),
-        Err(e) => Err(GuardError::Database(format!(
-            "vault ciphertext probe failed: {e} — refusing to treat the vault as empty"
-        ))),
-    }
-}
-
-fn verify_key_against_existing_ciphertext(
-    conn: &Connection,
-    key: &[u8; 32],
-) -> Result<(), GuardError> {
-    if probe_blob_ciphertext(conn, "SELECT value FROM meta WHERE key='ecdh_sk_enc'", key)? {
-        return Ok(());
-    }
-    if probe_text_ciphertext(
-        conn,
-        "SELECT value FROM meta WHERE key LIKE 'ss:%' LIMIT 1",
-        key,
-    )? {
-        return Ok(());
-    }
-    if probe_blob_ciphertext(conn, "SELECT seed_enc FROM totp_accounts LIMIT 1", key)? {
-        return Ok(());
-    }
-    if probe_blob_ciphertext(conn, "SELECT data_enc FROM vault_items LIMIT 1", key)? {
-        return Ok(());
-    }
-    let migrated = match conn.query_row::<String, _, _>(
-        "SELECT value FROM meta WHERE key='metadata_enc'",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(v) => v == "1",
-        Err(rusqlite::Error::QueryReturnedNoRows) => false,
-        Err(e) => {
-            return Err(GuardError::Database(format!(
-                "vault ciphertext probe failed: {e} — refusing to treat the vault as empty"
-            )))
-        }
-    };
-    if migrated {
-        if probe_text_ciphertext(conn, "SELECT label FROM totp_accounts LIMIT 1", key)? {
-            return Ok(());
-        }
-        if probe_text_ciphertext(conn, "SELECT kind FROM vault_items LIMIT 1", key)? {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
 #[uniffi::export]
 impl GuardCore {
-    /// Open/create the Guard database and derive the encryption key.
-    #[uniffi::constructor]
-    pub fn new(db_path: String, passphrase: String) -> Result<Arc<Self>, GuardError> {
-        let conn = Connection::open(&db_path)?;
-        db::schema::apply_migrations(&conn)?;
-
-        let params: KdfParams = conn
-            .query_row("SELECT value FROM meta WHERE key='kdf_params'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| {
-                let p = KdfParams::default();
-                let _ = conn.execute(
-                    "INSERT OR REPLACE INTO meta (key,value) VALUES ('kdf_params',?1)",
-                    rusqlite::params![serde_json::to_string(&p).unwrap_or_default()],
-                );
-                p
-            });
-
-        let key = derive_key(&passphrase, &params)?;
-
-        // A2/#5: verify the KEK sentinel here too, same as new_with_keystore's
-        // read_sentinel — otherwise a wrong passphrase derives a wrong key and
-        // "unlocks" anyway (no read touches the DB until a caller queries
-        // encrypted data, by which point the wrong key already looked fine).
-        // First run (no sentinel row yet) provisions it under the new key.
-        match conn.query_row::<String, _, _>(
-            "SELECT value FROM meta WHERE key='kek_check'",
-            [],
-            |r| r.get(0),
-        ) {
-            Ok(ct) => {
-                if db::store::dec_text(&key, &ct)? != "ok" {
-                    return Err(GuardError::WrongPassphrase);
-                }
-            }
-            Err(_) => {
-                // A2 legacy-vault follow-up: an absent sentinel is NOT always
-                // first-run — a vault created by a pre-A2 build has real
-                // ciphertext (ecdh_sk_enc / totp seeds / vault items / ss:
-                // secure-store rows) but never got a kek_check row. Blindly
-                // provisioning here would bake the sentinel in under a WRONG
-                // derived key, and every later open with the RIGHT passphrase
-                // would then fail forever (permanent lockout of a vault whose
-                // data is fine). Validate the derived key against whatever
-                // ciphertext already exists first; only provision blind when
-                // the vault is genuinely empty.
-                verify_key_against_existing_ciphertext(&conn, &key)?;
-                let ct = db::store::enc_text(&key, "ok")?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key,value) VALUES ('kek_check',?1)",
-                    rusqlite::params![ct],
-                )?;
-            }
-        }
-
-        // Upgrade any pre-encryption rows (cleartext label/issuer/kind) to the
-        // column-level encrypted form. Idempotent; no-op once migrated.
-        db::store::migrate_plaintext_metadata(&conn, &key)?;
-
-        // The remote-wipe latch is DURABLE: persisted in meta so a force-quit +
-        // relaunch cannot resurrect a wiped device. Read it back at open time.
-        let wiped = conn
-            .query_row("SELECT value FROM meta WHERE key='wiped'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .map(|v| v == "1")
-            .unwrap_or(false);
-
-        Ok(Arc::new(GuardCore {
-            conn: Mutex::new(conn),
-            key: Zeroizing::new(key),
-            state: Mutex::new(DeviceState {
-                device_id: None,
-                mam_policy: None,
-                wipe_requested: wiped,
-                took_device_fallback: false,
-            }),
-        }))
-    }
-
     pub fn add_totp_account(&self, uri: String) -> Result<String, GuardError> {
         let parsed = totp::parser::parse_otpauth_uri(&uri)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -479,6 +297,11 @@ impl GuardCore {
         }))
     }
 
+    /// Model M production open using the platform's OS keystore.
+    pub fn open_keystore(db_path: String, reason: &str) -> Result<Arc<Self>, GuardError> {
+        Self::new_with_keystore(db_path, crate::securestore::platform_secure_store(), reason)
+    }
+
     /// Model M default open (design B). First run: random key → device-unlock wrap
     /// (`kek_wrapped`, ALWAYS the recovery root) + tier tag + RAW encrypted sentinel.
     /// Reopen: try the active tier's wrap; on biometric Invalidated/Unavailable fall
@@ -595,9 +418,9 @@ impl GuardCore {
                 // fail-fast: raw sentinel must decrypt under the unwrapped key.
                 match guard.read_sentinel() {
                     Ok(true) => {}
-                    Ok(false) | Err(GuardError::WrongPassphrase) => {
+                    Ok(false) | Err(GuardError::Crypto(_)) => {
                         return Err(GuardError::Crypto("keystore key mismatch".into()))
-                    } // #8: dec failure surfaces as WrongPassphrase
+                    }
                     Err(e) => return Err(e),
                 }
                 if fell_back {
@@ -873,7 +696,8 @@ mod tests {
     fn vault_alias_is_stable_and_random() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        let g = GuardCore::new(db.clone(), "pw".into()).unwrap();
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let g = GuardCore::new_with_keystore(db.clone(), &store, "open").unwrap();
         let a1 = g.vault_alias().unwrap();
         let a2 = g.vault_alias().unwrap();
         assert_eq!(a1, a2, "alias stable within a vault");
@@ -881,315 +705,16 @@ mod tests {
     }
 
     #[test]
-    fn new_with_key_opens_same_vault_as_passphrase() {
+    fn new_with_key_opens_same_vault_as_keystore() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        let g = GuardCore::new(db.clone(), "pw".into()).unwrap();
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let g = GuardCore::new_with_keystore(db.clone(), &store, "open").unwrap();
         g.meta_set("probe".into(), "hi".into()).unwrap();
         let key = *g.exported_key_for_test(); // test-only accessor, see Step 2
         drop(g);
         let g2 = GuardCore::new_with_key(db, key).unwrap();
         assert_eq!(g2.meta_get("probe".into()).unwrap().as_deref(), Some("hi"));
-    }
-
-    #[test]
-    fn new_rejects_wrong_passphrase_right_one_still_unlocks() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        {
-            // first run: provisions under "right-pw"
-            let g = GuardCore::new(db.clone(), "right-pw".into()).unwrap();
-            g.meta_set("probe".into(), "hi".into()).unwrap();
-        }
-        // A2/#5: new() must verify the KEK sentinel like new_with_keystore does —
-        // a wrong passphrase derives a wrong key and must NOT "unlock" anyway.
-        assert!(
-            matches!(
-                GuardCore::new(db.clone(), "wrong-pw".into()),
-                Err(GuardError::WrongPassphrase)
-            ),
-            "wrong passphrase must be rejected, not silently accepted"
-        );
-        // right passphrase still opens the same vault
-        let g2 = GuardCore::new(db, "right-pw".into()).unwrap();
-        assert_eq!(g2.meta_get("probe".into()).unwrap().as_deref(), Some("hi"));
-    }
-
-    #[test]
-    fn legacy_vault_without_sentinel_rejects_wrong_passphrase_and_preserves_right_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        {
-            // simulate a pre-A2 build's vault: real ciphertext under "right-pw",
-            // but no kek_check row — that sentinel didn't exist before A2.
-            let g = GuardCore::new(db.clone(), "right-pw".into()).unwrap();
-            g.get_or_create_ecdh_public_key().unwrap(); // real ciphertext under "right-pw"
-            let conn = g.conn.lock().unwrap();
-            conn.execute("DELETE FROM meta WHERE key='kek_check'", [])
-                .unwrap();
-        }
-        // Blocker repro: a wrong passphrase must be rejected even with no
-        // sentinel row present — the vault already holds ciphertext
-        // (ecdh_sk_enc) proving what the real key is. Pre-fix this returned
-        // Ok and provisioned kek_check under the WRONG key.
-        assert!(
-            matches!(
-                GuardCore::new(db.clone(), "wrong-pw".into()),
-                Err(GuardError::WrongPassphrase)
-            ),
-            "wrong passphrase on a sentinel-less legacy vault must not be accepted"
-        );
-        // And the legitimate owner must still be able to open it afterward —
-        // no permanent lockout from the wrong-passphrase attempt above.
-        let g2 = GuardCore::new(db, "right-pw".into()).unwrap();
-        assert!(g2.get_or_create_ecdh_public_key().is_ok());
-    }
-
-    #[test]
-    fn pre_a2_totp_only_vault_rejects_wrong_passphrase_and_never_provisions_sentinel() {
-        // D-CLIENTS-RUST-GUARD-CORE-P1-001 exact repro: a sentinel-less pre-A2
-        // vault whose ONLY ciphertext is totp_accounts (seed_enc/uri_enc), with
-        // no metadata_enc flag (migrate_plaintext_metadata never ran) and label
-        // still legacy cleartext, so no pre-existing probe could verify the key.
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        {
-            let g = GuardCore::new(db.clone(), "right-pw".into()).unwrap();
-            g.add_totp_account("otpauth://totp/x?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".into())
-                .unwrap();
-            let conn = g.conn.lock().unwrap();
-            // Strip back to the pre-A2 shape: cleartext label, no sentinel, no
-            // migration flag.
-            conn.execute("UPDATE totp_accounts SET label='GitHub', issuer=''", [])
-                .unwrap();
-            conn.execute(
-                "DELETE FROM meta WHERE key IN ('kek_check','metadata_enc')",
-                [],
-            )
-            .unwrap();
-        }
-        // Pre-fix this returned Ok(()) unchecked and provisioned kek_check under
-        // the WRONG key — every later open with the right passphrase failed.
-        assert!(
-            matches!(
-                GuardCore::new(db.clone(), "wrong-pw".into()),
-                Err(GuardError::WrongPassphrase)
-            ),
-            "wrong passphrase on a TOTP-only sentinel-less vault must be rejected"
-        );
-        // The rejected attempt must never write the sentinel.
-        {
-            let conn = Connection::open(&db).unwrap();
-            assert!(
-                conn.query_row("SELECT value FROM meta WHERE key='kek_check'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .is_err(),
-                "a failed wrong-passphrase open must not provision kek_check"
-            );
-        }
-        // The rightful owner still opens the vault, and the data is intact.
-        let g2 = GuardCore::new(db, "right-pw".into()).unwrap();
-        let accounts = g2.list_accounts().unwrap();
-        assert_eq!(accounts.len(), 1, "TOTP data survives the wrong-pw attempt");
-        assert!(g2.generate_totp(accounts[0].id.clone()).is_ok());
-    }
-
-    #[test]
-    fn pre_a2_vault_items_only_vault_rejects_wrong_passphrase_and_never_provisions_sentinel() {
-        // Same P1 shape with vault_items.data_enc as the only ciphertext: the
-        // blob column is raw AES-256-GCM from the row's first write even while
-        // `kind` is still legacy cleartext, so it must verify the key.
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        {
-            let g = GuardCore::new(db.clone(), "right-pw".into()).unwrap();
-            let key = *g.exported_key_for_test();
-            let conn = g.conn.lock().unwrap();
-            conn.execute(
-                "INSERT INTO vault_items (id,kind,data_enc) VALUES ('i1','note',?1)",
-                rusqlite::params![db::store::encrypt(&key, b"secret note").unwrap()],
-            )
-            .unwrap();
-            conn.execute(
-                "DELETE FROM meta WHERE key IN ('kek_check','metadata_enc')",
-                [],
-            )
-            .unwrap();
-        }
-        assert!(
-            matches!(
-                GuardCore::new(db.clone(), "wrong-pw".into()),
-                Err(GuardError::WrongPassphrase)
-            ),
-            "wrong passphrase on a vault-items-only sentinel-less vault must be rejected"
-        );
-        {
-            let conn = Connection::open(&db).unwrap();
-            assert!(
-                conn.query_row("SELECT value FROM meta WHERE key='kek_check'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .is_err(),
-                "a failed wrong-passphrase open must not provision kek_check"
-            );
-        }
-        // Right passphrase opens; the sentinel is (re)provisioned under it.
-        let g2 = GuardCore::new(db, "right-pw".into()).unwrap();
-        let conn = g2.conn.lock().unwrap();
-        assert!(
-            conn.query_row("SELECT value FROM meta WHERE key='kek_check'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .is_ok(),
-            "right passphrase provisions the sentinel"
-        );
-    }
-
-    #[test]
-    fn genuinely_empty_vault_keeps_first_run_sentinel_provisioning() {
-        // A proven-empty vault (zero ciphertext rows anywhere) still initializes
-        // on first run and provisions kek_check under the passphrase given —
-        // the empty-vault arm the unlock gate must keep open.
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        {
-            let g = GuardCore::new(db.clone(), "first-pw".into()).unwrap();
-            let conn = g.conn.lock().unwrap();
-            assert!(
-                conn.query_row("SELECT value FROM meta WHERE key='kek_check'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .is_ok(),
-                "first run provisions the sentinel"
-            );
-            let ciphertext_shapes: i64 = conn
-                .query_row(
-                    "SELECT (SELECT COUNT(*) FROM totp_accounts)
-                     + (SELECT COUNT(*) FROM vault_items)
-                     + (SELECT COUNT(*) FROM meta WHERE key='ecdh_sk_enc' OR key LIKE 'ss:%')",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(
-                ciphertext_shapes, 0,
-                "fixture must be a genuinely empty, ciphertext-free vault"
-            );
-        }
-        assert!(
-            GuardCore::new(db.clone(), "first-pw".into()).is_ok(),
-            "same passphrase reopens the first-run vault"
-        );
-        assert!(matches!(
-            GuardCore::new(db, "second-pw".into()),
-            Err(GuardError::WrongPassphrase)
-        ));
-    }
-
-    #[test]
-    fn sentinel_less_vault_fails_closed_for_every_a2_named_ciphertext_shape() {
-        // Migration-path regression: the A2 comment names the ciphertext shapes a
-        // sentinel-less pre-A2 vault may hold — ecdh_sk_enc / totp seeds /
-        // vault items / ss: secure-store rows — plus label/kind once migrated.
-        // For EACH shape a wrong passphrase must fail closed and the right one
-        // must still open and provision the sentinel.
-        let shapes = [
-            "ecdh_sk_enc",
-            "ss_row",
-            "totp_seed",
-            "vault_item",
-            "migrated_totp",
-            "migrated_vault_item",
-        ];
-        for shape in shapes {
-            let dir = tempfile::tempdir().unwrap();
-            let db = dir.path().join("guard.db").to_string_lossy().to_string();
-            {
-                let g = GuardCore::new(db.clone(), "right-pw".into()).unwrap();
-                let key = *g.exported_key_for_test();
-                // Public-API writes run BEFORE the conn lock is taken: they lock
-                // the same (non-reentrant) mutex internally, so holding the guard
-                // across them deadlocks the test.
-                if matches!(shape, "totp_seed" | "migrated_totp") {
-                    g.add_totp_account(
-                        "otpauth://totp/x?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".into(),
-                    )
-                    .unwrap();
-                }
-                let conn = g.conn.lock().unwrap();
-                match shape {
-                    "ecdh_sk_enc" => {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO meta (key,value) VALUES ('ecdh_sk_enc',?1)",
-                            rusqlite::params![db::store::encrypt(&key, b"sk-der").unwrap()],
-                        )
-                        .unwrap();
-                        conn.execute("DELETE FROM meta WHERE key='metadata_enc'", [])
-                            .unwrap();
-                    }
-                    "ss_row" => {
-                        conn.execute(
-                            "INSERT OR REPLACE INTO meta (key,value) VALUES ('ss:device-token',?1)",
-                            rusqlite::params![db::store::enc_text(&key, "token").unwrap()],
-                        )
-                        .unwrap();
-                        conn.execute("DELETE FROM meta WHERE key='metadata_enc'", [])
-                            .unwrap();
-                    }
-                    "totp_seed" => {
-                        // Reset label/issuer to the legacy cleartext form so the
-                        // seed blob is the only valid probe (pre-migration shape).
-                        conn.execute("UPDATE totp_accounts SET label='svc', issuer=''", [])
-                            .unwrap();
-                        conn.execute("DELETE FROM meta WHERE key='metadata_enc'", [])
-                            .unwrap();
-                    }
-                    "vault_item" => {
-                        conn.execute(
-                            "INSERT INTO vault_items (id,kind,data_enc) VALUES ('i1','note',?1)",
-                            rusqlite::params![db::store::encrypt(&key, b"note").unwrap()],
-                        )
-                        .unwrap();
-                        conn.execute("DELETE FROM meta WHERE key='metadata_enc'", [])
-                            .unwrap();
-                    }
-                    "migrated_totp" => {
-                        // metadata_enc='1' stays set (new() ran the migration); the
-                        // label/seed ciphertext comes from the real write path.
-                    }
-                    "migrated_vault_item" => {
-                        conn.execute(
-                            "INSERT INTO vault_items (id,kind,data_enc) VALUES ('i2',?1,?2)",
-                            rusqlite::params![
-                                db::store::enc_text(&key, "note").unwrap(),
-                                db::store::encrypt(&key, b"note body").unwrap()
-                            ],
-                        )
-                        .unwrap();
-                    }
-                    other => unreachable!("unlisted shape {other}"),
-                }
-                conn.execute("DELETE FROM meta WHERE key='kek_check'", [])
-                    .unwrap();
-            }
-            assert!(
-                matches!(
-                    GuardCore::new(db.clone(), "wrong-pw".into()),
-                    Err(GuardError::WrongPassphrase)
-                ),
-                "shape {shape}: wrong passphrase must be rejected, not provision a sentinel"
-            );
-            let g2 = GuardCore::new(db, "right-pw".into()).unwrap();
-            let conn = g2.conn.lock().unwrap();
-            assert!(
-                conn.query_row("SELECT value FROM meta WHERE key='kek_check'", [], |r| {
-                    r.get::<_, String>(0)
-                })
-                .is_ok(),
-                "shape {shape}: right passphrase opens and re-provisions the sentinel"
-            );
-        }
     }
 
     #[test]
@@ -1531,7 +1056,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("guard.db").to_string_lossy().to_string();
-        let g = GuardCore::new(db, "pw".into()).unwrap(); // legacy ctor is fine; key source is irrelevant to wipe
+        let store = crate::securestore::fake::FakeSecureStore::new();
+        let g = GuardCore::new_with_keystore(db, &store, "open").unwrap();
         g.mark_wiped_with_store(&ErrClear).unwrap(); // clear errs, wipe still succeeds
         assert!(g.is_wiped());
     }

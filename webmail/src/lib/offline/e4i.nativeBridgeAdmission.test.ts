@@ -30,12 +30,7 @@ vi.mock('$lib/jmap/client', () => ({
 	emailGet: vi.fn(),
 	emailQuery: vi.fn(),
 	jmapCall: vi.fn(),
-}));
-vi.mock('$lib/db/offline', () => ({
-	accountIdentity: (u: { userId?: number | null; email?: string } | null): string | null => {
-		if (!u) return null;
-		return u.userId != null ? `user:${u.userId}` : `email:${(u.email ?? '').toLowerCase()}`;
-	},
+	resetJmapAuthContext: vi.fn(),
 }));
 
 import {

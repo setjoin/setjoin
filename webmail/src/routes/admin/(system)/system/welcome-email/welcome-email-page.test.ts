@@ -99,6 +99,9 @@ describe('admin welcome email page', () => {
 		const dialog = screen.getByRole('dialog');
 		await fireEvent.click(within(dialog).getByRole('button', { name: 'Turn off' }));
 		expect(enabled).not.toBeChecked();
+
+		await fireEvent.click(enabled);
+		expect(enabled).toBeChecked();
 	});
 
 	it('shows load and action failures without escaping the page', async () => {
@@ -137,5 +140,35 @@ describe('admin welcome email page', () => {
 		const leaveDialog = await screen.findByRole('dialog');
 		await fireEvent.click(within(leaveDialog).getByRole('button', { name: 'Discard changes' }));
 		await waitFor(() => expect(nav.goto).toHaveBeenCalledWith('/admin/system'));
+	});
+
+	it('handles HTML body input, body token insertion, chip keyboard navigation, and unbalanced placeholder lint', async () => {
+		await renderPage();
+
+		const body = screen.getByLabelText('Body (plain text)') as HTMLTextAreaElement;
+		await fireEvent.focus(body);
+		await fireEvent.click(screen.getByRole('button', { name: /\{\{Email\}\}/ }));
+		expect(body.value).toContain('{{Email}}');
+
+		const html = document.getElementById('we-html-en') as HTMLTextAreaElement;
+		expect(html).not.toBeNull();
+		await fireEvent.input(html, { target: { value: '<p>Updated HTML</p>' } });
+		expect(html.value).toBe('<p>Updated HTML</p>');
+
+		const chips = within(screen.getByRole('toolbar')).getAllByRole('button');
+		expect(chips.length).toBeGreaterThan(2);
+		chips[0].focus();
+		await fireEvent.keyDown(chips[0], { key: 'ArrowRight' });
+		expect(chips[1]).toHaveFocus();
+		await fireEvent.keyDown(chips[1], { key: 'ArrowLeft' });
+		expect(chips[0]).toHaveFocus();
+		await fireEvent.keyDown(chips[0], { key: 'End' });
+		expect(chips[chips.length - 1]).toHaveFocus();
+		await fireEvent.keyDown(chips[chips.length - 1], { key: 'Home' });
+		expect(chips[0]).toHaveFocus();
+
+		const subject = screen.getByLabelText('Subject');
+		await fireEvent.input(subject, { target: { value: 'Hi {{DisplayName' } });
+		expect(screen.getByText('Unclosed placeholder — check your {{ }} braces.')).toBeInTheDocument();
 	});
 });

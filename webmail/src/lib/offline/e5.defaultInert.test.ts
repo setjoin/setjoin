@@ -28,7 +28,6 @@ vi.mock('$lib/jmap/client', async (importOriginal) => {
 	const actual = await importOriginal<Record<string, unknown>>();
 	return { ...actual, emailQuery: vi.fn(), emailGet: vi.fn() };
 });
-vi.mock('$lib/db/offline', () => ({ getPendingActions: vi.fn().mockResolvedValue([]) }));
 
 import OfflineStatus from '$lib/components/OfflineStatus.svelte';
 import MessageCard from '$lib/components/mail/MessageCard.svelte';

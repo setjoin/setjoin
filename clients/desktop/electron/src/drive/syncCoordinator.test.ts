@@ -30,7 +30,7 @@ function fakeFetch(spaces: Array<{ id: number; name: string; aclMode?: string }>
 		const url = new URL(input);
 		if (url.pathname === '/api/drive/spaces') {
 			return new Response(
-				JSON.stringify(spaces.map((s) => ({ id: s.id, name: s.name, aclMode: s.aclMode ?? 'legacy' }))),
+				JSON.stringify(spaces.map((s) => ({ id: s.id, name: s.name, aclMode: s.aclMode ?? 'acl' }))),
 				{ status: 200 },
 			);
 		}
@@ -108,7 +108,7 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 		activeSvc = svc;
 
 		const initialPass = waitForNextChange();
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-1', new Date(Date.now() + 3_600_000).toISOString());
 		await initialPass;
 		await flush();
@@ -158,7 +158,7 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 					if (serverMode === 'transient-404') {
 						return new Response(JSON.stringify({ error: 'feature flag lookup failed' }), { status: 404 });
 					}
-					const list = serverMode === 'revoked-403' ? [] : [{ id: 2, name: 'Docs', aclMode: 'legacy' }];
+					const list = serverMode === 'revoked-403' ? [] : [{ id: 2, name: 'Docs', aclMode: 'acl' }];
 					return new Response(JSON.stringify(list), { status: 200 });
 				}
 				if (url.pathname.endsWith('/access-invalidations')) {
@@ -199,7 +199,7 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 		});
 		activeSvc = svc;
 
-		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 2, excludes: [] }] });
+		await svc.configure({ serverOrigin: 'http://gw', spaces: [{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: true }] });
 		await svc.refreshToken('tok-2', new Date(Date.now() + 3_600_000).toISOString());
 		await flush();
 
@@ -279,8 +279,8 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 				if (url.pathname === '/api/drive/spaces') {
 					return new Response(
 						JSON.stringify([
-							{ id: 1, name: 'SpaceA', aclMode: 'legacy' },
-							{ id: 2, name: 'SpaceB', aclMode: 'legacy' },
+							{ id: 1, name: 'SpaceA', aclMode: 'acl' },
+							{ id: 2, name: 'SpaceB', aclMode: 'acl' },
 						]),
 						{ status: 200 },
 					);
@@ -321,8 +321,8 @@ describe('Electron MirrorService SyncCoordinator integration (#555)', () => {
 		await svc.configure({
 			serverOrigin: 'http://gw',
 			spaces: [
-				{ spaceId: 1, excludes: [] },
-				{ spaceId: 2, excludes: [] },
+				{ spaceId: 1, excludes: [], acceptUnmanagedAclRisk: true },
+				{ spaceId: 2, excludes: [], acceptUnmanagedAclRisk: true },
 			],
 		});
 		await svc.refreshToken('tok-multi', new Date(Date.now() + 3_600_000).toISOString());

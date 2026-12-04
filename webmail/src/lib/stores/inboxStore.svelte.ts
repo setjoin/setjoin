@@ -35,7 +35,6 @@ import {
 } from '$lib/jmap/client';
 import { loadList, searchList } from '$lib/offline/readpath';
 import { offline } from '$lib/offline/state.svelte';
-import { PushHandlerStore, type PushChanges } from '$lib/stores/pushHandler.svelte';
 import { parseSearch } from '$lib/stores/searchQuery';
 import {
 	computeCounts,
@@ -43,6 +42,9 @@ import {
 	resolveViewMailbox,
 	type MailCounts,
 } from '$lib/stores/inboxModel';
+
+/** State-token map carried by a SyncWakeup frame. */
+export type PushChanges = Record<string, unknown>;
 
 /** Reactive thread bucket: the emails of a thread plus its UI flags. */
 export interface InboxThread {
@@ -56,8 +58,7 @@ export interface InboxThreadItem extends InboxThread {
 	id: string;
 }
 
-const WS_DEBOUNCE_MS = 300;
-/** The JMAP data types the inbox list depends on (push subscription + skip rule). */
+/** The JMAP data types the inbox list depends on (push skip rule). */
 const INBOX_PUSH_TYPES = ['Email', 'Mailbox'] as const;
 /** One bounded Email/changes page is enough to answer "did anything change". */
 const RESYNC_MAX_CHANGES = 64;
@@ -181,11 +182,7 @@ export class InboxStore {
 			: [...this.threads.entries()].map(([id, t]) => ({ id, ...t })).filter((t) => !t.muted),
 	);
 
-	// ── Push subscription / debounce internals ──
-	// The 300ms Email debounce + hub subscription bookkeeping live in the
-	// PushHandlerStore seam; the InboxStore owns its own instance so teardown()
-	// stays self-contained.
-	#push = new PushHandlerStore();
+	// ── Sync / abort internals ──
 	#abortController: AbortController | null = null;
 	/** Optional hook the page wires so a WS reload can restore a deep link. */
 	onAfterPushReload: (() => void) | null = null;
@@ -565,38 +562,7 @@ export class InboxStore {
 		void this.loadEmails();
 	}
 
-	// ── WebSocket push subscription (Email + Mailbox) ──
-	/**
-	 * Open the always-on Email/Mailbox listener. An Email change schedules a
-	 * single debounced reload (300ms); coalesces bursts. The optional
-	 * `onAfterPushReload` hook (wired by the page) runs after each reload so a
-	 * deep link can be restored. Idempotent — re-subscribing tears the old one
-	 * down first.
-	 */
-	subscribeToChanges(): void {
-		this.#push.teardown();
-		// Every gateway StateChange carries the Email/Mailbox/Thread tokens, so an
-		// Email/Mailbox listener fires on each mail-affecting push. The 300ms window
-		// coalesces a burst into one reload; the post-reload hook restores a deep
-		// link (wired by the page).
-		this.#push.register(
-			[...INBOX_PUSH_TYPES],
-			(changes) => {
-				// #13 pin: shared-mailbox context is manual-refresh-only — no live
-				// push-driven reload (a push for the caller's OWN mail must not
-				// silently re-fetch whatever shared workspace happens to be open).
-				if (this.accountOverride) return;
-				// #222/#225: a push whose every inbox token (Email AND Mailbox) is
-				// the state the list already reflects (e.g. the change a reconnect
-				// resync just loaded) adds nothing — skip the duplicate fetch. Any
-				// moved or unknown token, such as a Mailbox-only change, reloads.
-				if (this.#reflects(changes)) return;
-				void this.#pushReload();
-			},
-			{ debounceMs: WS_DEBOUNCE_MS, onReconnect: () => void this.#resyncAfterReconnect() },
-		);
-	}
-
+	// ── SyncCoordinator push/reconnect handlers ──
 	async #pushReload(
 		syncExec?: { signal?: AbortSignal; fence?: { assertCommitAllowed(): void } },
 	): Promise<void> {
@@ -699,9 +665,8 @@ export class InboxStore {
 		await this.#pushReload(syncExec);
 	}
 
-	/** Tear down the push subscription + any pending debounce (onDestroy). */
+	/** Abort any in-flight list load (onDestroy). */
 	teardown(): void {
-		this.#push.teardown();
 		this.#abortController?.abort();
 	}
 }

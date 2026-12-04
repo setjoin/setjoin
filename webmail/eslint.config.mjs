@@ -182,6 +182,56 @@ export const routeRawFetchRule = {
 export const routeRawFetchBaseline = ROUTE_RAW_FETCH_BASELINE;
 export const routeRawFetchPlugin = { rules: { 'no-new-raw-fetch': routeRawFetchRule } };
 
+// ── Lib raw-fetch rule (Issue #761 AC3) ─────────────────────────────────────
+//
+// All production library modules under src/lib/** must route HTTP calls through
+// $lib/http.ts (httpRequest / typedFetch) or $lib/edge/client.ts, except the
+// explicit low-level exemptions below.
+const LIB_RAW_FETCH_EXEMPT = new Set([
+	'src/lib/http.ts',
+	'src/lib/auth/dpop.ts',
+	'src/lib/native/sw-coordinator.ts',
+	'src/service-worker.ts',
+]);
+
+export const libRawFetchRule = {
+	meta: {
+		type: 'problem',
+		docs: {
+			description:
+				'Forbid raw fetch(), window.fetch(), and globalThis.fetch() inside src/lib/** outside explicit low-level exemptions; route through $lib/http.ts or $lib/edge/client.ts.',
+		},
+		schema: [],
+		messages: {
+			noRawFetch:
+				'Raw fetch() inside src/lib/** is forbidden ({{fingerprint}}) — route through $lib/http.ts (httpRequest / typedFetch) or $lib/edge/client.ts so DPoP, 401 recovery, and remediation apply.',
+		},
+	},
+	create(context) {
+		const filename = String(context.filename ?? '').replace(/\\/g, '/');
+		const libIdx = filename.indexOf('src/lib/');
+		if (libIdx === -1) return {};
+		if (/\.(test|spec)\.[cm]?[jt]s$/.test(filename) || filename.includes('/__tests__/')) {
+			return {};
+		}
+		const relPath = filename.slice(libIdx);
+		if (LIB_RAW_FETCH_EXEMPT.has(relPath)) return {};
+		return {
+			CallExpression(node) {
+				if (isRawFetchCallee(node.callee)) {
+					context.report({
+						node,
+						messageId: 'noRawFetch',
+						data: { fingerprint: rawFetchCallFingerprint(context, node) },
+					});
+				}
+			},
+		};
+	},
+};
+
+export const libRawFetchPlugin = { rules: { 'no-new-raw-fetch': libRawFetchRule } };
+
 const DOM_SELECTOR_METHODS = new Set([
 	'querySelector',
 	'querySelectorAll',
@@ -404,6 +454,18 @@ export default tseslint.config(
 		rules: {
 			'route-raw-fetch/no-new-raw-fetch': 'error'
 		}
+	},
+	{
+		// Lib raw-fetch rule (#761 AC3): forbid unexempted raw fetch() in src/lib/**.
+		files: ['src/lib/**/*.{svelte,js,jsx,mjs,cjs,ts,tsx,mts,cts}'],
+		ignores: [
+			'src/lib/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts}',
+			'src/lib/**/__tests__/**',
+		],
+		plugins: { 'lib-raw-fetch': libRawFetchPlugin },
+		rules: {
+			'lib-raw-fetch/no-new-raw-fetch': 'error',
+		},
 	},
 	{
 		// Locale-independent DOM hook enforcement (#689 retro) + browser-native
